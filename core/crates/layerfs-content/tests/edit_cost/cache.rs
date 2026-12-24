@@ -1,262 +1,331 @@
-//! Stored-node edit reads honor the existing cache window and original failures.
+//! Stored pages an edit reads: each is checked against its parent's entry, a
+//! refusal ends the edit at its first demand, and the memo keeps the pages used
+//! last.
+
+use crate::support;
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 
 use layerfs_content::file::mapping::{
-    encode_node, ExtentNode, ExtentSlice, NodeSummary, PageCache, READ_NAVIGATION_CACHE_PAGES,
+    emit_file_state, encode_node, ChildDescriptor, ExtentNode, ExtentSlice, NodeSummary, PageCache,
+    READ_NAVIGATION_CACHE_PAGES, READ_NAVIGATION_WAVE,
 };
-use layerfs_content::file::EditObjects;
 use layerfs_content::{
-    AuthenticatedObjects, ContentError, ContentResult, DiscardingConsumer, ObjectId,
+    apply_edits, AuthenticatedObjects, ConstructedFile, ConstructionPolicy, ContentError,
+    ContentResult, Edit, EditRequest, FinalizedConsumer, FinalizedObject, ObjectId, ObjectRole,
+};
+use support::{
+    disabled_scope,
+    edits::{Edits, Parts},
+    MemoryStore,
 };
 
-#[derive(Default)]
-struct Pages {
-    canonical: BTreeMap<ObjectId, Vec<u8>>,
-    demands: RefCell<Vec<ObjectId>>,
-    allocations: RefCell<BTreeMap<ObjectId, usize>>,
-    refusal: Option<ContentError>,
+/// Bytes of one leaf page of the fixture.
+const PAGE: u64 = 64 * 1_024;
+
+/// Records the pages of each demand; refuses one page when told to.
+struct Reader<'a> {
+    store: &'a MemoryStore,
+    demands: RefCell<Vec<Vec<ObjectId>>>,
+    refusal: Option<(ObjectId, ContentError)>,
 }
-
-impl Pages {
-    fn insert(&mut self, canonical: Vec<u8>, bytes: u64, extents: u64) -> NodeSummary {
-        let id = ObjectId::for_bytes(&canonical);
-        self.canonical.insert(id, canonical);
-        NodeSummary {
-            id,
-            bytes,
-            extents,
-            level: 0,
-        }
-    }
-
-    fn leaf(&mut self, index: usize) -> (NodeSummary, ExtentNode) {
-        let payload = ObjectId::for_bytes(&index.to_be_bytes());
-        let node = ExtentNode::Leaf {
-            subtree_logical_bytes: 64,
-            extents: (0..64)
-                .map(|entry| ExtentSlice::new(payload, (entry % 2) * 2, 1).unwrap())
-                .collect(),
-        };
-        let summary = self.insert(encode_node(&node, false).unwrap(), 64, 64);
-        (summary, node)
-    }
-}
-
-impl AuthenticatedObjects for Pages {
+impl AuthenticatedObjects for Reader<'_> {
     fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
-        self.demands.borrow_mut().extend_from_slice(ids);
-        if let Some(error) = &self.refusal {
-            return Err(error.clone());
+        self.demands.borrow_mut().push(ids.to_vec());
+        match &self.refusal {
+            Some((id, error)) if ids.contains(id) => Err(error.clone()),
+            _ => self.store.read_canonical_batch(ids),
         }
-        ids.iter()
-            .map(|id| {
-                let bytes = self
-                    .canonical
-                    .get(id)
-                    .ok_or(ContentError::MissingObject)?
-                    .clone();
-                if ObjectId::for_bytes(&bytes) != *id {
-                    return Err(ContentError::IdentityMismatch);
-                }
-                self.allocations
-                    .borrow_mut()
-                    .insert(*id, bytes.as_ptr() as usize);
-                Ok(bytes)
-            })
-            .collect()
     }
 }
 
-#[test]
-fn more_than_two_cache_windows_evict_and_retained_pages_move_without_a_copy() {
-    let mut reader = Pages::default();
-    let nodes = (0..2 * READ_NAVIGATION_CACHE_PAGES + 3)
-        .map(|index| reader.leaf(index))
-        .collect::<Vec<_>>();
-    let mut cache = PageCache::new();
-    let mut consumer = DiscardingConsumer::new();
-    {
-        let mut objects = EditObjects::new(&reader, &mut consumer, &mut cache);
-        for (summary, expected) in &nodes {
-            assert_eq!(objects.load_node(*summary, false).unwrap(), *expected);
-        }
-        let (last, expected) = nodes.last().unwrap();
-        assert_eq!(objects.load_node(*last, false).unwrap(), *expected);
-        assert_eq!(reader.demands.borrow().len(), nodes.len(), "retained hit");
-        assert_eq!(objects.load_node(nodes[0].0, false).unwrap(), nodes[0].1);
-        assert_eq!(
-            reader.demands.borrow().len(),
-            nodes.len() + 1,
-            "evicted demand"
-        );
-        assert_eq!(objects.counters().nodes_read, (nodes.len() + 1) as u64);
-    }
-    let held = nodes
-        .iter()
-        .filter(|(summary, _)| cache.peek(summary.id).is_some())
-        .count();
-    // The cache evicts the least recently used page, not every page (#272).
-    assert_eq!(held, READ_NAVIGATION_CACHE_PAGES);
-    assert!(cache
-        .peek(nodes[READ_NAVIGATION_CACHE_PAGES].0.id)
-        .is_none());
-    for (summary, _) in nodes
-        .iter()
-        .filter(|(summary, _)| cache.peek(summary.id).is_some())
-    {
-        assert_eq!(
-            cache.peek(summary.id).unwrap().as_ptr() as usize,
-            reader.allocations.borrow()[&summary.id],
-            "the canonical demand allocation transfers to the memo"
-        );
-    }
-    assert_eq!(consumer.objects(), 0);
-}
-
-#[test]
-fn a_full_cache_survives_a_rejected_new_summary_without_retaining_the_page() {
-    let mut reader = Pages::default();
-    let nodes = (0..=READ_NAVIGATION_CACHE_PAGES)
-        .map(|index| reader.leaf(index))
-        .collect::<Vec<_>>();
-    let mut cache = PageCache::new();
-    let mut consumer = DiscardingConsumer::new();
-    let wrong = NodeSummary {
-        bytes: 65,
-        ..nodes.last().unwrap().0
+fn leaf(index: u64, extents: u32) -> Vec<u8> {
+    let payload = ObjectId::for_bytes(&index.to_be_bytes());
+    let node = ExtentNode::Leaf {
+        subtree_logical_bytes: u64::from(extents) * 1_024,
+        extents: (0..extents)
+            .map(|entry| ExtentSlice::new(payload, (entry % 2) * 2_048, 1_024).unwrap())
+            .collect(),
     };
-    {
-        let mut objects = EditObjects::new(&reader, &mut consumer, &mut cache);
-        for (summary, _) in nodes.iter().take(READ_NAVIGATION_CACHE_PAGES) {
-            objects.load_node(*summary, false).unwrap();
-        }
-        assert_eq!(
-            objects.load_node(wrong, false),
-            Err(ContentError::InvalidRecord("extent summary"))
-        );
-        assert_eq!(
-            reader.demands.borrow().len(),
-            READ_NAVIGATION_CACHE_PAGES + 1
-        );
-        assert_eq!(
-            objects.counters().nodes_read,
-            (READ_NAVIGATION_CACHE_PAGES + 1) as u64
-        );
-        assert_eq!(
-            objects.load_node(nodes.last().unwrap().0, false),
-            Err(ContentError::ProviderFailure {
-                what: "terminated memory edit"
-            })
-        );
-        assert_eq!(
-            reader.demands.borrow().len(),
-            READ_NAVIGATION_CACHE_PAGES + 1
-        );
-    }
-    assert!(cache.peek(wrong.id).is_none());
-    assert_eq!(
-        nodes
-            .iter()
-            .filter(|(summary, _)| cache.peek(summary.id).is_some())
-            .count(),
-        READ_NAVIGATION_CACHE_PAGES
-    );
+    encode_node(&node, true).unwrap()
 }
-
-#[test]
-fn cached_pages_still_check_each_requested_summary_without_another_demand() {
-    let mut reader = Pages::default();
-    let (summary, expected) = reader.leaf(1);
-    let mut cache = PageCache::new();
-    let mut consumer = DiscardingConsumer::new();
-    {
-        let mut objects = EditObjects::new(&reader, &mut consumer, &mut cache);
-        assert_eq!(objects.load_node(summary, false).unwrap(), expected);
-        assert_eq!(objects.load_node(summary, false).unwrap(), expected);
-        assert_eq!(
-            objects.load_node(
-                NodeSummary {
-                    extents: 65,
-                    ..summary
-                },
-                false
-            ),
-            Err(ContentError::InvalidRecord("extent summary"))
-        );
-        assert_eq!(reader.demands.borrow().as_slice(), &[summary.id]);
-        assert_eq!(objects.counters().nodes_read, 1);
-    }
-    assert!(cache.peek(summary.id).is_some());
-}
-
-#[test]
-fn rehashed_malformed_or_short_nonroot_pages_are_never_retained() {
-    let mut reader = Pages::default();
-    let (valid, _) = reader.leaf(1);
-    let mut malformed = reader.canonical[&valid.id].clone();
-    malformed[13 + 12] = 1;
-    let malformed = reader.insert(malformed, 64, 64);
-    let short = ExtentNode::Leaf {
-        subtree_logical_bytes: 1,
-        extents: vec![ExtentSlice::new(ObjectId::for_bytes(b"payload"), 0, 1).unwrap()],
+/// A file whose mapping root lists `leaves` with the bytes and extents given.
+fn file(leaves: &[(Vec<u8>, u64, u64)]) -> (MemoryStore, ObjectId, Vec<ObjectId>) {
+    let mut store = MemoryStore::new();
+    let mut accept = |role, canonical: &[u8]| {
+        let object = FinalizedObject::new(role, canonical.to_vec()).unwrap();
+        let id = object.id();
+        store.accept(object).unwrap();
+        id
     };
-    let short = reader.insert(encode_node(&short, true).unwrap(), 1, 1);
-    for (summary, error) in [
-        (malformed, ContentError::InvalidRecord("extent flags")),
-        (short, ContentError::NonCanonicalPagePartition),
+    let (mut bytes, mut extents) = (0, 0);
+    let mut children = Vec::new();
+    for (canonical, length, count) in leaves {
+        bytes += length;
+        extents += count;
+        children.push(ChildDescriptor {
+            cumulative_logical_end: bytes,
+            cumulative_extent_end: extents,
+            child_object_id: accept(ObjectRole::ExtentLeaf, canonical),
+        });
+    }
+    let ids = children.iter().map(|child| child.child_object_id).collect();
+    let branch = ExtentNode::Branch {
+        level: 1,
+        subtree_logical_bytes: bytes,
+        subtree_extent_count: extents,
+        children,
+    };
+    let mapping = NodeSummary {
+        id: accept(
+            ObjectRole::ExtentBranch,
+            &encode_node(&branch, true).unwrap(),
+        ),
+        bytes,
+        extents,
+        level: 1,
+    };
+    let root = emit_file_state(&mut store, mapping).unwrap();
+    (store, root, ids)
+}
+/// Inserts three bytes at each place.
+fn insert(
+    reader: &Reader<'_>,
+    root: ObjectId,
+    at: &[u64],
+    output: &mut MemoryStore,
+) -> ContentResult<ConstructedFile> {
+    let mut source = Parts::new();
+    let edits = at.iter().map(|at| {
+        source.push(vec![1, 2, 3]);
+        Edit::insert(*at, 3)
+    });
+    let edits = edits.collect();
+    apply(reader, root, edits, &source, output)
+}
+fn apply(
+    reader: &Reader<'_>,
+    root: ObjectId,
+    edits: Vec<Edit>,
+    source: &Parts,
+    output: &mut MemoryStore,
+) -> ContentResult<ConstructedFile> {
+    let edits = Edits::new(reader.store.logical_len_probe(root), edits).unwrap();
+    let policy = ConstructionPolicy::frozen_default();
+    disabled_scope(|scope| {
+        apply_edits(
+            policy,
+            &policy.capacities(),
+            reader,
+            EditRequest {
+                root,
+                edits: &edits,
+                source,
+            },
+            output,
+            scope.child("stored-pages"),
+        )
+    })
+}
+
+#[test]
+fn a_page_unlike_its_parents_entry_ends_the_edit_at_its_one_demand() {
+    let mut flagged = leaf(1, 64);
+    flagged[13 + 12] = 1;
+    for (page, bytes, extents, error) in [
+        (
+            leaf(1, 64),
+            PAGE + 1,
+            64,
+            ContentError::InvalidRecord("extent summary"),
+        ),
+        (
+            leaf(1, 64),
+            PAGE,
+            65,
+            ContentError::InvalidRecord("extent summary"),
+        ),
+        (
+            flagged,
+            PAGE,
+            64,
+            ContentError::InvalidRecord("extent flags"),
+        ),
+        (
+            leaf(1, 1),
+            1_024,
+            1,
+            ContentError::NonCanonicalPagePartition,
+        ),
     ] {
-        let mut cache = PageCache::new();
-        let mut consumer = DiscardingConsumer::new();
-        let calls = reader.demands.borrow().len();
-        {
-            let mut objects = EditObjects::new(&reader, &mut consumer, &mut cache);
-            assert_eq!(objects.load_node(summary, false), Err(error));
-        }
-        assert_eq!(reader.demands.borrow().len(), calls + 1);
-        assert!(cache.peek(summary.id).is_none());
+        let (store, root, leaves) = file(&[
+            (leaf(0, 128), 2 * PAGE, 128),
+            (page, bytes, extents),
+            (leaf(2, 64), PAGE, 64),
+        ]);
+        let reader = Reader {
+            store: &store,
+            demands: RefCell::new(Vec::new()),
+            refusal: None,
+        };
+        let mut output = MemoryStore::new();
+        let refused = insert(&reader, root, &[2 * PAGE + 5], &mut output);
+        assert_eq!(refused.unwrap_err(), error);
+        let demands = reader.demands.borrow();
+        assert_eq!(demands.len(), 3, "file state, mapping root and the pages");
+        assert_eq!(demands[2], leaves);
+        assert!(output.is_empty());
     }
+}
+
+#[test]
+fn a_page_read_before_is_checked_against_each_parents_entry_without_another_demand() {
+    let twice = leaf(1, 64);
+    let (store, root, leaves) = file(&[
+        (leaf(0, 128), 2 * PAGE, 128),
+        (twice.clone(), PAGE, 64),
+        (leaf(2, 128), 2 * PAGE, 128),
+        (twice, PAGE + 1, 64),
+    ]);
+    let reader = Reader {
+        store: &store,
+        demands: RefCell::new(Vec::new()),
+        refusal: None,
+    };
+    let mut output = MemoryStore::new();
+    let edits = [2 * PAGE + 5, 5 * PAGE + 50];
+    let refused = insert(&reader, root, &edits, &mut output);
+    assert_eq!(
+        refused.unwrap_err(),
+        ContentError::InvalidRecord("extent summary")
+    );
+    assert_eq!(leaves[1], leaves[3]);
+    let demands = reader.demands.borrow().concat();
+    assert_eq!(demands.iter().filter(|id| **id == leaves[1]).count(), 1);
+    let pages = [ObjectRole::ExtentLeaf, ObjectRole::ExtentBranch];
+    assert!(output.roles().iter().all(|role| !pages.contains(role)));
 }
 
 #[test]
 fn provider_refusal_and_absence_end_the_original_demand_once() {
-    let mut reader = Pages::default();
-    let (summary, _) = reader.leaf(1);
-    reader.refusal = Some(ContentError::ProviderFailure {
+    let (mut store, root, leaves) = file(&[
+        (leaf(0, 64), PAGE, 64),
+        (leaf(1, 64), PAGE, 64),
+        (leaf(2, 64), PAGE, 64),
+    ]);
+    let original = ContentError::ProviderFailure {
         what: "original page refusal",
-    });
-    let mut cache = PageCache::new();
-    let mut consumer = DiscardingConsumer::new();
-    {
-        let mut objects = EditObjects::new(&reader, &mut consumer, &mut cache);
-        assert_eq!(
-            objects.load_node(summary, false),
-            Err(reader.refusal.clone().unwrap())
-        );
+    };
+    for absent in [false, true] {
+        if absent {
+            store.remove(leaves[1]);
+        }
+        let reader = Reader {
+            store: &store,
+            demands: RefCell::new(Vec::new()),
+            refusal: (!absent).then(|| (leaves[1], original.clone())),
+        };
+        let mut output = MemoryStore::new();
+        let refused = insert(&reader, root, &[PAGE + 5, 2 * PAGE + 9], &mut output);
+        let expected = match absent {
+            true => ContentError::MissingObject,
+            false => original.clone(),
+        };
+        assert_eq!(refused.unwrap_err(), expected);
+        assert_eq!(reader.demands.borrow().last(), Some(&leaves));
+        assert_eq!(reader.demands.borrow().len(), 3);
+        assert!(output.is_empty());
     }
-    assert_eq!(reader.demands.borrow().as_slice(), &[summary.id]);
-    assert!(cache.peek(summary.id).is_none());
-    let reader = Pages::default();
-    {
-        let mut objects = EditObjects::new(&reader, &mut consumer, &mut cache);
-        assert_eq!(
-            objects.load_node(summary, false),
-            Err(ContentError::MissingObject)
-        );
-    }
-    assert_eq!(reader.demands.borrow().as_slice(), &[summary.id]);
-    assert!(cache.peek(summary.id).is_none());
+}
+
+#[test]
+fn the_leaf_pages_of_coming_edits_are_read_together_and_each_once() {
+    let pages: Vec<_> = (0..90).map(|page| (leaf(page, 64), PAGE, 64)).collect();
+    let (store, root, leaves) = file(&pages);
+    // One insert in each page but every third, at current-result positions.
+    let edited = (0..90_u64).filter(|page| page % 3 != 2);
+    let at = edited.enumerate();
+    let at: Vec<u64> = at
+        .map(|(before, page)| page * PAGE + 30_000 + 3 * before as u64)
+        .collect();
+    let reader = Reader {
+        store: &store,
+        demands: RefCell::new(Vec::new()),
+        refusal: None,
+    };
+    let mut output = MemoryStore::new();
+    insert(&reader, root, &at, &mut output).unwrap();
+    // The file state, the mapping root, then every leaf in order: those the
+    // edits do not lie in are joined to what the edits leave of the others.
+    // Each leaf is read once, in waves of at most READ_NAVIGATION_WAVE pages.
+    // The mapping root is read once more when the 64-page memo has dropped it:
+    // 90 leaves and the root do not fit, and the advisory page hint of the
+    // last pages descends from the root.
+    let demands = reader.demands.borrow();
+    assert_eq!(demands[0], vec![root]);
+    let mapping = demands[1][0];
+    assert_eq!(demands[1], vec![mapping]);
+    assert_ne!(mapping, root);
+    let leaf_reads: Vec<ObjectId> = demands[2..]
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|id| *id != mapping)
+        .collect();
+    assert_eq!(leaf_reads, leaves);
+    assert!(
+        demands[2..]
+            .iter()
+            .filter(|demand| demand.as_slice() == [mapping])
+            .count()
+            <= 1,
+        "the mapping root is re-read at most once: {:?}",
+        demands.iter().map(Vec::len).collect::<Vec<_>>()
+    );
+    assert!(
+        demands.len() <= 2 + leaves.len().div_ceil(READ_NAVIGATION_WAVE - 6) + 1,
+        "{:?}",
+        demands.iter().map(Vec::len).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn the_old_pages_of_a_long_replacement_are_read_in_growing_demands_and_each_once() {
+    let pages: Vec<_> = (0..100).map(|page| (leaf(page, 64), PAGE, 64)).collect();
+    let (store, root, leaves) = file(&pages);
+    // Its length changes, so no comparison asks for the payloads of the base.
+    let (start, end) = (10 * PAGE + 5, 90 * PAGE + 5);
+    let length = end - start + 100;
+    let mut source = Parts::new();
+    source.push((0..length).map(|at| ((at * at) >> 7) as u8).collect());
+    let reader = Reader {
+        store: &store,
+        demands: RefCell::new(Vec::new()),
+        refusal: None,
+    };
+    let mut output = MemoryStore::new();
+    let edits = vec![Edit::new(start, end, length)];
+    apply(&reader, root, edits, &source, &mut output).unwrap();
+    // After the file state and the mapping root, the pages at both ends of the
+    // range together, then those between them: 1, 2, 4, 8, 16, 32 and the rest.
+    let demands = reader.demands.borrow();
+    let sizes: Vec<_> = demands[2..].iter().map(Vec::len).collect();
+    assert_eq!(sizes, [6, 1, 2, 4, 8, 16, 32, 14]);
+    let mut read = demands[2..].concat();
+    read.sort_unstable();
+    let mut walked = leaves[9..92].to_vec();
+    walked.sort_unstable();
+    assert_eq!(read, walked);
 }
 
 #[test]
 fn a_page_lent_between_later_pages_stays_while_they_come_and_go() {
-    // #393: an edit's page reads (`Engine::read_page`, for the aligner and
-    // the positional page hints) lend the held body through `shared_touch`,
-    // so a lent hit is a use, as `get` is. A page reached between every later
-    // insert, such as the root each hint descends from, outlives a whole
-    // cache of later pages; were the hit only a peek, the page would be
-    // evicted at the cache's last insert and demanded again.
+    // #393: an edit's page reads (for the aligner and the positional page
+    // hints) lend the held body through `shared_touch`, so a lent hit is a
+    // use, as `get` is. A page reached between every later insert, such as the
+    // root each hint descends from, outlives a whole cache of later pages; were
+    // the hit only a peek, the page would be evicted at the cache's last insert
+    // and demanded again.
     let page = |index: usize| {
         let bytes = format!("mapping page {index}").into_bytes();
         (ObjectId::for_bytes(&bytes), bytes)

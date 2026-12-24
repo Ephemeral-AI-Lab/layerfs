@@ -14,19 +14,20 @@ use super::{
 use layerfs_content::filesystem::PathName;
 use layerfs_daemon::{
     bootstrap::open_store,
-    store::{BindRequest, BoundWorkspace, Store}, KernelReply, Owner, OwnerClient, OwnerConfig, Response, ServiceClass,
+    store::{BindRequest, BoundWorkspace, Store},
+    KernelReply, Owner, OwnerClient, OwnerConfig, Response, ServiceClass,
 };
+use layerfs_history::WorkspaceId;
+use layerfs_overlay::{DatabaseWork, KernelMount, ProfileConfig, StatementKind, StatementWork};
 use layerfs_vfs::{
     operations::{
         create::{create, mkdir},
         remove::unlink,
-        DirectoryStep, DirectoryStream, MutationInput, MutationRequest, KernelData, KernelMutation,
-        KernelRead, ReadDataInput,
+        DirectoryStep, DirectoryStream, KernelData, KernelMutation, KernelRead, MutationInput,
+        MutationRequest, ReadDataInput,
     },
     ports::{Fence, MountServices, RequestServices},
 };
-use layerfs_history::WorkspaceId;
-use layerfs_overlay::{DatabaseWork, KernelMount, ProfileConfig, StatementKind, StatementWork};
 use layerfs_vfs::{KernelReadOperation, Operation, Refusal, Time};
 use std::{
     cell::{Cell, RefCell},
@@ -194,7 +195,7 @@ pub struct Rig {
     store: Arc<Store>,
     owner: Owner,
     client: OwnerClient,
-    bound: BoundWorkspace,
+    bound: Arc<BoundWorkspace>,
     pub root: u64,
     pub mount: KernelMount,
     next: Cell<u64>,
@@ -238,6 +239,7 @@ impl Rig {
             )
             .unwrap()
             .workspace;
+        let bound = Arc::new(bound);
         let root = bound
             .operation()
             .unwrap()
@@ -280,7 +282,10 @@ impl Rig {
     fn services(&self) -> (Arc<dyn RequestServices>, u64) {
         let request = self.next.get();
         self.next.set(request + 1);
-        (layerfs_daemon::mount_request(&self.bound, &Fence::default()).unwrap(), request)
+        (
+            layerfs_daemon::mount_request(&self.bound, &Fence::default()).unwrap(),
+            request,
+        )
     }
     fn snapshot(&self) -> Snapshot {
         let work = self.client.diagnostics().unwrap();
@@ -366,10 +371,9 @@ impl Rig {
     ) -> Result<(u64, Option<u64>, Option<u64>), Refusal> {
         self.observed(kind, || {
             let (services, request) = self.services();
-            let found = wait(KernelRead::prepare(
-                services, self.mount, request, protected, handle, operation,
-            ))
-            .unwrap_or_else(|failure| panic!("{kind:?}: {failure:?}"));
+            let found =
+                KernelRead::prepare(services, self.mount, request, protected, handle, operation)
+                    .unwrap_or_else(|failure| panic!("{kind:?}: {failure:?}"));
             let answer = found.value().map(|value| {
                 (
                     value.stat.serial,
@@ -377,7 +381,7 @@ impl Rig {
                     value.directory.map(|directory| directory.owner_id()),
                 )
             });
-            wait(found.dispose()).unwrap();
+            found.dispose().unwrap();
             answer
         })
     }
@@ -430,7 +434,7 @@ impl Rig {
     ) -> (Option<u64>, Option<u64>) {
         self.observed(kind, || {
             let (services, request) = self.services();
-            let done = wait(KernelMutation::perform(
+            let done = KernelMutation::perform(
                 services,
                 MutationRequest {
                     mount: self.mount,
@@ -441,7 +445,7 @@ impl Rig {
                     open,
                     now,
                 },
-            ))
+            )
             .unwrap_or_else(|failure| panic!("{kind:?}: {failure:?}"));
             let published = done
                 .value()
@@ -449,7 +453,7 @@ impl Rig {
             assert!(published.changed, "{kind:?}");
             let serial = published.stat.as_ref().map(|stat| stat.serial);
             let file = published.file.map(|file| file.owner_id());
-            wait(done.replied()).unwrap();
+            done.replied().unwrap();
             (serial, file)
         })
     }
@@ -504,18 +508,11 @@ impl Rig {
         self.observed(Kind::Read, || {
             let (services, request) = self.services();
             let input = ReadDataInput::File { offset, length };
-            wait(KernelData::read(
-                services,
-                self.mount,
-                request,
-                serial,
-                Some(handle),
-                input,
-            ))
-            .unwrap_or_else(|failure| panic!("read {serial} at {offset}: {failure:?}"))
-            .unwrap_or_else(|refusal| panic!("read {serial} at {offset}: {refusal:?}"))
-            .bytes()
-            .len()
+            KernelData::read(services, self.mount, request, serial, Some(handle), input)
+                .unwrap_or_else(|failure| panic!("read {serial} at {offset}: {failure:?}"))
+                .unwrap_or_else(|refusal| panic!("read {serial} at {offset}: {refusal:?}"))
+                .bytes()
+                .len()
         })
     }
     /// One READDIR at `offset`, filled as the kernel request fills its reply.
@@ -543,7 +540,7 @@ impl Rig {
                         break;
                     }
                     used += size(&entry.name);
-                    listed.push((entry.name.clone(), cookie));
+                    listed.push((entry.name.to_vec(), cookie));
                     accepted += 1;
                 }
                 stream = wait(batch.accept(accepted)).unwrap();

@@ -16,7 +16,8 @@
 //! chain below it are the Store's own representation (`Source::settled`):
 //! a body's ordinals and the facts below belong to that representation, which
 //! never changes, while a writer's own unpublished copy may lose to another
-//! writer's. So an entry answers for its identity for as long as it is held.
+//! writer's. So an entry answers for its identity for as long as it is held,
+//! unless the asker has an unpublished copy of it (`Source::unpublished`).
 //! With the bytes it keeps the chain facts a full walk would have measured
 //! below the element (depth, canonical and record bytes, highest pack), so a
 //! reconstruction that stops here enforces the same depth cap, work

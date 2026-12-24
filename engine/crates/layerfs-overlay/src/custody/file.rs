@@ -1,7 +1,7 @@
 //! Exact open and read-processing owners; no descriptor pins a generation chain.
 use crate::{
-    db::integer, inode, BaseSource, FileRead, Inode, InodeKind, OpenFile, Overlay, OverlayError,
-    OverlayResult, ReferenceKind, WorkspaceState,
+    db::integer, inode, reclaim::PAGE, BaseSource, FileRead, Inode, InodeKind, OpenFile, Overlay,
+    OverlayError, OverlayResult, ReferenceKind, WorkspaceState,
 };
 
 // Kernel cookies are opaque u64 values on the wire. Process-wide allocation
@@ -24,22 +24,24 @@ impl Overlay {
             })
             .map_err(|_| OverlayError::Invalid("owner identity exhausted"))
     }
+    /// Takes or ends one reference that is no lookup row of the mount.
     pub(crate) fn file_ref(
         &self,
         serial: i64,
         kind: ReferenceKind,
         add: bool,
     ) -> OverlayResult<()> {
-        let mut refs = self
-            .open
-            .borrow()
-            .custody
-            .rows
-            .get(&serial)
-            .copied()
-            .unwrap_or_default();
-        refs.change(kind, add)?;
-        self.open.borrow_mut().custody.put(serial, refs);
+        let refs = {
+            let mut open = self.open.borrow_mut();
+            let mut refs = open.custody.rows.get(&serial).copied().unwrap_or_default();
+            refs.change(kind, add)?;
+            if refs.total() == 0 {
+                open.custody.remove(serial);
+            } else {
+                open.custody.put(serial, refs);
+            }
+            refs
+        };
         if !add && matches!(kind, ReferenceKind::File) && refs.opens == 0 {
             self.digest_closed(serial)?;
         }
@@ -48,32 +50,40 @@ impl Overlay {
                 self.materialize_orphan(serial)?;
                 self.enqueue(crate::reclaim::ORPHAN, serial, -1)?;
             }
-        } else if refs.total() == 0 {
-            match self.orphan(serial)? {
-                None => self.drop_custody(serial)?,
-                Some(orphan) if self.release_step.replace(false) => {
-                    self.finish_release(serial, orphan)?
+            return Ok(());
+        }
+        self.reference_ended(serial, kind)
+    }
+    /// A reference on the file ended: the last one releases what is left of
+    /// it.
+    fn reference_ended(&self, serial: i64, kind: ReferenceKind) -> OverlayResult<()> {
+        if self.open.borrow().references(serial).total() != 0 {
+            return Ok(());
+        }
+        self.unreferenced(serial, kind)
+    }
+    /// Nothing references the file any more; `kind` is what ended last.
+    pub(crate) fn unreferenced(&self, serial: i64, kind: ReferenceKind) -> OverlayResult<()> {
+        match self.orphan(serial)? {
+            None => self.open.borrow_mut().parents.remove(serial as u64),
+            Some(orphan) if self.release_step.replace(false) => {
+                let forgotten = matches!(kind, ReferenceKind::Lookup);
+                if !(forgotten && self.collect_release(serial)?) {
+                    let mut page = PAGE;
+                    self.finish_release(serial, orphan, &mut page)?
                 }
-                Some(_) => {
-                    self.mark_orphan_queued(serial);
-                    self.enqueue(crate::reclaim::ORPHAN, serial, -1)?;
-                    self.wake_orphan(serial)?;
-                }
+            }
+            Some(_) => {
+                self.mark_orphan_queued(serial);
+                self.enqueue(crate::reclaim::ORPHAN, serial, -1)?;
+                self.wake_orphan(serial)?;
             }
         }
         Ok(())
     }
     pub(crate) fn file_refs(&self, serial: i64) -> OverlayResult<u64> {
         self.available()?;
-        Ok(self
-            .open
-            .borrow()
-            .custody
-            .rows
-            .get(&serial)
-            .copied()
-            .unwrap_or_default()
-            .total())
+        Ok(self.open.borrow().references(serial).total())
     }
     /// Opens a current regular inode. `base` is an authenticated immutable fact
     /// supplied outside SQL under the still-owned source; local rows decide.
@@ -114,22 +124,8 @@ impl Overlay {
         serial: u64,
         writable: bool,
     ) -> OverlayResult<OpenFile> {
-        let file = self.retain_file_row(mount, request, serial, writable)?;
-        self.file_ref(integer(serial)?, ReferenceKind::File, true)?;
-        Ok(file)
-    }
-    /// The descriptor's row without its file reference, which the caller
-    /// takes in the same transaction. The row is the descriptor's whole
-    /// custody: no `lease` row stands for it.
-    pub(crate) fn retain_file_row(
-        &self,
-        mount: Option<u64>,
-        request: i64,
-        serial: u64,
-        writable: bool,
-    ) -> OverlayResult<OpenFile> {
         let owner = self.mint_owner()?;
-        integer(serial)?;
+        let key = integer(serial)?;
         let mount = mount.unwrap_or(0);
         integer(mount)?;
         let file = OpenFile {
@@ -138,10 +134,13 @@ impl Overlay {
             serial,
             writable,
         };
-        let mut open = self.open.borrow_mut();
-        open.files
-            .insert(owner, (mount, request), file, "duplicate open request")?;
-        open.kernel_writer(mount, file, true)?;
+        {
+            let mut open = self.open.borrow_mut();
+            open.files
+                .insert(owner, (mount, request), file, "duplicate open request")?;
+            open.kernel_writer(mount, file, true)?;
+        }
+        self.file_ref(key, ReferenceKind::File, true)?;
         Ok(file)
     }
 

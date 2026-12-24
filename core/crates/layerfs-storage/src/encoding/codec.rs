@@ -199,6 +199,18 @@ fn output(size: usize, limit: usize) -> StorageResult<Vec<u8>> {
     Ok(bytes)
 }
 
+/// An empty buffer with room for one payload `profile` accepts.
+fn payload(raw_length: usize, profile: CodecProfile) -> StorageResult<Vec<u8>> {
+    if raw_length == 0 || raw_length > profile.raw_limit() {
+        return Err(StorageError::Integrity("Zstandard frame bounds"));
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(raw_length)
+        .map_err(|_| resource())?;
+    Ok(bytes)
+}
+
 fn workspace_bytes(words: &[u64]) -> usize {
     std::mem::size_of_val(words)
 }
@@ -489,7 +501,10 @@ impl Drop for CompressionWorkspace {
 /// Owned decode workspace plus the static context built inside it.
 pub struct DecompressionWorkspace {
     memory: Vec<u64>,
-    context: *mut ZSTD_DCtx,
+    /// Whether `memory` holds a decoder. It is at the region's own address, so
+    /// it is found there again and no pointer is kept: an idle workspace may
+    /// serve another thread next.
+    ready: bool,
 }
 
 impl DecompressionWorkspace {
@@ -504,54 +519,58 @@ impl DecompressionWorkspace {
     pub fn new() -> StorageResult<Self> {
         Ok(Self {
             memory: Vec::new(),
-            context: ptr::null_mut(),
+            ready: false,
         })
     }
 
-    /// A decode workspace materialised in a region returned by
-    /// [`Self::into_region`] (F-043). The region is zeroed first: unlike the
-    /// encoder's, zstd's static decoder init does not clear its own struct,
-    /// and a prefix load reads its allocator hooks from it (a poisoned region
-    /// faulted there). A fresh region is zeroed by `workspace` the same way.
-    pub fn in_region(mut memory: Vec<u64>) -> StorageResult<Self> {
+    /// A decode workspace over a region returned by [`Self::into_region`]
+    /// (F-043), untouched until the first frame needs a decoder. Then the
+    /// decoder's own struct at its start is zeroed, and no more: unlike the
+    /// encoder's, zstd's static decoder init does not clear that struct, and
+    /// a prefix load reads its allocator hooks from it (a poisoned region
+    /// faulted there). A fresh region is zeroed whole by `workspace`.
+    pub fn in_region(memory: Vec<u64>) -> StorageResult<Self> {
         if workspace_bytes(&memory) != DECODE_WORKSPACE_BYTES.div_ceil(8) * 8 {
             return Err(resource());
         }
-        memory.fill(0);
-        let mut workspace = Self::new()?;
-        workspace.materialise(memory)?;
-        Ok(workspace)
+        Ok(Self {
+            memory,
+            ready: false,
+        })
     }
 
-    /// Gives back the materialised region for a later [`Self::in_region`];
-    /// `None` when nothing was decoded. The context ends with it.
-    pub fn into_region(mut self) -> Option<Vec<u64>> {
-        self.context = ptr::null_mut();
-        Some(std::mem::take(&mut self.memory)).filter(|memory| !memory.is_empty())
+    /// Gives back the region for a later [`Self::in_region`]; `None` when
+    /// this workspace never held one. The context ends with it.
+    pub fn into_region(self) -> Option<Vec<u64>> {
+        Some(self.memory).filter(|memory| !memory.is_empty())
     }
 
-    /// Materialises the decode arena and returns its static context.
+    /// The static context of the decode arena, materialised by the first call.
+    ///
+    /// It stays usable for as long as the workspace lives, over any number of
+    /// frames and reads: every decode resets its session, parameters and prefix
+    /// first and starts from no tables of an earlier frame, whether that frame
+    /// was decoded or refused.
     fn context(&mut self) -> StorageResult<*mut ZSTD_DCtx> {
-        if self.context.is_null() {
-            self.materialise(workspace(DECODE_WORKSPACE_BYTES)?)?;
+        if !self.ready {
+            if self.memory.is_empty() {
+                self.memory = workspace(DECODE_WORKSPACE_BYTES)?;
+            } else {
+                // SAFETY: this API only computes a size.
+                let context = unsafe { zstd_sys::ZSTD_estimateDCtxSize() }.div_ceil(8);
+                self.memory.get_mut(..context).ok_or_else(resource)?.fill(0);
+            }
+            let bytes = workspace_bytes(&self.memory);
+            // SAFETY: the static decoder neither allocates nor needs a free.
+            let context =
+                unsafe { ZSTD_initStaticDCtx(self.memory.as_mut_ptr().cast::<c_void>(), bytes) };
+            // zstd answers the region's own address, or null when it refuses it.
+            if context.cast::<u64>() != self.memory.as_mut_ptr() {
+                return Err(resource());
+            }
+            self.ready = true;
         }
-        Ok(self.context)
-    }
-
-    fn materialise(&mut self, mut memory: Vec<u64>) -> StorageResult<()> {
-        // SAFETY: the static decoder neither allocates nor needs a free.
-        let context = unsafe {
-            ZSTD_initStaticDCtx(
-                memory.as_mut_ptr().cast::<c_void>(),
-                workspace_bytes(&memory),
-            )
-        };
-        if context.is_null() {
-            return Err(resource());
-        }
-        self.memory = memory;
-        self.context = context;
-        Ok(())
+        Ok(self.memory.as_mut_ptr().cast::<ZSTD_DCtx>())
     }
 
     /// Bytes charged by the decode workspace, zero until it is materialised.
@@ -566,17 +585,54 @@ impl DecompressionWorkspace {
         frame: &[u8],
         raw_length: usize,
     ) -> StorageResult<Vec<u8>> {
+        let mut raw = payload(raw_length, profile)?;
+        self.decompress_onto(profile, frame, raw_length, None, &mut raw)?;
+        Ok(raw)
+    }
+
+    /// Decompresses one prefix-framed payload against its exact base bytes.
+    pub fn decompress_prefix(
+        &mut self,
+        profile: CodecProfile,
+        frame: &[u8],
+        raw_length: usize,
+        prefix: &[u8],
+    ) -> StorageResult<Vec<u8>> {
+        let mut raw = payload(raw_length, profile)?;
+        self.decompress_onto(profile, frame, raw_length, Some(prefix), &mut raw)?;
+        Ok(raw)
+    }
+
+    /// Decompresses one payload frame, against `prefix` when it has one, and
+    /// appends exactly its `raw_length` bytes to `out`, within the capacity
+    /// `out` already has: the payload is written once, where it stays. A
+    /// failure leaves `out` as it was.
+    ///
+    /// The base is borrowed as a raw prefix for exactly one call and the
+    /// reference is cleared afterwards, on success and on failure. The frame
+    /// header is validated before the call, so the declared size and the window
+    /// are checked against the profile rather than trusted.
+    pub fn decompress_onto(
+        &mut self,
+        profile: CodecProfile,
+        frame: &[u8],
+        raw_length: usize,
+        prefix: Option<&[u8]>,
+        out: &mut Vec<u8>,
+    ) -> StorageResult<()> {
         if frame.is_empty()
             || frame.len() > profile.frame_limit()
             || raw_length == 0
             || raw_length > profile.raw_limit()
+            || prefix.is_some_and(|base| base.is_empty() || base.len() > profile.raw_limit())
+            || out.capacity() - out.len() < raw_length
         {
             return Err(StorageError::Integrity("Zstandard frame bounds"));
         }
         let context = self.context()?;
-        // SAFETY: `context` is a live static decoder inside `self.memory`.
-        // Header parsing only reads `frame`; the destination is exactly the
-        // validated declared size, never a frame-derived grow.
+        // SAFETY: as in `decompress` and `decompress_prefix`. The destination
+        // is `raw_length` spare bytes of `out`, checked above; `out` grows
+        // over them only once the codec reports that it wrote all of them.
         unsafe {
             let header = parse_frame_header(frame)?;
             if header.frameType != ZSTD_FrameType_e::ZSTD_frame
@@ -596,89 +652,33 @@ impl DecompressionWorkspace {
                 ZSTD_dParameter::ZSTD_d_windowLogMax,
                 profile.window_log(),
             ))?;
-            let mut raw = output(raw_length, profile.raw_limit())?;
-            if checked(ZSTD_decompressDCtx(
-                context,
-                raw.as_mut_ptr().cast::<c_void>(),
-                raw.len(),
-                frame.as_ptr().cast::<c_void>(),
-                frame.len(),
-            ))? != raw_length
-            {
-                return Err(StorageError::Integrity("Zstandard frame length"));
-            }
-            Ok(raw)
-        }
-    }
-
-    /// Decompresses one prefix-framed payload against its exact base bytes.
-    ///
-    /// The base is borrowed as a raw prefix for exactly one call and the
-    /// reference is cleared afterwards, on success and on failure. The frame
-    /// header is validated before the call, so the declared size and the window
-    /// are checked against the profile rather than trusted.
-    pub fn decompress_prefix(
-        &mut self,
-        profile: CodecProfile,
-        frame: &[u8],
-        raw_length: usize,
-        prefix: &[u8],
-    ) -> StorageResult<Vec<u8>> {
-        if frame.is_empty()
-            || frame.len() > profile.frame_limit()
-            || raw_length == 0
-            || raw_length > profile.raw_limit()
-            || prefix.is_empty()
-            || prefix.len() > profile.raw_limit()
-        {
-            return Err(StorageError::Integrity("Zstandard frame bounds"));
-        }
-        let context = self.context()?;
-        // SAFETY: as in `decompress`; `prefix` is borrowed for this call only.
-        unsafe {
-            let header = parse_frame_header(frame)?;
-            if header.frameType != ZSTD_FrameType_e::ZSTD_frame
-                || header.frameContentSize != raw_length as u64
-                || header.windowSize > (1_u64 << profile.window_log())
-                || header.dictID != 0
-                || header.checksumFlag != 1
-            {
-                return Err(StorageError::Integrity("Zstandard prefix frame fields"));
-            }
-            checked(ZSTD_DCtx_reset(
-                context,
-                ZSTD_ResetDirective::ZSTD_reset_session_and_parameters,
-            ))?;
-            checked(ZSTD_DCtx_setParameter(
-                context,
-                ZSTD_dParameter::ZSTD_d_windowLogMax,
-                profile.window_log(),
-            ))?;
-            let decoded = (|| {
+            if let Some(base) = prefix {
                 checked(ZSTD_DCtx_refPrefix(
                     context,
-                    prefix.as_ptr().cast::<c_void>(),
-                    prefix.len(),
+                    base.as_ptr().cast::<c_void>(),
+                    base.len(),
                 ))?;
-                let mut raw = output(raw_length, profile.raw_limit())?;
-                if checked(ZSTD_decompressDCtx(
-                    context,
-                    raw.as_mut_ptr().cast::<c_void>(),
-                    raw.len(),
-                    frame.as_ptr().cast::<c_void>(),
-                    frame.len(),
-                ))? != raw_length
-                {
-                    return Err(StorageError::Integrity("Zstandard prefix frame length"));
-                }
-                Ok(raw)
-            })();
-            checked(ZSTD_DCtx_refPrefix(context, ptr::null(), 0))?;
-            checked(ZSTD_DCtx_reset(
+            }
+            let decoded = checked(ZSTD_decompressDCtx(
                 context,
-                ZSTD_ResetDirective::ZSTD_reset_session_and_parameters,
-            ))?;
-            decoded
+                out.spare_capacity_mut().as_mut_ptr().cast::<c_void>(),
+                raw_length,
+                frame.as_ptr().cast::<c_void>(),
+                frame.len(),
+            ));
+            if prefix.is_some() {
+                // The borrowed prefix is released on success and failure alike.
+                checked(ZSTD_DCtx_refPrefix(context, ptr::null(), 0))?;
+                checked(ZSTD_DCtx_reset(
+                    context,
+                    ZSTD_ResetDirective::ZSTD_reset_session_and_parameters,
+                ))?;
+            }
+            if decoded? != raw_length {
+                return Err(StorageError::Integrity("Zstandard frame length"));
+            }
+            out.set_len(out.len() + raw_length);
+            Ok(())
         }
     }
 
@@ -720,12 +720,6 @@ impl DecompressionWorkspace {
             }
             Ok(raw)
         }
-    }
-}
-
-impl Drop for DecompressionWorkspace {
-    fn drop(&mut self) {
-        self.context = ptr::null_mut();
     }
 }
 

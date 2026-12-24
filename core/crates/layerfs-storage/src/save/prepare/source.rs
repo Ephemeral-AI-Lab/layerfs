@@ -1,6 +1,7 @@
 //! A save's bounded immutable wave view over committed physical input.
 use super::super::publish::seal::Packer;
 use crate::{
+    encoding::delta::read::locator_key,
     error::StorageResult,
     location::{ObjectLocation, SignatureRow, Source},
     read::Fetch,
@@ -29,6 +30,28 @@ impl Source for WaveSource<'_> {
             Some(row) => Ok(Some(row)),
             None => self.fetch.base_location(id, ceiling),
         }
+    }
+    fn chain_base(
+        &self,
+        child: &ObjectLocation,
+        id: ObjectId,
+        ceiling: i64,
+    ) -> StorageResult<Option<ObjectLocation>> {
+        match self.crosses(child, id) {
+            true => self.fetch.stored_location(id),
+            false => self.base_location(id, ceiling),
+        }
+    }
+    fn crosses(&self, child: &ObjectLocation, id: ObjectId) -> bool {
+        let own = |row: ObjectLocation| locator_key(&row) == locator_key(child);
+        self.fetch.crossed(
+            (self.packer.holds(id) || self.fetch.held_has(&id))
+                && !self.packer.location(child.object_id).is_some_and(own)
+                && !self.fetch.held_row(child),
+        )
+    }
+    fn located(&self, id: ObjectId) -> bool {
+        self.fetch.located_here(&id)
     }
     fn pack_bytes(&self, id: i64) -> StorageResult<Vec<u8>> {
         match self.packer.sealed(id) {
@@ -61,6 +84,20 @@ impl Source for WaveSource<'_> {
             });
         }
         self.fetch.acquire_groups(id, groups, whole_for_reuse)
+    }
+    fn acquire_groups_lending(
+        &self,
+        id: i64,
+        groups: &[usize],
+        whole_for_reuse: bool,
+        lend: &mut dyn FnMut(usize) -> Option<Vec<u8>>,
+    ) -> StorageResult<crate::encoding::PackAcquisition> {
+        match self.packer.sealed(id) {
+            Some(_) => self.acquire_groups(id, groups, whole_for_reuse),
+            None => self
+                .fetch
+                .acquire_groups_lending(id, groups, whole_for_reuse, lend),
+        }
     }
     /// This Save's unpublished values are answered from memory; the stored
     /// ones are asked for together.
@@ -129,8 +166,11 @@ impl Source for WaveSource<'_> {
     fn bind_base(&self, child: &ObjectLocation, base: Option<ObjectId>) -> StorageResult<()> {
         self.fetch.bind_base(child, base)
     }
-    fn hinted(&self, id: ObjectId) -> bool {
-        self.packer.location(id).is_none() && self.fetch.hinted(id)
+    fn unsettled(&self, id: ObjectId) -> bool {
+        self.fetch.save_settles() && (self.packer.holds(id) || self.fetch.held_has(&id))
+    }
+    fn unpublished(&self, id: ObjectId) -> bool {
+        self.packer.location(id).is_some() || self.fetch.unpublished(id)
     }
     fn settled(&self, id: ObjectId) -> bool {
         self.packer.location(id).is_none() && self.fetch.settled(id)

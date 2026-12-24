@@ -80,6 +80,15 @@ pub fn sqlstate(code: &str) -> BackendError {
         // the class-54 verdict of a definite failure, so the caller never
         // treats them as retryable or as an unknown outcome.
         _ if code.starts_with("54") => BackendError::Integrity,
+        // invalid_argument_for_power_function: the square root of a negative
+        // count, with which the row statements refuse a publication (#1439).
+        "2201F" => BackendError::DeepChain,
+        // invalid_argument_for_logarithm: the row statements take that of a
+        // negative number where a record's base is not where the Save read it.
+        "2201E" => BackendError::BaseElsewhere,
+        // invalid_argument_for_width_bucket_function: the row statements take
+        // a bucket count below one where a record's base is not stored at all.
+        "2201G" => BackendError::LostBase,
         _ if code.starts_with("23") || code.starts_with("22") || code.starts_with("42") => {
             BackendError::Integrity
         }

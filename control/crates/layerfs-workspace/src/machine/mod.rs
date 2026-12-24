@@ -5,5 +5,7 @@ mod mount_failure;
 #[doc(hidden)]
 pub mod serve;
 pub mod timings;
+/// A mount's turn on its Sandbox's folder.
+mod turn;
 /// Workspace answers as the JavaScript SDK shows them.
 pub mod values;

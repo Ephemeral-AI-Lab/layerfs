@@ -240,6 +240,13 @@ SLOW = {
     ("layerfs-store-service", "mount", "fault_drop"): 3.4,
     ("layerfs-store-service", "mount", "fault_kill"): 3.4,
     ("layerfs-store-service", "write_round_trips", "bind_named_fault"): 6.0,
+    # Two writers of one object (#1439), PostgreSQL 17 beside them, Linux
+    # Sandbox, 2026-12-24: the 204 tests of the first, each in its own process,
+    # 663.8 s added up over the suite's separate runs (10 at a time); the five
+    # of the second; the longest of the third's.
+    ("layerfs-persistence", "postgresql", "stale_lists"): 663.8,
+    ("layerfs-persistence", "postgresql", "random_races"): 31.9,
+    ("layerfs-store-service", "postgresql", "base_race"): 17.5,
 }
 
 # (package, test target): build CPU seconds in the cold mold build of CI run

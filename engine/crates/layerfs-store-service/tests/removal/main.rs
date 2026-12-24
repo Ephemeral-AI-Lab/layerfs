@@ -6,6 +6,7 @@ mod installed;
 mod kept_removals_bound;
 mod landed_release;
 mod list_zero_hidden;
+mod one_writer_records;
 mod path_checked_heads;
 mod path_hidden_semantics;
 mod path_merge_removal;

@@ -16,14 +16,14 @@ use crate::filesystem::tree::pages::format::{
     CompactDirectory, CompactInodes, Format, Wire, WireEntry,
 };
 use crate::object::inode_leaf::InodeValue;
-use crate::object::{AuthenticatedObjects, ObjectId};
-use std::collections::{BTreeMap, HashMap};
+use crate::object::{AuthenticatedObjects, IdentityMap, ObjectId, Recency};
 use std::sync::{Arc, Mutex};
 
 /// Charged bytes of decoded pages one daemon keeps: a fixed accounting of
 /// the stored rows (see [`DecodedPages::charge`]), not a measured allocation.
 pub const DECODED_PAGE_BYTES: usize = 16 * 1024 * 1024;
-/// What one kept page is charged beyond its rows: its map entries and ages.
+/// What one kept page is charged beyond its rows: its map entry and its place
+/// in the order of use.
 const PAGE_CHARGE: usize = 128;
 
 /// Cumulative observations of one cache.
@@ -69,9 +69,9 @@ impl Role {
 
 #[derive(Default)]
 struct State {
-    pages: HashMap<ObjectId, (Arc<Decoded>, u64, usize)>,
-    ages: BTreeMap<u64, ObjectId>,
-    epoch: u64,
+    /// Each page, its place in `order` and its charge.
+    pages: IdentityMap<(Arc<Decoded>, u32, usize)>,
+    order: Recency<ObjectId>,
     work: DecodedWork,
 }
 
@@ -104,47 +104,40 @@ impl DecodedPages {
     /// The kept page of `id` when it was decoded with `role`'s grammar.
     fn get(&self, id: ObjectId, role: Role) -> ContentResult<Option<Arc<Decoded>>> {
         let mut state = self.state()?;
-        let State {
-            pages,
-            ages,
-            epoch,
-            work,
-        } = &mut *state;
-        let Some((page, age, _)) = pages
-            .get_mut(&id)
-            .filter(|(page, ..)| Role::of(page) == role)
+        let State { pages, order, work } = &mut *state;
+        let Some((page, place, _)) = pages.get(&id).filter(|(page, ..)| Role::of(page) == role)
         else {
             return Ok(None);
         };
-        ages.remove(age);
-        *epoch += 1;
-        *age = *epoch;
-        ages.insert(*epoch, id);
+        order.touch(*place);
         work.hits += 1;
         Ok(Some(page.clone()))
     }
     fn put(&self, id: ObjectId, page: Arc<Decoded>) -> ContentResult<()> {
         let charge = Self::charge(&page);
         let mut state = self.state()?;
-        state.work.misses += 1;
-        if charge > self.budget || state.pages.contains_key(&id) {
+        let State { pages, order, work } = &mut *state;
+        work.misses += 1;
+        if charge > self.budget || pages.contains_key(&id) {
             return Ok(());
         }
-        while state.work.charged + charge > self.budget {
-            let Some((_, oldest)) = state.ages.pop_first() else {
+        while work.charged + charge > self.budget {
+            let moved = |id, to| {
+                if let Some((_, place, _)) = pages.get_mut(&id) {
+                    *place = to;
+                }
+            };
+            let Some(oldest) = order.pop_oldest(moved) else {
                 break;
             };
-            if let Some((_, _, released)) = state.pages.remove(&oldest) {
-                state.work.charged -= released;
-                state.work.evictions += 1;
+            if let Some((_, _, released)) = pages.remove(&oldest) {
+                work.charged -= released;
+                work.evictions += 1;
             }
         }
-        state.epoch += 1;
-        let age = state.epoch;
-        state.ages.insert(age, id);
-        state.pages.insert(id, (page, age, charge));
-        state.work.charged += charge;
-        state.work.pages = state.pages.len();
+        pages.insert(id, (page, order.add(id), charge));
+        work.charged += charge;
+        work.pages = pages.len();
         Ok(())
     }
     /// The rows' inline width plus every name's bytes, and [`PAGE_CHARGE`].
@@ -190,41 +183,58 @@ pub(crate) fn pages(
     if missing.is_empty() {
         return Ok(found.into_iter().flatten().collect());
     }
-    let canonical = reader.read_canonical_shared_batch(&missing)?;
-    if canonical.len() != missing.len() {
-        return Err(ContentError::BatchCardinality {
-            requested: missing.len(),
-            returned: canonical.len(),
-        });
-    }
-    let mut read = missing.into_iter().zip(canonical);
+    let mut read = read(reader, &missing, role)?.into_iter();
     for slot in found.iter_mut().filter(|slot| slot.is_none()) {
-        let (id, bytes) = read.next().ok_or(ContentError::BatchCardinality {
-            requested: ids.len(),
-            returned: 0,
-        })?;
-        if bytes.len() > MAXIMUM_PAGE_BYTES {
-            return Err(ContentError::ObjectLimitExceeded {
-                limit: MAXIMUM_PAGE_BYTES,
-                actual: bytes.len(),
-            });
-        }
-        let page = Arc::new(role.decode(&bytes)?);
-        if let Some(cache) = cache {
-            cache.put(id, page.clone())?;
-        }
-        *slot = Some(page);
+        *slot = read.next();
     }
     Ok(found.into_iter().flatten().collect())
 }
 
-/// One page through [`pages`].
+/// Pages the cache does not hold, read as one batch, size-checked, decoded
+/// and kept.
+fn read(
+    reader: &dyn AuthenticatedObjects,
+    ids: &[ObjectId],
+    role: Role,
+) -> ContentResult<Vec<Arc<Decoded>>> {
+    let canonical = reader.read_canonical_shared_batch(ids)?;
+    if canonical.len() != ids.len() {
+        return Err(ContentError::BatchCardinality {
+            requested: ids.len(),
+            returned: canonical.len(),
+        });
+    }
+    let cache = reader.decoded_pages();
+    ids.iter()
+        .zip(canonical)
+        .map(|(id, bytes)| {
+            if bytes.len() > MAXIMUM_PAGE_BYTES {
+                return Err(ContentError::ObjectLimitExceeded {
+                    limit: MAXIMUM_PAGE_BYTES,
+                    actual: bytes.len(),
+                });
+            }
+            let page = Arc::new(role.decode(&bytes)?);
+            if let Some(cache) = cache {
+                cache.put(*id, page.clone())?;
+            }
+            Ok(page)
+        })
+        .collect()
+}
+
+/// One page as [`pages`] answers it.
 pub(crate) fn page(
     reader: &dyn AuthenticatedObjects,
     id: ObjectId,
     role: Role,
 ) -> ContentResult<Arc<Decoded>> {
-    pages(reader, std::slice::from_ref(&id), role)?
+    if let Some(cache) = reader.decoded_pages() {
+        if let Some(page) = cache.get(id, role)? {
+            return Ok(page);
+        }
+    }
+    read(reader, std::slice::from_ref(&id), role)?
         .pop()
         .ok_or(ContentError::BatchCardinality {
             requested: 1,

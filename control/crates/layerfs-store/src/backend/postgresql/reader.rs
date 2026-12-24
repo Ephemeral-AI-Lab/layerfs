@@ -1,16 +1,17 @@
 //! A PostgreSQL Store's host read session (#65): the one read-only session
 //! a process holds for a Sandbox's host operations on a PostgreSQL Store.
-//! A create's reach check reads the schema's binding and finds the project
-//! on it; a status finds its Branch's head on it, on every route: through a
+//! A status finds its Branch's head on it, on every route: through a
 //! machine's worker, in this process, and straight to a forwarded
 //! Sandbox's daemon ([`branch`]). A mount reads nothing here: its daemon
-//! finds the Branch by name (#64). The full Store service
+//! checks the Store and finds the Branch by name (#64); one that ends a
+//! daemon first, or whose daemon does not start, asks the server on a
+//! session of its own ([`reach_in_time`]). The full Store service
 //! (writer, control reader, overlay template) opens only for Store calls
 //! ([`crate::open`]).
 //!
 //! It opens with the light check (#63) under the binding the schema
 //! records, keyed by the Store's path and the URL it dials, when a call
-//! first reads; a call that reads nothing on the host (exec, Commit,
+//! first reads; a call that reads nothing on the host (mount, exec, Commit,
 //! unmount, close) opens nothing. The caller's lease covers each call; the
 //! session itself holds none. The same reaper closes it after
 //! [`crate::admin::open::cache::IDLE`] unused, and [`forget`] when the Store closes. A held session is checked with one empty query before a call
@@ -57,7 +58,7 @@ mod held {
         let url = postgresql.url()?;
         let schema = postgresql.schema()?;
         let sync = postgresql.setting()?;
-        // the server is reached first, as the reach check always did; a
+        // the server is reached first, as a reach check needs; a
         // record without a full identity is refused after, unless its
         // binding already differs (the cursor key pages nothing here)
         let identity = crate::admin::record::identity::identity_in(record);
@@ -147,23 +148,6 @@ fn another(store: &str) -> SdkRefusal {
 /// The schema's binding was another Store's.
 pub struct OtherStore;
 
-/// Whether the server `postgresql` names holds the Store `record` describes
-/// and the project `project` (#65: a create's reach check, its binding
-/// check and project lookup on one session): `Err(OtherStore)` inside when
-/// its schema records another binding, `Ok(false)` when it holds no such
-/// project. A refusal says why no session was had.
-pub fn reach(
-    key: &Path,
-    record: &StoreRecord,
-    postgresql: &PgSelection,
-    project: &str,
-) -> Result<std::result::Result<bool, OtherStore>> {
-    let Some(handles) = held::session(key, record, postgresql)? else {
-        return Ok(Err(OtherStore));
-    };
-    holds(&handles, project).map(Ok)
-}
-
 /// Whether the Store of `handles` holds project `project`.
 fn holds(handles: &layerfs_persistence::PostgresHandles, project: &str) -> Result<bool> {
     let found = layerfs_store_service::lookup::project_in(project, |name| {
@@ -179,7 +163,11 @@ fn holds(handles: &layerfs_persistence::PostgresHandles, project: &str) -> Resul
     }
 }
 
-/// [`reach`] on a session of its own, answered within the URL's dial limit
+/// Whether the server `postgresql` names holds the Store `record` describes
+/// and the project `project`: `Err(OtherStore)` inside when its schema
+/// records another binding, `Ok(false)` when it holds no such project. A
+/// refusal says why no session was had. It asks on a session of its own,
+/// answered within the URL's dial limit
 /// and `READER_CHECK_TIMEOUT` (5 s) more, and closed with the answer. The
 /// driver bounds only the dial, so a server that takes the login and then
 /// answers nothing would otherwise hold the caller, and the lock it holds,

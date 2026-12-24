@@ -8,13 +8,14 @@
 
 use std::cmp::Ordering;
 
+use super::bytes::NameBytes;
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::limits::{MAXIMUM_NAME_BYTES, MAXIMUM_PATH_BYTES, MAXIMUM_PATH_COMPONENTS};
 
 /// One checked path component.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct PathName {
-    bytes: Vec<u8>,
+    bytes: NameBytes,
 }
 
 impl PathName {
@@ -27,13 +28,18 @@ impl PathName {
     pub fn from_bytes(bytes: &[u8]) -> ContentResult<Self> {
         validate_name(bytes)?;
         Ok(Self {
-            bytes: bytes.to_vec(),
+            bytes: bytes.into(),
         })
     }
 
     /// Raw bytes of the name.
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// The raw bytes, given up by the name.
+    pub fn into_bytes(self) -> NameBytes {
+        self.bytes
     }
 
     /// The name as text; construction proved it is UTF-8.
@@ -125,9 +131,7 @@ impl LogicalPath {
             Self {
                 bytes: parent.to_vec(),
             },
-            PathName {
-                bytes: name.to_vec(),
-            },
+            PathName { bytes: name.into() },
         ))
     }
 
@@ -173,15 +177,14 @@ fn validate_name(bytes: &[u8]) -> ContentResult<()> {
     if bytes.len() > MAXIMUM_NAME_BYTES {
         return Err(ContentError::PathLimitExceeded);
     }
-    if std::str::from_utf8(bytes).is_err() {
+    // One pass over a short name; only one with a byte past ASCII is decoded.
+    let (refused, high) = bytes.iter().fold((false, 0_u8), |(refused, high), byte| {
+        (refused | matches!(byte, 0 | b'/' | b'\\'), high | byte)
+    });
+    if !high.is_ascii() && std::str::from_utf8(bytes).is_err() {
         return Err(ContentError::InvalidUtf8);
     }
-    if bytes == b"."
-        || bytes == b".."
-        || bytes.contains(&0)
-        || bytes.contains(&b'/')
-        || bytes.contains(&b'\\')
-    {
+    if refused || bytes == b"." || bytes == b".." {
         return Err(ContentError::InvalidPath);
     }
     Ok(())

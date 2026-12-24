@@ -12,21 +12,17 @@
 //! early insert shifts every later index.
 //!
 //! The base's mapping is walked forward once, holding at most [`WINDOW`] old
-//! extents and one mapping page; nothing grows with the file. A hint is
-//! advisory: Storage decides whether a delta against it is stored.
+//! extents and the mapping pages its [`PageSource`] reads in one call; nothing
+//! grows with the file. A hint is advisory: Storage decides whether a delta
+//! against it is stored.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 
 use crate::error::ContentResult;
 use crate::file::cdc::MAXIMUM_CHUNK_BYTES;
 use crate::file::mapping::node::FileState;
-use crate::file::mapping::walk::{MappingWalk, SinglePage};
+use crate::file::mapping::walk::{MappingWalk, PageSource};
 use crate::object::ObjectId;
-
-/// Acquires one mapping page, as the body its reader shares: its identity,
-/// and whether it is the tree's root.
-pub(crate) type ReadPage<'r> = &'r mut dyn FnMut(ObjectId, bool) -> ContentResult<Arc<Vec<u8>>>;
 
 /// Old extents held ahead of the alignment, for finding the next unchanged
 /// chunk after an insert or a delete.
@@ -42,6 +38,9 @@ pub(crate) struct Aligner {
     window: VecDeque<Old>,
     /// Base offset the walk has read up to.
     walked: u64,
+    /// Base offset the scan of the replacement at hand reaches: the pages up
+    /// to it are going to be walked.
+    reach: u64,
     exhausted: bool,
     /// New position minus old position at the last unchanged neighbour.
     shift: i128,
@@ -56,6 +55,7 @@ impl Aligner {
             walk: MappingWalk::new(base),
             window: VecDeque::new(),
             walked: 0,
+            reach: 0,
             exhausted: false,
             shift: 0,
             boundary: 0,
@@ -63,12 +63,20 @@ impl Aligner {
         }
     }
 
-    /// An edit boundary: new position `new` follows the same bytes as old
-    /// position `old`. Boundaries are given in ascending order.
-    pub(crate) fn anchor(&mut self, new: u64, old: u64, read: ReadPage<'_>) -> ContentResult<()> {
+    /// An edit boundary: new position `new`, where a replacement of `len`
+    /// bytes starts, follows the same bytes as old position `old`. Boundaries
+    /// are given in ascending order.
+    pub(crate) fn anchor(
+        &mut self,
+        new: u64,
+        old: u64,
+        len: u64,
+        pages: &mut dyn PageSource,
+    ) -> ContentResult<()> {
         self.shift = i128::from(new) - i128::from(old);
         self.boundary = old;
-        self.read(old, 0, read)?;
+        self.reach = old.saturating_add(len);
+        self.read(old, 0, pages)?;
         // The neighbour is the old extent holding the byte before the boundary.
         if let Some((_, _, id)) = self.window.iter().rev().find(|(from, _, _)| *from < old) {
             self.neighbour = Some(*id);
@@ -86,13 +94,13 @@ impl Aligner {
         start: u64,
         len: u64,
         id: ObjectId,
-        read: ReadPage<'_>,
+        pages: &mut dyn PageSource,
     ) -> ContentResult<Option<ObjectId>> {
         let from = u64::try_from((i128::from(start) - self.shift).max(0)).unwrap_or(u64::MAX);
         // A repeated run is matched by its first chunk's range, so a long hole
         // never walks the base it spans.
         let end = from.saturating_add(len.min(MAXIMUM_CHUNK_BYTES as u64));
-        self.read(end, WINDOW, read)?;
+        self.read(end, WINDOW, pages)?;
         // An unchanged chunk re-anchors the alignment where it is found.
         if let Some(index) = self.window.iter().position(|(_, _, old)| *old == id) {
             let (old_from, old_to, _) = self.window[index];
@@ -122,7 +130,7 @@ impl Aligner {
     /// Reads old extents until the walk reaches `until` and the window holds
     /// `ahead` extents, or the base ends. The window never holds more than
     /// twice [`WINDOW`]: reaching further drops its oldest extents.
-    fn read(&mut self, until: u64, ahead: usize, read: ReadPage<'_>) -> ContentResult<()> {
+    fn read(&mut self, until: u64, ahead: usize, pages: &mut dyn PageSource) -> ContentResult<()> {
         while !self.exhausted && (self.walked < until || self.window.len() < ahead) {
             if self.window.len() >= 2 * WINDOW {
                 if self.walked >= until {
@@ -132,10 +140,7 @@ impl Aligner {
             }
             // From the byte before the boundary, so its neighbour is read too.
             let start = self.walked.max(self.boundary.saturating_sub(1));
-            match self
-                .walk
-                .next(start, u64::MAX, &mut SinglePage(&mut *read))?
-            {
+            match self.walk.next(start, self.reach, pages)? {
                 Some((from, to, extent)) => {
                     self.walked = self.walked.max(to);
                     self.window

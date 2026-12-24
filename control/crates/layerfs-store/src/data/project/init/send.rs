@@ -377,22 +377,23 @@ impl Sender<'_, '_> {
             Visit::Enter => self.push(Record::Directory { path: rel }),
             Visit::File(meta) => {
                 self.file(rel, path, meta)?;
-                self.meta(rel, meta)
+                self.meta(rel, meta, Some(layerfs_project::evidence(meta)))
             }
             Visit::Link(meta, target) => {
                 self.push(Record::Link { path: rel, target })?;
-                self.meta(rel, meta)
+                self.meta(rel, meta, None)
             }
-            Visit::Leave(meta) => self.meta(rel, meta),
+            Visit::Leave(meta) => self.meta(rel, meta, None),
         }
     }
 
-    fn meta(&mut self, rel: &[u8], meta: &Metadata) -> Result<()> {
+    fn meta(&mut self, rel: &[u8], meta: &Metadata, evidence: Option<u64>) -> Result<()> {
         self.push(Record::Meta {
             path: rel,
             mode: meta.mode() & 0o7777,
             seconds: meta.mtime(),
             nanoseconds: meta.mtime_nsec() as u32,
+            evidence,
         })
     }
 

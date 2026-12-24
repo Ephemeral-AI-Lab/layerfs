@@ -350,8 +350,9 @@ fn an_unlinked_file_nothing_holds_retires_its_pieces() {
     };
     let publication = db.apply(source, &unlink).unwrap();
     db.reply_attempted(publication).unwrap();
-    // Three pages of pieces, each one statement of one step.
-    assert!(maintain(&db, || {}) >= 4);
+    // Three pages of pieces, each one statement of one step. The last also
+    // takes the layer's other rows.
+    assert!(maintain(&db, || {}) >= 3);
     assert_eq!(rows(&db, ()), (0, 0));
 }
 

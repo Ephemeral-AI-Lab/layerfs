@@ -118,6 +118,13 @@ cargo +1.85.1 build --locked -p layerfs-cli -p layerfs-daemon -p layerfs-sandbox
 It adds no prerequisite: PostgreSQL Stores already build the same TLS library
 (Security.framework on macOS, `libssl-dev` on Linux).
 
+On Linux the build links the system OpenSSL (`libssl-dev`) as before. The sealed
+bundle's binaries (step 3) link OpenSSL statically instead; a host build that
+wants that too sets `OPENSSL_STATIC=1` (and, where `libssl.a` is not in
+`/usr/lib/x86_64-linux-gnu` or `/usr/lib/aarch64-linux-gnu`, the folder in
+`X86_64_UNKNOWN_LINUX_GNU_OPENSSL_LIB_DIR` or `AARCH64_…`), and cleans
+`openssl-sys` once in a target folder built before.
+
 The build puts `layerfs` (and on macOS `layerfs-daemon` beside it) in
 `target/debug/`. Add `--release` for optimized binaries in `target/release/`; the
 rest of this guide then reads `release` for `debug`.
@@ -155,6 +162,14 @@ python3 tools/linux_bundle.py seal --dest "$PWD/target"
 
 `--dest` must be an absolute path. On an Apple silicon Mac, the steps took
 14 s to 45 s each and the bundle is about 1.4 GB.
+
+The three binaries the bundle carries (`layerfs` worker, `layerfs-daemon` and
+`layerfs-sandbox-helper`) link the build image's OpenSSL (`libssl.a`,
+`libcrypto.a`) statically, so a start of any of them loads none of it; a
+security fix of OpenSSL reaches the bundle only when it is built again. Its
+licence and source are in the bundle's `licenses/` and `SOURCES`, and
+`bundle.json` names its version under `linked`. The Sandbox runtime layer's own
+libraries stay shared and are listed the same way.
 
 The bundle and the programs built for it record the commit they were built
 from and whether the tree differed from it: git's `HEAD` and `git status`.

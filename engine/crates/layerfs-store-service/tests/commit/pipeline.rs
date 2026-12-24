@@ -638,8 +638,9 @@ fn concurrent_small_commit_finishes_while_large_commit_constructs() {
 
     let large_ws = bind_ws(81);
     let small_ws = bind_ws(82);
-    // 20 MiB > 1 Save wave (4 MiB) + QUEUE_SLOTS * BATCH_BYTES (8 MiB), so the
-    // large producer is still occupying its pool thread at wave 1 publish.
+    // 20 MiB > 1 SQLite Save wave (4 MiB) + the SQLite hand-over queue
+    // (8 * 256 KiB = 2 MiB), so the large producer is still occupying its pool
+    // thread at wave 1 publish.
     let big = random(20 * MIB, 31);
     write(&large_ws, &[("big.bin", 0, &big)]);
     write(&small_ws, &[("small-parallel.txt", 0, b"concurrent ok\n")]);

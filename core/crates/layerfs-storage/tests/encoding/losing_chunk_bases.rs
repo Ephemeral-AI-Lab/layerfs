@@ -2,12 +2,14 @@
 //! winning by less than 1/8 of the FULL record, and keeps trying one that wins
 //! by more: chunks appended past the old end of a file are all offered the old
 //! last chunk, which incompressible bytes never beat and text resembling it
-//! does.
+//! does. A run of trials that store FULL, across the bases of one file, skips
+//! the file's offers for a few chunks; a stored PREFIX, however small its
+//! saving, ends that run (rule D: the base build stores that delta too).
 use crate::metadata;
 
 use layerfs_content::{AdvisoryPredecessors, FinalizedObject, ObjectId, ObjectRole};
-use layerfs_storage::encoding::delta::select::{
-    LosingBases, LOSING_BASE_MIN_SAVING, LOSING_BASE_TRIALS,
+use layerfs_storage::encoding::delta::losing::{
+    LosingBases, LOSING_BASE_MIN_SAVING, LOSING_BASE_TRIALS, LOSING_FILE_TRIALS,
 };
 use layerfs_storage::{Storage, StoragePolicy, WriteOutcome};
 use std::sync::Arc;
@@ -178,17 +180,62 @@ fn the_memo_backs_off_doubling_and_forgets_a_base_on_a_win() {
     for offer in 1..=40_u32 {
         if memo.admits(base) {
             tried.push(offer);
-            memo.note(base, false);
+            memo.note(base, false, false);
         }
     }
     assert_eq!(tried, [1, 2, 3, 4, 5, 6, 7, 8, 10, 13, 18, 27]);
-    memo.note(base, true);
+    memo.note(base, true, true);
     assert!((0..10).all(|_| memo.admits(base)));
     // Another base is unaffected by this one's losses.
     let other = ObjectId::from_bytes(&[8; 32]).unwrap();
     for _ in 0..LOSING_BASE_TRIALS {
-        memo.note(base, false);
+        memo.note(base, false, false);
     }
     assert!(memo.admits(other));
     assert!(!memo.admits(base));
+}
+
+#[test]
+fn the_losses_of_one_file_add_up_over_its_bases_until_one_wins_or_the_file_ends() {
+    let base = |number: u32| {
+        let mut id = [9; 32];
+        id[..4].copy_from_slice(&number.to_be_bytes());
+        ObjectId::from_bytes(&id).unwrap()
+    };
+    let mut memo = LosingBases::new();
+    let lose = |memo: &mut LosingBases, first: u32| {
+        for number in first..first + LOSING_FILE_TRIALS {
+            assert!(memo.admits(base(number)), "offer {number}");
+            memo.note(base(number), false, false);
+        }
+        assert!(!memo.admits(base(first + 100)));
+        assert!(memo.admits(base(first + 101)));
+    };
+    lose(&mut memo, 0);
+    // A stored PREFIX ends the file run, even one saving under 1/8 of FULL.
+    memo.note(base(101), true, false);
+    assert!((200..210).all(|number| memo.admits(base(number))));
+    lose(&mut memo, 1_000);
+    memo.end_file();
+    assert!((1_200..1_210).all(|number| memo.admits(base(number))));
+}
+
+#[test]
+fn a_small_prefix_win_ends_the_file_run_and_a_full_trial_continues_it() {
+    let base = |number: u32| {
+        let mut id = [10; 32];
+        id[..4].copy_from_slice(&number.to_be_bytes());
+        ObjectId::from_bytes(&id).unwrap()
+    };
+    let mut memo = LosingBases::new();
+    // Thirty-two trials that stored FULL make the file skip.
+    for offer in 0..LOSING_FILE_TRIALS {
+        assert!(memo.admits(base(offer)));
+        memo.note(base(offer), false, false);
+    }
+    assert!(!memo.admits(base(500)));
+    // A PREFIX win, even saving less than 1/8 of FULL, admits every offer.
+    // It counts as a loss for the per-base memo only (as in the base build).
+    memo.note(base(501), true, false);
+    assert!((600..620).all(|offer| memo.admits(base(offer))));
 }

@@ -896,9 +896,9 @@ pub fn reclaim_daemon_handed(
         .into_iter()
         .filter(|(_, workspace)| workspace.store() == Some(store))
         .collect::<Vec<_>>();
-    let (records, points): (Vec<_>, Vec<_>) = (workspaces.iter())
-        .map(|(path, workspace)| (path.clone(), workspace.path().map(std::path::PathBuf::from)))
-        .unzip();
+    let points: Vec<_> = (workspaces.iter())
+        .filter_map(|(_, workspace)| workspace.path().map(std::path::PathBuf::from))
+        .collect();
     // each one's mount intent, ended once its daemon is stopped or proven gone
     let bound = (workspaces.iter())
         .filter_map(|(path, workspace)| {
@@ -912,8 +912,7 @@ pub fn reclaim_daemon_handed(
         })
         .collect::<Vec<_>>();
     // its mounts first (the engine no longer clears the shared mount home
-    // when a daemon starts): a failure keeps every record that names them
-    let points: Vec<_> = points.into_iter().flatten().collect();
+    // when a daemon starts): a failure keeps every record that names them;
     // a process environment's mount home is in this kernel's mount table
     let process = cfg!(target_os = "macos") || crate::record::built_ins::is_host(id);
     let home = process.then(|| directory.join("workspaces"));
@@ -954,11 +953,14 @@ pub fn reclaim_daemon_handed(
     // Every record that names a mount this daemon lost goes: the Workspace
     // record and the unmount record beside it, so a path with no daemon left
     // to dial is not replayed as `Retained` by the next mount of the same
-    // Store (#538).
-    for path in records {
-        let unmount = path.with_extension("unmount");
-        let _ = std::fs::remove_file(&unmount);
+    // Store (#538). So does each one's group of commands.
+    let runtime = crate::lifecycle::registry::environment(host).ok();
+    for (path, workspace) in &workspaces {
+        let _ = std::fs::remove_file(path.with_extension("unmount"));
         let _ = std::fs::remove_file(path);
+        if let (Some(runtime), Some(id)) = (&runtime, workspace.id()) {
+            runtime.forget_workspace(id);
+        }
     }
     crate::lifecycle::registry::forget_daemon(&directory, store)?;
     crate::record::discovery::forget_daemon(&directory, store)?;

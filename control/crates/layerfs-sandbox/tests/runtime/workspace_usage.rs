@@ -117,6 +117,7 @@ fn a_workspace_s_group_is_read_and_one_without_a_group_has_no_command() {
     let one = sandbox.join(format!("ws-{}", ws(1)));
     std::fs::create_dir_all(one.join(format!("exec-{}", "e1"))).unwrap();
     std::fs::write(one.join("cgroup.procs"), "").unwrap();
+    std::fs::write(one.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
     std::fs::write(
         one.join("cpu.stat"),
         "usage_usec 4321\nuser_usec 4000\nsystem_usec 321\n",
@@ -136,6 +137,13 @@ fn a_workspace_s_group_is_read_and_one_without_a_group_has_no_command() {
     .unwrap();
     std::fs::write(two.join("pids.current"), "3\n").unwrap();
     std::fs::write(two.join("memory.events"), "oom 0\noom_kill 0\n").unwrap();
+    // Workspace 4 ran a command that ended: its group is there, with
+    // nothing in it or below it
+    let four = sandbox.join(format!("ws-{}", ws(4)));
+    std::fs::create_dir_all(&four).unwrap();
+    std::fs::write(four.join("cgroup.procs"), "").unwrap();
+    std::fs::write(four.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
+    std::fs::write(four.join("cpu.stat"), "usage_usec 77\n").unwrap();
     // a folder removed while the read ran (no `cgroup.procs`), a folder
     // that is not a Workspace group and a group with no Workspace name are
     // not listed
@@ -158,9 +166,9 @@ fn a_workspace_s_group_is_read_and_one_without_a_group_has_no_command() {
             ws(2)
         )
     );
-    // Workspace 3 runs no command, so it has no group; Workspace 5's
-    // folder is not a group
-    let ids = [ws(1), ws(2), ws(3), ws(5)];
+    // Workspace 3 has run no command, so it has no group; Workspace 5's
+    // folder is not a group, and nothing runs in Workspace 4's
+    let ids = [ws(1), ws(2), ws(3), ws(5), ws(4)];
     let seen = shown(&ids, Some(&read));
     assert_eq!(
         seen[0],
@@ -178,6 +186,7 @@ fn a_workspace_s_group_is_read_and_one_without_a_group_has_no_command() {
     );
     assert_eq!(seen[2], null("no_command"));
     assert_eq!(seen[3], null("no_command"));
+    assert_eq!(seen[4], null("no_command"));
 
     // the Sandbox's group with no Workspace group at all: every Workspace
     // has no command running

@@ -1105,6 +1105,7 @@ fn backup_restore_install_advances_op_and_lock_waits_wake_on_stop() {
                     let tid = std::sync::Arc::clone(&install_tid_ref);
                     let store_file = freshcopy_file.clone();
                     let store_rec = freshcopy_rec.clone();
+                    let release = store_rel_tx.clone();
                     install_stopper = Some(std::thread::spawn(move || {
                         wait_until_blocked(
                             &tid,
@@ -1112,6 +1113,11 @@ fn backup_restore_install_advances_op_and_lock_waits_wake_on_stop() {
                             &["nanosleep", "nsleep", "hrtimeout"],
                         );
                         flag.store(true, std::sync::atomic::Ordering::Release);
+                        // a stopped call's end writes `last_op` under the Store
+                        // lock with the lock's ordinary bounded wait, never
+                        // stopped (#373 B6); let the lock go once the stop this
+                        // wait meets is raised
+                        let _ = release.send(());
                     }));
                 }
             },
@@ -1127,7 +1133,6 @@ fn backup_restore_install_advances_op_and_lock_waits_wake_on_stop() {
             .expect("install phase must start")
             .join()
             .unwrap();
-        let _ = store_rel_tx.send(());
         lock_holder.join().unwrap();
         assert_eq!(refused_new.code, "Stopped", "{refused_new:?}");
         assert_eq!(refused_new.detail.get_text("phase"), Some("install"));

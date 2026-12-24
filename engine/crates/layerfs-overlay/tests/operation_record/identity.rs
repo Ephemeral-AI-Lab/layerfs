@@ -373,3 +373,51 @@ fn state_exceeding_eight_mib_reclaims_in_windows_without_reusing_a_released_owne
     assert_eq!(counts.namespaces, 1);
     db.close_database().unwrap();
 }
+
+#[test]
+fn an_ended_operation_goes_in_pages_and_its_last_page_ends_the_cleanup() {
+    let temp = Temp::new();
+    let db = temp.db();
+    let many = scope(&db, 120, 1, 7);
+    let wide = IndexedOperationRecordScope {
+        owner: db.acquire_operation(2).unwrap(),
+        ..many
+    };
+    let other = IndexedOperationRecordScope {
+        owner: db.acquire_operation(3).unwrap(),
+        ..many
+    };
+    for number in 0..65 {
+        apply(&db, many, &[put(key(1, number), vec![1; 9])]);
+    }
+    for number in 0..3 {
+        apply(&db, wide, &[put(key(1, number), vec![2; 30_000])]);
+    }
+    apply(&db, other, &[put(key(1, 0), vec![3; 5])]);
+    let steps = || {
+        let mut steps = Vec::new();
+        let mut cursor = MaintenanceCursor::default();
+        while let Some(step) = db.maintain(cursor).unwrap() {
+            cursor = step.cursor;
+            steps.push((step.work.rows, step.work.data_bytes, step.work.done));
+        }
+        steps
+    };
+    // As many records as a page holds, then the one that is left.
+    db.release_operation(many.owner).unwrap();
+    assert_eq!(steps(), [(64, 64 * 9, false), (1, 9, true)]);
+    // As many as its bytes hold.
+    db.release_operation(wide.owner).unwrap();
+    assert_eq!(steps(), [(2, 60_000, false), (1, 30_000, true)]);
+    let counts = db.resources().unwrap().counts;
+    assert_eq!(
+        (counts.operation_record_rows, counts.operation_record_bytes),
+        (1, 5)
+    );
+    // An operation without records leaves only its item.
+    let empty = db.acquire_operation(4).unwrap();
+    db.release_operation(empty).unwrap();
+    assert_eq!(steps().len(), 1);
+    db.release_operation(other.owner).unwrap();
+    assert_eq!(steps(), [(1, 5, true)]);
+}

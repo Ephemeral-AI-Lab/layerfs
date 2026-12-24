@@ -115,6 +115,7 @@ Access checks belong to the mount's default-permissions identity
 | `Position::End` | Resolves against the size current in the publishing job, so concurrent appends never overlap | same |
 | `StoreOpen` | A shared-mapping store, clipped to the current size; never extends the file | [`outcomes.rs`](../../../../engine/crates/layerfs-vfs/src/operations/outcomes.rs) |
 | Read, no local row | The whole window is one base read | [`file/read.rs`](../../../../engine/crates/layerfs-vfs/src/operations/file/read.rs) |
+| Read, a local row but no local byte in the window (a mode change, an append behind it) | The same base read; its bytes are the reply as they are, without a copy | same |
 | Reference byte past its source's end | An error, not zero | same |
 
 Before its first owner visit a kernel write may pass recognition:
@@ -137,7 +138,8 @@ leaves the write unchanged
     v
  visit = one owner job over current rows
     |  needs a base fact?
-    |   +-- resident in the canonical cache --> supply, re-decide
+    |   +-- resident in the canonical cache --> a read takes it where its
+    |   |   decision asks; a mutation is supplied and decides again
     |   |   (at most ROUNDS = 4 per visit)
     |   +-- not resident --> return Needs; nothing written
     v                           |

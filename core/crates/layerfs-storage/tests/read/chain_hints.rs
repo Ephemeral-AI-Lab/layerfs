@@ -1,10 +1,10 @@
 //! Delta-chain hints (#758): a chain locate lets a read walk every level with
 //! no further locate, a hint that disagrees with its record or its bytes is
 //! dropped and counted while the read stays correct, strict handles fail on
-//! it, a malformed answer fails hard and keeps nothing, a Save binds members
-//! only to rebuild and hash its bases (keeping what passed), a hinted locator
-//! serves one demand, and a Store without chains costs exactly the default
-//! calls.
+//! it, a malformed answer fails hard and keeps nothing, a Save binds no
+//! member and locates the chains of its bases by id in one call, a hinted
+//! locator serves one demand, and a Store without chains costs exactly the
+//! default calls.
 use crate::chains;
 use crate::metadata;
 
@@ -147,12 +147,12 @@ fn a_fresh_handle_save_rebuilds_its_bases_without_a_locate_per_level() {
         }
         let (before, after) = work.unwrap();
         let save = last_save(&memory, last);
-        // The membership locate of each wave and one group read per 2 MiB
-        // page; every base's chain hashed and kept, none located by level.
+        // The membership locate of each wave, one locate of all that lies
+        // below its bases, and one group read per 2 MiB page.
         let waves = after.locate - before.locate;
         let bytes = after.group_read_bytes - before.group_read_bytes;
         assert_eq!(count(&save, "locate") as u64, waves, "{save:?}");
-        assert!(waves <= 2, "{save:?}");
+        assert!(waves <= 3, "{save:?}");
         assert!(
             count(&save, "read_groups") as u64 <= waves + bytes.div_ceil(2 << 20),
             "{save:?}"
@@ -160,11 +160,6 @@ fn a_fresh_handle_save_rebuilds_its_bases_without_a_locate_per_level() {
         assert_eq!(
             count(&save, "read_scoped_pack") + count(&save, "read_packs"),
             0
-        );
-        let verified = after.chain_verified_bases - before.chain_verified_bases;
-        assert!(
-            verified >= (shape.files * (levels - 1)) as u64,
-            "{verified}"
         );
         assert_eq!(after.chain_hint_stale, 0);
     }
@@ -700,16 +695,11 @@ fn a_fresh_handle_save_rebuilds_its_program_page_bases_without_a_locate_per_leve
             assert_eq!(a.objects, b.objects, "the same records");
             assert_eq!(a.packs, b.packs, "byte-identical packs");
         }
-        // The membership locate of each wave and the closure check of its
-        // publication; every program-page base hashed and kept, none located
-        // by level.
+        // The membership locate of each wave, one locate of all that lies
+        // below its bases, and the closure check of its publication.
         let locates = count(&provider.inner, "locate");
         assert_eq!(locates as u64, work.locate);
-        assert!(locates <= 2, "{work:?}");
-        assert!(
-            work.chain_verified_bases >= (program_bases.len() * levels) as u64,
-            "{work:?}"
-        );
+        assert!(locates <= 3, "{work:?}");
         assert_eq!(work.chain_hint_stale, 0);
     }
 }
@@ -775,10 +765,9 @@ fn same_store(a: &metadata::MemoryMetadata, b: &metadata::MemoryMetadata) {
 }
 
 #[test]
-fn a_misplaced_member_of_a_program_base_fails_its_hash_and_the_save_walks_it_from_locates() {
+fn a_save_follows_no_misplaced_member_of_a_program_base() {
     // The member under a program base, moved onto another page of its role:
-    // the Save's check of that base fails at the moved element, drops every
-    // hint and selection walks the chain from authoritative locates.
+    // the Save takes every place from a row, so it stores what it would have.
     let (memory, objects) = directory_change(6);
     let (_, base) = program_base(&memory, &objects);
     let (below, member) = {
@@ -815,14 +804,7 @@ fn a_misplaced_member_of_a_program_base_fails_its_hash_and_the_save_walks_it_fro
             }
         });
         let (done, work, storage) = fresh_save(provider.clone(), &objects, strict);
-        assert!(work.chain_hint_stale >= 1, "{work:?}");
-        if strict {
-            assert!(
-                matches!(done, Err(StorageError::Integrity("delta chain hint"))),
-                "{done:?}"
-            );
-            continue;
-        }
+        assert_eq!(work.chain_hint_stale, 0, "{work:?}");
         done.unwrap();
         same_store(&plain, &provider.inner);
         // No locator at the moved position was kept: the element below the
@@ -1009,10 +991,9 @@ fn a_retained_authoritative_group_keeps_authority_for_a_later_whole_read() {
 }
 
 #[test]
-fn a_hinted_element_whose_page_header_names_another_role_is_not_kept() {
+fn a_save_takes_the_role_of_a_chain_element_from_its_row() {
     // Pages stored under the directory-leaf role whose bytes declare no
-    // page role: the catalog says directory leaf, a member carries no role,
-    // so only the hinted element's authenticated bytes can say otherwise.
+    // page role: the catalog says directory leaf, a member carries no role.
     let (memory, base) = noise_history(ObjectRole::DirectoryLeaf);
     let objects = vec![noise_page(ObjectRole::DirectoryLeaf, 3, Some(base))];
     let plain = copy(&memory);
@@ -1021,15 +1002,7 @@ fn a_hinted_element_whose_page_header_names_another_role_is_not_kept() {
     for strict in [false, true] {
         let provider = Arc::new(chain_port(&memory));
         let (done, work, _) = fresh_save(provider.clone(), &objects, strict);
-        assert_eq!(work.chain_hint_stale, 1, "{work:?}");
-        assert_eq!(work.chain_verified_bases, 0, "{work:?}");
-        if strict {
-            assert!(
-                matches!(done, Err(StorageError::Integrity("delta chain hint"))),
-                "{done:?}"
-            );
-            continue;
-        }
+        assert_eq!(work.chain_hint_stale, 0, "{work:?}");
         done.unwrap();
         same_store(&plain, &provider.inner);
     }
@@ -1412,14 +1385,11 @@ fn directory_change_with_sibling(
 }
 
 #[test]
-fn a_hinted_element_whose_record_leads_back_to_an_authoritative_one_is_a_stale_hint() {
+fn a_save_follows_no_member_whose_record_leads_back_to_its_base() {
     // A program base R with a stored descendant S (stored against R): the
-    // member under R moved onto S's record leads the Save's check from that
-    // hinted element back to R, located authoritatively, so the walk fails
-    // as a cycle at an element only an unauthenticated record named. That
-    // is the hint's failure: counted once (strict refuses) and selection
-    // walks the chain from authoritative locates; the Save stores what the
-    // default port stores.
+    // member under R moved onto S's record would lead a walk by the list
+    // back to R. A Save takes places from rows alone, so it stores
+    // what the default port stores, with no hint found stale.
     let (memory, objects) = directory_change_with_sibling(6);
     let (base, member) = {
         let state = memory.state.lock().unwrap();
@@ -1453,14 +1423,7 @@ fn a_hinted_element_whose_record_leads_back_to_an_authoritative_one_is_a_stale_h
             }
         });
         let (done, work, _) = fresh_save(provider.clone(), &objects, strict);
-        assert_eq!(work.chain_hint_stale, 1, "{done:?} {work:?}");
-        if strict {
-            assert!(
-                matches!(done, Err(StorageError::Integrity("delta chain hint"))),
-                "{done:?}"
-            );
-            continue;
-        }
+        assert_eq!(work.chain_hint_stale, 0, "{done:?} {work:?}");
         done.unwrap();
         same_store(&plain, &provider.inner);
     }

@@ -73,8 +73,8 @@ impl Op {
     }
 
     /// What it does with a PostgreSQL Store's URL on the side that runs it.
-    /// A mount may start a daemon that dials it (after the reach check; a
-    /// create starts none, records layout 4), a Commit reads its Branch's
+    /// A mount may start a daemon that dials it (a create starts none,
+    /// records layout 4), a Commit reads its Branch's
     /// head and `expected` there and a status its head: [`StoreUrl::Dialled`].
     /// A close dials it only to end the mount intents a forced unmount left;
     /// where the machine cannot dial it, it hands them back to its caller,

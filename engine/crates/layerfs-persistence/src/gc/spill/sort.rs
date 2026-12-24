@@ -183,7 +183,7 @@ impl Space {
         if !self.swept.swap(true, Atomic::Relaxed) {
             sweep(&self.directory, NAME);
         }
-        unnamed(&self.directory).map_err(io_error)
+        unnamed_file(&self.directory).map_err(io_error)
     }
 }
 
@@ -202,8 +202,10 @@ pub(crate) fn sweep(directory: &Path, prefix: &str) {
     }
 }
 
+/// A new file without a name in `directory`, open for reading and writing: it
+/// is gone with its handle, and never Store state.
 #[cfg(target_os = "linux")]
-fn unnamed(directory: &Path) -> std::io::Result<File> {
+pub fn unnamed_file(directory: &Path) -> std::io::Result<File> {
     use nix::errno::Errno;
     use nix::fcntl::{open, OFlag};
     use nix::sys::stat::Mode;
@@ -219,8 +221,10 @@ fn unnamed(directory: &Path) -> std::io::Result<File> {
     }
 }
 
+/// A new file without a name in `directory`, open for reading and writing: it
+/// is gone with its handle, and never Store state.
 #[cfg(not(target_os = "linux"))]
-fn unnamed(directory: &Path) -> std::io::Result<File> {
+pub fn unnamed_file(directory: &Path) -> std::io::Result<File> {
     named(directory)
 }
 

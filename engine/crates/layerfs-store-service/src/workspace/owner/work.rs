@@ -1,6 +1,11 @@
 //! Actual short jobs and storage work; no scheduling or memory-budget gauges:
 //! a Workspace lock holder's totals ([`OwnerWork`]) and one short
 //! operation's receipt ([`JobWork`]).
+use super::state::elapsed;
+use crate::ServiceClass;
+use layerfs_overlay::{AllocationWork, Overlay, PayloadWork};
+use std::time::Instant;
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OwnerWork {
     pub sql_foreground: layerfs_overlay::DatabaseWork,
@@ -29,6 +34,34 @@ pub struct OwnerWork {
     pub maintenance_caller_jobs: u64,
 }
 impl OwnerWork {
+    /// One job of a class: what it waited for the lock and how long it held it.
+    pub(super) fn job(&mut self, class: ServiceClass, wait_ns: u64, hold_ns: u64) {
+        let class = class as usize;
+        self.jobs[class] = self.jobs[class].saturating_add(1);
+        self.lock_wait_ns[class] = self.lock_wait_ns[class].saturating_add(wait_ns);
+        self.hold_ns[class] = self.hold_ns[class].saturating_add(hold_ns);
+    }
+    /// Adds a job's work to the foreground totals: what the connection counted
+    /// is moved there, by way of the job's receipt when it has one.
+    pub(super) fn foreground(&mut self, hold: &Hold, db: &Overlay, receipt: Option<&mut JobWork>) {
+        match receipt {
+            None => db.take_work(&mut self.sql_foreground),
+            Some(receipt) => {
+                db.take_work(&mut receipt.sql);
+                self.sql_foreground.accumulate(receipt.sql);
+            }
+        }
+        self.payload_foreground.accumulate(hold.payload);
+        self.allocation_foreground.accumulate(hold.allocation);
+    }
+    /// Adds one maintenance step, which is no job of a class.
+    pub(super) fn maintenance(&mut self, hold: &Hold, db: &Overlay) {
+        self.maintenance_jobs = self.maintenance_jobs.saturating_add(1);
+        self.maintenance_ns = self.maintenance_ns.saturating_add(hold.ns);
+        db.take_work(&mut self.sql_maintenance);
+        self.payload_maintenance.accumulate(hold.payload);
+        self.allocation_maintenance.accumulate(hold.allocation);
+    }
     pub fn accumulate(&mut self, next: &Self) {
         self.sql_foreground.accumulate(next.sql_foreground);
         self.sql_maintenance.accumulate(next.sql_maintenance);
@@ -73,4 +106,59 @@ pub struct JobWork {
     pub allocation: layerfs_overlay::AllocationWork,
     pub lock_wait_ns: u64,
     pub hold_ns: u64,
+}
+impl JobWork {
+    /// The receipt of one job; its statements follow with
+    /// [`OwnerWork::foreground`].
+    pub(super) fn one(wait_ns: u64, hold: &Hold) -> Self {
+        Self {
+            jobs: 1,
+            payload: hold.payload,
+            allocation: hold.allocation,
+            lock_wait_ns: wait_ns,
+            hold_ns: hold.ns,
+            ..Self::default()
+        }
+    }
+    pub(super) fn add(&mut self, next: &Self) {
+        self.jobs += next.jobs;
+        self.sql.accumulate(next.sql);
+        self.payload.accumulate(next.payload);
+        self.allocation.accumulate(next.allocation);
+        self.lock_wait_ns = self.lock_wait_ns.saturating_add(next.lock_wait_ns);
+        self.hold_ns = self.hold_ns.saturating_add(next.hold_ns);
+    }
+}
+
+/// Work that runs on the connection now: when it began and what had been
+/// counted by then beside statements, which the connection counts from zero
+/// for every hold.
+pub(super) struct Running {
+    start: Instant,
+    payload: PayloadWork,
+    allocation: AllocationWork,
+}
+/// What one job or maintenance step did beside its statements.
+pub(super) struct Hold {
+    pub ns: u64,
+    pub payload: PayloadWork,
+    pub allocation: AllocationWork,
+}
+impl Running {
+    pub fn begin(db: &Overlay) -> Self {
+        let start = Instant::now();
+        db.measure(crate::telemetry::traced());
+        Self {
+            start,
+            payload: db.payload_work(),
+            allocation: db.allocation_work(),
+        }
+    }
+    pub fn end(&self, db: &Overlay) -> Hold {
+        Hold {
+            payload: db.payload_work().since(self.payload),
+            allocation: db.allocation_work().since(self.allocation),
+            ns: elapsed(self.start),
+        }
+    }
 }

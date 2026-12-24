@@ -8,8 +8,8 @@
 //! is decoded only against the exact base payload the resolver reconstructed and
 //! authenticated; there is no trial decode and no fallback.
 
-use layerfs_content::encode_whole_file_payload;
-use layerfs_content::file::mapping::encode_chunk_object;
+use layerfs_content::begin_whole_file_payload;
+use layerfs_content::file::mapping::begin_chunk_object;
 use layerfs_content::ObjectRole;
 
 use crate::encoding::codec::{CodecProfile, DecompressionWorkspace};
@@ -189,16 +189,14 @@ pub(crate) fn decode_selected_group(
             }
             let bytes = framed_record(selected, location.record_number)?;
             let parsed = record::parse_chunk(bytes)?;
-            let raw = decode_payload(
+            let canonical = decode_onto(
                 PackLane::Chunk,
-                parsed.tag,
-                parsed.raw_length,
-                parsed.frame,
+                &parsed,
                 base,
                 capacities,
                 workspace,
+                begin_chunk_object,
             )?;
-            let canonical = encode_chunk_object(&raw)?;
             if canonical.len() != canonical_length {
                 return Err(StorageError::Integrity("chunk record length"));
             }
@@ -214,16 +212,14 @@ pub(crate) fn decode_selected_group(
             // the raw length from the canonical length the locator records.
             let bytes = framed_record(selected, location.record_number)?;
             let parsed = record::parse(PackLane::WholeFile, bytes, canonical_length)?;
-            let raw = decode_payload(
+            let canonical = decode_onto(
                 PackLane::WholeFile,
-                parsed.tag,
-                parsed.raw_length,
-                parsed.frame,
+                &parsed,
                 base,
                 capacities,
                 workspace,
+                begin_whole_file_payload,
             )?;
-            let canonical = encode_whole_file_payload(&raw)?;
             if canonical.len() != canonical_length {
                 return Err(StorageError::Integrity("whole-file record length"));
             }
@@ -235,20 +231,19 @@ pub(crate) fn decode_selected_group(
             }
             let bytes = framed_record(selected, 0)?;
             let parsed = record::parse(PackLane::Singleton, bytes, canonical_length)?;
-            let raw = decode_payload(
+            let begin = match location.role {
+                ObjectRole::WholeFile => begin_whole_file_payload,
+                ObjectRole::Chunk => begin_chunk_object,
+                _ => return Err(StorageError::Integrity("singleton record role")),
+            };
+            let canonical = decode_onto(
                 PackLane::Singleton,
-                parsed.tag,
-                parsed.raw_length,
-                parsed.frame,
+                &parsed,
                 base,
                 capacities,
                 workspace,
+                begin,
             )?;
-            let canonical = match location.role {
-                ObjectRole::WholeFile => encode_whole_file_payload(&raw)?,
-                ObjectRole::Chunk => encode_chunk_object(&raw)?,
-                _ => return Err(StorageError::Integrity("singleton record role")),
-            };
             if canonical.len() != canonical_length {
                 return Err(StorageError::Integrity("singleton record length"));
             }
@@ -257,38 +252,53 @@ pub(crate) fn decode_selected_group(
     }
 }
 
-fn decode_payload(
+/// Rebuilds a record's canonical object in one buffer: `begin` writes the
+/// framing with room for the payload, and the payload is written after it,
+/// copied from a stored record or decompressed in place.
+fn decode_onto(
     lane: PackLane,
-    tag: u8,
-    raw_length: usize,
-    frame: &[u8],
+    parsed: &record::ParsedRecord<'_>,
     base: Option<&[u8]>,
     capacities: &StorageCapacities,
     workspace: &mut DecompressionWorkspace,
+    begin: fn(usize) -> layerfs_content::ContentResult<Vec<u8>>,
 ) -> StorageResult<Vec<u8>> {
-    if record::is_stored(tag) {
-        // A stored record is the payload: its bytes are returned as they stand,
+    if record::is_stored(parsed.tag) {
+        // A stored record is the payload: its bytes are taken as they stand,
         // and the declared raw length is checked against them rather than trusted.
         // No codec call is made and no base is consulted - a stored record that
         // carries one is a framing this reader refuses instead of guessing at.
         if base.is_some() {
             return Err(StorageError::Integrity("stored record with base bytes"));
         }
-        if frame.len() != raw_length || raw_length == 0 {
+        if parsed.frame.len() != parsed.raw_length || parsed.raw_length == 0 {
             return Err(StorageError::Integrity("stored record length"));
         }
-        return Ok(frame.to_vec());
+        let mut canonical = begin(parsed.raw_length)?;
+        canonical.extend_from_slice(parsed.frame);
+        return Ok(canonical);
     }
     let profile = match lane {
         PackLane::Chunk => CodecProfile::chunk(),
         _ => CodecProfile::whole_file(capacities),
     };
-    match (tag == record::PREFIX_TAG, base) {
-        (true, Some(base)) => workspace.decompress_prefix(profile, frame, raw_length, base),
-        (false, None) => workspace.decompress(profile, frame, raw_length),
-        (true, None) => Err(StorageError::Integrity("prefix record without base bytes")),
-        (false, Some(_)) => Err(StorageError::Integrity("FULL record with base bytes")),
+    match (parsed.tag == record::PREFIX_TAG, base) {
+        (true, None) => return Err(StorageError::Integrity("prefix record without base bytes")),
+        (false, Some(_)) => return Err(StorageError::Integrity("FULL record with base bytes")),
+        _ => {}
     }
+    if parsed.raw_length > profile.raw_limit() {
+        return Err(StorageError::Integrity("Zstandard frame bounds"));
+    }
+    let mut canonical = begin(parsed.raw_length)?;
+    workspace.decompress_onto(
+        profile,
+        parsed.frame,
+        parsed.raw_length,
+        base,
+        &mut canonical,
+    )?;
+    Ok(canonical)
 }
 
 /// Number of framed records in one group body, with the group directory

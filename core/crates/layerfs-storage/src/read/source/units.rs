@@ -17,6 +17,8 @@ pub(crate) struct GroupPlan<'a> {
     pub(crate) selected_info: Option<PackInfo>,
     pub(crate) selected_choice: Option<PackReadChoice>,
     pub(crate) whole_reason: Option<&'static str>,
+    /// Makes room for a whole pack of this length and may lend memory for it.
+    pub(crate) lend: Option<&'a mut dyn FnMut(usize) -> Option<Vec<u8>>>,
 }
 impl<'a> GroupPlan<'a> {
     /// `whole_bytes` is the provider's [`whole_pack_bytes`](crate::port::PackPersistence::whole_pack_bytes).
@@ -36,6 +38,7 @@ impl<'a> GroupPlan<'a> {
             selected_info: None,
             selected_choice: None,
             whole_reason: None,
+            lend: None,
         }
     }
     /// A group read's plan: whole only for a singleton or a pack within the
@@ -121,5 +124,8 @@ impl PackReadPlan for GroupPlan<'_> {
                 self.error = Some(error);
                 PersistenceError::Malformed
             })
+    }
+    fn memory(&mut self, length: usize) -> Option<Vec<u8>> {
+        self.lend.as_mut().and_then(|lend| lend(length))
     }
 }

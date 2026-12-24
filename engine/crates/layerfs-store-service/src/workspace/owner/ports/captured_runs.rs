@@ -21,7 +21,7 @@ impl OverlayCapturedRuns for OwnerClient {
         let done = pending;
         Ok(done)
     }
-    fn captured_run_step(&self, cursor: CapturedRunCursor) -> WorkspaceResult<CapturedRunReply> {
+    fn captured_runs(&self, cursor: CapturedRunCursor) -> WorkspaceResult<Vec<CapturedRunReply>> {
         let route = match self.bound_route() {
             Ok(route) => route,
             Err(cause) => {
@@ -34,7 +34,7 @@ impl OverlayCapturedRuns for OwnerClient {
             }
         };
         let pending = self
-            .captured_run(route, Box::new(cursor))
+            .captured_runs(route, Box::new(cursor))
             .map_err(|cause| WorkspaceError::Service(Box::new(cause)))?;
         let done = pending;
         Ok(done)

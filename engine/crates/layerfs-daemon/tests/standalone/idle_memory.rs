@@ -9,11 +9,12 @@
 //!
 //! It measures with the daemon's allocator settings, which a Sandbox starts
 //! the daemon with: `GLIBC_TUNABLES=glibc.malloc.arena_max=<CPUs, at least
-//! 8>:glibc.malloc.mmap_threshold=8388608`. glibc reads them only when a
-//! process starts, so the test runs itself again as a child with them set
-//! and measures there. With glibc's defaults (eight arenas per CPU, a moving
-//! `mmap` threshold) what a trim cannot give back after three rounds varied
-//! from 108 to 187 MiB between runs, around this test's bound (#1269).
+//! 8>:glibc.malloc.mmap_threshold=8388608:glibc.malloc.trim_threshold=524288
+//! :glibc.malloc.tcache_count=16`. glibc reads them only when a process starts,
+//! so the test runs itself again as a child with them set and measures there.
+//! With glibc's defaults (eight arenas per CPU, a moving `mmap` threshold) what
+//! a trim cannot give back after three rounds varied from 108 to 187 MiB between
+//! runs, around this test's bound (#1269).
 //!
 //! It reads the whole process's memory, so it is its own test binary: no
 //! other test runs beside it, whatever runs it (`cargo test` runs the tests
@@ -55,13 +56,17 @@ mod linux {
     const NAME: &str = "linux::freed_commit_memory_goes_back_with_a_trim";
 
     /// The daemon's allocator settings (`layerfs-sandbox`'s
-    /// `allocator_limits`): one arena per processor and at least eight, and
-    /// an 8 MiB `mmap` threshold.
+    /// `allocator_limits`): one arena per processor and at least eight, an
+    /// 8 MiB `mmap` threshold, a 512 KiB trim threshold, and 16 freed blocks of
+    /// one size kept by a thread.
     fn daemon_limits() -> String {
         let arenas = std::thread::available_parallelism()
             .map_or(1, usize::from)
             .max(8);
-        format!("glibc.malloc.arena_max={arenas}:glibc.malloc.mmap_threshold=8388608")
+        format!(
+            "glibc.malloc.arena_max={arenas}:glibc.malloc.mmap_threshold=8388608:\
+             glibc.malloc.trim_threshold=524288:glibc.malloc.tcache_count=16"
+        )
     }
 
     /// Anonymous resident bytes of this process (`RssAnon`).
