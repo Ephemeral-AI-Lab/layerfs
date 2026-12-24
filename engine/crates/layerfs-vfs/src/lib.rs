@@ -57,7 +57,7 @@ pub use operations::file::recognize::{
 };
 pub use operations::kernel::directory::{
     KernelDirectoryBatch, KernelDirectoryEntry, KernelDirectoryListing, KernelDirectoryRead,
-    KernelDirectoryVisit, KernelDirectoryWindow,
+    KernelDirectoryVisit, KernelDirectoryWindow, NameBytes,
 };
 pub use operations::kernel::lookup::{
     Decided, KernelReadDecision, KernelReadFailure, KernelReadOperation, KernelReadOutcome,

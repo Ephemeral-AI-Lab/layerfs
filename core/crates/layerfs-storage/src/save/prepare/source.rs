@@ -85,6 +85,20 @@ impl Source for WaveSource<'_> {
         }
         self.fetch.acquire_groups(id, groups, whole_for_reuse)
     }
+    fn acquire_groups_lending(
+        &self,
+        id: i64,
+        groups: &[usize],
+        whole_for_reuse: bool,
+        lend: &mut dyn FnMut(usize) -> Option<Vec<u8>>,
+    ) -> StorageResult<crate::encoding::PackAcquisition> {
+        match self.packer.sealed(id) {
+            Some(_) => self.acquire_groups(id, groups, whole_for_reuse),
+            None => self
+                .fetch
+                .acquire_groups_lending(id, groups, whole_for_reuse, lend),
+        }
+    }
     /// This Save's unpublished values are answered from memory; the stored
     /// ones are asked for together.
     fn inode_values(&self, ordinals: &[u32]) -> StorageResult<Vec<[u8; INODE_VALUE_BYTES]>> {

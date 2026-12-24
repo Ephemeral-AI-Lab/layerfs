@@ -1,6 +1,6 @@
 //! Indexed directory owners, one visit's local name page and the cookies of
 //! one published reply.
-use crate::{BaseSource, DirectoryEntryWindow, Inode, KernelMount};
+use crate::{BaseSource, DirectoryEntryWindow, Inode, InodeKind, KernelMount};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct KernelDirectory {
@@ -18,6 +18,20 @@ impl KernelDirectory {
     pub const fn serial(self) -> u64 {
         self.serial
     }
+}
+
+/// Where one enumeration request reads and what its reply shows.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KernelDirectoryRead {
+    /// The kernel offset this request resumes at.
+    pub offset: u64,
+    /// The name it continues after, when it continues an earlier window.
+    pub after: Option<Vec<u8>>,
+    /// The reply shows each entry's facts (READDIRPLUS).
+    pub attributes: bool,
+    /// The most names this window visits, at most `PAGE_ROWS`: a window much
+    /// larger than its reply is worked out again for the next reply.
+    pub names: usize,
 }
 
 /// Position immediately following the supplied kernel offset. Dot entries use
@@ -56,10 +70,12 @@ pub struct KernelDirectoryPage {
     /// The name this window continues after: the cursor's, or a later one.
     pub after: Option<Vec<u8>>,
     pub local: DirectoryEntryWindow,
-    /// The latest local inode row of every listed serial that has one,
-    /// ascending by serial: the listing reads an entry's kind and attributes
-    /// from here, with no further SQL.
+    /// For a reply that shows facts, the latest local inode row of every
+    /// listed serial that has one, ascending by serial: the listing reads an
+    /// entry's kind and attributes from here, with no further SQL.
     pub local_inodes: Vec<(u64, Inode)>,
+    /// For a reply that shows none, only the kind of each such row.
+    pub local_kinds: Vec<(u64, InodeKind)>,
     pub(crate) attributes: Option<KernelDirectoryAttributeScope>,
 }
 impl KernelDirectoryPage {

@@ -43,6 +43,7 @@ use crate::{
     },
 };
 use layerfs_content::object::inode_leaf::InodeKind;
+use layerfs_overlay::{KernelDirectoryRead, PAGE_ROWS};
 use layerfs_vfs::requests::{DirectoryFailure, DirectoryStep, DirectoryStream};
 use layerfs_vfs::{KernelDirectoryEntry, ViewStat};
 /// One enumeration request.
@@ -236,14 +237,14 @@ pub fn list(kernel: &Kernel, request: Listing) -> Result<Vec<u8>, Status> {
                     break;
                 };
                 if let Some(stat) = entry.stat.as_ref().filter(|_| handed_out) {
-                    handed.push((stat.clone(), entry.name.clone()));
+                    handed.push((stat.clone(), entry.name.to_vec()));
                 } else if entry.kind == InodeKind::Directory
                     && (!request.plus || entry.stat.is_some())
                 {
                     listed_directories.push(entry.serial);
                 }
                 accepted += 1;
-                published.push((entry.name.clone(), cookie));
+                published.push((entry.name.to_vec(), cookie));
                 positions.push(position);
             }
             let at_end = batch.at_end(accepted);
@@ -297,6 +298,15 @@ fn finish(
     out.bool(eof);
     Ok(out.into_bytes())
 }
+/// The largest window at `offset`: a client's reply holds that many names.
+fn window(offset: u64, attributes: bool) -> KernelDirectoryRead {
+    KernelDirectoryRead {
+        offset,
+        after: None,
+        attributes,
+        names: PAGE_ROWS,
+    }
+}
 /// The request's first reading visit at `offset` of open descriptor `handle`.
 fn prepare(
     kernel: &Kernel,
@@ -311,8 +321,7 @@ fn prepare(
         id,
         request.serial,
         handle,
-        offset,
-        request.plus,
+        window(offset, request.plus),
     ))
     .map_err(directory_failure)
 }
@@ -334,8 +343,7 @@ fn search(kernel: &Kernel, serial: u64, cookie: u64) -> Result<(DirectoryClaim<'
             id,
             serial,
             claim.handle(),
-            offset,
-            false,
+            window(offset, false),
         ))
         .map_err(directory_failure)?;
         let batch = match wait(stream.next()).map_err(directory_failure)? {
@@ -344,7 +352,7 @@ fn search(kernel: &Kernel, serial: u64, cookie: u64) -> Result<(DirectoryClaim<'
         };
         let listed: Vec<(Vec<u8>, u64)> = batch
             .entries()
-            .map(|(entry, offset)| (entry.name.clone(), offset))
+            .map(|(entry, offset)| (entry.name.to_vec(), offset))
             .collect();
         let at_end = batch.at_end(listed.len());
         drop(wait(batch.accept(listed.len())).map_err(directory_failure)?);

@@ -42,7 +42,7 @@ pub use contract::kernel::{
 pub use contract::kernel_directory::{
     KernelCookieOffer, KernelDirectory, KernelDirectoryAttribute,
     KernelDirectoryAttributeCandidate, KernelDirectoryAttributeScope, KernelDirectoryCursor,
-    KernelDirectoryPage,
+    KernelDirectoryPage, KernelDirectoryRead,
 };
 pub use contract::operation_record::{
     indexed_operation_record_changes_bytes, IndexedOperationRecordApply,
@@ -55,12 +55,12 @@ pub use error::{CloseFailure, OverlayError, OverlayResult};
 pub use generation::captured::cursor::{
     CapturedGap, CapturedRunCursor, CapturedRunReply, CapturedRunStep, CapturedRunWork,
 };
-pub use generation::captured::digest::CapturedDigest;
+pub use generation::captured::digest::{CapturedDigest, DIGEST_FLOOR};
 pub use generation::tickets::{ReplyTickets, Settled};
 pub use kernel::names::{KernelEntries, KernelNames};
 pub use metrics::{DatabaseWork, StatementKind, StatementWork};
 pub use open::{OpenDisposals, OpenStateCounts};
-pub use payload::work::PayloadWork;
+pub use payload::{bits::mask_runs, work::PayloadWork};
 pub use profile::{DatabaseProfile, ProfileConfig};
 pub use reclaim::turn::ReclaimStep;
 pub use reclaim::{MaintenanceCursor, MaintenanceStep};

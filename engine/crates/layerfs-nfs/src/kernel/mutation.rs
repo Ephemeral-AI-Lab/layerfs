@@ -14,19 +14,19 @@
 //! released or undone on a guess; a fenced step or a failed base demand of
 //! this request alone is relinquished, as the FUSE connection does.
 use crate::{
-    kernel::{names, wait::wait, Kernel, Table},
+    kernel::{names, Kernel, Table},
     protocol::attributes::{refusal, Status},
 };
 use layerfs_content::{filesystem::PathName, object::inode_leaf::InodeKind};
 use layerfs_vfs::requests::{
     create, link, remove, rename,
     write::{self, AttributeChange, Stamp},
-    Declined, KernelMutation, MutationFailure, MutationInput, MutationRequest, Published,
+    Declined, KernelMutation, MutationFailure, MutationInput, MutationRequest,
 };
 
 /// Pre- and post-operation attributes of one inode or directory.
 pub type Wcc = (Option<ViewStat>, Option<ViewStat>);
-use layerfs_overlay::WRITE_WINDOW;
+use layerfs_overlay::{OpenFile, WRITE_WINDOW};
 use layerfs_vfs::{Position, Time, ViewStat};
 use std::{io, sync::atomic::Ordering, time::SystemTime};
 
@@ -56,7 +56,7 @@ impl Tickets {
     /// that fails is retained with its remaining custody.
     pub fn replied(self, kernel: &Kernel) {
         for mutation in self.0 {
-            if let Err(failure) = wait(mutation.replied()) {
+            if let Err(failure) = mutation.replied() {
                 kernel.retain(failure);
             }
         }
@@ -93,6 +93,16 @@ pub enum How {
     Unchecked(Sattr),
     Guarded(Sattr),
     Exclusive([u8; 8]),
+}
+/// The published result a procedure's reply is composed from, kept after its
+/// mutation joined the call's [`Tickets`].
+struct Answer {
+    stat: Option<ViewStat>,
+    file: Option<OpenFile>,
+    wcc: [Wcc; 2],
+    detached: Option<ViewStat>,
+    /// The inode a RENAME moved.
+    moved: Option<ViewStat>,
 }
 /// What a published result must carry for its reply to be composed.
 /// The route of a name while `._` names are kept out (see [`Kernel::kept_name`]).
@@ -153,7 +163,7 @@ impl Kernel {
         expect: Expect,
         tickets: &mut Tickets,
         build: impl FnOnce(Time) -> Result<MutationInput, Declined>,
-    ) -> Result<Published, Status> {
+    ) -> Result<Answer, Status> {
         let now = write::time(SystemTime::now()).ok_or(Status::Io)?;
         let input = build(now).map_err(declined)?;
         let (services, request) = self.request()?;
@@ -166,7 +176,7 @@ impl Kernel {
             open,
             now,
         };
-        let mutation = match wait(KernelMutation::perform(services, request)) {
+        let mutation = match KernelMutation::perform(services, request) {
             Ok(mutation) => mutation,
             Err(failure) => {
                 let status = if crate::kernel::read::failure_is_stale(&failure.reason) {
@@ -183,13 +193,12 @@ impl Kernel {
                 tickets.0.push(mutation);
                 return Err(declined(reason));
             }
-            Ok(published) => Published {
-                stat: published.stat.clone(),
+            Ok(published) => Answer {
+                stat: published.stat,
                 file: published.file,
-                changed: published.changed,
                 wcc: published.wcc.clone(),
-                detached: published.detached.clone(),
-                moved: published.moved.clone(),
+                detached: published.detached.cloned(),
+                moved: published.moved.cloned(),
             },
         };
         if let Expect::Stat(serial) = expect {
@@ -217,7 +226,7 @@ impl Kernel {
     }
     fn failed(&self, failure: MutationFailure) {
         if failure.fenced() || failure.base_demand().is_some() {
-            if let Err(failure) = wait(failure.relinquish()) {
+            if let Err(failure) = failure.relinquish() {
                 self.retain(failure);
             }
         } else {

@@ -23,6 +23,12 @@ const _: () = assert!(
 pub(crate) const INODE_LOOKUP: &str =
     "SELECT inode,kind,mode,mtime_seconds,mtime_nanoseconds,nlink,size,inherited_cutoff,born,entries,subdirs,generation,epoch,height,referenced,sequence
     FROM fs_inode WHERE inode=?1 AND generation<=?2 AND generation>?3 ORDER BY generation DESC LIMIT 1";
+/// The same row when the view is one generation: its key is known whole, so it
+/// is one seek without an order, and the serial and the generation are not read
+/// back.
+pub(crate) const INODE_ROW: &str = "SELECT kind,mode,mtime_seconds,mtime_nanoseconds,nlink,size,
+    inherited_cutoff,born,epoch,height,referenced,sequence,entries,subdirs
+    FROM fs_inode WHERE inode=?1 AND generation=?2";
 pub(crate) const INODE_CAPTURE: &str =
     concat!(
     "SELECT inode,kind,mode,mtime_seconds,mtime_nanoseconds,nlink,size,inherited_cutoff,born,entries,subdirs
@@ -30,10 +36,12 @@ pub(crate) const INODE_CAPTURE: &str =
     page_limit!()
 );
 /// The last row at or before cell ?4 in its slot, which starts at ?3. A row
-/// of one cell at ?4 returns its bytes and mask; any other row only its
-/// shape, so a wide row is never loaded to learn that it is there.
+/// of one cell at ?4 returns its mask, and its bytes when it has one or ends
+/// before byte ?5 of the cell; any other row only its shape, so a wide row is
+/// never loaded to learn that it is there.
 pub(crate) const CELL_COVER: &str = "SELECT rowid,cell_offset,epoch,length(data),
-    CASE WHEN cell_offset=?4 AND length(data)<=4096 THEN data END,
+    CASE WHEN cell_offset=?4 AND length(data)<=4096
+    AND (length(data)<?5 OR validity IS NOT NULL) THEN data END,
     CASE WHEN cell_offset=?4 THEN validity END FROM fs_data
     WHERE inode=?1 AND generation=?2 AND cell_offset>=?3 AND cell_offset<=?4
     ORDER BY cell_offset DESC LIMIT 1";
@@ -46,10 +54,31 @@ pub(crate) const CELL_PUT: &str =
     "INSERT INTO fs_data(inode,generation,cell_offset,epoch,data,validity) VALUES(?1,?2,?3,?4,?5,?6)
     ON CONFLICT(inode,generation,cell_offset) DO UPDATE SET epoch=excluded.epoch,
     data=excluded.data,validity=excluded.validity";
+/// A new row in cells that hold none.
+pub(crate) const RUN_INSERT: &str =
+    "INSERT INTO fs_data(inode,generation,cell_offset,epoch,data) VALUES(?1,?2,?3,?4,?5)";
+/// The bytes ?3 in place of a row's, dense and with the stamp ?2. A record of
+/// the same size is written over the old one, page by page.
+pub(crate) const ROW_RENEW: &str =
+    "UPDATE fs_data SET epoch=?2,data=?3,validity=NULL WHERE rowid=?1";
+/// Appends ?5 to the dense row of one cell that ends at byte ?4 of the cell.
+/// No row changes when the cell holds another row, a masked one or none.
+/// `||` yields text of the same bytes; the column holds a blob.
+pub(crate) const CELL_EXTEND: &str = "UPDATE fs_data SET data=CAST(data||?5 AS BLOB)
+    WHERE inode=?1 AND generation=?2 AND cell_offset=?3 AND length(data)=?4 AND validity IS NULL";
 pub(crate) const CELL_DROP: &str =
     "DELETE FROM fs_data WHERE inode=?1 AND generation=?2 AND cell_offset=?3";
 pub(crate) const CELLS_DROP: &str = "DELETE FROM fs_data
     WHERE inode=?1 AND generation=?2 AND cell_offset>=?3 AND cell_offset<?4";
+/// The stored bytes of a layer's rows at or above ?3: one row more than a
+/// page of cells, so a full answer says that a page does not hold them.
+pub(crate) const ROWS_ABOVE: &str = "SELECT length(data)+ifnull(length(validity),0) FROM fs_data
+    WHERE inode=?1 AND generation=?2 AND cell_offset>=?3 ORDER BY cell_offset LIMIT 15";
+pub(crate) const ROWS_ABOVE_DROP: &str =
+    "DELETE FROM fs_data WHERE inode=?1 AND generation=?2 AND cell_offset>=?3";
+/// Leaves one zero byte of a layer's first cell, if it has a row of it.
+pub(crate) const CELL_EMPTY: &str = "UPDATE fs_data SET data=X'00',validity=NULL
+    WHERE inode=?1 AND generation=?2 AND cell_offset=0";
 pub(crate) const ROW_DROP: &str = "DELETE FROM fs_data WHERE rowid=?1";
 /// Cuts a dense row to its first ?2 bytes.
 pub(crate) const ROW_KEEP: &str = "UPDATE fs_data SET data=substr(data,1,?2) WHERE rowid=?1";
@@ -110,10 +139,8 @@ pub(crate) const PIECES_DROP: &str = "DELETE FROM fs_data_ref
     ORDER BY file_offset LIMIT 1 OFFSET ?3),9223372036854775807)";
 /// One page of the pieces of one layer after byte ?3, with their stamps.
 pub(crate) const PIECE_PAGE: &str = "SELECT file_offset,epoch FROM fs_data_ref
-    WHERE generation=?1 AND inode=?2 AND file_offset>?3 ORDER BY file_offset LIMIT 64";
-/// One page of the pieces of one generation, in key order.
-pub(crate) const PIECE_GENERATION_PAGE: &str = "SELECT inode,file_offset FROM fs_data_ref
-    WHERE generation=?1 AND (inode,file_offset)>(?2,?3) ORDER BY inode,file_offset LIMIT 64";
+    WHERE generation=?1 AND inode=?2 AND file_offset>?3 AND file_offset<?4
+    ORDER BY file_offset DESC LIMIT 64";
 pub(crate) const LAYER_REFERENCED: &str =
     "UPDATE fs_inode SET referenced=1 WHERE inode=?1 AND generation=?2";
 pub(crate) const STEP_GET: &str =
@@ -121,19 +148,22 @@ pub(crate) const STEP_GET: &str =
 pub(crate) const STEP_PUT: &str = "INSERT INTO fs_truncate VALUES(?1,?2,?3,?4,?5)
     ON CONFLICT(inode,generation,depth) DO UPDATE SET cell_offset=excluded.cell_offset,
     epoch=excluded.epoch";
+pub(crate) const STEPS_DROP: &str =
+    "DELETE FROM fs_truncate WHERE inode=?1 AND generation=?2 AND depth>?3 AND depth<=?4";
 pub(crate) const LAYERS: &str =
     "SELECT generation,kind,size,inherited_cutoff,epoch,height,nlink,referenced,sequence FROM fs_inode
     WHERE inode=?1 AND generation<=?2 AND generation>?3 ORDER BY generation DESC LIMIT 4";
-pub(crate) const LAYER_ACTIVE: &str =
-    "SELECT size,inherited_cutoff,epoch,height,referenced,sequence
-    FROM fs_inode
-    WHERE inode=?1 AND generation=?2";
-pub(crate) const LAYER_LOWER: &str = "SELECT size FROM fs_inode
-    WHERE inode=?1 AND generation<?2 AND generation>?3 ORDER BY generation DESC LIMIT 1";
 /// The active row and the latest lower row of one name in one seek: the row
 /// whose generation is the upper bound is active, the first below it is lower.
 pub(crate) const NAME_LAYERS: &str = "SELECT generation,inode,inherited FROM fs_entry
     WHERE parent=?1 AND name=?2 AND generation<=?3 AND generation>?4 ORDER BY generation DESC LIMIT 2";
+/// The row of one name in one generation and that generation's row of the
+/// inode it binds, in the column order of `INODE_ROW` from the third on.
+pub(crate) const NAME_AND_INODE: &str = "SELECT e.inherited,e.inode,i.kind,i.mode,i.mtime_seconds,
+    i.mtime_nanoseconds,i.nlink,i.size,i.inherited_cutoff,i.born,i.epoch,i.height,i.referenced,
+    i.sequence,i.entries,i.subdirs
+    FROM fs_entry e LEFT JOIN fs_inode i ON i.inode=e.inode AND i.generation=?3
+    WHERE e.parent=?1 AND e.name=?2 AND e.generation=?3";
 pub(crate) const DIRECTORY_ENTRY_LOOKUP:&str="SELECT inode,inherited FROM fs_entry WHERE parent=?1 AND name=?2 AND generation<=?3 AND generation>?4 ORDER BY generation DESC LIMIT 1";
 pub(crate) const DIRECTORY_ENTRY_CAPTURE: &str = concat!(
     "SELECT parent,name,inode,inherited
@@ -152,21 +182,49 @@ pub(crate) const SOURCE_NAMES: &str = concat!(
     WHERE generation=?1 AND parent=?2 AND name>?3 ORDER BY name LIMIT ",
     page_limit!()
 );
-/// The same window with the eleven columns [`INODE_CAPTURE`] reads of each
-/// bound name's latest local inode row at the current view, or NULL columns
-/// when the inode has none. Each row costs one generation seek and the
-/// primary-key seek that fetches it, inside this one statement: the listing
-/// needs no further read for an entry's kind or attributes.
-pub(crate) const SOURCE_NAMES_KINDS: &str = concat!(
-    "SELECT e.parent,e.name,e.inode,e.inherited,
-    i.inode,i.kind,i.mode,i.mtime_seconds,i.mtime_nanoseconds,i.nlink,i.size,
-    i.inherited_cutoff,i.born,i.entries,i.subdirs
-    FROM fs_entry e INDEXED BY fs_entry_capture
+/// The same window for a listing, with columns `$columns` of each bound
+/// inode's latest local row, or NULL when it has none: the listing needs no
+/// further read for an entry's kind or attributes. Both read the names of
+/// generation ?1.
+///
+/// `own` is for a view of that one generation: it passes the names in their
+/// table's own order, which the `+` leaves as the only way, and seeks each
+/// inode's row once. It would step over the rows of other generations, so
+/// those must not be left. `latest` is for any view: it takes the names from
+/// the index that starts with the generation, and an inode's row above
+/// generation ?5 and at most at ?4.
+macro_rules! listed_names {
+    (own $columns:literal) => {
+        concat!(
+            "SELECT e.name,e.inode,e.inherited,",
+            $columns,
+            " FROM fs_entry e
+    LEFT JOIN fs_inode i ON i.inode=e.inode AND i.generation=?1
+    WHERE e.parent=?2 AND e.name>?3 AND +e.generation=?1 ORDER BY e.name LIMIT ",
+            page_limit!()
+        )
+    };
+    (latest $columns:literal) => {
+        concat!(
+            "SELECT e.name,e.inode,e.inherited,",
+            $columns,
+            " FROM fs_entry e INDEXED BY fs_entry_capture
     LEFT JOIN fs_inode i ON i.inode=e.inode AND i.generation=(SELECT max(j.generation)
     FROM fs_inode j WHERE j.inode=e.inode AND j.generation<=?4 AND j.generation>?5)
     WHERE e.generation=?1 AND e.parent=?2 AND e.name>?3 ORDER BY e.name LIMIT ",
-    page_limit!()
-);
+            page_limit!()
+        )
+    };
+}
+/// The kind alone, for a reply that shows no facts.
+pub(crate) const LISTED_KINDS: [&str; 2] =
+    [listed_names!(own "i.kind"), listed_names!(latest "i.kind")];
+pub(crate) const LISTED_FACTS: [&str; 2] = [
+    listed_names!(own "i.kind,i.mode,i.mtime_seconds,i.mtime_nanoseconds,i.nlink,i.size,
+    i.inherited_cutoff,i.born,i.entries,i.subdirs"),
+    listed_names!(latest "i.kind,i.mode,i.mtime_seconds,i.mtime_nanoseconds,i.nlink,i.size,
+    i.inherited_cutoff,i.born,i.entries,i.subdirs"),
+];
 pub(crate) const CAPTURED_DIRECTORY_ENTRY: &str =
     "SELECT inode,inherited FROM fs_entry WHERE parent=?1 AND name=?2 AND generation=?3";
 /// The first row of a serial in a generation. A row that already exists is a
@@ -179,8 +237,16 @@ pub(crate) const INODE_UPDATE: &str = "UPDATE fs_inode SET kind=?3,mode=?4,
     mtime_seconds=?5,mtime_nanoseconds=?6,nlink=?7,size=?8,inherited_cutoff=?9,
     born=?10,entries=?11,subdirs=?12,epoch=?13,height=?14,sequence=?15
     WHERE inode=?1 AND generation=?2";
-/// One inode row. [`crate::Overlay::drop_inode`] runs it with the two below:
-/// nothing else deletes an inode row.
+/// The same for a row of which only these values changed: a file's mode, time,
+/// links and length, or a directory's time and counts. A value that is not
+/// set is not bound and its CHECK is not evaluated again.
+pub(crate) const INODE_UPDATE_FILE: &str = "UPDATE fs_inode SET mode=?3,mtime_seconds=?4,
+    mtime_nanoseconds=?5,nlink=?6,size=?7,sequence=?8 WHERE inode=?1 AND generation=?2";
+pub(crate) const INODE_UPDATE_DIRECTORY: &str = "UPDATE fs_inode SET mtime_seconds=?3,
+    mtime_nanoseconds=?4,entries=?5,subdirs=?6,sequence=?7 WHERE inode=?1 AND generation=?2";
+/// One inode row. [`crate::Overlay::drop_inode`] runs it with the two below.
+/// Only a retired generation's rows go otherwise, by the page and by the same
+/// rules (`reclaim/garbage.rs`).
 pub(crate) const INODE_DROP: &str = "DELETE FROM fs_inode WHERE inode=?1 AND generation=?2";
 /// The digest of a serial once no row of it has the content sequence the
 /// digest is pinned to: no later row can take that sequence.
@@ -201,9 +267,20 @@ pub(crate) const INDEXED_OPERATION_RECORD_CONTAINS: &str = "SELECT 1 FROM commit
     WHERE operation=?1 AND file_scope=?2 AND kind=?3 AND key=?4";
 pub(crate) const INDEXED_OPERATION_RECORD_GET: &str = "SELECT value FROM commit_record
     WHERE operation=?1 AND file_scope=?2 AND kind=?3 AND key=?4";
+/// Every record of one kind from one key to another, in key order.
+pub(crate) const INDEXED_OPERATION_RECORD_RANGE: &str = "SELECT value,key FROM commit_record
+    WHERE operation=?1 AND file_scope=?2 AND kind=?3 AND key>=?4 AND key<=?5 ORDER BY key";
+/// Writes a record whatever was there. The table has no other index, trigger
+/// or foreign key, so this searches once, an `ON CONFLICT` clause twice.
 pub(crate) const INDEXED_OPERATION_RECORD_PUT: &str =
-    "INSERT INTO commit_record VALUES(?1,?2,?3,?4,?5)
-    ON CONFLICT(operation,file_scope,kind,key) DO UPDATE SET value=excluded.value";
+    "INSERT OR REPLACE INTO commit_record VALUES(?1,?2,?3,?4,?5)";
+/// The same for [`INDEXED_OPERATION_RECORD_PUTS`] records of one file scope.
+pub(crate) const INDEXED_OPERATION_RECORD_PUT_MANY: &str =
+    "INSERT OR REPLACE INTO commit_record VALUES(?1,?2,?3,?4,?5),
+    (?1,?2,?6,?7,?8),(?1,?2,?9,?10,?11),(?1,?2,?12,?13,?14),
+    (?1,?2,?15,?16,?17),(?1,?2,?18,?19,?20),(?1,?2,?21,?22,?23)";
+/// A third of the 21 serials whose records a construction writes at a time.
+pub(crate) const INDEXED_OPERATION_RECORD_PUTS: usize = 7;
 pub(crate) const INDEXED_OPERATION_RECORD_DELETE: &str = "DELETE FROM commit_record
     WHERE operation=?1 AND file_scope=?2 AND kind=?3 AND key=?4";
 pub(crate) const INDEXED_OPERATION_RECORD_KEYS: &str = concat!(
@@ -237,13 +314,16 @@ pub(crate) const INDEXED_OPERATION_RECORD_ENTRIES_AFTER: &str = concat!(
     ORDER BY key LIMIT ",
     record_limit!()
 );
-/// Every record of one operation up to one key, in one statement.
+/// Every record of one operation before one key, in one statement.
 pub(crate) const INDEXED_OPERATION_RECORD_DELETE_OPERATION: &str = "DELETE FROM commit_record
-    WHERE operation=?1 AND (file_scope,kind,key)<=(?2,?3,?4)";
-/// Every record of one namespace up to one key, in one statement.
+    WHERE operation=?1 AND (file_scope,kind,key)<(?2,?3,?4)";
+/// All that is left of one operation, once a page holds it.
+pub(crate) const INDEXED_OPERATION_RECORD_DELETE_REST: &str =
+    "DELETE FROM commit_record WHERE operation=?1";
+/// One page of the records of one operation, and the one after it.
 pub(crate) const INDEXED_OPERATION_RECORD_RECLAIM_OPERATION: &str =
     "SELECT file_scope,kind,key,length(value)
-    FROM commit_record WHERE operation=?1 ORDER BY file_scope,kind,key LIMIT 64";
+    FROM commit_record WHERE operation=?1 ORDER BY file_scope,kind,key LIMIT 65";
 
 /// Whether layer ?2 of serial ?1 is installed below floor ?3 or superseded
 /// by a later row up to the runtime active frontier ?4.

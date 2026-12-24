@@ -45,6 +45,9 @@ F-043), bounded by what is in use: a returned region is kept only while no more
 are idle than are still lent out, one is always kept, and there is never more
 than one idle region per available CPU. A Save or read that runs alone reuses
 the one kept region; after a burst of concurrent Saves a single region stays.
+A read's decode region is kept with the decoder in it, so a read of one small
+file does not start another; every decode resets the decoder first, as between
+two objects of one read. A Save's regions are kept without a zstd context.
 
 | Record per lane (LE `u32` lengths) | Layout |
 | --- | --- |

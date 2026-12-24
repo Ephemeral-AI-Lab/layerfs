@@ -13,7 +13,8 @@ every named limit of a tree, within [Filesystem trees](README.md).
 
 ```text
  check_operation (before any page is emitted)
-   +--> declared totals match cursors; resident row ceiling
+   +--> declared totals match cursors; resident row ceiling (a backed
+   |      operation did this once already, before it wrote any state)
    +--> FilesystemTopology::load: root decodes, scope and root serial match
    +--> new serials absent from base, 64 per read wave
    +--> classification, 64 rows per window:

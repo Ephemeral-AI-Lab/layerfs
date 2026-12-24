@@ -22,7 +22,9 @@ pub struct Storage {
     pub(crate) work: crate::save::Work,
     policy: StoragePolicy,
     capacities: StorageCapacities,
-    pub(crate) candidates: RefCell<Candidates>,
+    /// The signature ring, made at this handle's first Save: one that only
+    /// reads has none.
+    pub(crate) candidates: RefCell<Option<Candidates>>,
     pub(crate) reservations: crate::ReservationBlocks,
     /// The unused pack ids and ordinals of the last Save that finished on
     /// this handle, which the next Save uses before it reserves (#768).
@@ -80,7 +82,7 @@ impl Storage {
             work: crate::save::Work::default(),
             policy,
             capacities,
-            candidates: RefCell::new(Candidates::new()?),
+            candidates: RefCell::new(None),
             reservations,
             kept: Cell::new(None),
             keeps_ordinals: false,

@@ -55,17 +55,16 @@ impl KernelFilesystem {
             // until drain-qualified revocation. No decrement is guessed.
             Ok(Err(_)) | Err(_) => return self.accounting.disposed(Disposal::Terminal),
         };
-        let mount = self.queue.identity();
         let serial = self.identity.serial(inode);
-        let services = self.services.clone();
-        let fence = self.fence.clone();
+        let shared = self.shared.clone();
         self.serve(
             permit,
             Box::pin(async move {
+                let mount = shared.mount;
                 let outcome = async {
                     let serial =
                         serial.map_err(|error| io::Error::from_raw_os_error(error.code()))?;
-                    let services = services.request(&fence)?;
+                    let services = shared.request()?;
                     let started = std::time::Instant::now();
                     let forgotten = services.forget(mount, serial, count, None).await;
                     crate::request::charge(crate::request::Phase::Forget, started);

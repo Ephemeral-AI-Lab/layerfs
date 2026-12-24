@@ -196,6 +196,18 @@ pub trait Source {
             body: Arc::new(self.pack_bytes(pack_id)?),
         })
     }
+    /// [`Self::acquire_groups`] for an owner that makes room first: called with
+    /// the length of a pack that is about to be read whole, `_lend` may return
+    /// the memory of another pack's body to read it into. Default: not asked.
+    fn acquire_groups_lending(
+        &self,
+        pack_id: i64,
+        groups: &[usize],
+        whole_for_reuse: bool,
+        _lend: &mut dyn FnMut(usize) -> Option<Vec<u8>>,
+    ) -> StorageResult<crate::encoding::PackAcquisition> {
+        self.acquire_groups(pack_id, groups, whole_for_reuse)
+    }
     /// Validates a retained descriptor against this Source's immutable view.
     fn validate_cached_pack(&self, _info: PackInfo) -> StorageResult<()> {
         Ok(())

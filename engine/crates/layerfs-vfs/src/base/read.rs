@@ -1,22 +1,28 @@
 //! Demand reads through current public content APIs, without a base-tree mirror.
-use crate::{base::streams::Sibling, CanonicalClient, WorkspaceResult};
+use crate::base::{inode_memo::Extent, streams::Sibling};
+use crate::{CanonicalClient, WorkspaceResult};
 use layerfs_content::file::mapping::{FileState, ReadStream};
 use layerfs_content::filesystem::tree::attribute::PortableMetadata;
 use layerfs_content::filesystem::tree::directory::read::{
     list_after, lookup_counted, lookup_many as names_in, root_shapes, DirectoryReadWork,
 };
-use layerfs_content::filesystem::tree::inode::{lookup, lookup_many, InodeReadWork, InodeTable};
+use layerfs_content::filesystem::tree::inode::{
+    lookup, lookup_many, rows_after, visit_many, InodeReadWork, InodeTable,
+};
 use layerfs_content::filesystem::{
     DirectoryListing, DirectoryRoot, FilesystemRead, FilesystemRoot, FilesystemRootId, InodeScope,
     PathName, Resolved, SymlinkTarget,
 };
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
-use layerfs_content::{AuthenticatedObjects, ContentError, ContentResult, FileView, SharedSlice};
+use layerfs_content::{
+    AuthenticatedObjects, ContentError, ContentResult, FileView, ObjectId, SharedSlice,
+};
 use layerfs_telemetry::timer::Timing;
 use std::{io::Write, sync::Arc};
 
 /// Directory entries after a looked-up file whose lengths one demand
-/// remembers with its own (#356 F-032).
+/// remembers with its own (#356 F-032), and the files a file's length is
+/// asked with when it is not looked up.
 pub(crate) const SIBLING_LENGTHS: usize = 128;
 /// Encoded listing bytes of that window. One row is at most 265 bytes.
 const SIBLING_BYTES: usize = 64 * 1024;
@@ -104,6 +110,10 @@ impl BaseView {
         }
     }
     pub fn child(&self, parent: u64, name: &PathName) -> ContentResult<Resolved> {
+        self.inode(self.child_serial(parent, name)?)
+    }
+    /// The serial `name` binds in the base directory `parent`.
+    pub(crate) fn child_serial(&self, parent: u64, name: &PathName) -> ContentResult<u64> {
         let directory = self.inode(parent)?.value;
         if directory.kind != InodeKind::Directory {
             return Err(ContentError::WrongLogicalRole);
@@ -114,7 +124,7 @@ impl BaseView {
             name,
             &mut DirectoryReadWork::default(),
         )?;
-        self.inode(found.ok_or(ContentError::PathNotFound)?.1)
+        found.ok_or(ContentError::PathNotFound)
     }
     /// Remembers, with one length demand, the lengths of the regular file
     /// `first` and of the regular files listed after `name` in the base
@@ -189,19 +199,72 @@ impl BaseView {
     /// A value a walk of this table already checked is answered from the
     /// cache's inode memo, without walking the pages again.
     pub fn inode(&self, serial: u64) -> ContentResult<Resolved> {
+        self.known(serial).map(|(found, _)| found)
+    }
+    /// [`Self::inode`] with the extent an earlier stat derived from it.
+    pub(crate) fn known(&self, serial: u64) -> ContentResult<(Resolved, Option<Extent>)> {
         let table = self.table();
-        if let Some(value) = self.client.remembered_inode(table.root, serial) {
-            return Ok(Resolved { serial, value });
+        if let Some((value, extent)) = self.client.remembered_inode(table.root, serial) {
+            return Ok((Resolved { serial, value }, extent));
         }
         let work = &mut InodeReadWork::default();
         let value = lookup(self.client.as_ref(), table, serial, work)?;
-        if let Some(value) = value {
-            self.client.remember_inode(table.root, serial, value);
+        let value = value.ok_or(ContentError::PathNotFound)?;
+        self.client.remember_inode(table.root, serial, value);
+        Ok((Resolved { serial, value }, None))
+    }
+    /// The extent of one inode of this base, derived from its content root
+    /// through this view's client and remembered with its value. A memory-only
+    /// client answers what is resident and fails otherwise.
+    pub(crate) fn extent(&self, found: Resolved) -> WorkspaceResult<Extent> {
+        let Resolved { serial, value } = found;
+        let extent = match value.kind {
+            InodeKind::RegularFile => {
+                self.lengths_from(serial, value.content_root);
+                Extent::Length(crate::FileLengths::file_length(
+                    self.client.as_ref(),
+                    value.content_root,
+                )?)
+            }
+            InodeKind::Symlink => Extent::Length(self.link_length(value)?),
+            InodeKind::Directory => {
+                let all = self.entries(value)?;
+                let directories = self.subdirs_among(value, all)?;
+                Extent::Entries { all, directories }
+            }
+        };
+        self.client
+            .remember_extent(self.table().root, serial, extent);
+        Ok(extent)
+    }
+    /// Asks for the length of the regular file `serial` with content `root`
+    /// together with those of the files after it in its leaf of the inode
+    /// table, at most [`SIBLING_LENGTHS`] in one demand. A walk repeated by
+    /// inode number looks nothing up, so no directory window
+    /// ([`Self::provide_sibling_lengths`]) covers the lengths that gave way to
+    /// file bodies since; an import numbers files in listing order, so this
+    /// one does. What fails here fails again in the file's own demand, or
+    /// belongs to another file.
+    fn lengths_from(&self, serial: u64, root: ObjectId) {
+        if !self.client.asks_more_lengths_with(root) {
+            return;
         }
-        Ok(Resolved {
-            serial,
-            value: value.ok_or(ContentError::PathNotFound)?,
-        })
+        let work = &mut InodeReadWork::default();
+        let before = serial.checked_sub(1);
+        let Ok(rows) = rows_after(self.client.as_ref(), self.table(), before, work) else {
+            return;
+        };
+        let roots: Vec<_> = rows
+            .iter()
+            .filter(|(_, value)| value.kind == InodeKind::RegularFile)
+            .map(|(_, value)| value.content_root)
+            .take(SIBLING_LENGTHS)
+            .collect();
+        let _ = self.client.provide_lengths(&roots);
+    }
+    fn link_length(&self, value: InodeValue) -> ContentResult<u64> {
+        let target = self.client.read_canonical_shared(value.content_root)?;
+        Ok(SymlinkTarget::decode(&target)?.as_bytes().len() as u64)
     }
     /// The values of `serials`, each level of the inode table one demand
     /// wave for all of them (`lookup_many`); a serial the table does not
@@ -209,6 +272,23 @@ impl BaseView {
     pub fn values(&self, serials: &[u64]) -> ContentResult<Vec<Option<InodeValue>>> {
         let work = &mut InodeReadWork::default();
         lookup_many(self.client.as_ref(), self.table(), serials, work)
+    }
+    /// [`Self::values`] that lends each value it finds with the index of its
+    /// serial, in serial order.
+    pub(crate) fn visit_values(
+        &self,
+        serials: &[u64],
+        each: impl FnMut(usize, &InodeValue),
+    ) -> ContentResult<()> {
+        let (limit, work) = (serials.len(), &mut InodeReadWork::default());
+        visit_many(
+            self.client.as_ref(),
+            self.table(),
+            serials,
+            limit,
+            work,
+            each,
+        )
     }
     /// Serials one planned level's inode wave asks for (#818 W6), as many
     /// as a listed page's (`PAGE_ROWS`): the caller's names, and the
@@ -350,6 +430,10 @@ impl BaseView {
     ) -> WorkspaceResult<BaseStat> {
         self.stat_resolved_with_lengths(self.inode(serial)?, lengths)
     }
+    /// The checked portable mode and mtime of one inode value.
+    pub(crate) fn portable(&self, value: InodeValue) -> ContentResult<PortableMetadata> {
+        self.client.portable(value.metadata_root, value.kind)
+    }
     /// Complete stat from the child already authenticated in this base.
     pub(crate) fn stat_resolved_with_lengths(
         &self,
@@ -357,14 +441,10 @@ impl BaseView {
         lengths: &dyn crate::FileLengths,
     ) -> WorkspaceResult<BaseStat> {
         let Resolved { serial, value } = resolved;
-        let metadata = self.client.portable(value.metadata_root, value.kind)?;
+        let metadata = self.portable(value)?;
         let logical_len = match value.kind {
             InodeKind::RegularFile => lengths.file_length(value.content_root)?,
-            InodeKind::Symlink => {
-                SymlinkTarget::decode(&self.client.read_canonical_shared(value.content_root)?)?
-                    .as_bytes()
-                    .len() as u64
-            }
+            InodeKind::Symlink => self.link_length(value)?,
             InodeKind::Directory => 0,
         };
         Ok(BaseStat {
@@ -377,14 +457,18 @@ impl BaseView {
     /// One inode's value and, for a regular file, its length, as far as this
     /// view's client answers. A memory-only client answers a resident inode
     /// and a remembered length; what it cannot answer is absent, not an error.
-    pub(crate) fn extent(&self, serial: u64) -> (Option<InodeValue>, Option<u64>) {
-        let Ok(value) = self.inode(serial).map(|found| found.value) else {
+    pub(crate) fn value_and_length(&self, serial: u64) -> (Option<InodeValue>, Option<u64>) {
+        let Ok((found, known)) = self.known(serial) else {
             return (None, None);
         };
-        let length = (value.kind == InodeKind::RegularFile)
-            .then(|| crate::FileLengths::file_length(self.client.as_ref(), value.content_root).ok())
-            .flatten();
-        (Some(value), length)
+        if found.value.kind != InodeKind::RegularFile {
+            return (Some(found.value), None);
+        }
+        let length = match known.or_else(|| self.extent(found).ok()) {
+            Some(Extent::Length(length)) => Some(length),
+            _ => None,
+        };
+        (Some(found.value), length)
     }
     /// A range of a resident whole-file payload (`<= 64 KiB`), as a slice of
     /// the cached body, when this view uses a memory-only client. Returns

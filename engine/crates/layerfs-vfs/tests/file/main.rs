@@ -1,6 +1,7 @@
 #[path = "../support/fixture.rs"]
 mod common;
 mod decoded_pages;
+mod eviction_order;
 mod inode_memo;
 mod lengths;
 mod payload;

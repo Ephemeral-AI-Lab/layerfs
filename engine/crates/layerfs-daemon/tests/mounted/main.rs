@@ -27,6 +27,7 @@ mod held_writer;
 mod installed;
 mod links;
 mod listing_reads;
+mod listing_window;
 mod low_water;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]

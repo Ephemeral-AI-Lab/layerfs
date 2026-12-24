@@ -142,6 +142,19 @@ impl Store {
         })
     }
 }
+impl Store {
+    /// One unused serial of `workspace`, refilled from `allocator` when none
+    /// is left and early from `early` below this Store's low-water.
+    pub(crate) fn take_serial(
+        &self,
+        workspace: &Workspace,
+        allocator: &dyn InodeSerials,
+        early: &dyn InodeSerials,
+    ) -> WorkspaceResult<(u64, Option<WorkspaceError>)> {
+        let low_water = self.serial_low_water.load(Ordering::Relaxed);
+        workspace.next_serial_with_low_water(allocator, early, low_water)
+    }
+}
 impl StorePorts {
     pub fn resident(&self) -> Arc<CanonicalClient> {
         self.store.resident.clone()
@@ -243,8 +256,7 @@ impl StorePorts {
         &self,
         workspace: &Workspace,
     ) -> WorkspaceResult<(u64, Option<WorkspaceError>)> {
-        let low_water = self.store.serial_low_water.load(Ordering::Relaxed);
-        workspace.next_serial_with_low_water(self, &EarlyRefill(self), low_water)
+        self.store.take_serial(workspace, self, &EarlyRefill(self))
     }
     fn reader(&self) -> Result<&Arc<ReadSession>, Arc<PortError>> {
         self.store
