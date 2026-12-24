@@ -7,7 +7,7 @@ use crate::{
     attributes::Identity,
     mount::Negotiation,
     session::{Deferred, Writeouts},
-    DispatchError, MountRequests, Received, RequestFuture, RequestOwner,
+    DispatchError, MountRequests, RequestFuture, RequestOwner,
 };
 use fuser::{Errno, INodeNo};
 use layerfs_overlay::KernelMount;
@@ -103,22 +103,23 @@ impl KernelFilesystem {
     pub fn accounting(&self) -> Arc<Accounting> {
         self.accounting.clone()
     }
-    /// Admits one request. The first one refused after a failure stopped the
-    /// mount writes that failure to stderr (`daemon.log`), in one attempt. Not
-    /// written at the failure: a failing disk can hold the log too.
-    pub(super) fn receive(&self) -> Result<Received, DispatchError> {
-        let received = self.queue.receive();
-        if received.is_err() && !self.logged.load(Ordering::Relaxed) {
-            if let Some(cause) = self.queue.stopped_by() {
-                if !self.logged.swap(true, Ordering::Relaxed) {
-                    let directory = self.directory.display();
-                    let line = format!("LAYERFS_MOUNT_STOPPED {directory}: {cause}");
-                    let line = line.replace(char::is_control, " ") + "\n";
-                    let _ = std::io::stderr().lock().write_all(line.as_bytes());
-                }
-            }
+    /// Writes the failure that stopped this mount to stderr (`daemon.log`), in
+    /// one attempt, for the first request refused after it. Called once that
+    /// request has its reply: a failing disk can hold the log too, and its
+    /// write must not keep the caller waiting.
+    pub(super) fn log_stopped(&self) {
+        if self.logged.load(Ordering::Relaxed) {
+            return;
         }
-        received
+        let Some(cause) = self.queue.stopped_by() else {
+            return;
+        };
+        if !self.logged.swap(true, Ordering::Relaxed) {
+            let directory = self.directory.display();
+            let line = format!("LAYERFS_MOUNT_STOPPED {directory}: {cause}");
+            let line = line.replace(char::is_control, " ") + "\n";
+            let _ = std::io::stderr().lock().write_all(line.as_bytes());
+        }
     }
     pub(super) fn receive_request(
         &self,
@@ -138,11 +139,12 @@ impl KernelFilesystem {
         error: fn(R, Errno),
     ) -> Option<(RequestOwner, R)> {
         self.accounting.opcode(opcode);
-        let received = match self.receive() {
+        let received = match self.queue.receive() {
             Ok(received) => received,
             Err(_) => {
                 error(reply, Errno::EIO);
                 self.accounting.disposed(Disposal::Terminal);
+                self.log_stopped();
                 return None;
             }
         };
@@ -195,7 +197,7 @@ impl KernelFilesystem {
         respond: impl FnOnce(R),
     ) {
         self.accounting.opcode(opcode);
-        match self.receive() {
+        match self.queue.receive() {
             Ok(received) => {
                 respond(reply);
                 self.accounting.disposed(Disposal::Inline);
@@ -204,13 +206,14 @@ impl KernelFilesystem {
             Err(_) => {
                 error(reply, Errno::EIO);
                 self.accounting.disposed(Disposal::Terminal);
+                self.log_stopped();
             }
         }
     }
     /// Declared refusal: one explicit errno, never the library's default path.
     pub(super) fn refuse<R>(&self, opcode: Opcode, reply: R, error: fn(R, Errno), errno: Errno) {
         self.accounting.opcode(opcode);
-        match self.receive() {
+        match self.queue.receive() {
             Ok(received) => {
                 self.refused(reply, error, errno);
                 drop(received);
@@ -218,6 +221,7 @@ impl KernelFilesystem {
             Err(_) => {
                 error(reply, Errno::EIO);
                 self.accounting.disposed(Disposal::Terminal);
+                self.log_stopped();
             }
         }
     }

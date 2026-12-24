@@ -135,6 +135,10 @@ impl Checks {
         );
     }
 }
+/// Held by each test that asks for reclaim, in this process or in a child: the
+/// request reaches every mount of the cgroup, so another test's would send this
+/// one's FORGET before its baseline is read.
+static RECLAIMING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Reclaim of the test container's own memory cgroup, and nothing wider.
 struct Reclaim(PathBuf);
 impl Reclaim {
@@ -301,6 +305,7 @@ fn stopped_by(harness: &Harness, token: WorkspaceToken) -> Option<String> {
 /// The control-Service scope: custody of the refused unit by counts, and
 /// the later Unmount.
 fn refused_at_the_service(reduced: Reduced) {
+    let _alone = RECLAIMING.lock().unwrap_or_else(|held| held.into_inner());
     let name = format!("FP-31 {reduced:?}");
     let reclaim = Reclaim::own();
     let rig = Rig::built(
@@ -589,6 +594,7 @@ fn fp31_a_kernel_forget_of_two_against_a_row_of_one_underflows_and_the_row_keeps
 /// The log line of a stopped mount, read from a child that runs the first test.
 #[test]
 fn fp31_a_mount_that_a_failed_request_stopped_is_logged_once() {
+    let _alone = RECLAIMING.lock().unwrap_or_else(|held| held.into_inner());
     let test = "forget_underflow::fp31_a_kernel_forget_of_a_row_the_owner_port_removed_is_retained_and_unmount_stops_at_requests";
     let child = Process::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
