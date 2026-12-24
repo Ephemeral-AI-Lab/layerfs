@@ -2347,15 +2347,17 @@ fn a_command_inherits_none_of_its_creator_s_open_descriptors() {
     fs::write(&secret, b"root only\n").unwrap();
     fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
     let held = fs::File::open(&secret).unwrap();
-    // the creator holds it on descriptor 9, without close-on-exec
-    // SAFETY: dup2(2) copies a descriptor this process owns to number 9, and
-    // is done before anything else in this test uses that number.
-    let copied = unsafe { nix::libc::dup2(held.as_raw_fd(), 9) };
-    assert_eq!(copied, 9, "descriptor 9 for the creator");
+    // the creator holds it on a descriptor of its own, without close-on-exec:
+    // `dup` picks a number free now, so tests beside this one keep the
+    // descriptors they opened
+    // SAFETY: dup(2) copies a descriptor this process owns, without
+    // close-on-exec.
+    let copied = unsafe { nix::libc::dup(held.as_raw_fd()) };
+    assert!(copied >= 0, "descriptor copy for the creator: {copied}");
     let mut sandbox = fixture.launch(&provider, "sandbox-1").unwrap();
     // the creator's own copy goes; the stage's copy was never inherited
-    // SAFETY: closes the copy dup2(2) made above; `held` keeps its own.
-    assert_eq!(unsafe { nix::libc::close(9) }, 0);
+    // SAFETY: closes the copy dup(2) made above; `held` keeps its own.
+    assert_eq!(unsafe { nix::libc::close(copied) }, 0);
     drop(held);
 
     let (_, fds, _) = run(&sandbox, &["/bin/ls", "/proc/self/fd"], &[]);
@@ -2367,9 +2369,13 @@ fn a_command_inherits_none_of_its_creator_s_open_descriptors() {
         vec![0, 1, 2, 3],
         "the command's descriptors: {fds:?}"
     );
-    // and the file the creator held cannot be read through descriptor 9
-    let (code, out, err) = run(&sandbox, &["/bin/sh", "-c", "/bin/cat <&9"], &[]);
-    assert_ne!(code, 0, "descriptor 9 was inherited: {out:?} {err:?}");
+    // and the file the creator held cannot be read through its descriptor
+    let list = format!("/bin/cat <&{copied}");
+    let (code, out, err) = run(&sandbox, &["/bin/sh", "-c", &list], &[]);
+    assert_ne!(
+        code, 0,
+        "descriptor {copied} was inherited: {out:?} {err:?}"
+    );
     assert!(!out.contains("root only"), "{out:?}");
     sandbox.stop(5).unwrap();
     sandbox.delete().unwrap();
