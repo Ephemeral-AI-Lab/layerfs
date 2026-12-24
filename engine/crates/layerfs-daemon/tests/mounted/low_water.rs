@@ -13,12 +13,17 @@
 //!   and once the peer has released it succeeds and extends the range;
 //! - with low-water 0 on the same shape no early attempt is made at all: the
 //!   next reservation is the one of the create that finds the range
-//!   exhausted.
+//!   exhausted;
+//! - while the Store is full, an early attempt is refused the same way, and
+//!   the create that finds the range exhausted is `ENOSPC` with no effect;
+//!   the mount serves on, and with room again the create succeeds.
 //!
 //! As in `mounted_failure_scope.rs`, the Store is composed from the same
 //! public pieces `open_store` composes, so that the test keeps the writable
 //! session and counts reservations at the public History port. Every call is
-//! forwarded to the real provider; nothing is injected. The low-water is set
+//! forwarded to the real provider, except a reservation while the test says
+//! the Store is full: that one gets the refusal the provider answers when a
+//! full disk made it roll the write back. The low-water is set
 //! on the Store through the same public setter application assembly calls.
 //! A created name's kernel inode number is its serial plus one, so the
 //! serial a create consumed is read back with `stat`.
@@ -47,7 +52,10 @@ use std::{
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::Path,
     process::{Command as Process, Output},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -65,7 +73,10 @@ const LOW: u64 = SERIAL_REFILL - 1;
 mod counted {
     use layerfs_history::*;
     use layerfs_persistence::SqliteHandles;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    };
 
     #[derive(Clone)]
     pub struct Attempt {
@@ -84,6 +95,8 @@ mod counted {
     pub struct CountedHistory {
         pub handles: Arc<SqliteHandles>,
         pub attempts: Mutex<Vec<Attempt>>,
+        /// Reservations are refused as on a full disk.
+        pub full: AtomicBool,
     }
     macro_rules! forward {
         ($($name:ident($($arg:ident: $ty:ty),*) -> $out:ty;)*) => {$(
@@ -113,7 +126,11 @@ mod counted {
             merge_branch(request: &BranchMergeRequest) -> HistoryResult<BranchSnapshot>;
         }
         fn reserve_inodes(&self, request: &ReserveRequest) -> HistoryResult<Reservation> {
-            let result = self.handles.history.reserve_inodes(request);
+            let result = if self.full.load(Ordering::Acquire) {
+                Err(HistoryError::Capacity("persistence"))
+            } else {
+                self.handles.history.reserve_inodes(request)
+            };
             self.attempts.lock().unwrap().push(Attempt {
                 reserved: result.as_ref().ok().map(|range| (range.start, range.count)),
                 busy: matches!(result, Err(HistoryError::Busy)),
@@ -256,6 +273,7 @@ impl Fx {
         let history = Arc::new(CountedHistory {
             handles: writer.clone(),
             attempts: Mutex::new(Vec::new()),
+            full: AtomicBool::new(false),
         });
         let reader_config = fixture.config.clone();
         let factory: layerfs_daemon::store::ReaderFactory = Arc::new(move |_| {
@@ -691,6 +709,106 @@ fn an_early_attempt_refused_under_a_held_store_writer_leaves_the_create_successf
     drop(mounted);
     fx.finish(clean);
     checks.done("P-1 early attempt refused by a held writer");
+}
+
+#[test]
+fn a_full_store_refuses_a_create_that_needs_a_new_range_and_the_mount_serves_on() {
+    let fx = Fx::new("low-full", LOW);
+    let ready = fx.harness.mount(1);
+    let mounted = Mounted(ready.directory.clone());
+    let mount = root(&ready).to_path_buf();
+    let token = ready.token;
+    let mut checks = Checks::default();
+    let start = first_window(&mut checks, &fx, &mount);
+
+    // Below the low-water: every create makes one early attempt, which the
+    // full Store refuses, and succeeds with a serial of its range.
+    fx.history.full.store(true, Ordering::Release);
+    let second = create(&mount, "second.txt");
+    created(
+        &mut checks,
+        "create with an early attempt on a full Store",
+        &second,
+        made(&mount, "second.txt"),
+        start + 1,
+    );
+    expect!(
+        checks,
+        fx.counts() == (2, 2) && fx.attempts()[1].reserved.is_none(),
+        "not exactly one refused early attempt: {:?}",
+        fx.attempts()
+    );
+    // `mkdir bulk` consumes the third serial; the rest of the window follows.
+    let rest = SERIAL_REFILL - 3;
+    let bulk = bash_in(
+        COMMAND,
+        &mount,
+        &format!("mkdir bulk && cd bulk && for n in $(seq 1 {rest}); do : > $n || exit 1; done"),
+    );
+    let last = made(&mount, &format!("bulk/{rest}"));
+    expect!(
+        checks,
+        bulk.status.success() && last == Some((start + SERIAL_REFILL - 1, true, 0, COMMAND)),
+        "the creates to the end of the window: {:?} {:?} last={last:?}",
+        bulk.status,
+        String::from_utf8_lossy(&bulk.stderr)
+    );
+
+    // The range is exhausted: the create needs the reservation it cannot have.
+    let (_, revision_before, _) = engine(&fx, token, WAIT);
+    let attempts_before = fx.attempts().len();
+    let refused = create(&mount, "refused.txt");
+    let attempts_refused = fx.attempts().len();
+    let (quiet, revision_refused, clean_work) = engine(&fx, token, WAIT);
+    let stderr = String::from_utf8_lossy(&refused.stderr).into_owned();
+    expect!(
+        checks,
+        !refused.status.success() && stderr.contains("No space left on device"),
+        "the create on a full Store did not fail with ENOSPC: {:?} {stderr:?}",
+        refused.status
+    );
+    expect!(
+        checks,
+        attempts_refused == attempts_before + 1,
+        "not exactly one reservation attempt: {attempts_before} -> {attempts_refused}"
+    );
+    expect!(
+        checks,
+        made(&mount, "refused.txt").is_none() && revision_refused == revision_before,
+        "the refused create had an effect: engine revision {revision_before:?} -> {revision_refused:?}"
+    );
+    expect!(
+        checks,
+        quiet && clean_work,
+        "the refused create left the connection retained or terminal"
+    );
+    // What needs no new serial goes on while the Store is full.
+    let others = bash_in(
+        COMMAND,
+        &mount,
+        "echo more >> second.txt && mv second.txt moved.txt && rm first.txt && cat moved.txt dir/inherited.txt",
+    );
+    expect!(
+        checks,
+        others.status.success() && others.stdout == b"more\ninherited\n",
+        "other calls after the refusal: {others:?}"
+    );
+
+    // Room again: the same create reserves the next range and succeeds.
+    fx.history.full.store(false, Ordering::Release);
+    let again = create(&mount, "refused.txt");
+    created(
+        &mut checks,
+        "create with room again",
+        &again,
+        made(&mount, "refused.txt"),
+        start + SERIAL_REFILL,
+    );
+
+    let clean = fx.unmount(token, "full Store");
+    drop(mounted);
+    fx.finish(clean);
+    checks.done("a create on a full Store");
 }
 
 #[test]

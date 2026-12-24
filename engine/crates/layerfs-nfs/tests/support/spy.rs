@@ -252,7 +252,7 @@ impl RequestServices for Request {
     ) -> ServiceFuture<'_, ServiceReply<()>> {
         self.inner.forget(mount, serial, count, lookup_owner)
     }
-    fn reserve_serial(&self) -> Result<Option<u64>, ServiceError> {
+    fn reserve_serial(&self) -> Result<Result<u64, layerfs_vfs::requests::Declined>, ServiceError> {
         let refuse = self
             .watch
             .refuse_serials
@@ -262,7 +262,7 @@ impl RequestServices for Request {
             .is_ok();
         if refuse {
             self.watch.refused.fetch_add(1, Ordering::AcqRel);
-            return Ok(None);
+            return Ok(Err(layerfs_vfs::requests::Declined::Contended));
         }
         self.inner.reserve_serial()
     }
