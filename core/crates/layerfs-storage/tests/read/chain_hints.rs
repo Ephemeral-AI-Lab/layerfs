@@ -161,6 +161,7 @@ fn a_fresh_handle_save_rebuilds_its_bases_without_a_locate_per_level() {
             count(&save, "read_scoped_pack") + count(&save, "read_packs"),
             0
         );
+        assert_eq!(after.chain_verified_bases, 0, "a Save binds no hint");
         assert_eq!(after.chain_hint_stale, 0);
     }
 }
@@ -700,6 +701,7 @@ fn a_fresh_handle_save_rebuilds_its_program_page_bases_without_a_locate_per_leve
         let locates = count(&provider.inner, "locate");
         assert_eq!(locates as u64, work.locate);
         assert!(locates <= 3, "{work:?}");
+        assert_eq!(work.chain_verified_bases, 0, "a Save binds no hint");
         assert_eq!(work.chain_hint_stale, 0);
     }
 }
@@ -804,6 +806,7 @@ fn a_save_follows_no_misplaced_member_of_a_program_base() {
             }
         });
         let (done, work, storage) = fresh_save(provider.clone(), &objects, strict);
+        assert_eq!(work.chain_verified_bases, 0, "{work:?}");
         assert_eq!(work.chain_hint_stale, 0, "{work:?}");
         done.unwrap();
         same_store(&plain, &provider.inner);
@@ -1002,6 +1005,7 @@ fn a_save_takes_the_role_of_a_chain_element_from_its_row() {
     for strict in [false, true] {
         let provider = Arc::new(chain_port(&memory));
         let (done, work, _) = fresh_save(provider.clone(), &objects, strict);
+        assert_eq!(work.chain_verified_bases, 0, "{work:?}");
         assert_eq!(work.chain_hint_stale, 0, "{work:?}");
         done.unwrap();
         same_store(&plain, &provider.inner);
@@ -1423,6 +1427,7 @@ fn a_save_follows_no_member_whose_record_leads_back_to_its_base() {
             }
         });
         let (done, work, _) = fresh_save(provider.clone(), &objects, strict);
+        assert_eq!(work.chain_verified_bases, 0, "{done:?} {work:?}");
         assert_eq!(work.chain_hint_stale, 0, "{done:?} {work:?}");
         done.unwrap();
         same_store(&plain, &provider.inner);

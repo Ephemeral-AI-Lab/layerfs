@@ -188,7 +188,9 @@ pub(crate) fn rows(tx: &Transaction<'_>, batch: &Publication) -> Result<Publishe
         .collect();
     let [base_packs, base_groups, base_records] = places(batch);
     let depths = depths(batch);
-    let bytes = objects.len() as u64 * 136
+    // Four i64 columns for the base place and depth: 32 bytes per object,
+    // on top of the 112 the old rows bound (#1439).
+    let bytes = objects.len() as u64 * 144
         + values.iter().map(|b| b.body.len() as u64 + 16).sum::<u64>()
         + signatures.len() as u64 * 80
         + 48;

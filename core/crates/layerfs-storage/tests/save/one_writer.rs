@@ -83,6 +83,29 @@ fn stores_and_asks(label: &str, objects: &[FinalizedObject]) -> String {
     seen
 }
 
+/// A malformed lost list is refused, and the held publication is released:
+/// the handle no longer serves the batch's object.
+#[test]
+fn a_malformed_lost_list_releases_the_held_publication() {
+    let store = Arc::new(MemoryMetadata::default());
+    store.state.lock().unwrap().policy = StoragePolicy::default();
+    store.state.lock().unwrap().malformed_lost = true;
+    let storage = Storage::new(store.clone()).unwrap();
+    let object = version(0);
+    let save = storage.begin_save().unwrap();
+    save.accept(object.clone()).unwrap();
+    let error = match save.finish() {
+        Ok(_) => panic!("a malformed lost list was accepted"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("registration lost identities"), "{error}");
+    let read = storage.reader().unwrap().read_objects(&[object.id()]);
+    assert!(
+        read.is_err(),
+        "the held publication still serves the object"
+    );
+}
+
 /// Edits of files stored before this Save, among unlike files.
 #[test]
 fn edits_of_stored_files() {

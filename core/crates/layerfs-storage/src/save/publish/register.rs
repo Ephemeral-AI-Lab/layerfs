@@ -509,6 +509,9 @@ impl State<'_> {
         let mut lost = BTreeSet::new();
         for id in lost_ids {
             if !batch.objects.iter().any(|row| row.object_id == *id) || !lost.insert(*id) {
+                if let Some(key) = held {
+                    self.storage.source.release_held_one(key);
+                }
                 return Err(StorageError::Integrity("registration lost identities"));
             }
         }

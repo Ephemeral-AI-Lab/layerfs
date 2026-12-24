@@ -955,7 +955,10 @@ impl Source for Fetch {
         self.held_has(&id)
     }
     fn settled(&self, id: ObjectId) -> bool {
-        !self.unpublished(id) && !self.locators.borrow().is_hinted(&id)
+        !self.unpublished(id) && !self.hinted(id)
+    }
+    fn hinted(&self, id: ObjectId) -> bool {
+        self.locators.borrow().is_hinted(&id)
     }
     fn drop_hints(&self, chain: &[ObjectId]) -> StorageResult<bool> {
         Fetch::drop_hints(self, chain)
