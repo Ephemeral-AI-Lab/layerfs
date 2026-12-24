@@ -1,13 +1,13 @@
 WITH RECURSIVE src AS MATERIALIZED (
 SELECT n.*,EXISTS (SELECT 1 FROM {s}.object_location x WHERE x.object_id=n.i OFFSET 0) AS lost 
 FROM unnest($1::bytea[],$2::bigint[],$3::bigint[],$4::bigint[],$5::bigint[],$6::bigint[],$19::bytea[],$20::bigint[],$21::bigint[],$22::bigint[],$23::bigint[]) n(i,r,l,p,g,c,b,bp,bg,bc,d)), 
-lists(i,a,d) AS (
+lists(i,a,d,b) AS (
 SELECT s.i,CASE WHEN s.b IS NULL THEN ''::bytea ELSE (SELECT CASE WHEN w.p<>s.bp OR w.g<>s.bg OR w.c<>s.bc THEN ln(-1-w.g)::text::bytea ELSE {s}.ancestor_entry(w.z,w.g,w.c,w.m)||w.a END FROM (
 SELECT x.pack_id AS p,((x.pack_id-s.p)<<1)#((x.pack_id-s.p)>>63) AS z,x.group_number::bigint AS g,x.record_number::bigint AS c,x.canonical_length::bigint-1 AS m,x.ancestors AS a 
-FROM {s}.object_location x WHERE x.object_id=s.b OFFSET 0) w) END,1 
+FROM {s}.object_location x WHERE x.object_id=s.b OFFSET 0) w) END,1,s.b 
 FROM src s WHERE NOT s.lost AND (s.b IS NULL OR NOT EXISTS (SELECT 1 FROM src t WHERE t.i=s.b AND NOT t.lost)) 
 UNION ALL 
-SELECT s.i,{s}.ancestor_entry(e.z,e.g,e.c,e.m)||l.a,l.d+1 FROM lists l JOIN src t ON t.i=l.i JOIN src s ON s.b=t.i AND NOT s.lost, 
+SELECT s.i,{s}.ancestor_entry(e.z,e.g,e.c,e.m)||l.a,l.d+1,NULL::bytea FROM lists l JOIN src t ON t.i=l.i JOIN src s ON s.b=t.i AND NOT s.lost, 
 LATERAL (SELECT ((t.p-s.p)<<1)#((t.p-s.p)>>63) AS z,t.g,t.c,t.l-1 AS m OFFSET 0) e WHERE l.d<64), 
 ins AS (
 INSERT INTO {s}.object_location(object_id,role,canonical_length,pack_id,group_number,record_number,ancestors) 
@@ -36,8 +36,11 @@ UNION ALL SELECT NULL::bytea WHERE (SELECT count(*) FROM values_)<>cardinality($
 UNION ALL SELECT NULL::bytea WHERE EXISTS (SELECT 1 FROM unnest($16::bytea[]) s(i) 
 WHERE NOT EXISTS (SELECT 1 FROM unnest($1::bytea[]) b(i) WHERE b.i=s.i) 
 AND NOT EXISTS (SELECT 1 FROM {s}.object_location x WHERE x.object_id=s.i OFFSET 0))), 
+gone AS (SELECT count(*) AS n FROM lists l WHERE l.a IS NULL AND l.b IS NOT NULL 
+AND NOT EXISTS (SELECT 1 FROM {s}.object_location x WHERE x.object_id=l.b OFFSET 0)), 
 o AS (SELECT count(object_id) AS n, count(*)-count(object_id) AS r FROM out) 
 SELECT CASE WHEN current_setting('layerfs.attempt',true) IS DISTINCT FROM $24::text THEN (1/(o.n-o.n))::text 
+WHEN gone.n>0 THEN width_bucket(0::float8,0::float8,1::float8,(-gone.n)::int)::text 
 WHEN o.r>0 THEN (32768+o.r)::smallint::text 
 WHEN NOT $25::boolean AND o.n<>cardinality($1::bytea[]) THEN (1/(o.n-o.n))::text ELSE o.n::text END,
-CASE WHEN $25::boolean THEN ARRAY(SELECT object_id FROM out WHERE object_id IS NOT NULL) END FROM o
+CASE WHEN $25::boolean THEN ARRAY(SELECT object_id FROM out WHERE object_id IS NOT NULL) END FROM o,gone

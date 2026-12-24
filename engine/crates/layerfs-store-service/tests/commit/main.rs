@@ -25,3 +25,4 @@ mod settle;
 #[allow(dead_code)]
 #[path = "../support/sdk.rs"]
 mod support;
+mod vanished_base;

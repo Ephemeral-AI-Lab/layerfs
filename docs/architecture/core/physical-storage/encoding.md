@@ -230,6 +230,21 @@ packed the record
 chain again. So one thing is noticed nowhere: a chain that one writer alone,
 which never reads back, counts too short.
 
+A base can also be remembered and gone. A handle keeps the places of objects
+it located or stored in its locator cache from Save to Save (within one, also
+in the window and the ring locators), and nothing tells it when a location row
+is removed from outside while the Store is open. No Save asks for it again: the publication does, in statements
+it sends anyway, and refuses the Save (`delta base is no longer stored; nothing
+was stored`, [sqlite.md](../../engine/store/sqlite.md#objects),
+[postgresql.md](../../engine/store/postgresql.md#delta-chains)). The failed
+Save drops what the handle remembered, so the same Save made again finds no
+base there and stores the object whole. A Workspace Commit that needs the lost
+version for something else as well stays refused (`ObjectMissing`). Not noticed: a base whose row is there
+and whose pack bytes were damaged after this handle kept them in memory (only
+a read of the base could tell; bytes read from the Store are authenticated),
+and, where a chain is walked by its records (SQLite, or no ancestor list), a
+lost row further down the chain of a stored base, which cannot be read either.
+
 One writer alone never reads back. It can wait for a base of its own to land,
 though, and a Save of more objects than the 14,336 locations it keeps
 (`SAVE_PUBLISHED_LOCATORS`) may then send a few more statements to look up its
