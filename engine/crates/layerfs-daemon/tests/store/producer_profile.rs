@@ -32,7 +32,10 @@
 //! Commits add none (layerfs-project#391): it is one thread more of the
 //! process from then on.
 //!
-//! One test: the thread count is a process-wide observation.
+//! One test: the thread count is a process-wide observation, so the test
+//! runs its body in a child process of this binary that runs only it; the
+//! target's other tests would otherwise start and end threads between its
+//! counts.
 #![cfg(target_os = "linux")]
 #[allow(dead_code)]
 #[path = "../support/gate/history.rs"]
@@ -246,9 +249,74 @@ printf 'made on the second mount\n' > made/second-mount.txt
 truncate -s 77 made/large.bin"#,
 ];
 
+/// Set in the child process that counts.
+const ALONE: &str = "LFS_PRODUCER_PROFILE_ALONE";
+
 /// R5-10.
 #[test]
 fn r5_10_each_mounted_commit_has_one_producer_on_the_one_open_disposable_writer_session() {
+    if std::env::var_os(ALONE).is_some() {
+        return counted();
+    }
+    isolated();
+}
+
+/// The thread count is of the whole process, so the body runs in a child
+/// process of this binary that runs only this one test: the target's other
+/// tests would otherwise start and end their own threads between two counts.
+fn isolated() {
+    use std::io::Read as _;
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "producer_profile::r5_10_each_mounted_commit_has_one_producer_on_the_one_open_disposable_writer_session",
+            "--nocapture",
+        ])
+        .env(ALONE, "1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout_pipe = child.stdout.take().unwrap();
+    let mut stderr_pipe = child.stderr.take().unwrap();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let said = String::from_utf8_lossy(&out_reader.join().unwrap_or_default()).into_owned();
+            let errors =
+                String::from_utf8_lossy(&err_reader.join().unwrap_or_default()).into_owned();
+            panic!("child producer-profile test exceeded 60 s deadline\n{said}{errors}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let stdout = out_reader.join().unwrap();
+    let stderr = err_reader.join().unwrap();
+    let said = String::from_utf8_lossy(&stdout);
+    let errors = String::from_utf8_lossy(&stderr);
+    print!("{said}");
+    eprint!("{errors}");
+    assert!(
+        status.success() && said.contains("1 passed"),
+        "{said}{errors}"
+    );
+}
+
+fn counted() {
     let name = "R5-10";
     let fixture = installed::Fixture::built("r5-10-producer", |source| {
         base_tree(source);

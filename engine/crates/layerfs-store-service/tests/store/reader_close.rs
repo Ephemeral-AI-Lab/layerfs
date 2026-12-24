@@ -4,6 +4,11 @@
 //! borrowed reader; another Workspace keeps reading. A read-ahead unknown
 //! outcome closes its pooled connection and keeps the cause. A daemon end
 //! closes every Workspace and releases its mount intents.
+//!
+//! Each test waits on read-ahead threads it wakes. The target's test threads
+//! share the machine's CPUs, so the tests take turns, and a fetch is started
+//! from a fresh stream by two reads and waited for before anything reads on:
+//! no read runs into the fetch its gate holds.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use crate::installed;
@@ -23,7 +28,7 @@ use layerfs_store_service::store::{
 use layerfs_store_service::{Owner, OwnerConfig};
 use layerfs_vfs::BaseView;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 const MIB: usize = 1024 * 1024;
@@ -230,19 +235,27 @@ impl Rig {
     fn view(&self, tag: u8) -> BaseView {
         view(&self.store, &self.snapshot, tag)
     }
-    /// Reads `file` on from `offset` until `fetches` fetches behind reads
-    /// have started in all; answers where it stopped.
-    fn read_until(&self, base: &BaseView, file: u64, mut offset: usize, fetches: u64) -> usize {
-        while self.store.cache_work().unwrap().background_read_aheads < fetches {
-            assert!(offset < FILE, "no fetch started");
+    /// Reads a fresh stream of `file` through its first fetch behind the
+    /// reads: the first read starts the stream and no fetch; the second
+    /// continues it and starts the fetch, whose range begins past what that
+    /// read fetched inline. The fetch is waited for in all (the `fetches`
+    /// count includes it) before returning; no read goes into its range,
+    /// which while the gate holds it would wait for the fetch and outlast
+    /// the test. Answers the offset after the second read.
+    fn trigger(&self, base: &BaseView, file: u64, fetches: u64) -> usize {
+        for offset in [0, READ] {
             assert_eq!(
                 window(base, file, offset).unwrap(),
                 noise_at(file, offset),
                 "file {file} at {offset}"
             );
-            offset += READ;
         }
-        offset
+        let deadline = Instant::now() + WAIT;
+        while self.store.cache_work().unwrap().background_read_aheads < fetches {
+            assert!(Instant::now() < deadline, "no fetch started");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        2 * READ
     }
     /// Waits until no fetch holds the Store any more: `others` hold it.
     fn await_fetches(&self, others: usize) {
@@ -296,12 +309,20 @@ fn intents(rig: &Rig) -> i64 {
         .unwrap()
 }
 
+/// The tests' turn, one at a time: each waits on read-ahead threads, and
+/// the target's test threads share the machine's CPUs.
+static SERIAL: Mutex<()> = Mutex::new(());
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
 /// A close waits for the demand its mount borrowed before it closes its
 /// reader, and it does not hold another Workspace's reads or close. A
 /// PostgreSQL reader's close grace and connection-ending stop are covered by
 /// `reader_silent` (layerfs-project#413).
 #[test]
 fn a_close_waits_for_its_held_read_ahead_fetch_and_another_workspace_reads() {
+    let _turn = serial();
     let rig = rig("reader-close-nostall");
     rig.store.mount_reader(ws(1)).unwrap();
     rig.store.mount_reader(ws(2)).unwrap();
@@ -309,11 +330,7 @@ fn a_close_waits_for_its_held_read_ahead_fetch_and_another_workspace_reads() {
     let other = rig.view(2);
     let holders = Arc::strong_count(&rig.store);
     rig.gate.set_closed(true);
-    let mut offset = 0;
-    while rig.store.cache_work().unwrap().background_read_aheads < 1 {
-        assert_eq!(window(&base, 0, offset).unwrap(), noise_at(0, offset));
-        offset += READ;
-    }
+    rig.trigger(&base, 0, 1);
     rig.gate.await_holding();
     let store = rig.store.clone();
     let closing = apart(move || store.close_reader(ws(1)));
@@ -339,6 +356,7 @@ fn a_close_waits_for_its_held_read_ahead_fetch_and_another_workspace_reads() {
 
 #[test]
 fn an_unknown_outcome_behind_the_reads_closes_its_connection_and_keeps_its_cause() {
+    let _turn = serial();
     let rig = rig("reader-close-unknown");
     rig.store.mount_reader(ws(2)).unwrap();
     rig.store.mount_reader(ws(1)).unwrap();
@@ -347,11 +365,7 @@ fn an_unknown_outcome_behind_the_reads_closes_its_connection_and_keeps_its_cause
     let holders = Arc::strong_count(&rig.store);
     rig.gate.state.lock().unwrap().unknown = true;
     rig.gate.set_closed(true);
-    let mut offset = 0;
-    while rig.store.cache_work().unwrap().background_read_aheads < 1 {
-        assert_eq!(window(&base, 0, offset).unwrap(), noise_at(0, offset));
-        offset += READ;
-    }
+    rig.trigger(&base, 0, 1);
     rig.gate.await_holding();
     rig.gate.set_closed(false);
     rig.await_fetches(holders);
@@ -381,13 +395,14 @@ fn an_unknown_outcome_behind_the_reads_closes_its_connection_and_keeps_its_cause
 
 #[test]
 fn a_workspace_reads_what_another_is_fetching_without_waiting_for_it() {
+    let _turn = serial();
     let rig = rig("reader-same-file");
     rig.store.mount_reader(ws(1)).unwrap();
     rig.store.mount_reader(ws(2)).unwrap();
     rig.gate.set_closed(true);
     let base = rig.view(1);
     let holders = Arc::strong_count(&rig.store);
-    let stopped = rig.read_until(&base, 0, 0, 1);
+    let stopped = rig.trigger(&base, 0, 1);
     rig.gate.await_holding();
     let (store, snapshot) = (rig.store.clone(), rig.snapshot.clone());
     apart(move || whole(&view(&store, &snapshot, 2), 0, 0))
@@ -404,6 +419,7 @@ fn a_workspace_reads_what_another_is_fetching_without_waiting_for_it() {
 
 #[test]
 fn two_workspaces_read_one_file_at_once_and_one_closes_midway() {
+    let _turn = serial();
     let rig = rig("reader-both-read");
     rig.store.mount_reader(ws(2)).unwrap();
     for file in 0..3 {
@@ -439,6 +455,7 @@ fn two_workspaces_read_one_file_at_once_and_one_closes_midway() {
 /// the other two release their mount intents without waiting for it.
 #[test]
 fn an_end_closes_workspaces_and_waits_for_a_held_fetch() {
+    let _turn = serial();
     let rig = rig("reader-close-all");
     let overlay = rig.fixture.directory.join("overlay");
     std::fs::create_dir(&overlay).unwrap();
@@ -461,11 +478,7 @@ fn an_end_closes_workspaces_and_waits_for_a_held_fetch() {
     assert_eq!(intents(&rig), 3);
     rig.gate.set_closed(true);
     let base = rig.view(2);
-    let mut offset = 0;
-    while rig.store.cache_work().unwrap().background_read_aheads < 1 {
-        assert_eq!(window(&base, 0, offset).unwrap(), noise_at(0, offset));
-        offset += READ;
-    }
+    rig.trigger(&base, 0, 1);
     rig.gate.await_holding();
     let store = rig.store.clone();
     let ending = apart(move || store.close_workspaces(bound));
