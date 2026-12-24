@@ -1,6 +1,6 @@
 //! Undo only touched open-state entries; never copy the resident map.
 use crate::{OverlayError, OverlayResult};
-use std::collections::BTreeMap;
+use std::collections::{btree_map::Entry, BTreeMap};
 use std::ops::RangeBounds;
 
 pub(crate) struct JournalMap<K, V> {
@@ -24,6 +24,40 @@ impl<K: Ord + Clone, V> JournalMap<K, V> {
         if let Some(before) = self.rows.remove(&key) {
             self.undo.push((key, Some(before)));
         }
+    }
+    /// The value under `key`, to change in place. A job that fails after it
+    /// loses the entry instead of getting the old value back: only for a
+    /// value that may be missing at any time.
+    pub fn amend(&mut self, key: K) -> Option<&mut V> {
+        let value = self.rows.get_mut(&key)?;
+        self.undo.push((key, None));
+        Some(value)
+    }
+    /// Makes, changes or, with `None`, removes one row in one search of the
+    /// map. A refused change changes nothing.
+    pub fn change<T>(
+        &mut self,
+        key: K,
+        change: impl FnOnce(Option<&V>) -> OverlayResult<(Option<V>, T)>,
+    ) -> OverlayResult<T> {
+        let (before, value) = match self.rows.entry(key.clone()) {
+            Entry::Vacant(place) => {
+                let (row, value) = change(None)?;
+                let Some(row) = row else { return Ok(value) };
+                place.insert(row);
+                (None, value)
+            }
+            Entry::Occupied(mut held) => {
+                let (row, value) = change(Some(held.get()))?;
+                let before = match row {
+                    Some(row) => held.insert(row),
+                    None => held.remove(),
+                };
+                (Some(before), value)
+            }
+        };
+        self.undo.push((key, before));
+        Ok(value)
     }
     pub fn commit(&mut self) {
         self.undo.clear();

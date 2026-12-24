@@ -300,8 +300,7 @@ impl PathAcross {
                         Some(binding) => binding,
                         None => {
                             let binding =
-                                lookup_counted(reader, root, name, &mut work.directories)?
-                                    .map(|(_, serial)| serial);
+                                lookup_counted(reader, root, name, &mut work.directories)?;
                             memo.insert(root, name.clone(), binding);
                             binding
                         }

@@ -14,7 +14,8 @@ use layerfs_content::object::codec::{
 };
 use layerfs_content::policy::{MAX_CANONICAL_OBJECT_BYTES, MAX_OBJECT_FIELD_BYTES};
 use layerfs_content::{
-    construct_bytes, ConstructionPolicy, ContentError, DiscardingConsumer, ObjectId, OBJECT_DOMAIN,
+    construct_bytes, ConstructionPolicy, ContentError, DiscardingConsumer, ObjectId, DIGEST_BYTES,
+    OBJECT_DOMAIN,
 };
 use support::{disabled_scope, patterned};
 
@@ -414,4 +415,53 @@ fn moving_an_objects_pieces_keeps_its_advisory_predecessors() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].id(), base);
     assert_eq!(entries[0].provenance(), PredecessorProvenance::OriginalBase);
+}
+
+/// The identity joins an object's head to the separator for speed; at every
+/// length around the hash's chunk and run bounds it is still the digest of
+/// the separator followed by the object.
+#[test]
+fn identity_is_the_digest_of_separator_then_object_at_every_run_bound() {
+    let bytes: Vec<u8> = (0..70_000_u32)
+        .map(|at| (at.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    let separator = layerfs_content::OBJECT_DOMAIN;
+    let mut lengths: Vec<usize> = vec![0, 1, 33, bytes.len()];
+    for bound in [1_024_usize, 2_048, 3_072, 16_384, 17_408, 32_768, 65_536] {
+        for near in bound - separator.len() - 2..=bound + 2 {
+            lengths.push(near);
+        }
+    }
+    for length in lengths {
+        let object = &bytes[..length];
+        let mut whole = separator.to_vec();
+        whole.extend_from_slice(object);
+        let id = layerfs_content::ObjectId::for_bytes(object);
+        assert_eq!(id.as_bytes(), blake3::hash(&whole).as_bytes(), "{length}");
+        let mut stream = layerfs_content::ObjectId::stream();
+        stream.update(object);
+        assert_eq!(id, stream.finish(), "{length}");
+    }
+}
+
+/// Identities are compared as a number first. The order must stay that of their
+/// bytes: stored tables, pages and sorted demands all follow it.
+#[test]
+fn identities_order_as_their_bytes() {
+    let base: [u8; DIGEST_BYTES] = std::array::from_fn(|at| (at as u8).wrapping_mul(37) ^ 0x80);
+    let mut all = vec![base, [0; DIGEST_BYTES], [0xff; DIGEST_BYTES]];
+    for at in 0..DIGEST_BYTES {
+        for step in [1, 0x7f, 0x80, 0xff] {
+            let mut other = base;
+            other[at] = other[at].wrapping_add(step);
+            all.push(other);
+        }
+    }
+    let id = |bytes: &[u8; DIGEST_BYTES]| ObjectId::from_bytes(bytes).unwrap();
+    for left in &all {
+        for right in &all {
+            assert_eq!(id(left).cmp(&id(right)), left.cmp(right));
+            assert_eq!(id(left).partial_cmp(&id(right)), Some(left.cmp(right)));
+        }
+    }
 }

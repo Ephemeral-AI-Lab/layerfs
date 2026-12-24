@@ -23,6 +23,7 @@ pub use crate::backend::sqlite::compact::{
     verify_inode_blocks, windows, PackLengths, PackScan, Rewritten, StagedLocators, Window,
     GAP_BYTES, SRC_MMAP_BYTES, WINDOW_BYTES,
 };
+pub use crate::backend::sqlite::metadata::locations::locate_width;
 pub use crate::gc::compact::{cap_delta_references, DELTA_BASE_REFERENCES_CAP};
 pub use crate::history::spill::{Space, BUDGET_BYTES, LEAST_BUDGET_BYTES};
 pub use crate::storage::pack_spill::{room as pack_spill_room, spilled_bytes as pack_spill_bytes};

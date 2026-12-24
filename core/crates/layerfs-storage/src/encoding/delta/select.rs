@@ -790,8 +790,9 @@ pub(crate) fn select_after_trial(
     } else {
         input.counters.full_losses = input.counters.full_losses.saturating_add(1);
         if lane == PackLane::WholeFile {
+            let sig = prehashed.unwrap_or_else(|| signature(raw));
             input.candidates.ensure_loaded(input.connection)?;
-            input.candidates.insert(id, signature(raw));
+            input.candidates.insert(id, sig);
         }
         input.counters.note_depth(role, 0);
         Ok(full)

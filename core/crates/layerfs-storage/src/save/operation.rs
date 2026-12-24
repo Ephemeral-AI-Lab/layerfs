@@ -281,7 +281,6 @@ impl Drop for Save<'_> {
         if !self.finished.get() {
             let state = self.state.get_mut();
             state.candidates.invalidate();
-            state.storage.source.invalidate_signatures();
             // Waves still in flight end first. Only an unknown outcome makes
             // the writes uncertain: a refused wave (one cancelled after an
             // earlier wave failed, too) wrote nothing.

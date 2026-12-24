@@ -30,6 +30,30 @@ impl Drop for Temp {
         std::fs::remove_dir_all(&self.0).unwrap();
     }
 }
+/// Empties the copies the engine keeps of the last rows, as every failed job
+/// does: the next question for a row or a name runs its statement.
+pub fn forget_rows(db: &Overlay) {
+    let source = db.acquire_base_source(1 << 40).unwrap();
+    db.release_base_source(source).unwrap();
+    let changes = Changes {
+        inodes: vec![Inode {
+            serial: 1,
+            kind: InodeKind::Directory,
+            mode: 0o755,
+            mtime_seconds: 0,
+            mtime_nanoseconds: 0,
+            nlink: 1,
+            size: 0,
+            inherited_cutoff: 0,
+            born: 0,
+            entries: 0,
+            subdirs: 0,
+        }],
+        ..Changes::default()
+    };
+    // The source is gone, so the job fails before it writes.
+    db.apply(source, &changes).unwrap_err();
+}
 /// One regular file driven through the public compound job, with its expected
 /// complete view and the immutable base content beneath it.
 pub struct File<'a> {

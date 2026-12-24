@@ -28,8 +28,13 @@ How the [Overlay](README.md) stores a Workspace's changed file bytes as cells, d
 | `inherited` mask | Bytes the base must supply | [`types.rs`](../../../../engine/crates/layerfs-overlay/src/contract/types.rs) `LocalRead` |
 | `references` | Ranges a reference piece supplies, at most `READ_REFERENCES` (33) | same |
 
-`compose_layers` does not walk a range twice once it is decided, and folds a
-dense row's range at once instead of testing byte by byte.
+`compose_layers` keeps one bit for each byte of the window that is decided
+and works in runs of such bits
+([`bits.rs`](../../../../engine/crates/layerfs-overlay/src/payload/bits.rs)):
+the run a row holds is copied at once, and the bits still clear at the end are
+the `inherited` mask. A window whose bytes one layer decides alone needs no
+bits. The base's bytes are placed by the same runs (`mask_runs`), so what a
+window costs grows with its runs, not with its bytes.
 
 ## Runs and cells
 
@@ -56,19 +61,27 @@ fs_inode row (serial, gen): size, inherited_cutoff, epoch, height
 fs_truncate rows (serial, gen, depth 1..height): (boundary, epoch)
 
 shrink to `to`:  cut the one row holding `to` (and the piece across it)
-                 boundary = `to` rounded up to a cell; epoch + 1
-                 depth d = first live step with boundary' >= boundary
-                 put step (d, boundary, epoch); height = d
+                 boundary = `to` rounded up to a cell
                  inherited_cutoff = min(cutoff, to)
-                 queue STALE, STEPS (and STALE_PIECES) cleanup
+                 depth d = first live step with boundary' >= boundary
+  no row yet (the job inserts the layer):
+                 nothing else
+  to nothing, no piece or step, one page of cells at most:
+                 delete the rows from the second cell on; the first
+                 cell's row stays as one zero byte
+  no piece, and one page holds every row at or above boundary:
+                 delete those rows and the steps from d; height = d - 1
+  otherwise:     epoch + 1; put step (d, boundary, epoch); height = d
+                 queue STALE cleanup (STEPS, STALE_PIECES if any)
 cell stamped e is stale  <=>  e < epoch of the newest step whose
                               boundary <= cell   (binary search)
 ```
 
 | Rule | Source |
 | --- | --- |
-| A layer is one live inode row: its EOF, its fall-through cutoff and the live prefix of its staircase | [`layers.rs`](../../../../engine/crates/layerfs-overlay/src/payload/layers.rs) |
-| A shrink touches one row of at most `RUN_BYTES`, one step row and a binary search; it visits no discarded row. Hidden cells and steps go later through maintenance | [`layers.rs`](../../../../engine/crates/layerfs-overlay/src/payload/layers.rs), [`garbage.rs`](../../../../engine/crates/layerfs-overlay/src/reclaim/garbage.rs) |
+| A layer is one live inode row: its EOF, its fall-through cutoff and the live prefix of its staircase. While no capture is open a file has at most one, and a read takes it from the kept inode rows when it is among them | [`layers.rs`](../../../../engine/crates/layerfs-overlay/src/payload/layers.rs) |
+| A shrink touches one row of at most `RUN_BYTES`, one page of discarded rows and a binary search, whatever it discards. It deletes that page when nothing lies beyond it; otherwise it writes one step row, and hidden cells and steps go later through maintenance. The rows are looked at first only when the layer has steps or more than a page of cells may lie above | [`layers.rs`](../../../../engine/crates/layerfs-overlay/src/payload/layers.rs), [`garbage.rs`](../../../../engine/crates/layerfs-overlay/src/reclaim/garbage.rs) |
+| A small file cut to nothing keeps its first cell's row as one zero byte past its end, the only row that may lie there: the bytes written next replace it in place, so a file that is emptied and written again changes no index. Read after the file grew, it is the zero a hole is | [`layers.rs`](../../../../engine/crates/layerfs-overlay/src/payload/layers.rs) |
 | The first row of a serial in a generation starts a fresh layer whose cutoff is the lower view's length | [`inode.rs`](../../../../engine/crates/layerfs-overlay/src/namespace/inode.rs) |
 
 ## Pieces
@@ -92,9 +105,9 @@ file bytes [file_offset, file_offset+length) of this layer
 
 | Rule | Source |
 | --- | --- |
-| A regular file this Workspace creates is followed while every byte it gains is an append at its end; the BLAKE3 state (about 2 KiB) is kept in open state | [`digest.rs`](../../../../engine/crates/layerfs-overlay/src/generation/captured/digest.rs) |
+| A regular file that never held a byte (its inode row says so: size 0, nothing inherited, epoch 0) is followed from its first write, while every byte it gains is an append at its end. Below `DIGEST_FLOOR` only its length is kept; the write that reaches it reads the bytes before it back from the file's rows (one read window at most), and the BLAKE3 state (about 2 KiB) is kept in open state from there | [`digest.rs`](../../../../engine/crates/layerfs-overlay/src/generation/captured/digest.rs) |
 | A write elsewhere, a cell change, a size that differs from the followed length, a second link or a removal ends the following for good | same |
-| When the last descriptor closes, `fs_digest` gets `(inode, sequence, length, digest)`; a metadata-only change at the same size moves the pin; any other row write leaves it stale | same, [`file.rs`](../../../../engine/crates/layerfs-overlay/src/custody/file.rs) |
+| When the last descriptor closes, `fs_digest` gets `(inode, sequence, length, digest)` if the file holds at least `DIGEST_FLOOR` (128 KiB) bytes; no Store looks a smaller content up, so its followed state is dropped with no statement, and an empty file has none; a metadata-only change at the same size moves the pin; any other row write leaves it stale. A row written by the fold of a failed capture gets none before the next change of the Workspace: the fold publishes no revision, so that change carries the same sequence | same, [`file.rs`](../../../../engine/crates/layerfs-overlay/src/custody/file.rs) |
 | Deleting an inode row deletes the digest when no row of that inode keeps its content sequence | [`inode.rs`](../../../../engine/crates/layerfs-overlay/src/namespace/inode.rs) `drop_inode`, [`kept_rows.rs`](../../../../engine/crates/layerfs-overlay/tests/payload/kept_rows.rs) |
 | `captured_digests` returns a digest only for a captured row it still describes and a file with no open descriptor; at most `PAGE_ROWS` serials per call | [`digest.rs`](../../../../engine/crates/layerfs-overlay/src/generation/captured/digest.rs) |
 
@@ -102,7 +115,7 @@ file bytes [file_offset, file_offset+length) of this layer
 
 | Call | One job | Source |
 | --- | --- | --- |
-| write (inside `apply`) | One `PayloadWrite` of at most `WRITE_WINDOW` (256 KiB): whole cells one slot at a time; a partial cell is one point read and one upsert | [`stream.rs`](../../../../engine/crates/layerfs-overlay/src/payload/stream.rs) |
+| write (inside `apply`) | One `PayloadWrite` of at most `WRITE_WINDOW` (256 KiB): whole cells one slot at a time; one cell, whole or in part, is one point read, which returns the row's bytes only when the write must join them, and one write of its row: in place inside a dense row, else an upsert of the bytes, joined to those the row keeps. Bytes that go on from the last row inside its cell are one `CELL_EXTEND` without a read. Only bytes behind a gap carry a mask, which is joined to the row's own. The row that starts a range of whole cells takes the range's bytes, live or stale, so its index entries stay; only rows that start elsewhere in the range are deleted. The wide rows of a window of two slots or more are stored as zeros and then written in place, so their bytes are neither bound nor built into a record. No row is read in a layer the job inserts, nor, in a layer without a shrink step, in a cell that starts at or past the file's end | [`stream.rs`](../../../../engine/crates/layerfs-overlay/src/payload/stream.rs) |
 | `source_read` | Current view over an owned `BaseSource`; an orphan reads its own composition | same |
 | `read_file` | A descriptor read window (`FileRead`), valid after the descriptor closes | [`orphan.rs`](../../../../engine/crates/layerfs-overlay/src/custody/orphan.rs) |
 | `captured_read` | Sealed view of a capture | [`stream.rs`](../../../../engine/crates/layerfs-overlay/src/payload/stream.rs) |

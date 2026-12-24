@@ -86,8 +86,8 @@ impl Overlay {
         Ok(serials.into_iter().collect())
     }
     /// The serials of `serials` the attached mount references, in the order
-    /// given: a kernel lookup row with a count or its implicit reference, or
-    /// a file the mount holds open. Empty without a live mount.
+    /// given: a kernel lookup row, or a file the mount holds open. Empty
+    /// without a live mount.
     pub fn kernel_referenced(&self, serials: &[u64]) -> OverlayResult<Vec<u64>> {
         self.available()?;
         let Some(mount) = self.live_kernel_mount() else {
@@ -103,11 +103,7 @@ impl Overlay {
         let mut referenced = Vec::new();
         for &serial in serials {
             integer(serial)?;
-            let looked_up = open
-                .kernel
-                .rows
-                .get(&(mount.owner, serial))
-                .is_some_and(|row| row.count > 0 || row.implicit);
+            let looked_up = open.kernel_reference(mount.owner, serial).is_some();
             if looked_up || opened.contains(&serial) {
                 referenced.push(serial);
             }

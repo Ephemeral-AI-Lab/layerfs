@@ -132,7 +132,7 @@ impl OwnerClient {
         &self,
         route: Route,
         offer: KernelCookieOffer,
-        names: Vec<Vec<u8>>,
+        names: Vec<impl AsRef<[u8]> + Send + 'static>,
     ) -> Result<(), OwnerError> {
         self.call(route, ServiceClass::General, None, move |db| {
             db.publish_kernel_cookies(&offer, &names)

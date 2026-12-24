@@ -63,9 +63,9 @@ macro_rules! forward {
 }
 impl RequestServices for ObserveRequest {
     forward! {
-        directory_visit(mount:KernelMount,serial:u64,handle:u64,offset:u64,after:Option<Vec<u8>>,attributes:bool) -> ServiceReply<Arc<KernelDirectoryWindow>>;
+        directory_visit(mount:KernelMount,serial:u64,handle:u64,read:layerfs_overlay::KernelDirectoryRead) -> ServiceReply<Arc<KernelDirectoryWindow>>;
         directory_attributes(scope:layerfs_overlay::KernelDirectoryAttributeScope,candidates:Vec<layerfs_overlay::KernelDirectoryAttributeCandidate>) -> ServiceReply<Vec<layerfs_overlay::KernelDirectoryAttribute>>;
-        publish_cookies(offer:KernelCookieOffer,names:Vec<Vec<u8>>) -> ServiceReply<()>;
+        publish_cookies(offer:KernelCookieOffer,names:Vec<layerfs_vfs::NameBytes>) -> ServiceReply<()>;
         close_directory(mount:KernelMount,serial:u64,handle:u64) -> ServiceReply<()>;
         read_visit(mount:KernelMount,serial:u64,handle:Option<u64>,offset:u64,length:u32) -> ServiceReply<Arc<KernelWindow>>;
         close_file(mount:KernelMount,serial:u64,handle:u64) -> ServiceReply<()>;

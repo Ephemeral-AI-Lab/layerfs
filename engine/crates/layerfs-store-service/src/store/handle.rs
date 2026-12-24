@@ -82,12 +82,12 @@ pub struct Store {
     reservations: ReservationBlocks,
     pub(crate) cache: Arc<CanonicalCache>,
     /// Reads objects already in `cache` and nothing else: no reader, no I/O.
-    pub(super) resident: Arc<CanonicalClient>,
+    pub(crate) resident: Arc<CanonicalClient>,
     pub(super) counts: Arc<Counts>,
     /// Unconsumed local serials below which a create refills early.
     pub(super) serial_low_water: AtomicU64,
     /// The write recognizer's fixed slots, shared by every Workspace.
-    pub(super) recognizer: super::Recognizer,
+    pub(crate) recognizer: super::Recognizer,
     saves: Mutex<SaveCounters>,
     /// One idle producer handle any Workspace may take (#352 F-025 fix 4).
     pub(crate) idle_producer: super::super::workspace::commit::producer::Producer,

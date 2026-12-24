@@ -102,7 +102,6 @@ pub(crate) struct Fetch {
     pub(super) locators: RefCell<LocatorCache>,
     pub(super) absent: RefCell<BTreeSet<ObjectId>>,
     pub(super) descriptors: RefCell<BTreeMap<i64, PackInfo>>,
-    signatures: RefCell<Option<Vec<SignatureRow>>>,
     pub(super) published: RefCell<Published>,
     /// A Save's last publication held for its caller's transaction
     /// (`held.rs`), served to every read before the caches and the Store.
@@ -114,7 +113,7 @@ pub(crate) struct Fetch {
     /// Remote value requests may share a flight while a captured Save runs.
     pub(super) paired_inode_values: Cell<bool>,
     pub(super) captured_locators: RefCell<Option<super::super::LocatorMode>>,
-    counters: Cell<Diagnostics>,
+    counters: RefCell<Diagnostics>,
     /// Store calls waited on (`waits.rs`, #414).
     pub(super) waits: Cell<crate::save::PortWaits>,
     /// The rows this handle's open Save published (`window.rs`, #414).
@@ -166,14 +165,13 @@ impl Fetch {
             locators: RefCell::new(LocatorCache::default()),
             absent: RefCell::new(BTreeSet::new()),
             descriptors: RefCell::new(BTreeMap::new()),
-            signatures: RefCell::new(None),
             published: RefCell::new(Published::default()),
             held: RefCell::new(Vec::new()),
             serve_published: Cell::new(false),
             compact_inode_packs: Cell::new(false),
             paired_inode_values: Cell::new(false),
             captured_locators: RefCell::new(None),
-            counters: Cell::new(Diagnostics::default()),
+            counters: RefCell::default(),
             window: RefCell::default(),
             ring: RefCell::default(),
             own: RefCell::default(),
@@ -194,12 +192,10 @@ impl Fetch {
         }
     }
     pub(crate) fn note(&self, change: impl FnOnce(&mut Diagnostics)) {
-        let mut counters = self.counters.get();
-        change(&mut counters);
-        self.counters.set(counters);
+        change(&mut self.counters.borrow_mut());
     }
     pub(crate) fn counters(&self) -> Diagnostics {
-        self.counters.get()
+        *self.counters.borrow()
     }
     pub(crate) fn invalidate(&self, ids: &[ObjectId]) {
         let mut cache = self.locators.borrow_mut();
@@ -309,9 +305,6 @@ impl Fetch {
     /// Holds every demand to a Save's rule (no binding) until the guard drops.
     pub(crate) fn save_reads(&self) -> Restore<'_> {
         Restore(&self.saving, self.saving.replace(true))
-    }
-    pub(crate) fn invalidate_signatures(&self) {
-        *self.signatures.borrow_mut() = None;
     }
     /// A read demand binds chain members to locators; a Save's (`bind`
     /// false), and any demand while [`Self::save_reads`] holds, uses chains
@@ -587,7 +580,10 @@ impl Fetch {
     pub(super) fn remember_pack(&self, info: PackInfo) -> StorageResult<()> {
         let from_member = self.confirm_member_pack(info.pack_id);
         let old = self.descriptors.borrow().get(&info.pack_id).copied();
-        if old.is_some_and(|old| old != info) {
+        if old == Some(info) {
+            return Ok(());
+        }
+        if old.is_some() {
             if !from_member {
                 return Err(StorageError::Integrity("inconsistent pack descriptor"));
             }
@@ -793,6 +789,15 @@ impl Source for Fetch {
         groups: &[usize],
         whole_for_reuse: bool,
     ) -> StorageResult<crate::encoding::PackAcquisition> {
+        self.acquire_groups_lending(id, groups, whole_for_reuse, &mut |_| None)
+    }
+    fn acquire_groups_lending(
+        &self,
+        id: i64,
+        groups: &[usize],
+        whole_for_reuse: bool,
+        lend: &mut dyn FnMut(usize) -> Option<Vec<u8>>,
+    ) -> StorageResult<crate::encoding::PackAcquisition> {
         if let Some((info, body)) = self.published_body(id)? {
             return Ok(crate::encoding::PackAcquisition::Whole {
                 info: Some(info),
@@ -810,6 +815,7 @@ impl Source for Fetch {
             whole_for_reuse,
             self.metadata.whole_pack_bytes(),
         );
+        plan.lend = Some(lend);
         let reply = self.waited(PortWait::Pack, || {
             self.metadata.read_scoped_pack(id, &mut plan)
         });
@@ -897,16 +903,12 @@ impl Source for Fetch {
             .collect()
     }
     fn signatures(&self) -> StorageResult<Vec<SignatureRow>> {
-        if let Some(rows) = self.signatures.borrow().as_ref() {
-            return Ok(rows.clone());
-        }
         let mut rows = Vec::new();
         self.note(|c| c.signatures += 1);
         self.metadata.signatures(&mut rows)?;
         if rows.len() > 8192 {
             return Err(StorageError::Integrity("content index over slot bound"));
         }
-        *self.signatures.borrow_mut() = Some(rows.clone());
         Ok(rows)
     }
     fn write_signatures(&self, _rows: &[SignatureRow]) -> StorageResult<usize> {

@@ -1,8 +1,11 @@
 //! The piece row of one layer: lookup, put, extend and cut.
 use crate::{
-    db::integer, layers::Layer, sql, Changes, LocalRead, Overlay, OverlayError, OverlayResult,
-    PayloadWrite, ReferenceRange, StatementKind, WriteClaims, CELL_BYTES, READ_REFERENCES,
-    READ_WINDOW, RUN_BYTES, WRITE_CLAIMS,
+    cells::mark,
+    db::integer,
+    layers::Layer,
+    payload::{bits::Decided, stream::Meets},
+    sql, Changes, LocalRead, Overlay, OverlayError, OverlayResult, PayloadWrite, ReferenceRange,
+    StatementKind, WriteClaims, CELL_BYTES, READ_REFERENCES, READ_WINDOW, RUN_BYTES, WRITE_CLAIMS,
 };
 
 const CELL: u64 = CELL_BYTES as u64;
@@ -105,7 +108,7 @@ impl Overlay {
         layer: &Layer,
         write: &PayloadWrite,
         claims: &WriteClaims,
-        appended: bool,
+        meets: Meets,
     ) -> OverlayResult<()> {
         let end = write.offset + write.data.len() as u64;
         let bytes = |from: u64, to: u64| {
@@ -137,7 +140,7 @@ impl Overlay {
             }
             // Only the window's own bytes are written by this job.
             if at < first.min(end) {
-                self.write_cells(serial, layer, at, bytes(at, first.min(end)), appended)?;
+                self.write_cells(serial, layer, at, bytes(at, first.min(end)), meets)?;
             }
             let named = (claims.source, integer(source + (first - from))?);
             let cells = (integer(first)?, integer(last)?);
@@ -145,7 +148,7 @@ impl Overlay {
             at = at.max(last.min(end));
         }
         if at < end {
-            self.write_cells(serial, layer, at, bytes(at, end), appended)?;
+            self.write_cells(serial, layer, at, bytes(at, end), meets)?;
         }
         Ok(())
     }
@@ -164,12 +167,7 @@ impl Overlay {
         self.clear_cells(serial, layer, from, to)?;
         let key = (layer.gen, serial);
         if !*referenced {
-            self.execute(
-                StatementKind::Inode,
-                sql::LAYER_REFERENCED,
-                &[&serial, &layer.gen],
-                24,
-            )?;
+            self.reference_layer(serial, layer.gen)?;
             *referenced = true;
             let piece = (from, to - from, layer.epoch, source, source_offset);
             return self.put_piece(key, piece);
@@ -249,7 +247,7 @@ impl Overlay {
         // No row crosses a slot boundary: only an edge inside a slot can be
         // crossed, from the row over its first cell or over its last one.
         if from % RUN != 0 {
-            if let Some((shape, _)) = self.covering(serial, layer.gen, from)? {
+            if let Some((shape, _)) = self.covering(serial, layer.gen, from, 0)? {
                 if shape.offset < from {
                     if self.stale(serial, layer, shape.offset, shape.epoch)? {
                         self.drop_row(shape.row)?;
@@ -260,7 +258,7 @@ impl Overlay {
             }
         }
         if to % RUN != 0 {
-            if let Some((shape, _)) = self.covering(serial, layer.gen, to - cell)? {
+            if let Some((shape, _)) = self.covering(serial, layer.gen, to - cell, 0)? {
                 if shape.end() > to {
                     if self.stale(serial, layer, shape.offset, shape.epoch)? {
                         self.drop_row(shape.row)?;
@@ -345,15 +343,15 @@ impl Overlay {
     }
     /// Gives the still undecided bytes of window `[start, end)` that a live
     /// piece of one layer holds to that piece, as one reference range for
-    /// each piece, and returns how many bytes that decided. One statement.
+    /// each piece. One statement.
     pub(crate) fn compose_pieces(
         &self,
         serial: i64,
         layer: &Layer,
         (start, end): (u64, u64),
-        decided: &mut [u8],
+        decided: &mut Decided,
         read: &mut LocalRead,
-    ) -> OverlayResult<usize> {
+    ) -> OverlayResult<()> {
         let rows = self.query(
             StatementKind::Payload,
             sql::PIECE_WINDOW,
@@ -364,7 +362,6 @@ impl Overlay {
         if rows.len() >= WINDOW_ROWS {
             return Err(OverlayError::Invalid("pieces of one read window"));
         }
-        let mut taken = 0;
         for piece in rows {
             let from = start.max(piece.offset as u64);
             let to = end.min(piece.end() as u64);
@@ -375,10 +372,14 @@ impl Overlay {
             // undecided byte. The piece decides every such byte, so no other
             // piece of any layer supplies a byte of these cells.
             let (mut at, mut run) = (from, None::<u64>);
+            let untouched = decided.untouched();
             while at < to {
-                let next = to.min(at - at % CELL + CELL);
-                let slots = &mut decided[(at - start) as usize..(next - start) as usize];
-                if slots.iter().all(|slot| *slot != 0) {
+                let next = match untouched {
+                    true => to,
+                    false => to.min(at - at % CELL + CELL),
+                };
+                let slots = (at - start) as usize..(next - start) as usize;
+                if !decided.open(slots.clone()) {
                     (at, run) = (next, None);
                     continue;
                 }
@@ -394,17 +395,16 @@ impl Overlay {
                     });
                     run = Some(at);
                 }
-                let tag = (read.references.len() + 1) as u8;
-                for slot in slots.iter_mut().filter(|slot| **slot == 0) {
-                    *slot = tag;
-                    taken += 1;
+                if read.referenced.is_empty() {
+                    read.referenced = vec![0; ((end - start) as usize).div_ceil(8)];
                 }
+                decided.take(slots, |won| mark(&mut read.referenced, won.start, won.end));
                 if let Some(range) = read.references.last_mut() {
                     range.length = next - range.offset;
                 }
                 at = next;
             }
         }
-        Ok(taken)
+        Ok(())
     }
 }

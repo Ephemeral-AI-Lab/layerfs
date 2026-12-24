@@ -20,15 +20,17 @@
 //! file has an inode row. So a moved file with no row records nothing, and
 //! `Overlay::drop_inode` removes the record with the file's last row.
 use crate::{db::integer, CapturedReader, Overlay, OverlayResult, StatementKind};
+use rusqlite::ToSql;
 
+const RECORD: &str = "INSERT OR REPLACE INTO fs_predecessor VALUES(?1,?2)";
+/// The record of the replaced file becomes the one of the moved file.
+const MOVE: &str = "UPDATE OR REPLACE fs_predecessor SET inode=?1
+    WHERE inode=?2 AND predecessor<>?1";
 /// A file never stands as its own predecessor: a hard-linked file renamed
 /// back over the one that replaced it records nothing.
 const INHERIT: &str = "INSERT OR REPLACE INTO fs_predecessor(inode,predecessor)
     SELECT ?1,p FROM (SELECT coalesce((SELECT predecessor FROM fs_predecessor
-    WHERE inode=?2),?2) AS p) WHERE p<>?1
-    AND EXISTS(SELECT 1 FROM fs_inode WHERE inode=?1)";
-const RECORD: &str = "INSERT OR REPLACE INTO fs_predecessor(inode,predecessor)
-    SELECT ?1,?2 WHERE EXISTS(SELECT 1 FROM fs_inode WHERE inode=?1)";
+    WHERE inode=?2),?2) AS p) WHERE p<>?1";
 const RELEASE: &str = "DELETE FROM fs_predecessor WHERE inode=?1";
 const READ: &str = "SELECT predecessor FROM fs_predecessor WHERE inode=?1";
 
@@ -42,9 +44,28 @@ impl Overlay {
         fresh: bool,
     ) -> OverlayResult<()> {
         let (moved, replaced) = (integer(moved)?, integer(replaced)?);
-        let statement = if fresh { INHERIT } else { RECORD };
-        self.execute(StatementKind::Inode, statement, &[&moved, &replaced], 16)?;
-        self.execute(StatementKind::Inode, RELEASE, &[&replaced], 8)?;
+        let state = self.state()?;
+        let local = self
+            .local_row(moved, state.active, state.installed)?
+            .is_some();
+        let run =
+            |sql, serials: &[&dyn ToSql]| self.execute(StatementKind::Inode, sql, serials, 16);
+        if local {
+            self.touched.borrow_mut().mark_predecessor(moved);
+        }
+        // Most replaced files have no record: nothing is read or removed then.
+        let recorded = self.touched.borrow().predecessor(replaced);
+        if local && fresh && recorded {
+            if run(MOVE, &[&moved, &replaced])? == 1 {
+                return Ok(());
+            }
+            run(INHERIT, &[&moved, &replaced])?;
+        } else if local {
+            run(RECORD, &[&moved, &replaced])?;
+        }
+        if recorded {
+            run(RELEASE, &[&replaced])?;
+        }
         Ok(())
     }
 

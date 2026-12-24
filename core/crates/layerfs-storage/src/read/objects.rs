@@ -20,20 +20,20 @@ use std::{
     ops::{Deref, DerefMut},
 };
 
-/// Decode regions of finished reads, kept for the next read (F-043), as many
+/// Decode workspaces of finished reads, kept for the next read (F-043), as many
 /// as concurrent readers need ([`RegionPool`]).
-static IDLE_DECODE: RegionPool = RegionPool::new();
+static IDLE_DECODE: RegionPool<DecompressionWorkspace> = RegionPool::new();
 
-/// A decode workspace that takes an idle region when there is one (so its
-/// region is already resident) and returns its region when dropped.
+/// A decode workspace: an idle one when there is one (so its region is already
+/// resident and its decoder started), which goes back when dropped.
 pub(super) struct Decoder(Option<DecompressionWorkspace>);
 impl Decoder {
     pub(super) fn new() -> StorageResult<Self> {
-        let region = IDLE_DECODE.borrow();
+        let idle = IDLE_DECODE.borrow();
         // Made before the workspace, so a failed build still ends the borrow.
         let mut decoder = Self(None);
-        decoder.0 = Some(match region {
-            Some(region) => DecompressionWorkspace::in_region(region)?,
+        decoder.0 = Some(match idle {
+            Some(workspace) => workspace,
             None => DecompressionWorkspace::new()?,
         });
         Ok(decoder)
@@ -52,7 +52,8 @@ impl DerefMut for Decoder {
 }
 impl Drop for Decoder {
     fn drop(&mut self) {
-        IDLE_DECODE.give_back(self.0.take().and_then(DecompressionWorkspace::into_region));
+        let workspace = self.0.take();
+        IDLE_DECODE.give_back(workspace.filter(|workspace| workspace.workspace_bytes() > 0));
     }
 }
 

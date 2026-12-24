@@ -1,19 +1,33 @@
 //! Bounded orphan migration and last-owner deletion, independent of Commit count.
 use crate::{
-    custody::orphan::{Orphan, DOMAIN},
-    db::integer,
-    reclaim::{Item, Page, ORPHAN, PAGE, SERIAL_RETIRE},
-    sql, Overlay, OverlayResult, StatementKind,
+    custody::orphan::{Left, Orphan, DOMAIN},
+    db::{integer, unsigned},
+    reclaim::{Item, Page, CELLS, ORPHAN, PAGE, SERIAL_RETIRE},
+    sql, Inode, Overlay, OverlayResult, StatementKind, CELL_BYTES,
 };
-/// One page of a layer's payload rows: `PAGE.cells` rows at most, so fewer
-/// rows are all the layer holds.
-const LAYER_PAYLOAD_PAGE: &str =
-    "SELECT cell_offset,length(data)+ifnull(length(validity),0) FROM fs_data
-            WHERE inode=?1 AND generation=?2 ORDER BY cell_offset LIMIT 14";
-const _: () = assert!(PAGE.cells == 14);
+/// The first payload rows of a layer, one page: `Page::asked` rows.
+const LAYER_PAGE: &str = "SELECT cell_offset,length(data)+ifnull(length(validity),0)
+    FROM fs_data WHERE inode=?1 AND generation=?2 ORDER BY cell_offset
+    LIMIT ifnull((SELECT min(14,65536/length(data)+1) FROM fs_data
+    WHERE inode=?1 AND generation=?2 ORDER BY cell_offset LIMIT 1),0)";
+const LAYER_PAGE_DROP: &str = "DELETE FROM fs_data
+    WHERE inode=?1 AND generation=?2 AND cell_offset<=?3";
+/// One page of a layer's shrink rows above depth ?3.
+const STEPS_PAGE: &str = "SELECT depth FROM fs_truncate
+    WHERE inode=?1 AND generation=?2 AND depth>?3 ORDER BY depth LIMIT 64";
+const STEPS_PAGE_DROP: &str = "DELETE FROM fs_truncate
+    WHERE inode=?1 AND generation=?2 AND depth>?3 AND depth<=?4";
+const _: () = assert!(CELLS == 14 && PAGE.bytes == 65_536);
+/// All cells of one generation of the files from serial ?2 to ?3.
+const FILES_CELLS_DROP: &str = "DELETE FROM fs_data INDEXED BY fs_data_generation
+    WHERE generation=?1 AND inode>=?2 AND inode<=?3";
 /// Step calls one releasing job makes: two for the orphan and two for each
 /// of its at most two lower layers.
 const RELEASE_CALLS: usize = 6;
+/// The payload cells a file of this size has at most.
+pub(crate) fn file_cells(inode: &Inode) -> usize {
+    inode.size.div_ceil(CELL_BYTES as u64) as usize
+}
 /// What one step leaves of its work.
 #[derive(Clone, Copy)]
 pub(crate) enum Next {
@@ -25,25 +39,14 @@ pub(crate) enum Next {
     Held,
     Done,
 }
-/// What one job has established about a layer it is retiring, for its next
-/// step of that layer in the same transaction. Nothing of it outlives the
-/// job: a queue item's step starts from nothing.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct Retiring {
-    /// No capture or generation owner awaits the layer. The job writes none.
-    free: bool,
-    /// A step of this job selected fewer payload rows than a page and
-    /// dropped them all: the layer holds no cell, and the job adds none.
-    cells_gone: bool,
-}
 /// One step of an orphan or of a layer's retirement without its queue item:
 /// the rows and bytes it reports, what it leaves, and the lower layer an
 /// orphan's step released, whose retirement the caller queues or runs.
 pub(crate) struct Step {
     rows: u64,
     bytes: u64,
-    /// Payload cells of the page this step spent.
-    cells: usize,
+    /// What the step took of its page's bytes.
+    held: usize,
     next: Next,
     released: Option<i64>,
 }
@@ -51,18 +54,30 @@ fn step(rows: u64, bytes: u64, next: Next) -> Step {
     Step {
         rows,
         bytes,
-        cells: 0,
+        held: 0,
         next,
         released: None,
     }
 }
-/// A step that dropped the leading `fit` of a layer's selected payload
-/// rows. When what is left of the page holds none of them, the page is
-/// spent: the rows stay for the next step.
-fn dropped(page: Page, fit: (usize, usize), bytes: u64) -> Step {
-    Step {
-        cells: if fit.0 == 0 { page.cells } else { fit.1 },
-        ..step(fit.0 as u64, bytes, Next::Ready)
+impl Step {
+    /// Goes on to the next table once the one before gave all its rows.
+    /// `drop` deletes at most as many as it is told, and returns how many:
+    /// what is left of the page beside the inode row.
+    fn go_on(
+        &mut self,
+        page: Page,
+        drop: impl FnOnce(usize) -> OverlayResult<u64>,
+    ) -> OverlayResult<()> {
+        if matches!(self.next, Next::Done) {
+            let most = page.rows.saturating_sub(self.rows as usize + 1);
+            let count = if most == 0 { 0 } else { drop(most)? };
+            self.rows += count;
+            // As many as were asked for may not be all.
+            if count == most as u64 {
+                self.next = Next::Ready;
+            }
+        }
+        Ok(())
     }
 }
 impl Overlay {
@@ -74,24 +89,20 @@ impl Overlay {
     /// written for work that ends here. All calls together drop at most one
     /// step's page. What is left is queued as the owner's own step leaves
     /// it: ready, or parked under its hold. `orphan` is the row this job
-    /// read after the reference count reached zero.
-    pub(crate) fn finish_release(&self, serial: i64, mut orphan: Orphan) -> OverlayResult<()> {
-        // Fast path for a deferred lookup-only orphan whose only lower layer
-        // is the active generation's freshly inserted tombstone without
-        // payload or shrink steps: reclaim in memory, with no orphan-domain
-        // row or cleanup task to remove.
-        if self.open.borrow().orphans.clean_active_only(serial) {
-            let state = self.state()?;
-            if orphan.top == state.active.0
-                && orphan.floor == state.installed
-                && state.active.0 == state.installed + 1
-                && !self.generation_held(state.active.0)?
-            {
-                self.open.borrow_mut().orphans.remove(serial);
-                self.orphans_deleted()?;
-                self.drop_custody(serial)?;
-                return Ok(());
+    /// read after the reference count reached zero, and `page` what the job
+    /// may still drop.
+    pub(crate) fn finish_release(
+        &self,
+        serial: i64,
+        mut orphan: Orphan,
+        page: &mut Page,
+    ) -> OverlayResult<()> {
+        let known = self.known_cells(serial, &orphan)?;
+        if let Some(cells) = known.filter(|cells| page.take(*cells)) {
+            if cells != 0 {
+                self.drop_cells(orphan.top, (serial, serial))?;
             }
+            return self.drop_orphan(serial);
         }
         let ready = self.maintenance_ready.get();
         let item = |kind, target| Item {
@@ -103,17 +114,15 @@ impl Overlay {
             aux: -1,
             name: Vec::new(),
         };
-        let (mut page, mut calls) = (PAGE, 0);
-        let spent = |calls, page: Page| calls == RELEASE_CALLS || page.cells == 0 || page.rows == 0;
+        let mut calls = 0;
+        let spent = |calls, page: &Page| calls == RELEASE_CALLS || page.spent();
         let charge = |page: &mut Page, step: &Step| {
-            if !matches!(step.next, Next::Done) {
-                page.rows -= step.rows as usize;
-                page.cells -= step.cells;
-            }
+            page.rows = page.rows.saturating_sub(step.rows as usize);
+            page.bytes = page.bytes.saturating_sub(step.held);
         };
         // Each call of the orphan's step releases at most one layer.
         let mut own = Next::Ready;
-        let mut layers = [(0, Next::Done, Retiring::default()); RELEASE_CALLS];
+        let mut layers = [(0, Next::Done, false); RELEASE_CALLS];
         let mut released = 0;
         'rounds: loop {
             let mut unfinished = false;
@@ -122,24 +131,24 @@ impl Overlay {
                     break;
                 }
                 calls += 1;
-                let step = self.reclaim_orphan(serial, &mut orphan, page)?;
-                charge(&mut page, &step);
+                let step = self.reclaim_orphan(serial, &mut orphan, *page)?;
+                charge(page, &step);
                 if let Some(gen) = step.released {
-                    layers[released] = (gen, Next::Ready, Retiring::default());
+                    layers[released] = (gen, Next::Ready, false);
                     released += 1;
                 }
                 own = step.next;
                 unfinished |= !matches!(own, Next::Done);
             }
             // Layers are released newest first and retired oldest first.
-            for (gen, next, known) in layers[..released].iter_mut().rev() {
+            for (gen, next, free) in layers[..released].iter_mut().rev() {
                 if matches!(next, Next::Ready) {
                     if spent(calls, page) {
                         break 'rounds;
                     }
                     calls += 1;
-                    let step = self.retire_layer(serial, *gen, Some(&orphan), page, known)?;
-                    charge(&mut page, &step);
+                    let step = self.retire_layer(serial, *gen, Some(&orphan), *page, free)?;
+                    charge(page, &step);
                     *next = step.next;
                     unfinished |= !matches!(next, Next::Done);
                 }
@@ -147,6 +156,14 @@ impl Overlay {
             if !unfinished {
                 break;
             }
+        }
+        // Once its layers are released, an orphan without a row of its own is
+        // a record in memory: ending it takes nothing of the page.
+        if matches!(own, Next::Ready)
+            && orphan.top <= orphan.floor
+            && self.open.borrow().orphans.deferred_inode(serial).is_some()
+        {
+            own = self.reclaim_orphan(serial, &mut orphan, *page)?.next;
         }
         let mut left = false;
         if matches!(own, Next::Done) {
@@ -177,6 +194,37 @@ impl Overlay {
         }
         Ok(())
     }
+    /// The payload cells the release of a deferred orphan drops, when the
+    /// unlinking job told them (`Left`) and no Commit moved the generations
+    /// since: they are all it has beside the tombstone, which stays. No
+    /// layer, shrink row or queue item is looked for. None when the release
+    /// has to look.
+    pub(crate) fn known_cells(&self, serial: i64, orphan: &Orphan) -> OverlayResult<Option<usize>> {
+        let state = self.state()?;
+        if orphan.top != state.active.0 || orphan.floor != state.installed {
+            return Ok(None);
+        }
+        let open = self.open.borrow();
+        let cells = open.orphans.deferred_inode(serial).map_or(0, file_cells);
+        Ok(match open.orphans.left(serial) {
+            Left::Nothing => Some(0),
+            Left::Cells => Some(cells.max(1)),
+            Left::Unknown => None,
+        })
+    }
+    /// Deletes every cell the files from one serial to another have in
+    /// generation `gen`. The caller knows that one page holds them all.
+    pub(crate) fn drop_cells(&self, gen: i64, (from, to): (i64, i64)) -> OverlayResult<()> {
+        let kind = StatementKind::Reclaim;
+        self.execute(kind, FILES_CELLS_DROP, &[&gen, &from, &to], 24)?;
+        Ok(())
+    }
+    /// Ends the custody of an orphan whose rows are gone.
+    pub(crate) fn drop_orphan(&self, serial: i64) -> OverlayResult<()> {
+        self.open.borrow_mut().orphans.remove(serial);
+        self.orphans_deleted()?;
+        self.drop_custody(serial)
+    }
     /// The queue item's part of a step: the released layer's retirement
     /// queued, the item advanced, parked or finished.
     fn settle_item(&self, item: &Item, step: Step) -> OverlayResult<(u64, u64, bool)> {
@@ -195,25 +243,20 @@ impl Overlay {
     /// does not restart: the layer an orphan released is retired by its own
     /// ready item.
     fn queue_retirement(&self, serial: i64, gen: i64) -> OverlayResult<()> {
-        self.enqueue(SERIAL_RETIRE, serial, gen)?;
         self.execute(
             StatementKind::Reclaim,
-            "UPDATE cleanup_task SET ready=1 WHERE kind=?1 AND resource=?2 AND target=?3",
+            "INSERT INTO cleanup_task(kind,resource,target) VALUES(?1,?2,?3)
+            ON CONFLICT(kind,resource,target) DO UPDATE SET ready=1",
             &[&SERIAL_RETIRE, &serial, &gen],
             32,
         )?;
+        self.maintenance_ready.set(true);
         Ok(())
     }
-    /// The custody row of a file nothing references.
+    /// The parent record of a file nothing references.
     pub(crate) fn drop_custody(&self, serial: i64) -> OverlayResult<()> {
         let mut state = self.open.borrow_mut();
-        if state
-            .custody
-            .rows
-            .get(&serial)
-            .is_some_and(|refs| refs.total() == 0)
-        {
-            state.custody.remove(serial);
+        if state.references(serial).total() == 0 {
             state.parents.remove(serial as u64);
         }
         Ok(())
@@ -291,8 +334,8 @@ impl Overlay {
         Ok(step(0, 0, Next::Held))
     }
     /// One step of an orphan nothing holds: its newest lower layer is
-    /// released, or a page of its own cells or shrink rows is dropped, or
-    /// its rows are deleted. `orphan` follows the row.
+    /// released, or a page of its own rows is dropped, and its inode row with
+    /// the last of them. `orphan` follows the row.
     fn reclaim_orphan(&self, serial: i64, orphan: &mut Orphan, page: Page) -> OverlayResult<Step> {
         // On last owner release, lower namespace ownership is separate. Target
         // only already-retired source rows; future installs own remaining ones.
@@ -312,90 +355,38 @@ impl Overlay {
             }
         }
         if self.open.borrow().orphans.deferred_inode(serial).is_some() {
-            {
-                let mut state = self.open.borrow_mut();
-                state.orphans.remove(serial);
-            }
-            self.orphans_deleted()?;
-            self.drop_custody(serial)?;
+            self.drop_orphan(serial)?;
             return Ok(step(0, 0, Next::Done));
         }
-        let rows = self.query(
-            StatementKind::Reclaim,
-            "SELECT cell_offset,length(data)+ifnull(length(validity),0) FROM fs_data
-            WHERE inode=?1 AND generation=-1 ORDER BY cell_offset LIMIT 14",
-            &[&serial],
-            16,
-            |r| Ok((r.get::<_, i64>(0)?, crate::db::unsigned(r, 1)?)),
-        )?;
-        if !rows.is_empty() {
-            let fit = page.fit(rows.iter().map(|row| row.1));
-            let mut bytes = 0;
-            for (cell, size) in &rows[..fit.0] {
-                self.execute(
-                    StatementKind::Reclaim,
-                    sql::CELL_DROP,
-                    &[&serial, &DOMAIN, cell],
-                    32,
-                )?;
-                bytes += size;
-            }
-            return Ok(dropped(page, fit, bytes));
-        }
-        if self.pieces_seen.get() {
-            let pieces = self.drop_pieces(serial, DOMAIN, page.rows)?;
-            if pieces != 0 {
-                return Ok(step(pieces, 0, Next::Ready));
-            }
-        }
-        let mut steps = self.query(
-            StatementKind::Reclaim,
-            "SELECT depth FROM fs_truncate WHERE inode=?1 AND generation=-1 ORDER BY depth LIMIT 64",
-            &[ &serial],
-            16,
-            |r| r.get::<_, i64>(0),
-        )?;
-        steps.truncate(page.rows);
-        if !steps.is_empty() {
-            for depth in &steps {
-                self.execute(
-                    StatementKind::Reclaim,
-                    "DELETE FROM fs_truncate WHERE inode=?1 AND generation=-1 AND depth=?2",
-                    &[&serial, depth],
-                    24,
-                )?;
-            }
-            return Ok(step(steps.len() as u64, 0, Next::Ready));
+        let mut step = self.drop_layer_rows(serial, DOMAIN, page)?;
+        if !matches!(step.next, Next::Done) {
+            return Ok(step);
         }
         self.drop_inode(StatementKind::Reclaim, serial, DOMAIN)?;
-        {
-            let mut state = self.open.borrow_mut();
-            state.orphans.remove(serial);
-        }
-        self.orphans_deleted()?;
-        self.drop_custody(serial)?;
-        Ok(step(3, 0, Next::Done))
+        self.drop_orphan(serial)?;
+        step.rows += 1;
+        Ok(step)
     }
     pub(crate) fn retire_serial(&self, item: &Item, page: Page) -> OverlayResult<(u64, u64, bool)> {
-        let mut known = Retiring::default();
-        let step = self.retire_layer(item.resource, item.target, None, page, &mut known)?;
+        let step = self.retire_layer(item.resource, item.target, None, page, &mut false)?;
         self.settle_item(item, step)
     }
     /// One step of retiring layer `gen` of a serial: held by an unsettled
     /// capture, a captured reader or the serial's orphan, or a page of its
-    /// cells or shrink rows dropped, or its superseded row deleted. `orphan`
-    /// is the serial's orphan row when the caller holds it as this job left
-    /// it. `known` is what earlier steps of the same job established about
-    /// the layer: a fact it holds is not read again.
+    /// rows dropped, and its superseded inode row with the last of them.
+    /// `orphan` is the serial's orphan row when the caller holds it as this
+    /// job left it. `free` tells that an earlier step of the same job found
+    /// that no capture or generation owner awaits the layer: the job writes
+    /// none.
     fn retire_layer(
         &self,
         serial: i64,
         gen: i64,
         orphan: Option<&Orphan>,
         page: Page,
-        known: &mut Retiring,
+        free: &mut bool,
     ) -> OverlayResult<Step> {
-        if (!known.free && self.generation_awaited(gen)?)
+        if (!*free && self.generation_awaited(gen)?)
             || match orphan {
                 Some(orphan) => orphan.holds(gen),
                 None => self.orphan_holds(serial, gen)?,
@@ -403,56 +394,10 @@ impl Overlay {
         {
             return Ok(step(0, 0, Next::Held));
         }
-        known.free = true;
-        let rows = match known.cells_gone {
-            true => Vec::new(),
-            false => self.query(
-                StatementKind::Reclaim,
-                LAYER_PAYLOAD_PAGE,
-                &[&serial, &gen],
-                24,
-                |r| Ok((r.get::<_, i64>(0)?, crate::db::unsigned(r, 1)?)),
-            )?,
-        };
-        if !rows.is_empty() {
-            let fit = page.fit(rows.iter().map(|row| row.1));
-            known.cells_gone = rows.len() < PAGE.cells && fit.0 == rows.len();
-            let mut bytes = 0;
-            for (cell, size) in &rows[..fit.0] {
-                self.execute(
-                    StatementKind::Reclaim,
-                    sql::CELL_DROP,
-                    &[&serial, &gen, cell],
-                    32,
-                )?;
-                bytes += size;
-            }
-            return Ok(dropped(page, fit, bytes));
-        }
-        if self.pieces_seen.get() {
-            let pieces = self.drop_pieces(serial, gen, page.rows)?;
-            if pieces != 0 {
-                return Ok(step(pieces, 0, Next::Ready));
-            }
-        }
-        let mut steps = self.query(
-            StatementKind::Reclaim,
-            "SELECT depth FROM fs_truncate WHERE inode=?1 AND generation=?2 ORDER BY depth LIMIT 64",
-            &[ &serial, &gen],
-            24,
-            |r| r.get::<_, i64>(0),
-        )?;
-        steps.truncate(page.rows);
-        if !steps.is_empty() {
-            for depth in &steps {
-                self.execute(
-                    StatementKind::Reclaim,
-                    "DELETE FROM fs_truncate WHERE inode=?1 AND generation=?2 AND depth=?3",
-                    &[&serial, &gen, depth],
-                    32,
-                )?;
-            }
-            return Ok(step(steps.len() as u64, 0, Next::Ready));
+        *free = true;
+        let mut step = self.drop_layer_rows(serial, gen, page)?;
+        if !matches!(step.next, Next::Done) {
+            return Ok(step);
         }
         // Active tombstones prevent serial lookup falling through to the old
         // base. Only already-installed metadata may be physically removed:
@@ -460,20 +405,87 @@ impl Overlay {
         // view supersedes. The fixed runtime frontier and this serial's
         // indexed later rows decide the same predicate.
         let state = self.state()?;
-        let removable = self
-            .query(
-                StatementKind::Inode,
-                sql::LAYER_SUPERSEDED,
-                &[&serial, &gen, &state.installed, &state.active.0],
-                24,
-                |r| r.get::<_, bool>(0),
-            )?
-            .pop()
-            .ok_or(crate::OverlayError::Stale)?;
+        let removable = gen <= state.installed
+            || self
+                .query(
+                    StatementKind::Inode,
+                    sql::LAYER_SUPERSEDED,
+                    &[&serial, &gen, &state.installed, &state.active.0],
+                    24,
+                    |r| r.get::<_, bool>(0),
+                )?
+                .pop()
+                .ok_or(crate::OverlayError::Stale)?;
         if removable {
             self.drop_inode(StatementKind::Reclaim, serial, gen)?;
         }
-        Ok(step(1, 0, Next::Done))
+        step.rows += 1;
+        Ok(step)
+    }
+    /// Drops what a layer holds beside its inode row, as far as `page` goes:
+    /// payload, then pieces, then shrink rows. Done when none is left and the
+    /// page has room for the inode row.
+    fn drop_layer_rows(&self, serial: i64, gen: i64, page: Page) -> OverlayResult<Step> {
+        let mut step = self.drop_layer_page(serial, gen, page)?;
+        if self.pieces_seen.get() {
+            step.go_on(page, |most| self.drop_pieces(serial, gen, most))?;
+        }
+        step.go_on(page, |most| self.drop_layer_steps((serial, gen), 0, most))?;
+        Ok(step)
+    }
+    /// Drops the first payload rows of a layer that fit `page`: the widths of
+    /// those `Page::asked` for are read, and one statement deletes them. When
+    /// they leave room it asks again. Done when the layer holds no more.
+    fn drop_layer_page(&self, serial: i64, gen: i64, page: Page) -> OverlayResult<Step> {
+        let kind = StatementKind::Reclaim;
+        let mut left = page;
+        let mut step = step(0, 0, Next::Ready);
+        loop {
+            let rows = self.query(kind, LAYER_PAGE, &[&serial, &gen], 16, |r| {
+                Ok((r.get::<_, i64>(0)?, unsigned(r, 1)?))
+            })?;
+            let first = rows.first().map_or(0, |row| row.1);
+            let (fit, held) = left.fit(rows.iter().map(|row| row.1));
+            if let Some((last, _)) = rows[..fit].last() {
+                self.execute(kind, LAYER_PAGE_DROP, &[&serial, &gen, last], 24)?;
+            }
+            step.rows += fit as u64;
+            step.bytes += rows[..fit].iter().map(|row| row.1).sum::<u64>();
+            left.rows -= fit;
+            left.bytes -= held;
+            if fit < rows.len() {
+                // The next row waits for a fresh page: this one is spent.
+                step.held = page.bytes;
+                return Ok(step);
+            }
+            step.held = page.bytes - left.bytes;
+            if fit < Page::asked(first) {
+                step.next = Next::Done;
+                return Ok(step);
+            }
+            if left.spent() {
+                return Ok(step);
+            }
+        }
+    }
+    /// Drops the lowest shrink rows of a layer above depth `floor`, at most
+    /// `most` of them, and returns how many.
+    pub(crate) fn drop_layer_steps(
+        &self,
+        (serial, gen): (i64, i64),
+        floor: i64,
+        most: usize,
+    ) -> OverlayResult<u64> {
+        let kind = StatementKind::Reclaim;
+        let above: [&dyn rusqlite::ToSql; 3] = [&serial, &gen, &floor];
+        let rows = self.query_rows((kind, STEPS_PAGE), &above, 24, most, |r| r.get(0))?;
+        match rows.last() {
+            Some(last) => {
+                let last: &i64 = last;
+                self.execute(kind, STEPS_PAGE_DROP, &[&serial, &gen, &floor, last], 32)
+            }
+            None => Ok(0),
+        }
     }
     pub(crate) fn wake_orphan(&self, serial: i64) -> OverlayResult<()> {
         let changed = self.execute(

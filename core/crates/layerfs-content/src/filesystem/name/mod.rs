@@ -3,6 +3,7 @@
 //!
 //! Entry module: declarations only.
 
+pub mod bytes;
 pub mod identity;
 pub mod number;
 pub mod path;

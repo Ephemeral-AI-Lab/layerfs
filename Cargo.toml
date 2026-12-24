@@ -23,7 +23,8 @@ license = "MIT"
 # names; panic messages keep their file:line. Every builder makes this one
 # variant: overriding it (for a debugger, CARGO_PROFILE_DEV_DEBUG=2 or
 # CARGO_PROFILE_TEST_DEBUG=2) builds a second copy of every crate, so do that
-# only in a throwaway target. The release profile is unchanged.
+# only in a throwaway target. The release profile differs only for
+# libsqlite3-sys's codegen units below.
 [profile.dev]
 debug = false
 strip = "debuginfo"
@@ -37,3 +38,13 @@ strip = "debuginfo"
 
 [profile.test.package.zstd-sys]
 opt-level = 3
+
+# cargo 1.85.1 does not compile SQLite again in a target that has it when only
+# LIBSQLITE3_FLAGS in .cargo/config.toml changes. These lines change nothing in
+# what is compiled; a new number here does make every target compile it once
+# more, so change it with the flags.
+[profile.dev.package.libsqlite3-sys]
+codegen-units = 4
+
+[profile.release.package.libsqlite3-sys]
+codegen-units = 4

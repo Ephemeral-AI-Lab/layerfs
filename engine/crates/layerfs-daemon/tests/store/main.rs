@@ -33,6 +33,7 @@ mod dirty_mapping;
 mod file_digests;
 mod lane_merge;
 mod merge_report;
+mod port_call;
 mod postgres_unreachable;
 mod producer_profile;
 mod read_pause;

@@ -200,6 +200,7 @@ fn measure(
                 offset: 2,
                 after: None,
                 attributes: true,
+                names: layerfs_overlay::PAGE_ROWS,
             },
         )
         .unwrap();
@@ -229,11 +230,11 @@ fn measure(
     let names: Vec<Vec<u8>> = batch
         .entries
         .iter()
-        .map(|entry| entry.name.clone())
+        .map(|entry| entry.name.to_vec())
         .collect();
     let mut shown = Vec::with_capacity(batch.entries.len());
     for entry in &batch.entries {
-        let name = String::from_utf8(entry.name.clone()).unwrap();
+        let name = String::from_utf8(entry.name.to_vec()).unwrap();
         let stat = entry
             .stat
             .as_ref()
@@ -305,6 +306,7 @@ fn measure(
                 offset: 2,
                 after: None,
                 attributes: true,
+                names: layerfs_overlay::PAGE_ROWS,
             },
         )
         .unwrap();
@@ -338,6 +340,7 @@ fn measure(
                 offset: first + names.len() as u64 - 2,
                 after: None,
                 attributes: true,
+                names: layerfs_overlay::PAGE_ROWS,
             },
         )
         .unwrap();

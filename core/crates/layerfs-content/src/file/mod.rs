@@ -15,9 +15,9 @@ pub(crate) mod draft;
 mod view;
 
 pub use content::{
-    classify, construct_bytes, construct_bytes_with_predecessor, construct_stream,
-    encode_whole_file, encode_whole_file_payload, inspect, whole_file_payload, ConstructedFile,
-    FileContent,
+    begin_whole_file_payload, classify, construct_bytes, construct_bytes_with_predecessor,
+    construct_stream, encode_whole_file, encode_whole_file_payload, inspect, whole_file_payload,
+    ConstructedFile, FileContent,
 };
 pub use edit::{
     apply_edits, apply_edits_backed, apply_indexed_edits_view_backed, CachedEditBacking, Edit,

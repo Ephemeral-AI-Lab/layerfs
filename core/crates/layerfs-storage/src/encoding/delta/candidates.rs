@@ -140,10 +140,49 @@ const _: () = {
     );
 };
 
-fn mix(mut value: u64) -> u64 {
+/// Runs of windows [`signature`] hashes side by side. The next hash of a run
+/// waits for its last one only, so three runs keep the processor's multiplier
+/// busy where one leaves it idle. Two are as good; four are slower.
+const RUNS: usize = 3;
+
+/// What a byte that leaves the window still weighs in the next rolling hash:
+/// the byte times 257 to the power of [`WINDOW`].
+const LEAVING: [u64; 256] = {
+    let weight = 257_u64.wrapping_pow(WINDOW as u32);
+    let mut table = [0; 256];
+    let mut byte = 0;
+    while byte < table.len() {
+        table[byte] = (byte as u64).wrapping_mul(weight);
+        byte += 1;
+    }
+    table
+};
+
+/// The mix of a rolling hash up to its last step, [`settle`].
+fn stir(mut value: u64) -> u64 {
     value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb)
+}
+
+/// The last step of the mix. It leaves the upper 31 bits as they are.
+fn settle(value: u64) -> u64 {
     value ^ (value >> 31)
+}
+
+/// The rolling hash of one whole window.
+fn rolling(window: &[u8]) -> u64 {
+    window.iter().fold(0_u64, |hash, byte| {
+        hash.wrapping_mul(257).wrapping_add(u64::from(*byte))
+    })
+}
+
+/// Keeps `hash` in `result` while it is one of the eight smallest distinct.
+fn keep(result: &mut [u64; 8], hash: u64) {
+    if hash < result[7] && !result.contains(&hash) {
+        let index = result.partition_point(|value| *value < hash);
+        result.copy_within(index..7, index + 1);
+        result[index] = hash;
+    }
 }
 
 /// Eight smallest distinct mixed rolling hashes of `raw`, without allocation.
@@ -151,28 +190,41 @@ fn mix(mut value: u64) -> u64 {
 /// `EMPTY` marks an unused signature slot; that one hash value is deliberately
 /// omitted, which is a bounded candidate loss, never a correctness risk: the
 /// index only proposes candidates and the selected bytes decide the outcome.
+///
+/// The eight smallest are the same in whatever order the windows are hashed,
+/// so [`RUNS`] equal runs of windows advance together, and a hash is finished
+/// only when its upper bits leave it a chance. Signatures are persisted: this
+/// may become faster, never different.
 pub fn signature(raw: &[u8]) -> [u64; 8] {
     let mut result = [EMPTY; 8];
-    if raw.len() < WINDOW {
-        return result;
+    let windows = (raw.len() + 1).saturating_sub(WINDOW);
+    let run = windows / RUNS;
+    if run > 0 {
+        let starts: [usize; RUNS] = std::array::from_fn(|lane| lane * run);
+        let mut hashes = starts.map(|start| rolling(&raw[start..][..WINDOW]));
+        for hash in hashes {
+            keep(&mut result, settle(stir(hash)));
+        }
+        let leaving = starts.map(|start| &raw[start..][..run - 1]);
+        let entering = starts.map(|start| &raw[start + WINDOW..][..run - 1]);
+        // The largest unsettled hash whose settled form can still be kept.
+        let mut bound = result[7] | (u64::MAX >> 31);
+        for at in 0..run - 1 {
+            for lane in 0..RUNS {
+                hashes[lane] = hashes[lane]
+                    .wrapping_mul(257)
+                    .wrapping_sub(LEAVING[usize::from(leaving[lane][at])])
+                    .wrapping_add(u64::from(entering[lane][at]));
+                let hash = stir(hashes[lane]);
+                if hash <= bound {
+                    keep(&mut result, settle(hash));
+                    bound = result[7] | (u64::MAX >> 31);
+                }
+            }
+        }
     }
-    let high = 257_u64.wrapping_pow((WINDOW - 1) as u32);
-    let mut rolling = raw[..WINDOW].iter().fold(0_u64, |hash, byte| {
-        hash.wrapping_mul(257) + u64::from(*byte)
-    });
-    for start in 0..=raw.len() - WINDOW {
-        if start != 0 {
-            rolling = rolling
-                .wrapping_sub(u64::from(raw[start - 1]).wrapping_mul(high))
-                .wrapping_mul(257)
-                .wrapping_add(u64::from(raw[start + WINDOW - 1]));
-        }
-        let hash = mix(rolling);
-        if hash < result[7] && !result.contains(&hash) {
-            let index = result.partition_point(|value| *value < hash);
-            result.copy_within(index..7, index + 1);
-            result[index] = hash;
-        }
+    for start in run * RUNS..windows {
+        keep(&mut result, settle(stir(rolling(&raw[start..][..WINDOW]))));
     }
     result
 }

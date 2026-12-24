@@ -5,6 +5,8 @@ pub(crate) const GENERATION_WINDOW: &str =
     "SELECT kind,resource FROM cleanup_task INDEXED BY cleanup_task_generation
     WHERE target=?1 AND kind IN(1,3,7) AND (kind,resource)>(?2,?3)
     ORDER BY kind,resource LIMIT 64";
+/// The items or orphans one step makes ready.
+const WINDOW: usize = 64;
 impl Overlay {
     /// Whether generation `gen` is still a Commit's input: a capture has not
     /// settled it, or a captured reader holds it. The capture seals the
@@ -42,7 +44,7 @@ impl Overlay {
             .waits
             .rows
             .range((item.target, 0)..=(item.target, i64::MAX))
-            .take(64)
+            .take(WINDOW)
             .map(|(key, _)| key.1)
             .collect::<Vec<_>>();
         for serial in &rows {
@@ -50,10 +52,11 @@ impl Overlay {
             let mut state = self.open.borrow_mut();
             state.waits.remove((item.target, *serial));
         }
-        if rows.is_empty() {
+        let done = rows.len() < WINDOW;
+        if done {
             self.finish_item(item)?;
         }
-        Ok((rows.len() as u64, 0, rows.is_empty()))
+        Ok((rows.len() as u64, 0, done))
     }
     pub(crate) fn wake_generation_step(&self, item: &Item) -> OverlayResult<(u64, u64, bool)> {
         let rows = self.query(
@@ -66,16 +69,18 @@ impl Overlay {
         for (kind, resource) in &rows {
             self.execute(
                 StatementKind::Reclaim,
-                "UPDATE cleanup_task SET ready=1 WHERE kind=?1 AND resource=?2 AND target=?3",
+                "UPDATE cleanup_task SET ready=1
+                WHERE kind=?1 AND resource=?2 AND target=?3 AND ready=0",
                 &[kind, resource, &item.target],
                 32,
             )?;
         }
-        if let Some((kind, resource)) = rows.last() {
-            self.advance_item(item, 0, *kind, *resource, &[])?;
-        } else {
-            self.finish_item(item)?;
+        // Fewer than a window are all there are.
+        let done = rows.len() < WINDOW;
+        match rows.last() {
+            Some((kind, resource)) if !done => self.advance_item(item, 0, *kind, *resource, &[])?,
+            _ => self.finish_item(item)?,
         }
-        Ok((rows.len() as u64, 0, rows.is_empty()))
+        Ok((rows.len() as u64, 0, done))
     }
 }

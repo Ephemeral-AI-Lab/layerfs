@@ -63,6 +63,17 @@ impl CanonicalClient {
         }
         Ok(())
     }
+    /// Whether the length of `id` costs a demand that may as well ask for
+    /// others: it is not remembered, this client asks the Store, and its cache
+    /// has room for lengths nobody asked for yet.
+    pub(crate) fn asks_more_lengths_with(&self, id: ObjectId) -> bool {
+        self.lengths.is_some()
+            && !self.resident
+            && self.state().is_ok_and(|mut state| {
+                state.cache.capacity() >= SIBLING_PREFETCH_MIN_CACHE
+                    && state.cache.length(id).is_none()
+            })
+    }
     /// Remembers those of `siblings`, singly linked in `dir`, whose lengths
     /// are known, for the batches that read small files.
     pub(crate) fn remember_siblings(

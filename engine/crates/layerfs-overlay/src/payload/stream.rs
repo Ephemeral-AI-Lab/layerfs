@@ -1,16 +1,41 @@
 //! Bounded byte writes and the local layered read plan of one window.
 use crate::{
-    cells::{Stored, Window},
+    cells::{mark, marked, Stored},
     db::integer,
     layers::Layer,
-    payload::cells::runs::{slot, Shape},
+    payload::{
+        bits::{mask_runs, Decided},
+        cells::runs::{slot, Shape},
+    },
     sql, BaseSource, Capture, InodeKind, LocalRead, Overlay, OverlayError, OverlayResult,
     StatementKind, CELL_BYTES, READ_WINDOW, RUN_BYTES,
 };
-use rusqlite::blob::Blob;
+use rusqlite::{
+    blob::{Blob, ZeroBlob},
+    ToSql,
+};
+use std::ops::Range;
 
 const CELL: u64 = CELL_BYTES as u64;
 const RUN: u64 = RUN_BYTES as u64;
+/// The new rows of a window of at least `PLACED_WINDOW` bytes that are
+/// `PLACED_ROW` long are written into their pages after they were stored
+/// (`Overlay::put_run`). For one row, opening the blob handle costs what the
+/// two copies of a bound row cost: it takes several rows to pay for it.
+const PLACED_WINDOW: usize = 2 * RUN_BYTES;
+const PLACED_ROW: usize = 4 * CELL_BYTES;
+
+/// What a job knows of the rows its written window can meet in the layer,
+/// before it reads any.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Meets {
+    /// Rows may lie anywhere.
+    Any,
+    /// The window starts at or after the length the file had before the job.
+    End,
+    /// The job inserts the layer's inode row: the layer holds no row.
+    Nothing,
+}
 
 impl Overlay {
     /// Writes `bytes` at `offset` into one layer inside the caller's
@@ -18,19 +43,17 @@ impl Overlay {
     /// at a time: the row shapes of the slots, read once for every write
     /// window of slots ahead, then the bytes replace a live dense row in place
     /// or become one new row bound from the caller's slice. A partly covered
-    /// cell is one point read and either an in-place write into a wide row or a
-    /// merge of at most one cell and one upsert. Prior fragmentation of the
-    /// range does not enlarge the work. `appended` states that the window
-    /// starts at or after the length the file had before this job; a layer
-    /// that was never shrunk then cannot hold a row of it either, so no shape
-    /// is read at all.
+    /// cell is `write_part`: one point read and one write of its row. Prior
+    /// fragmentation of the range does not enlarge the work. No row is read
+    /// where the layer cannot hold one: in a layer this job inserts, and past
+    /// the length the file had before the job in a layer that was never shrunk.
     pub(crate) fn write_cells(
         &self,
         serial: i64,
         layer: &Layer,
         offset: u64,
         bytes: &[u8],
-        appended: bool,
+        meets: Meets,
     ) -> OverlayResult<()> {
         let end = offset
             .checked_add(bytes.len() as u64)
@@ -44,17 +67,22 @@ impl Overlay {
         // One handle serves every in-place write of this window. A commit
         // needs it closed, so it never outlives this call.
         let mut blob = None;
+        let placed = bytes.len() >= PLACED_WINDOW;
         // Row shapes of the slots ahead, read once for at most one write
         // window of them (a read window for a narrower write), and where that
-        // read ends. A slot's write changes rows of its own slot only, and a
+        // read ends: with a slot or with the last whole cell of this write. A
+        // slot known in part would keep the rows that were not read beside
+        // its new one. A slot's write changes rows of its own slot only, and a
         // partly covered first cell is written before the first whole one is
         // reached, so the shapes are the rows each slot's own read would
         // return.
-        let (mut ahead, mut ahead_to) = (Vec::new(), 0);
-        let read_ahead = bytes.len().max(READ_WINDOW) as u64;
-        // `height == 0` is a layer that was never shrunk, so it holds no row
-        // past its length and an appended window needs no shape at all.
-        let unshaped = appended && layer.height == 0;
+        let (mut ahead, mut ahead_to): (Vec<(Shape, bool)>, _) = (Vec::new(), 0);
+        let read_ahead = (bytes.len().max(READ_WINDOW) as u64).next_multiple_of(RUN);
+        // `height == 0` is a layer no shrink left a row behind in, so it holds
+        // none past its length: a window from there on meets no row in a cell
+        // it covers from the start.
+        let bare = meets == Meets::Nothing;
+        let unshaped = bare || (meets == Meets::End && layer.height == 0);
         let mut at = offset;
         while at < end {
             let cell = at - at % CELL;
@@ -74,16 +102,25 @@ impl Overlay {
                 .partial_write_cells
                 .saturating_add(u64::from(!whole));
             self.payload_work.set(observed);
-            if whole {
-                if !unshaped && at >= ahead_to {
+            let unread = !unshaped && at >= ahead_to;
+            // One whole cell whose slot is not read yet is a point read, too.
+            if whole && !(unread && to - at == CELL) {
+                if unread {
                     let window = at - at % RUN + read_ahead;
                     ahead_to = (end - end % CELL).min(window);
-                    ahead = self.shapes(serial, layer.gen, at as i64, ahead_to as i64)?;
+                    let rows = self.shapes(serial, layer.gen, at as i64, ahead_to as i64)?;
+                    ahead = self.live_rows(serial, layer, rows)?;
                 }
-                self.write_whole(serial, layer, at as i64, source, &ahead, &mut blob)?;
+                let ahead = (&ahead[..], placed);
+                self.write_whole(serial, layer, at as i64, source, ahead, &mut blob)?;
             } else {
-                let low = (at - cell) as usize;
-                self.write_part(serial, layer, cell as i64, low, source, &mut blob)?;
+                let (cell, low) = (cell as i64, (at - cell) as usize);
+                let vacant = bare || (unshaped && low == 0);
+                let grown =
+                    unshaped && !vacant && self.extend_row(serial, layer, (cell, low), source)?;
+                if !grown {
+                    self.write_part(serial, layer, (cell, low), source, vacant, &mut blob)?;
+                }
             }
             at = to;
         }
@@ -94,7 +131,7 @@ impl Overlay {
     }
     /// Whole cells `[from, from + source.len())` inside one slot. `ahead`
     /// holds the shapes of the layer's rows from that slot on, as they are
-    /// stored now.
+    /// stored now, and whether each is live; `placed` is for `put_run`.
     #[allow(clippy::too_many_arguments)]
     fn write_whole<'a>(
         &'a self,
@@ -102,20 +139,20 @@ impl Overlay {
         layer: &Layer,
         from: i64,
         source: &[u8],
-        ahead: &[Shape],
+        (ahead, placed): (&[(Shape, bool)], bool),
         blob: &mut Option<Blob<'a>>,
     ) -> OverlayResult<()> {
         let to = from + source.len() as i64;
         let part = |low: i64, high: i64| &source[(low - from) as usize..(high - from) as usize];
         let (mut low, mut high) = (from, to);
-        // Rows that start inside the range, and the one that is exactly it.
-        let (mut inside, mut same) = (0, None);
+        // Rows that start inside the range, and the first of them.
+        let (mut inside, mut first) = (0, None);
         // The rows that occupy a cell of the range: they start in its slot.
         let start = slot(from);
-        let occupying =
-            |shape: &&Shape| shape.offset >= start && shape.offset < to && shape.end() > from;
-        for shape in ahead.iter().filter(occupying).copied() {
-            let live = !self.stale(serial, layer, shape.offset, shape.epoch)?;
+        let occupying = |(shape, _): &&(Shape, bool)| {
+            shape.offset >= start && shape.offset < to && shape.end() > from
+        };
+        for (shape, live) in ahead.iter().filter(occupying).copied() {
             if shape.offset < from {
                 // Only a wide row reaches a later cell. A stale one is
                 // garbage in the way; a live one takes its part in place.
@@ -130,82 +167,185 @@ impl Overlay {
                 self.write_in_place(blob, shape.row, 0, part(high, to))?;
             } else {
                 inside += 1;
-                same = (live && !shape.masked).then_some(shape);
+                first = first.or(Some((shape, live)));
             }
         }
         if low >= high {
             return Ok(());
         }
-        if let Some(shape) =
-            same.filter(|shape| inside == 1 && shape.offset == low && shape.length == high - low)
-        {
-            return self.write_in_place(blob, shape.row, 0, part(low, high));
+        // The row that starts the range takes its bytes, stale or live: the
+        // indexes keep its entry. The other rows in it go.
+        let (mut rest, mut old) = (low, None);
+        if let Some((shape, live)) = first.filter(|(shape, _)| shape.offset == low) {
+            if live && inside == 1 && !shape.masked && shape.length == high - low {
+                return self.write_in_place(blob, shape.row, 0, part(low, high));
+            }
+            (inside, rest, old) = (inside - 1, low + CELL as i64, Some(shape.row));
         }
         if inside != 0 {
             self.execute(
                 StatementKind::Payload,
                 sql::CELLS_DROP,
-                &[&serial, &layer.gen, &low, &high],
+                &[&serial, &layer.gen, &rest, &high],
                 40,
             )?;
         }
+        let placed = placed && high - low >= PLACED_ROW as i64;
+        self.put_run(serial, layer, (low, old), part(low, high), (placed, blob))
+    }
+    /// One dense row at cell `at`, whose other cells hold no row: the row
+    /// `old` that starts there, or a new one. A `placed` row is stored as
+    /// zeros, which SQLite puts into its pages without building them in
+    /// memory, and its bytes go there straight from the caller's slice.
+    fn put_run<'a>(
+        &'a self,
+        serial: i64,
+        layer: &Layer,
+        (at, old): (i64, Option<i64>),
+        data: &[u8],
+        (placed, blob): (bool, &mut Option<Blob<'a>>),
+    ) -> OverlayResult<()> {
+        // A layer that lost bytes may keep a row of its first cell
+        // (`Overlay::shrink`), which only the upsert replaces.
+        let kept = old.is_none() && at == 0 && layer.epoch != 0;
+        let zeros = i32::try_from(data.len()).map(ZeroBlob);
+        let (value, bound): (&dyn ToSql, _) = match &zeros {
+            Ok(zeros) if placed && !kept => (zeros, 0),
+            _ => (&data, data.len() as u64),
+        };
+        let kind = StatementKind::Payload;
+        let row = match old {
+            Some(row) => {
+                self.execute(
+                    kind,
+                    sql::ROW_RENEW,
+                    &[&row, &layer.epoch, value],
+                    16 + bound,
+                )?;
+                row
+            }
+            None if bound != 0 => return self.put_dense(serial, layer, at, data),
+            None => {
+                let new: [&dyn ToSql; 5] = [&serial, &layer.gen, &at, &layer.epoch, value];
+                self.execute(kind, sql::RUN_INSERT, &new, 40)?;
+                self.connection.last_insert_rowid()
+            }
+        };
+        match bound {
+            0 => self.write_in_place(blob, row, 0, data),
+            _ => Ok(()),
+        }
+    }
+    /// Appends `source` to the last row of the layer when that is a dense row
+    /// of one cell that ends at byte `low` of `cell`, where the file ended:
+    /// one statement, which finds the row and changes it. False when the
+    /// cell holds no such row; then nothing has changed.
+    fn extend_row(
+        &self,
+        serial: i64,
+        layer: &Layer,
+        (cell, low): (i64, usize),
+        source: &[u8],
+    ) -> OverlayResult<bool> {
+        // Bytes of the cell below the cutoff are inherited: its row is masked.
+        if layer.cutoff > cell as u64 {
+            return Ok(false);
+        }
+        let changed = self.execute(
+            StatementKind::Payload,
+            sql::CELL_EXTEND,
+            &[&serial, &layer.gen, &cell, &(low as i64), &source],
+            32 + source.len() as u64,
+        )?;
+        Ok(changed == 1)
+    }
+    /// The bytes of `source` from `low` on in one partly covered cell. They
+    /// go in place where a dense row already holds that range. Bytes that
+    /// start the cell or go on from its dense row leave a dense row; only
+    /// bytes behind a gap need the validity mask. `vacant` states that the
+    /// layer holds no row of the cell, so none is read.
+    fn write_part<'a>(
+        &'a self,
+        serial: i64,
+        layer: &Layer,
+        (cell, low): (i64, usize),
+        source: &[u8],
+        vacant: bool,
+        blob: &mut Option<Blob<'a>>,
+    ) -> OverlayResult<()> {
+        let high = low + source.len();
+        let mut old = None;
+        let found = match vacant {
+            true => None,
+            false => self.covering(serial, layer.gen, cell, high)?,
+        };
+        if let Some((shape, stored)) = found {
+            let live = !self.stale(serial, layer, shape.offset, shape.epoch)?;
+            let within = cell - shape.offset + low as i64;
+            let held = !shape.masked && within + source.len() as i64 <= shape.length;
+            if live && held {
+                return self.write_in_place(blob, shape.row, within, source);
+            }
+            if live {
+                old = stored;
+            } else if shape.wide() {
+                // The upsert replaces a row of one cell, not a wider one.
+                self.drop_row(shape.row)?;
+            }
+        }
+        let (mut data, mut mask) = match old {
+            None if low == 0 => return self.put_dense(serial, layer, cell, source),
+            Some(old) if low == 0 && high >= old.data.len() => {
+                return self.put_dense(serial, layer, cell, source)
+            }
+            Some(old) if old.validity.is_none() && low <= old.data.len() => {
+                // The row ends inside `source`: what it keeps goes before it.
+                let mut data = old.data;
+                data.truncate(low);
+                data.extend_from_slice(source);
+                self.copied(high);
+                return self.put_dense(serial, layer, cell, &data);
+            }
+            Some(old) => old.parts()?,
+            None => (Vec::new(), Vec::new()),
+        };
+        // The bytes lie behind or beside a gap, which its mask tells from
+        // written zeros. A row ends at a written byte: at its old end or at
+        // the last of these.
+        if high > data.len() {
+            data.resize(high, 0);
+            mask.resize(high.div_ceil(8), 0);
+        }
+        data[low..high].copy_from_slice(source);
+        mark(&mut mask, low, high);
+        self.copied(source.len());
+        let validity = (!marked(&mask, data.len())).then_some(mask);
+        let stored = Some((data, validity));
+        self.store(serial, layer.gen, cell, layer.epoch, stored)
+    }
+    /// One dense row at cell `at`, bound from the caller's bytes. A row of
+    /// one cell that is there is replaced.
+    fn put_dense(&self, serial: i64, layer: &Layer, at: i64, data: &[u8]) -> OverlayResult<()> {
         self.execute(
             StatementKind::Payload,
             sql::CELL_PUT,
             &[
                 &serial,
                 &layer.gen,
-                &low,
+                &at,
                 &layer.epoch,
-                &part(low, high),
+                &data,
                 &None::<Vec<u8>>,
             ],
-            40 + (high - low) as u64,
+            40 + data.len() as u64,
         )?;
         Ok(())
     }
-    /// Bytes `[low, low + source.len())` of one partly covered cell.
-    #[allow(clippy::too_many_arguments)]
-    fn write_part<'a>(
-        &'a self,
-        serial: i64,
-        layer: &Layer,
-        cell: i64,
-        low: usize,
-        source: &[u8],
-        blob: &mut Option<Blob<'a>>,
-    ) -> OverlayResult<()> {
-        let mut old = None;
-        if let Some((shape, stored)) = self.covering(serial, layer.gen, cell)? {
-            let live = !self.stale(serial, layer, shape.offset, shape.epoch)?;
-            if shape.wide() {
-                if live {
-                    let at = cell - shape.offset + low as i64;
-                    return self.write_in_place(blob, shape.row, at, source);
-                }
-                // The upsert replaces a row of one cell, not a wider one.
-                self.drop_row(shape.row)?;
-            } else if live {
-                old = stored;
-            }
-        }
-        let mut window = match old {
-            Some(old) => old.expand(&self.payload_work)?,
-            None => Window::empty(&self.payload_work),
-        };
-        let high = low + source.len();
-        window.data[low..high].copy_from_slice(source);
-        window.set(low, high);
+    /// Counts bytes copied to build one cell.
+    fn copied(&self, bytes: usize) {
         let mut observed = self.payload_work.get();
-        observed.cell_copy_bytes = observed.cell_copy_bytes.saturating_add(source.len() as u64);
+        observed.cell_copy_bytes = observed.cell_copy_bytes.saturating_add(bytes as u64);
         self.payload_work.set(observed);
-        self.store(
-            serial,
-            layer.gen,
-            cell,
-            layer.epoch,
-            window.trim(&self.payload_work),
-        )
     }
     /// Local layers of one window over an owned source, composed in this one
     /// owner job. None means no local row: the file is entirely inherited.
@@ -274,11 +414,12 @@ impl Overlay {
         // offset to it before using the offsets in any payload queries.
         let start = offset.min(first.size);
         let end = offset.saturating_add(u64::from(length)).min(first.size);
+        let length = (end - start) as usize;
         let mut read = LocalRead {
             kind: first.kind,
             size: first.size,
             offset: start,
-            data: vec![0; (end - start) as usize],
+            data: vec![0; length],
             inherited: Vec::new(),
             span: None,
             base_root: None,
@@ -288,280 +429,123 @@ impl Overlay {
         if first.kind == InodeKind::Directory || start == end {
             return Ok(Some(read));
         }
+        let mut data = std::mem::take(&mut read.data);
+        let mut copied = 0_u64;
+        // Bytes `run` of the window, out of the row whose first byte is `cell`.
+        let mut copy = |cell: u64, bytes: &[u8], run: Range<usize>| {
+            let from = (start + run.start as u64 - cell) as usize;
+            let source = &bytes[from..from + run.len()];
+            copied += run.len() as u64;
+            data[run].copy_from_slice(source);
+        };
+        let slots = |from: u64, to: u64| {
+            (from.clamp(start, end) - start) as usize..(to.clamp(start, end) - start) as usize
+        };
         // One layer, no piece of it covering the window, and nothing of the
         // window below its fall-through cutoff: then that layer's rows hold
         // every stored byte of the window and each other byte is a local zero.
-        // No byte of the window is inherited, so the per-byte decision map the
-        // general path builds would only be filled as decided.
+        // No two rows of a layer hold the same byte, so nothing has to say
+        // which bytes are decided.
         if layers.len() == 1 && !first.referenced && first.cutoff <= start {
-            return self
-                .stored_window(serial, first, start, end, read)
-                .map(Some);
+            self.each_run(serial, first, (start, end), |cell, bytes, run| {
+                copy(cell, bytes, run);
+            })?;
+            read.data = data;
+            self.count_read(copied, length);
+            return Ok(Some(read));
         }
-        // 0: undecided, 1: decided locally (a written byte or a zero),
-        // n + 2: supplied by reference range n.
-        let mut decided = vec![0_u8; read.data.len()];
-        let mut observed = self.payload_work.get();
-        observed.read_window_zeroed_bytes = observed
-            .read_window_zeroed_bytes
-            .saturating_add((read.data.len() + decided.len()) as u64);
-        self.payload_work.set(observed);
-        let mut copied = 0_u64;
-        let mut open = decided.len();
-        let settle = |decided: &mut [u8], open: &mut usize, from: u64, to: u64| {
-            let range = &mut decided[(from.clamp(start, end) - start) as usize
-                ..(to.clamp(start, end) - start) as usize];
-            let free = range.iter().filter(|slot| **slot == 0).count();
-            *open -= free;
-            if free == 0 {
-                // Already decided: no byte-at-a-time pass over the range.
-            } else if free == range.len() {
-                range.fill(1);
-            } else {
-                // A byte a reference range supplies stays that range's.
-                for slot in range.iter_mut().filter(|slot| **slot == 0) {
-                    *slot = 1;
-                }
-            }
-        };
+        let mut decided = Decided::new(length);
         for (depth, layer) in layers.iter().enumerate() {
             if depth != 0 {
                 // A lower view ends at its own EOF; beyond it the byte is zero.
-                settle(&mut decided, &mut open, layer.size, end);
+                decided.take(slots(layer.size, end), |_| ());
             }
-            if open == 0 {
+            if decided.left() == 0 {
                 break;
             }
-            let rows = self.query(
-                StatementKind::Payload,
-                sql::CELL_RANGE,
-                &[
-                    &serial,
-                    &layer.gen,
-                    &((start - start % RUN) as i64),
-                    &(end as i64),
-                    &(start as i64),
-                ],
-                48,
-                |row| Ok((row.get::<_, i64>(0)?, Stored::decode(row, 1)?)),
-            )?;
-            for (cell, stored) in rows {
-                if self.stale(serial, layer, cell, stored.epoch)? {
-                    continue;
-                }
-                let cell = cell as u64;
-                let from = start.max(cell);
-                let to = end.min(cell + stored.data.len() as u64);
-                if from >= to {
-                    continue;
-                }
-                let slots = (from - start) as usize..(to - start) as usize;
-                // A dense row over bytes no higher layer decided is one copy.
-                // The check folds the whole range; it never stops byte by byte.
-                if stored.validity.is_none()
-                    && (open == decided.len()
-                        || decided[slots.clone()]
-                            .iter()
-                            .fold(0, |any, slot| any | slot)
-                            == 0)
-                {
-                    let source = &stored.data[(from - cell) as usize..(to - cell) as usize];
-                    read.data[slots.clone()].copy_from_slice(source);
-                    decided[slots.clone()].fill(1);
-                    copied += slots.len() as u64;
-                    open -= slots.len();
-                    continue;
-                }
-                for at in from..to {
-                    let (slot, index) = ((at - start) as usize, (at - cell) as usize);
-                    if decided[slot] == 0 && stored.valid(index) {
-                        read.data[slot] = stored.data[index];
-                        copied += 1;
-                        decided[slot] = 1;
-                        open -= 1;
-                    }
-                }
-            }
-            if layer.referenced && open != 0 {
+            self.each_run(serial, layer, (start, end), |cell, bytes, run| {
+                decided.take(run, |run| copy(cell, bytes, run));
+            })?;
+            if layer.referenced && decided.left() != 0 {
                 // Cells won inside this layer; its pieces decide what is left.
-                let window = (start, end);
-                open -= self.compose_pieces(serial, layer, window, &mut decided, &mut read)?;
+                self.compose_pieces(serial, layer, (start, end), &mut decided, &mut read)?;
             }
             // Nothing at or above the cutoff falls through to the lower view.
-            settle(&mut decided, &mut open, layer.cutoff, end);
-            if open == 0 {
-                break;
-            }
+            decided.take(slots(layer.cutoff, end), |_| ());
         }
-        if open == decided.len() {
-            // Nothing local in the window: every bit is set in one fill.
-            read.inherited = vec![u8::MAX; decided.len().div_ceil(8)];
-            if decided.len() % 8 != 0 {
-                let tail = read.inherited.len() - 1;
-                read.inherited[tail] = (1 << (decided.len() % 8)) - 1;
-            }
-            read.span = Some((start, end));
-        } else if open != 0 {
-            read.inherited = vec![0; decided.len().div_ceil(8)];
-            for (bits, states) in read.inherited.iter_mut().zip(decided.chunks(8)) {
-                for (bit, state) in states.iter().enumerate() {
-                    *bits |= u8::from(*state == 0) << bit;
-                }
-            }
-            let low = decided.iter().position(|state| *state == 0).unwrap_or(0);
-            let high = decided
-                .iter()
-                .rposition(|state| *state == 0)
-                .map_or(0, |slot| slot + 1);
-            read.span = Some((start + low as u64, start + high as u64));
+        read.data = data;
+        if decided.left() != 0 {
+            let (inherited, span) = decided.inherited();
+            read.span = Some((start + span.start as u64, start + span.end as u64));
+            read.inherited = inherited;
         }
-        if !read.references.is_empty() {
-            read.referenced = vec![0; decided.len().div_ceil(8)];
-            for (bits, states) in read.referenced.iter_mut().zip(decided.chunks(8)) {
-                for (bit, state) in states.iter().enumerate() {
-                    *bits |= u8::from(*state > 1) << bit;
-                }
-            }
-        }
-        let mut observed = self.payload_work.get();
-        observed.read_local_copy_bytes = observed.read_local_copy_bytes.saturating_add(copied);
-        observed.read_window_zeroed_bytes = observed
-            .read_window_zeroed_bytes
-            .saturating_add((read.inherited.len() + read.referenced.len()) as u64);
-        self.payload_work.set(observed);
+        self.count_read(copied, length + length.div_ceil(8) + read.referenced.len());
         Ok(Some(read))
     }
-    /// The window of a file that only its own layer decides, composed from
-    /// that layer's live rows: `compose_layers` without the decision map.
-    fn stored_window(
-        &self,
-        serial: i64,
-        layer: &Layer,
-        start: u64,
-        end: u64,
-        mut read: LocalRead,
-    ) -> OverlayResult<LocalRead> {
-        // A layer that never shrank (`height` 0) hides no row: every row its
-        // generation wrote is live, since only a shrink retires one and only a
-        // shrink raises the epoch. The window then needs no staleness lookup
-        // and no `Stored` per row: the bytes come straight out of the row.
-        if layer.height == 0 {
-            self.unshrunk_window(serial, layer, start, end, &mut read)?;
-            return Ok(read);
-        }
-        let rows = self.query(
-            StatementKind::Payload,
-            sql::CELL_RANGE,
-            &[
-                &serial,
-                &layer.gen,
-                &((start - start % RUN) as i64),
-                &(end as i64),
-                &(start as i64),
-            ],
-            48,
-            |row| Ok((row.get::<_, i64>(0)?, Stored::decode(row, 1)?)),
-        )?;
-        let mut copied = 0_u64;
-        for (cell, stored) in rows {
-            if self.stale(serial, layer, cell, stored.epoch)? {
-                continue;
-            }
-            let cell = cell as u64;
-            let from = start.max(cell);
-            let to = end.min(cell + stored.data.len() as u64);
-            if from >= to {
-                continue;
-            }
-            let slots = (from - start) as usize..(to - start) as usize;
-            let source = &stored.data[(from - cell) as usize..(to - cell) as usize];
-            if stored.validity.is_none() {
-                // A dense row over undecided bytes is one copy.
-                read.data[slots.clone()].copy_from_slice(source);
-                copied += slots.len() as u64;
-            } else {
-                // A masked row holds only the bytes its mask marks.
-                for (at, byte) in source.iter().enumerate() {
-                    if stored.valid((from - cell) as usize + at) {
-                        read.data[slots.start + at] = *byte;
-                        copied += 1;
-                    }
-                }
-            }
-        }
+    fn count_read(&self, copied: u64, zeroed: usize) {
         let mut observed = self.payload_work.get();
         observed.read_local_copy_bytes = observed.read_local_copy_bytes.saturating_add(copied);
         observed.read_window_zeroed_bytes = observed
             .read_window_zeroed_bytes
-            .saturating_add(read.data.len() as u64);
+            .saturating_add(zeroed as u64);
         self.payload_work.set(observed);
-        Ok(read)
     }
-    /// `stored_window` for a layer that never shrank: the window is copied
-    /// into `read.data` in place, from the row values themselves, so a row
-    /// of 8 slots (32 KiB) costs one borrow and one copy, not a `Vec<u8>`
-    /// per row and a second copy.
-    fn unshrunk_window(
+    /// The runs of written bytes in the window `[start, end)` that the live
+    /// rows of one layer hold, in order: the offset of the row's first byte,
+    /// the row's bytes and the bytes of the window the run is.
+    fn each_run(
         &self,
         serial: i64,
         layer: &Layer,
-        start: u64,
-        end: u64,
-        read: &mut LocalRead,
+        (start, end): (u64, u64),
+        mut take: impl FnMut(u64, &[u8], Range<usize>),
     ) -> OverlayResult<()> {
-        let mut data = std::mem::take(&mut read.data);
-        let mut copied = 0_u64;
-        self.query(
-            StatementKind::Payload,
-            sql::CELL_RANGE,
-            &[
-                &serial,
-                &layer.gen,
-                &((start - start % RUN) as i64),
-                &(end as i64),
-                &(start as i64),
-            ],
-            48,
-            |row| {
-                let cell = row.get::<_, i64>(0)? as u64;
-                let bytes = row.get_ref(2)?.as_bytes()?;
-                let from = start.max(cell);
-                let to = end.min(cell + bytes.len() as u64);
-                if from >= to {
-                    return Ok(());
-                }
-                let slots = (from - start) as usize..(to - start) as usize;
-                let source = &bytes[(from - cell) as usize..(to - cell) as usize];
-                let mask = row.get_ref(3)?;
-                if matches!(mask, rusqlite::types::ValueRef::Null) {
-                    // A dense row is one copy of its bytes.
-                    data[slots.clone()].copy_from_slice(source);
-                    copied += slots.len() as u64;
-                } else {
-                    // A masked row holds only the bytes its mask marks.
-                    let mask = mask.as_bytes()?;
-                    for (at, byte) in source.iter().enumerate() {
-                        let index = (from - cell) as usize + at;
-                        if mask
-                            .get(index / 8)
-                            .is_some_and(|bits| bits & (1 << (index % 8)) != 0)
-                        {
-                            data[slots.start + at] = *byte;
-                            copied += 1;
-                        }
-                    }
-                }
+        let mut row = |cell: u64, bytes: &[u8], mask: Option<&[u8]>| {
+            let (from, to) = (start.max(cell), end.min(cell + bytes.len() as u64));
+            if from >= to {
+                return;
+            }
+            let (slot, first) = ((from - start) as usize, (from - cell) as usize);
+            let last = (to - cell) as usize;
+            match mask {
+                None => take(cell, bytes, slot..slot + last - first),
+                Some(mask) => mask_runs(mask, first..last)
+                    .map(|run| slot + run.start - first..slot + run.end - first)
+                    .for_each(|run| take(cell, bytes, run)),
+            }
+        };
+        let window: [&dyn ToSql; 5] = [
+            &serial,
+            &layer.gen,
+            &((start - start % RUN) as i64),
+            &(end as i64),
+            &(start as i64),
+        ];
+        let kind = StatementKind::Payload;
+        // A layer without a shrink step (`height` 0) hides no row: every row
+        // it holds is live, since only a shrink retires one, and it leaves a
+        // step for each row it does not delete. The window then needs no
+        // staleness lookup and no `Stored` for each row: the bytes come
+        // straight out of the row.
+        if layer.height == 0 {
+            self.query(kind, sql::CELL_RANGE, &window, 48, |held| {
+                row(
+                    held.get::<_, i64>(0)? as u64,
+                    held.get_ref(2)?.as_blob()?,
+                    held.get_ref(3)?.as_blob_or_null()?,
+                );
                 Ok(())
-            },
-        )?;
-        read.data = data;
-        let mut observed = self.payload_work.get();
-        observed.read_local_copy_bytes = observed.read_local_copy_bytes.saturating_add(copied);
-        observed.read_window_zeroed_bytes = observed
-            .read_window_zeroed_bytes
-            .saturating_add(read.data.len() as u64);
-        self.payload_work.set(observed);
+            })?;
+            return Ok(());
+        }
+        let rows = self.query(kind, sql::CELL_RANGE, &window, 48, |held| {
+            Ok((held.get::<_, i64>(0)?, Stored::decode(held, 1)?))
+        })?;
+        for (cell, stored) in rows {
+            if !self.stale(serial, layer, cell, stored.epoch)? {
+                row(cell as u64, &stored.data, stored.validity.as_deref());
+            }
+        }
         Ok(())
     }
 }
-impl Overlay {}
