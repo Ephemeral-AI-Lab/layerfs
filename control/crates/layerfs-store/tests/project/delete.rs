@@ -685,6 +685,84 @@ fn the_worker_removes_only_its_entry_for_the_recorded_stack() {
 }
 
 #[test]
+fn a_hintless_worker_delete_keeps_a_same_named_project_of_another_stack() {
+    let root = home("worker-entry-hintless");
+    let store = "shop";
+    project_record(&root, store, "shop", stack(21));
+    project_record(&root, store, "zapp", stack(22));
+    let removed = remove_worker_entry(&root, store, stack(22), None).unwrap();
+    assert_eq!(removed.as_deref(), Some("zapp"));
+    assert!(
+        paths::project_dir(&root, store, "shop").is_dir(),
+        "the Store-named project of another Stack stays"
+    );
+    assert!(!paths::project_dir(&root, store, "zapp").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_hintless_worker_delete_falls_back_to_the_store_name_without_a_stack() {
+    let root = home("worker-entry-nostack");
+    let store = "shop";
+    write_record(
+        &paths::project_record(&root, store, store),
+        &SdkValue::map([
+            ("v", SdkValue::Int(1)),
+            ("name", t(store)),
+            ("created", SdkValue::Int(1)),
+        ]),
+    )
+    .unwrap();
+    std::fs::create_dir_all(paths::project_dir(&root, store, store)).unwrap();
+    project_record(&root, store, "zapp", stack(22));
+    let removed = remove_worker_entry(&root, store, stack(22), None).unwrap();
+    assert_eq!(removed.as_deref(), Some("zapp"));
+    assert!(
+        paths::project_dir(&root, store, store).is_dir(),
+        "a Store-named record with no Stack id stays when another entry names the Stack"
+    );
+    assert!(!paths::project_dir(&root, store, "zapp").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_hintless_worker_delete_keeps_a_store_named_project_of_another_stack_when_nothing_matches() {
+    let root = home("worker-entry-other-stack-only");
+    let store = "shop";
+    project_record(&root, store, "shop", stack(21));
+    let removed = remove_worker_entry(&root, store, stack(22), None).unwrap();
+    assert_eq!(removed, None);
+    assert!(
+        paths::project_dir(&root, store, "shop").is_dir(),
+        "a Store-named project of another Stack stays when no entry names the requested Stack"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_hintless_worker_delete_falls_back_only_when_no_entry_names_the_stack() {
+    let root = home("worker-entry-nostack-only");
+    let store = "shop";
+    write_record(
+        &paths::project_record(&root, store, store),
+        &SdkValue::map([
+            ("v", SdkValue::Int(1)),
+            ("name", t(store)),
+            ("created", SdkValue::Int(1)),
+        ]),
+    )
+    .unwrap();
+    std::fs::create_dir_all(paths::project_dir(&root, store, store)).unwrap();
+    let removed = remove_worker_entry(&root, store, stack(22), None).unwrap();
+    assert_eq!(removed.as_deref(), Some("shop"));
+    assert!(
+        !paths::project_dir(&root, store, store).exists(),
+        "a record with no Stack id still matches the Store name"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn a_worker_reply_names_the_stack_and_deleted_ms() {
     use layerfs_store::data::project::frame::DeleteReply;
     let first = stack(13);

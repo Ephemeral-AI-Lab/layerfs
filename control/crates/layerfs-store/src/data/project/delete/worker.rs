@@ -188,16 +188,27 @@ pub fn remove_worker_entry(
         None => paths::names(&paths::store_dir(root, store).join("project")).map_err(failed)?,
     };
     let mut removed = None;
+    let mut fallback = None;
     for name in names {
         let record = paths::project_record(root, store, &name);
         let Some(value) = layerfs_home::disk::read_record(&record)? else {
             continue;
         };
-        let matches = ProjectRecord::from_record(store, &name, value).stack_id() == Some(stack)
-            || name == store;
-        if matches {
+        let recorded = ProjectRecord::from_record(store, &name, value).stack_id();
+        // A recorded Stack matches only itself. The Store-name fallback is
+        // only for a record that never stored a usable Stack id, and only
+        // when no entry names the requested Stack.
+        if recorded == Some(stack) {
             remove_tree(&paths::project_dir(root, store, &name))?;
             removed.get_or_insert(name);
+        } else if recorded.is_none() && name == store {
+            fallback = Some(name);
+        }
+    }
+    if removed.is_none() {
+        if let Some(name) = fallback {
+            remove_tree(&paths::project_dir(root, store, &name))?;
+            removed = Some(name);
         }
     }
     Ok(removed)
