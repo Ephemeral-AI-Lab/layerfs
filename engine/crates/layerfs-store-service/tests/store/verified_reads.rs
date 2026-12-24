@@ -23,7 +23,7 @@ use layerfs_storage::port::ObjectKey;
 use layerfs_storage::Storage;
 use layerfs_store_service::store::{checked_base, StorePorts};
 use layerfs_store_service::StoreService;
-use layerfs_vfs::{BaseView, Need, VisitFacts};
+use layerfs_vfs::{BaseView, Need, SiblingReads, VisitFacts};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
@@ -618,6 +618,35 @@ fn every_record_form_reads_cold_through_the_ports_to_its_own_identity() {
         "plain-byte sibling wrapper must increment ClientWork::default_verified_fallbacks"
     );
 
+    service.close().unwrap();
+    fixture.cleanup();
+}
+
+/// An object that what an operation reads ahead cannot have fails apart from
+/// it; its own first failure stays its answer, and so does a guess's that was
+/// the whole demand's.
+#[test]
+fn a_failed_guess_is_not_its_operations_failure() {
+    let (fixture, snapshot) = committed("verified-guess");
+    let service = open(&fixture, "overlay-guess.sqlite");
+    let ports = service.store.ports(snapshot.scope);
+    let absent = [ObjectId::for_bytes(b"no object of this Store")];
+    let guessing = ports.guessing().unwrap();
+    let refused = guessing.read_canonical_batch(&absent);
+    assert_eq!(refused, Err(ContentError::MissingObject));
+    let own = ports.client();
+    let present = [snapshot.effective_root];
+    assert_eq!(own.read_canonical_batch(&present).unwrap().len(), 1);
+    assert_eq!(own.read_canonical_batch(&absent), refused);
+    let after = own.read_canonical_batch(&[ObjectId::for_bytes(b"another one")]);
+    assert_eq!(after, refused);
+    let ports = service.store.ports(snapshot.scope);
+    let guessing = ports.guessing().unwrap();
+    // A whole-demand failure: no reader may begin a demand from here on.
+    service.store.stop_reads();
+    assert!(ports.failure().unwrap().is_none());
+    guessing.read_canonical_batch(&absent).unwrap_err();
+    assert!(!ports.failure().unwrap().unwrap().object_owned());
     service.close().unwrap();
     fixture.cleanup();
 }

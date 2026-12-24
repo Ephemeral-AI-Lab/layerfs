@@ -447,6 +447,7 @@ fn inherited_values(
                 )
             })
             .collect();
+        base.look_at_files(page.directory().serial());
         base.client().provide_lengths_in_directory(
             (base.identity().0, page.directory().serial()),
             &roots,

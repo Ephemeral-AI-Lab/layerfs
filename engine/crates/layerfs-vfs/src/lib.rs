@@ -49,6 +49,7 @@ pub use facts::{BaseFacts, Need, VisitFacts};
 pub use install::PreparedBase;
 pub use job::plan::{MutationInputFailure, MutationPlan, MutationStage};
 pub use job::run::{JobOutcome, NamespaceJob};
+pub use layerfs_content::filesystem::{inode_number, inode_serial, InodeNumberRefusal, ROOT_INODE};
 pub use list::ViewListing;
 pub use operation::{Operation, Outcome, Position, Refusal, Time, WriteData};
 pub use operations::file::recognize::{
@@ -58,7 +59,6 @@ pub use operations::kernel::directory::{
     KernelDirectoryBatch, KernelDirectoryEntry, KernelDirectoryListing, KernelDirectoryRead,
     KernelDirectoryVisit, KernelDirectoryWindow,
 };
-pub use operations::kernel::inode::{inode_number, inode_serial, InodeNumberRefusal, ROOT_INODE};
 pub use operations::kernel::lookup::{
     Decided, KernelReadDecision, KernelReadFailure, KernelReadOperation, KernelReadOutcome,
     KernelReadValue,

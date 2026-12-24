@@ -94,6 +94,9 @@ impl Operation {
     }
 }
 
+/// Unit name, the call of it that runs the action, and the action.
+type Action = (&'static str, u64, Box<dyn FnOnce() + Send>);
+
 #[derive(Default)]
 struct State {
     issued: u64,
@@ -101,6 +104,8 @@ struct State {
     calls: BTreeMap<&'static str, u64>,
     /// Unit name, the call of it that fails, and its failure.
     fault: Option<(&'static str, u64, AcquisitionError)>,
+    /// Unit name, the call of it that waits for the action, and the action.
+    action: Option<Action>,
     largest_read: usize,
     largest_write: usize,
 }
@@ -135,6 +140,10 @@ impl MemoryAcquisition {
     /// Makes the `call`-th call (from one) of `unit` fail with `error`.
     pub fn fail(&self, unit: &'static str, call: u64, error: AcquisitionError) {
         self.state.lock().unwrap().fault = Some((unit, call, error));
+    }
+    /// Does `action` before the `call`-th call (from one) of `unit`.
+    pub fn before(&self, unit: &'static str, call: u64, action: impl FnOnce() + Send + 'static) {
+        self.state.lock().unwrap().action = Some((unit, call, Box::new(action)));
     }
     /// Operations whose record still exists, with rows each still holds.
     pub fn operations(&self) -> Vec<(u64, Phase, u64)> {
@@ -172,6 +181,10 @@ impl MemoryAcquisition {
         let call = state.calls.entry(name).or_insert(0);
         *call += 1;
         let call = *call;
+        let due = |(unit, at, _): &mut (_, u64, _)| *unit == name && *at == call;
+        if let Some((_, _, action)) = state.action.take_if(due) {
+            action();
+        }
         if let Some((_, _, error)) = state
             .fault
             .take_if(|(unit, at, _)| *unit == name && *at == call)

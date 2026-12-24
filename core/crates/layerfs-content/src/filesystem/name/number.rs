@@ -6,7 +6,8 @@
 //! not one. One rule for both routes keeps a file's number the same
 //! whichever route a program sees it through. git records it in `.git/index`: a
 //! number that differed between a host's NFS mount and a Sandbox's FUSE
-//! mount made git read and hash every tracked file again (#1254).
+//! mount made git read and hash every tracked file again (#1254). Project Init
+//! writes it into the git indexes it imports.
 
 /// The kernel inode number of the mount's root.
 pub const ROOT_INODE: u64 = 1;

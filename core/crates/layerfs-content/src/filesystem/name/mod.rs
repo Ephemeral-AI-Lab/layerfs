@@ -1,7 +1,9 @@
-//! Names in a filesystem: canonical paths, scoped inode identities and symlink targets.
+//! Names in a filesystem: canonical paths, scoped inode identities, the numbers
+//! mounts show for them and symlink targets.
 //!
 //! Entry module: declarations only.
 
 pub mod identity;
+pub mod number;
 pub mod path;
 pub mod symlink;

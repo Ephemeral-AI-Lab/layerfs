@@ -98,7 +98,10 @@ pub struct StorePorts {
     scope: ObjectId,
     reader: Result<Arc<ReadSession>, Arc<PortError>>,
     captured_reads: Option<Arc<CapturedLocators>>,
-    failure: Mutex<Option<Arc<PortError>>>,
+    failure: Arc<Mutex<Option<Arc<PortError>>>>,
+    /// Whether these read what their operation may turn out not to need: an
+    /// object's own failure is then not the operation's.
+    guesses: bool,
     attempting: AtomicBool,
 }
 impl Store {
@@ -133,7 +136,8 @@ impl Store {
                     .map_err(|e| Arc::new(PortError::ReadAdmission(e))),
             },
             captured_reads,
-            failure: Mutex::new(None),
+            failure: Arc::default(),
+            guesses: false,
             attempting: AtomicBool::new(false),
         })
     }
@@ -149,12 +153,20 @@ impl StorePorts {
     /// Fresh demand custody over the same scope and opened reader. A failure in
     /// it stays there and never becomes this operation's.
     pub fn fresh(&self) -> Arc<Self> {
+        self.over_the_same(Arc::default(), false)
+    }
+    fn over_the_same(
+        &self,
+        failure: Arc<Mutex<Option<Arc<PortError>>>>,
+        guesses: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             store: self.store.clone(),
             scope: self.scope,
             reader: self.reader.clone(),
             captured_reads: self.captured_reads.clone(),
-            failure: Mutex::new(None),
+            failure,
+            guesses,
             attempting: AtomicBool::new(false),
         })
     }
@@ -195,7 +207,7 @@ impl StorePorts {
         &self,
         call: impl FnOnce() -> Result<T, Arc<PortError>>,
     ) -> Result<T, Arc<PortError>> {
-        self.attempt_keeping(call, |_| true)
+        self.attempt_keeping(call, |error| !(self.guesses && error.object_owned()))
     }
     /// [`Self::attempt`], retaining as this operation's failure only the
     /// failures `retain` names.
@@ -384,6 +396,9 @@ impl AuthenticatedObjects for StorePorts {
     }
 }
 impl SiblingReads for StorePorts {
+    fn guessing(&self) -> Option<Arc<CanonicalClient>> {
+        Some(self.over_the_same(self.failure.clone(), true).client())
+    }
     fn read_siblings(&self, ids: &[ObjectId]) -> ContentResult<Vec<ContentResult<Vec<u8>>>> {
         Ok(self
             .read_siblings_verified(ids)?

@@ -128,6 +128,7 @@ impl BaseView {
         name: &PathName,
         first: Resolved,
     ) -> WorkspaceResult<()> {
+        self.look_at_files(parent);
         let directory = self.inode(parent)?.value;
         let page = list_after(
             self.client.as_ref(),
