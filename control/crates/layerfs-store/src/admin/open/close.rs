@@ -245,13 +245,19 @@ pub fn close_idle_report(idle: Duration) -> Vec<(PathBuf, Result<CloseReport, Sd
             })
             .collect()
     };
-    names
+    let closed: Vec<_> = names
         .into_iter()
         .filter_map(|path| {
             let result = close_if_idle(&path, idle)?;
             Some((path, result))
         })
-        .collect()
+        .collect();
+    // the reaper closes a Store, and frees its caches, long after its last
+    // call was noted; a pass that closed nothing leaves an idle worker asleep
+    if !closed.is_empty() {
+        crate::admin::heap::FREED.note();
+    }
+    closed
 }
 
 pub(super) fn is_idle(entry: &Entry, idle: Duration) -> bool {

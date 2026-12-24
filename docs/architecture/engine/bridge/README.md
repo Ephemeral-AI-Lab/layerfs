@@ -53,6 +53,7 @@ by [Control: Machines](../../control/machines/workers-and-reach.md).
 | Routes the first record | `InitialRecord::decode` chooses `Control(Call)` or `Install(StoreManifest)` by magic; anything else is refused with no fallback | [`initial_record.rs`](../../../../engine/crates/layerfs-protocol/src/initial_record.rs) |
 | Resolves names with a deadline | `resolve_within` / `resolve_all_within`: numeric IPs directly; otherwise one `getent ahosts` (Linux; in a Sandbox with the runtime layer, `LAYERFS_SANDBOX_RUNTIME`, the bundle's `getent` run by the bundle's loader) or `dscacheutil` (macOS) child, output at most 64 KiB, killed and reaped on every exit; `TimedOut` at the deadline; no shell, no retry, no resolver thread | [`network.rs`](../../../../engine/crates/layerfs-os/src/network.rs) |
 | Names a local process | `LocalProcess { pid, start, boot }` (Linux, macOS) | [`process/identity.rs`](../../../../engine/crates/layerfs-os/src/process/identity.rs) |
+| Keeps a long-running process's heap small | `trim_when_quiet`, the one trim thread of a daemon and of a machine's worker, and `WORKER_HEAP`, the `GLIBC_TUNABLES` settings a worker needs for it ([Daemon: giving memory back](../daemon/README.md#giving-memory-back)) | [`process/quiet.rs`](../../../../engine/crates/layerfs-os/src/process/quiet.rs) |
 
 ### Control records
 

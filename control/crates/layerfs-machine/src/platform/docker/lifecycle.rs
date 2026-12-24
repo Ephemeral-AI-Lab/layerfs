@@ -11,6 +11,7 @@ use super::status::{guest, inspect, not_ours, run, WORKER_ROLE};
 use crate::platform::error::{Code, MachineError};
 use crate::setup::spec::{Bundle, Running, Spec, DATA, STATE, WORKER_LOG, WORKER_PORT};
 use crate::setup::{tool, worker};
+use layerfs_os::process::WORKER_HEAP;
 use std::path::Path;
 use std::time::Duration;
 
@@ -32,8 +33,9 @@ const RESOLVED: &str = "/run/systemd/resolve";
 /// limit) and the worker's log as every launcher does
 /// ([`worker::log_start`]), writes its pid (the worker's, once it becomes
 /// it) where the readiness look reads it, waits (bounded) for its secret,
-/// then becomes the worker, whose output is appended to that log: on the
-/// data volume, it stays when the next start replaces the container.
+/// then becomes the worker, with the glibc setting it needs
+/// ([`WORKER_HEAP`], #1458) and its output appended to that log: on
+/// the data volume, it stays when the next start replaces the container.
 /// Before anything else is exec'd into the container's cgroup namespace,
 /// its processes move to a leaf and its root gives Sandboxes the memory and
 /// pids controllers ([`worker::CGROUP_LEAF`], layerfs-project#182 L4); each
@@ -58,6 +60,7 @@ chmod 755 /layerfs/data /layerfs/data/store /layerfs/data/sandbox
 echo $$ > /layerfs/state/worker.pid
 i=0
 while [ ! -s /layerfs/state/secret ]; do i=$((i+1)); [ $i -le 600 ] || exit 1; sleep 0.1; done
+export GLIBC_TUNABLES={WORKER_HEAP}
 exec /layerfs/bundle/layerfs worker >> "$LAYERFS_WORKER_LOG" 2>&1"#,
         worker::log_start(),
         worker::CGROUP_LEAF

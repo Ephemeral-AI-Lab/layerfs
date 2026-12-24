@@ -35,6 +35,7 @@ request carries what its operation needs. Which calls take a worker is the
             LAYERFS_WORKER_LISTEN=<bind>:7070
             LAYERFS_WORKER_SECRET=/layerfs/state/secret
             LAYERFS_WORKER_INCARNATION=<the start's ordered token>
+            GLIBC_TUNABLES=glibc.malloc.mmap_threshold=8388608:glibc.malloc.trim_threshold=4194304
             >> /layerfs/data/log/worker.log   (rotated first, see below)
  4 ready    guest /proc/net/tcp listens on the port AND host 127.0.0.1:<port>
             accepts; every 200 ms, at most 60 s
@@ -146,6 +147,24 @@ output to `/layerfs/data/log/worker.log` (`$LAYERFS_WORKER_LOG`; folder
 | `tool::detach`: a helper reparented to init, stderr to a log, pid returned | 10 s to start | same |
 | `vm::call`, `checked`: one provider CLI call | 30 s; 120 s create; 300 s boot | [`setup/vm.rs`](../../../../control/crates/layerfs-machine/src/setup/vm.rs) |
 | `vm::recorded_port`, `new_port`: the worker's host port | — | same |
+
+### Giving memory back
+
+A worker serves each call on a thread of its own, and glibc keeps what
+those threads freed in its arenas. The worker gives it back as a daemon
+does ([Daemon: giving memory back](../../engine/daemon/README.md#giving-memory-back)),
+in two parts that need each other: without the fixed `mmap` threshold, much
+of the freed memory lies where `malloc_trim` leaves it.
+
+| Part | What | Source |
+| --- | --- | --- |
+| Fixed `mmap` and trim thresholds | Each launcher starts the worker with `GLIBC_TUNABLES=glibc.malloc.mmap_threshold=8388608:glibc.malloc.trim_threshold=4194304`: a block of 8 MiB or more (an encode region) is mapped and given back when freed, and an arena keeps at most 4 MiB free at its top, enough for small calls to use again. The number of arenas is not limited, as a daemon's is, but by glibc's own eight per processor: with all of them in use at once, up to 32 MiB per processor could stay ([backends](../sandboxes/backends.md)) | [`setup/worker.rs`](../../../../control/crates/layerfs-machine/src/setup/worker.rs), [`docker/lifecycle.rs`](../../../../control/crates/layerfs-machine/src/platform/docker/lifecycle.rs), [`process/quiet.rs`](../../../../engine/crates/layerfs-os/src/process/quiet.rs) (`WORKER_HEAP`) |
+| Trim once quiet | The daemon's loop: one `malloc_trim(0)` after 2 s with no note, or 10 s after a burst's first note. Started by the `layerfs worker` process alone; where the OS refuses its thread, one log line, and the worker serves on | [`layerfs-cli/src/worker.rs`](../../../../api/crates/layerfs-cli/src/worker.rs), [`process/quiet.rs`](../../../../engine/crates/layerfs-os/src/process/quiet.rs) |
+| Noted: a served operation | After its answer, or its panic: every operation but those of `ops::READ_ONLY`, `store.diagnose` counted in. A Store call is noted whether it reads or writes (`store.call`), so one that comes alone is followed by one trim | [`worker/connection.rs`](../../../../api/crates/layerfs-api/src/worker/connection.rs), [`worker/ops.rs`](../../../../api/crates/layerfs-api/src/worker/ops.rs) (`frees_memory`) |
+| Noted: a Store closed unused | The reaper closes a Store 60 s after its last call, long after that call's trim; a pass that closed one is noted, an empty one is not | [`admin/open/close.rs`](../../../../control/crates/layerfs-store/src/admin/open/close.rs), [`admin/heap.rs`](../../../../control/crates/layerfs-store/src/admin/heap.rs) |
+
+The host worker (`layerfs worker --host`) is given neither: it ends itself
+once idle.
 
 ### Where the worker listens
 

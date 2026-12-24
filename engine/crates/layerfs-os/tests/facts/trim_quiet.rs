@@ -1,9 +1,9 @@
-//! When the daemon gives freed memory back (layerfs-project#352): once per
-//! burst of Commits and unmounts, after it stays quiet, and by the longest
+//! When a daemon or a worker gives freed memory back (layerfs-project#352,
+//! #1458): once per burst of notes, after it stays quiet, and by the longest
 //! wait under a steady stream. The loop runs with short periods and a
 //! counting trim; every wait is bounded. A burst's notes come `STILL / 20`
 //! apart, so only a scheduler stall of over 380 ms could end it early.
-use layerfs_daemon::application::internals::{trim_after_quiet, Quiet};
+use layerfs_os::process::{trim_after_quiet, Quiet};
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},

@@ -101,7 +101,12 @@ pub(super) fn serve(server: &Server, stream: TcpStream) {
     };
     // the operation, once its request is read
     let mut op = None;
-    let panic = match catch_unwind(AssertUnwindSafe(|| exchange(server, &mut wire, &mut op))) {
+    let ended = catch_unwind(AssertUnwindSafe(|| exchange(server, &mut wire, &mut op)));
+    // after its answer, with everything the operation held dropped
+    if op.as_deref().is_some_and(ops::frees_memory) {
+        layerfs_store::admin::heap::FREED.note();
+    }
+    let panic = match ended {
         Ok(()) => return,
         Err(panic) => panic,
     };

@@ -4,6 +4,7 @@
 #[cfg(feature = "store-fault")]
 #[doc(hidden)]
 pub mod fault;
+pub mod heap;
 pub mod host_worker;
 pub mod maintenance;
 pub mod open;

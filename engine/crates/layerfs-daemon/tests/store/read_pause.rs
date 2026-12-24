@@ -5,8 +5,9 @@
 //! Workspace's own reader.
 use crate::installed;
 use layerfs_content::filesystem::PathName;
-use layerfs_daemon::application::internals::{serving_service, trim_after_quiet, Quiet};
+use layerfs_daemon::application::internals::serving_service;
 use layerfs_history::{HistoryCatalog, WorkspaceId};
+use layerfs_os::process::{trim_after_quiet, Quiet};
 use layerfs_persistence::SqliteHandles;
 use layerfs_store_service::store::{checked_base, open::open_store_observed};
 use layerfs_store_service::{Owner, OwnerConfig};

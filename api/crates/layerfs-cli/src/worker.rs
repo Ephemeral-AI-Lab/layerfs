@@ -8,7 +8,9 @@
 //! `LAYERFS_WORKER_ROOT` names another, for tests), until `machine.stop`
 //! ends it. As it starts it prepares the machine for its Sandboxes' own
 //! networks (`prepare_network`): its port closed to their commands when it
-//! listens on a non-loopback address, and the firewall table written. It never stops by itself (#535 D11: lifecycle is manual).
+//! listens on a non-loopback address, and the firewall table written. It
+//! gives the memory its calls freed back to the kernel once quiet (#1458).
+//! It never stops by itself (#535 D11: lifecycle is manual).
 use layerfs_api::worker::{prepare_network, serve_with_incarnation};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -49,6 +51,12 @@ fn run() -> Result<(), String> {
         .local_addr()
         .map_err(|why| format!("cannot read the address of {listen}: {why}"))?;
     crate::output::diagnostic(&format!("layerfs worker: {}", prepare_network(address)));
+    // a worker without its watcher still serves: it keeps what its calls freed
+    if let Err(why) = layerfs_os::process::trim_when_quiet(&layerfs_store::admin::heap::FREED) {
+        crate::output::diagnostic(&format!(
+            "layerfs worker: heap trim watcher not started: {why}"
+        ));
+    }
     serve_with_incarnation(listener, secret, PathBuf::from(root), incarnation)
         .map_err(|why| format!("the worker stopped: {why}"))?;
     Ok(())

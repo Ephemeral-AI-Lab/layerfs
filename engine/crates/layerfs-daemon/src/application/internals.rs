@@ -21,8 +21,6 @@ pub use super::connection::slots::{
 #[doc(hidden)]
 pub use super::startup::serving::service as serving_service;
 #[doc(hidden)]
-pub use super::startup::trim::{run as trim_after_quiet, Quiet};
-#[doc(hidden)]
 pub use super::table::Table;
 
 #[doc(hidden)]

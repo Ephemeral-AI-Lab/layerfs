@@ -8,9 +8,9 @@
 //! child custody both the daemon's NFS helpers and the macOS driver's
 //! `umount -f` use after a KILL (`retained.rs`), and the macOS mount table
 //! under a deadline (`mount_table.rs`), and freed heap memory given back to
-//! the kernel (`trim.rs`, the fourth audited file, layerfs-project#352). It
-//! sits below the
-//! control layer so the home and the drivers share it without an edge
+//! the kernel (`trim.rs`, the fourth audited file, layerfs-project#352) once
+//! the process that freed it goes quiet (`quiet.rs`, #1458). It sits below
+//! the control layer so the home and the drivers share it without an edge
 //! between them.
 #[cfg(target_os = "macos")]
 mod darwin;
@@ -21,6 +21,7 @@ mod identity;
 mod inherit;
 #[cfg(target_os = "linux")]
 mod linux;
+mod quiet;
 mod retained;
 mod trim;
 #[cfg(target_os = "macos")]
@@ -34,5 +35,6 @@ pub use identity::{pid, LocalProcess, Stat};
 pub use inherit::close_inherited;
 #[cfg(target_os = "linux")]
 pub use linux::{boot, processes, stat};
+pub use quiet::{trim_after_quiet, trim_when_quiet, Quiet, WORKER_HEAP};
 pub use retained::Retained;
 pub use trim::{trim, TRIMS};

@@ -10,6 +10,7 @@ use crate::setup::spec::{
     Bundle, Endpoint, Spec, BUNDLE, DATA, IMAGE, STATE, WORKER_LOG, WORKER_PORT,
 };
 use layerfs_home::log::rotate::ROTATE_AT;
+use layerfs_os::process::WORKER_HEAP;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::Path;
 use std::thread;
@@ -87,8 +88,9 @@ fi"#;
 /// command line is still exactly the bundle's `layerfs worker`: a guest
 /// that restarted reuses pids, even this script's own), then starts it
 /// detached as root, its settings in its environment, its secret in a file
-/// and its output appended to its log ([`log_start`]). It serves until
-/// `machine.stop` ends it (#535 D11).
+/// and its output appended to its log ([`log_start`]). glibc reads its
+/// setting ([`WORKER_HEAP`]) only as the worker starts, so it is set
+/// here (#1458). It serves until `machine.stop` ends it (#535 D11).
 fn launch_script() -> String {
     format!(
         r#"s=/layerfs/state
@@ -103,7 +105,7 @@ fi
 LAYERFS_WORKER_LOG="$3"
 {}
 {CGROUP_LEAF}
-LAYERFS_WORKER_LISTEN="$1" LAYERFS_WORKER_SECRET=$s/secret LAYERFS_WORKER_INCARNATION="$4" setsid nohup "$2/layerfs" worker >> "$LAYERFS_WORKER_LOG" 2>&1 < /dev/null &
+LAYERFS_WORKER_LISTEN="$1" LAYERFS_WORKER_SECRET=$s/secret LAYERFS_WORKER_INCARNATION="$4" GLIBC_TUNABLES={WORKER_HEAP} setsid nohup "$2/layerfs" worker >> "$LAYERFS_WORKER_LOG" 2>&1 < /dev/null &
 echo $! > $s/worker.pid"#,
         log_start()
     )

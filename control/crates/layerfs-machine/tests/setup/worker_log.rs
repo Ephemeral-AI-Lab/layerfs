@@ -95,12 +95,14 @@ fn docker_bounds_the_container_log_and_its_entry_appends_to_the_worker_log() {
         r#"mv -f "$LAYERFS_WORKER_LOG" "${LAYERFS_WORKER_LOG%.log}.1.log""#,
         "echo $$ > /layerfs/state/worker.pid",
         "while [ ! -s /layerfs/state/secret ]",
+        // glibc reads it only as the worker starts (#1458)
+        "\nexport GLIBC_TUNABLES=glibc.malloc.mmap_threshold=8388608:glibc.malloc.trim_threshold=4194304\n",
         r#"exec /layerfs/bundle/layerfs worker >> "$LAYERFS_WORKER_LOG" 2>&1"#,
     ];
     let places: Vec<usize> = order.iter().map(|part| at(&run, part)).collect();
     assert!(places.windows(2).all(|pair| pair[0] < pair[1]), "{run}");
     assert!(
-        run.trim_end().ends_with(order[5]),
+        run.trim_end().ends_with(order[6]),
         "the worker is the entry's last command: {run}"
     );
     assert!(
@@ -245,7 +247,8 @@ exit 0"#,
         r#"mkdir -p "${LAYERFS_WORKER_LOG%/*}""#,
         r#"[ "$(wc -c < "$LAYERFS_WORKER_LOG")" -gt 16777216 ]"#,
         r#"mv -f "$LAYERFS_WORKER_LOG" "${LAYERFS_WORKER_LOG%.log}.1.log""#,
-        r#"setsid nohup "$2/layerfs" worker >> "$LAYERFS_WORKER_LOG" 2>&1 < /dev/null &"#,
+        // glibc reads its setting only as the worker starts (#1458)
+        r#" GLIBC_TUNABLES=glibc.malloc.mmap_threshold=8388608:glibc.malloc.trim_threshold=4194304 setsid nohup "$2/layerfs" worker >> "$LAYERFS_WORKER_LOG" 2>&1 < /dev/null &"#,
         "echo $! > $s/worker.pid",
     ];
     let places: Vec<usize> = order.iter().map(|part| at(launch, part)).collect();

@@ -40,6 +40,14 @@ pub(super) fn read_only(op: &str) -> bool {
     READ_ONLY.contains(&op)
 }
 
+/// Whether a served `op` may have freed much memory, to give back once the
+/// worker is quiet (#1458). The operations of [`READ_ONLY`] free little, but
+/// for a Store's verify. A Store's own calls (`store.call`) all count, its
+/// reads too: a trim with nothing to give back costs little.
+pub(super) fn frees_memory(op: &str) -> bool {
+    !read_only(op) || op == "store.diagnose"
+}
+
 /// Who worker `server` is, as `machine.stats` shows it
 /// (layerfs-project#164): `{ version, pid, started_at, protocol, bundle }`,
 /// `started_at` taken once when it began to serve.

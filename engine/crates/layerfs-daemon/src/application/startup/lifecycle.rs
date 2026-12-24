@@ -74,7 +74,7 @@ pub struct Application {
     pub(crate) session: super::session::SessionFacts,
     /// Commits answered and unmounts, after which the daemon process gives
     /// freed heap memory back once quiet (layerfs-project#352).
-    pub(crate) quiet: Arc<super::trim::Quiet>,
+    pub(crate) quiet: Arc<layerfs_os::process::Quiet>,
 }
 
 impl Drop for Application {

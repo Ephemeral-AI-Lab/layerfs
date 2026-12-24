@@ -59,3 +59,8 @@ path = "tests/standalone/machine_unreadable_record.rs"
 [[test]]
 name = "worker"
 path = "tests/standalone/worker.rs"
+
+# Measures one worker process's memory under load: nothing else runs beside it.
+[[test]]
+name = "worker_memory"
+path = "tests/standalone/worker_memory.rs"
