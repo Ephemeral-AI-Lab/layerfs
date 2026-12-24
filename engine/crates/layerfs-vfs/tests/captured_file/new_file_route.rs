@@ -156,6 +156,36 @@ fn a_new_file_is_identical_on_the_direct_and_the_record_route() {
     let mut bytes = b"head-".to_vec();
     bytes.extend_from_slice(claimed);
     files.push((piece, bytes));
+    // A committed file taken by reference as a whole, then edited in places:
+    // inside a cell, over whole cells and across its end.
+    let copy = create(&case, "copy");
+    for (index, window) in case.bytes.chunks(65_536).enumerate() {
+        let offset = (index * 65_536) as u64;
+        case.mutate(Operation::Write {
+            serial: copy,
+            position: Position::At(offset),
+            data: WriteData::from(window).claimed(WriteClaims {
+                source: base_root,
+                after: None,
+                ranges: vec![ClaimedRange {
+                    offset,
+                    length: window.len() as u64,
+                    source_offset: offset,
+                }],
+            }),
+        });
+    }
+    let mut bytes = case.bytes.clone();
+    for (at, new) in [
+        (9_000, vec![1; 3]),
+        (40_960, vec![2; 8_192]),
+        (bytes.len() - 100, vec![3; 5_000]),
+    ] {
+        case.write(copy, at as u64, &new);
+        bytes.resize(bytes.len().max(at + new.len()), 0);
+        bytes[at..at + new.len()].copy_from_slice(&new);
+    }
+    files.push((copy, bytes));
 
     let (reader, scope) = case.captured(500);
     let other = IndexedOperationRecordScope {

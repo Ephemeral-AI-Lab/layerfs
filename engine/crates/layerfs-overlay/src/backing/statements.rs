@@ -90,11 +90,12 @@ pub(crate) const ROW_SLICE: &str = "SELECT substr(data,?2,?3) FROM fs_data WHERE
 pub(crate) const CELL_RANGE: &str = "SELECT cell_offset,epoch,data,validity FROM fs_data
     WHERE inode=?1 AND generation=?2 AND cell_offset>=?3 AND cell_offset<?4
     AND cell_offset+length(data)>?5 ORDER BY cell_offset";
-/// The next row at or after ?3 that reaches past cell ?5.
+/// The rows from ?3 on that reach past cell ?5, in order. The LIMIT is
+/// `captured::runs::JOB_ROWS`, kept equal by hand as `PIECE_WINDOW`'s is.
 pub(crate) const CAPTURED_CELL_METADATA: &str =
     "SELECT cell_offset,epoch,length(data),length(validity) FROM fs_data
     WHERE inode=?1 AND generation=?2 AND cell_offset>=?3 AND cell_offset<?4
-    AND cell_offset+length(data)>?5 ORDER BY cell_offset LIMIT 1";
+    AND cell_offset+length(data)>?5 ORDER BY cell_offset LIMIT 64";
 /// The last piece of one layer that starts at or before byte ?3.
 pub(crate) const PIECE_COVER: &str =
     "SELECT file_offset,length,epoch,source,source_offset FROM fs_data_ref

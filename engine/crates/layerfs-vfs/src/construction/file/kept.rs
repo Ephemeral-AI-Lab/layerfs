@@ -32,25 +32,31 @@ pub(crate) fn inherited<P: OverlayCapturedRuns + ?Sized>(
         .map_err(|_| ContentError::InvalidRecord("captured file cursor"))?
         .shapes_only();
     loop {
-        let reply = provider.captured_run_step(cursor)?;
-        if reply.referenced {
-            return Ok(false);
+        let replies = provider.captured_runs(cursor)?;
+        if replies.is_empty() {
+            return Err(ContentError::InvalidRecord("captured file run job").into());
         }
-        match reply.step {
-            CapturedRunStep::Continue(next) => {
-                if !next.metadata_advanced_from(cursor) || reply.work.metadata_rows == 0 {
-                    return Err(ContentError::InvalidRecord("captured file cursor progress").into());
-                }
-                cursor = next;
+        for reply in replies {
+            if reply.referenced {
+                return Ok(false);
             }
-            CapturedRunStep::Gap {
-                kind: CapturedGap::Inherited,
-                offset: 0,
-                length,
-                ..
-            } => return Ok(length == size),
-            CapturedRunStep::End => return Ok(size == 0),
-            _ => return Ok(false),
+            match reply.step {
+                CapturedRunStep::Continue(next) => {
+                    if !next.metadata_advanced_from(cursor) || reply.work.metadata_rows == 0 {
+                        let what = "captured file cursor progress";
+                        return Err(ContentError::InvalidRecord(what).into());
+                    }
+                    cursor = next;
+                }
+                CapturedRunStep::Gap {
+                    kind: CapturedGap::Inherited,
+                    offset: 0,
+                    length,
+                    ..
+                } => return Ok(length == size),
+                CapturedRunStep::End => return Ok(size == 0),
+                _ => return Ok(false),
+            }
         }
     }
 }

@@ -6,6 +6,7 @@ use crate::{
 use rusqlite::{Connection, ToSql};
 use std::{
     cell::{Cell, RefCell},
+    ops::ControlFlow,
     path::Path,
     sync::Arc,
 };
@@ -219,9 +220,22 @@ impl Overlay {
         sql: &str,
         params: &[&dyn ToSql],
         bytes: u64,
-        decode: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+        mut decode: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
     ) -> OverlayResult<Vec<T>> {
-        self.query_using(kind, sql, params, bytes, (true, usize::MAX), decode)
+        self.query_until(kind, sql, params, bytes, |row| {
+            decode(row).map(ControlFlow::Continue)
+        })
+    }
+    /// [`Self::query`] whose `decode` may break with the last row it wants.
+    pub(crate) fn query_until<T>(
+        &self,
+        kind: StatementKind,
+        sql: &str,
+        params: &[&dyn ToSql],
+        bytes: u64,
+        decode: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<ControlFlow<T, T>>,
+    ) -> OverlayResult<Vec<T>> {
+        self.query_using_until(kind, sql, params, bytes, (true, usize::MAX), decode)
     }
     /// The same statement stopped after its first `rows` rows, for a window
     /// whose size its caller chooses. A bound `LIMIT` would prepare the
@@ -243,7 +257,20 @@ impl Overlay {
         params: &[&dyn ToSql],
         bytes: u64,
         (cached, rows): (bool, usize),
-        decode: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+        mut decode: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> OverlayResult<Vec<T>> {
+        self.query_using_until(kind, sql, params, bytes, (cached, rows), |row| {
+            decode(row).map(ControlFlow::Continue)
+        })
+    }
+    fn query_using_until<T>(
+        &self,
+        kind: StatementKind,
+        sql: &str,
+        params: &[&dyn ToSql],
+        bytes: u64,
+        (cached, rows): (bool, usize),
+        decode: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<ControlFlow<T, T>>,
     ) -> OverlayResult<Vec<T>> {
         self.available()?;
         self.settle_last()?;
@@ -255,7 +282,7 @@ impl Overlay {
                 Ok(())
             }
         };
-        let result = metrics::query(
+        let result = metrics::query_until(
             &self.connection,
             &self.work,
             kind,

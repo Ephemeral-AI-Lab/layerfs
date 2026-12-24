@@ -7,6 +7,7 @@ mod carried_pages;
 mod chains;
 mod concurrent_winner_chain;
 mod demand_locality;
+mod edited_chunks;
 mod encode_workers;
 mod encoder_reuse;
 mod exact_reuse_trust;

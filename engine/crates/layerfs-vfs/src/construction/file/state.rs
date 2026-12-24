@@ -1,19 +1,30 @@
 //! One first-original-failure owner shared by all short record/read methods.
 use super::owner::CapturedFileWork;
 use crate::{IndexedConstructionRecords, OverlayOperationRecords, WorkspaceError};
+use layerfs_content::file::edit::EDITS_AHEAD;
 use layerfs_content::{
     ContentError, ContentResult, Edit, EditRecordApply, EditRecordChange, EditRecordExpected,
     EditRecordKey, IndexedEditBacking,
 };
-use std::{cell::RefCell, ops::Deref};
+use layerfs_overlay::OPERATION_RECORD_BYTES;
+use std::{cell::RefCell, collections::VecDeque, ops::Deref};
 
 pub(super) const CONTEXT: u32 = 0x4346_0000;
 pub(super) const EDITS: u32 = 0x4346_0001;
+/// Edits of one record of the plan; the last record holds the rest.
+pub(super) const RECORD_EDITS: usize = 64;
+/// One edit in a record: its start, its end and the length it puts there.
+const EDIT_BYTES: usize = 24;
+/// Edits of the plan kept in memory: those the construction looks ahead at and
+/// the rest of the records the last job read for them.
+const HELD_EDITS: usize = EDITS_AHEAD + OPERATION_RECORD_BYTES / EDIT_BYTES;
 pub(super) struct State<'a, P: OverlayOperationRecords + ?Sized> {
     pub records: IndexedConstructionRecords<'a, P>,
     pub failure: Option<WorkspaceError>,
     pub work: CapturedFileWork,
-    pub cache: Option<(usize, Edit)>,
+    /// The edits of the plan read last, in order, and the index of the first
+    /// of them: at most [`HELD_EDITS`].
+    pub window: (usize, VecDeque<Edit>),
 }
 pub(super) struct Shared<'a, P: OverlayOperationRecords + ?Sized>(RefCell<State<'a, P>>);
 impl<'a, P: OverlayOperationRecords + ?Sized> Shared<'a, P> {
@@ -69,38 +80,45 @@ impl<P: OverlayOperationRecords + ?Sized> State<'_, P> {
         let result = self.records.get(key);
         let value = result.map_err(|error| self.content(error))?;
         if let Some(value) = &value {
-            if value.capacity() > layerfs_overlay::OPERATION_RECORD_BYTES {
+            if value.capacity() > OPERATION_RECORD_BYTES {
                 return Err(self.content(ContentError::BoundedCapacityExceeded {
                     what: "captured record returned capacity",
-                    limit: layerfs_overlay::OPERATION_RECORD_BYTES as u64,
+                    limit: OPERATION_RECORD_BYTES as u64,
                     actual: value.capacity() as u64,
                 }));
             }
         }
         Ok(value)
     }
-}
-impl<P: OverlayOperationRecords + ?Sized> State<'_, P> {
-    /// Two records as one read job, each inside the record value bound.
-    pub fn get_pair(&mut self, keys: [EditRecordKey; 2]) -> ContentResult<[Option<Vec<u8>>; 2]> {
+    /// A kind's rows after `after`, in key order: one window as one read job.
+    pub fn entries_after(
+        &mut self,
+        kind: u32,
+        after: Option<EditRecordKey>,
+    ) -> ContentResult<Vec<([u8; 32], Vec<u8>)>> {
         self.ready()?;
-        let result = self.records.get_many(&keys);
-        let values = result.map_err(|error| self.content(error))?;
-        if let Some(actual) = values
-            .iter()
-            .flatten()
-            .map(Vec::capacity)
-            .find(|capacity| *capacity > layerfs_overlay::OPERATION_RECORD_BYTES)
-        {
-            return Err(self.content(ContentError::BoundedCapacityExceeded {
-                what: "captured record returned capacity",
-                limit: layerfs_overlay::OPERATION_RECORD_BYTES as u64,
-                actual: actual as u64,
-            }));
+        let result = self.records.entries_after(kind, after.map(|key| key.key));
+        result
+            .map(|(rows, _)| rows)
+            .map_err(|error| self.content(error))
+    }
+    /// The plan's edit `index`, when the window holds it.
+    pub fn held(&self, index: usize) -> Option<Edit> {
+        let (first, edits) = &self.window;
+        edits.get(index.checked_sub(*first)?).copied()
+    }
+    /// Keeps the edits read from `index` on, with those before them that a
+    /// source reading ahead still goes through.
+    pub fn hold(&mut self, index: usize, read: Vec<Edit>) {
+        let (first, edits) = &mut self.window;
+        if *first + edits.len() != index {
+            edits.clear();
+            *first = index;
         }
-        values
-            .try_into()
-            .map_err(|_| self.content(ContentError::InvalidRecord("captured record pair")))
+        edits.extend(read);
+        let passed = edits.len().saturating_sub(HELD_EDITS);
+        edits.drain(..passed);
+        *first += passed;
     }
 }
 pub(super) fn key(kind: u32, number: u64) -> EditRecordKey {
@@ -115,29 +133,36 @@ pub(super) fn change(kind: u32, number: u64, value: Vec<u8>) -> EditRecordChange
         value: Some(value),
     }
 }
-pub(super) fn encode(edit: Edit) -> Vec<u8> {
-    let mut value = Vec::with_capacity(25);
-    value.push(1);
-    value.extend_from_slice(&edit.start().to_be_bytes());
-    value.extend_from_slice(&edit.end().to_be_bytes());
-    value.extend_from_slice(&edit.replacement_len().to_be_bytes());
+/// The value of the record that holds `edits`, which follow one another.
+pub(super) fn encode(edits: &[Edit]) -> Vec<u8> {
+    let mut value = Vec::with_capacity(1 + EDIT_BYTES * edits.len());
+    value.push(2);
+    for edit in edits {
+        value.extend_from_slice(&edit.start().to_be_bytes());
+        value.extend_from_slice(&edit.end().to_be_bytes());
+        value.extend_from_slice(&edit.replacement_len().to_be_bytes());
+    }
     value
 }
-pub(super) fn decode(value: &[u8]) -> ContentResult<Edit> {
-    if value.len() != 25 || value[0] != 1 {
-        return Err(ContentError::InvalidRecord("captured file edit record"));
-    }
-    let read = |at| {
-        value[at..at + 8]
-            .try_into()
-            .map(u64::from_be_bytes)
-            .map_err(|_| ContentError::UnexpectedEof)
+pub(super) fn decode(value: &[u8]) -> ContentResult<Vec<Edit>> {
+    let edits = match value.split_first() {
+        Some((2, edits)) if edits.len() % EDIT_BYTES == 0 => edits,
+        _ => return Err(ContentError::InvalidRecord("captured file edit record")),
     };
-    let edit = Edit::new(read(1)?, read(9)?, read(17)?);
-    if edit.start() > edit.end() {
-        return Err(ContentError::InvalidEdit {
-            what: "captured file edit range",
-        });
-    }
-    Ok(edit)
+    let decode = |edit: &[u8]| {
+        let read = |at| {
+            edit[at..at + 8]
+                .try_into()
+                .map(u64::from_be_bytes)
+                .map_err(|_| ContentError::UnexpectedEof)
+        };
+        let edit = Edit::new(read(0)?, read(8)?, read(16)?);
+        if edit.start() > edit.end() {
+            return Err(ContentError::InvalidEdit {
+                what: "captured file edit range",
+            });
+        }
+        Ok(edit)
+    };
+    edits.chunks_exact(EDIT_BYTES).map(decode).collect()
 }

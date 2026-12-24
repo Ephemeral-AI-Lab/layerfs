@@ -136,7 +136,7 @@ lifecycles (names and paths rechecked 2026-11-16):
 | --- | --- |
 | Native Init file | Project import calls Content `construct_stream`; bounded output batches feed `Save::accept` |
 | New captured file | Workspace `CapturedFileEdits` calls Content `construct_runs` over data/zero windows |
-| Existing captured file | The same adapter calls `apply_indexed_edits_view_backed` over an authenticated retained `FileView` and normalized final edits |
+| Existing captured file | The same adapter calls `apply_indexed_edits_view` over an authenticated retained `FileView` and normalized final edits |
 | Initial namespace | Project streams acquired bindings/inodes through Content directory/table builders |
 | Captured namespace | Workspace `CapturedNamespace` seals headers, typed values and fresh ranks into indexed records and calls Content `update_filesystem_streamed_backed`; names come from the retained captured reader |
 | Captured symlink and metadata | The same producer calls Content `emit_symlink` for a fresh target and patches or builds the portable attribute tree; a stored symlink keeps its base content root |

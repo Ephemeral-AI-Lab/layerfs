@@ -11,7 +11,6 @@ pub(crate) use construction::bytes as content;
 pub(crate) use construction::chunk_runs;
 mod read;
 pub(crate) use construction::runs;
-pub(crate) mod draft;
 mod view;
 
 pub use content::{
@@ -20,11 +19,9 @@ pub use content::{
     ConstructedFile, FileContent,
 };
 pub use edit::{
-    apply_edits, apply_edits_backed, apply_indexed_edits_view_backed, CachedEditBacking, Edit,
-    EditCacheWork, EditCounters, EditObjects, EditRecordApply, EditRecordChange,
+    apply_edits, apply_indexed_edits_view, Edit, EditCounters, EditRecordApply, EditRecordChange,
     EditRecordExpected, EditRecordKey, EditRequest, EditSequence, EditSource, IndexedEditBacking,
-    IndexedEditRequest, IndexedEditSource, IndexedRecordPage, EDIT_DEFERRED_LIMIT,
-    EDIT_RECORD_CACHE_BYTES,
+    IndexedEditRequest, IndexedEditSource, IndexedRecordPage,
 };
 pub use mapping::{Extent, ExtentBuilder, ExtentCursor, PredecessorBase, ReadCounters};
 pub use read::{content_digest, read_all, read_all_bounded, read_range};

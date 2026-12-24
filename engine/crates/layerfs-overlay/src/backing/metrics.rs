@@ -3,6 +3,7 @@ use crate::{OverlayError, OverlayResult};
 use rusqlite::{Connection, Statement, StatementStatus, ToSql};
 use std::{
     cell::RefCell,
+    ops::ControlFlow,
     time::{Duration, Instant},
 };
 
@@ -96,11 +97,36 @@ pub(crate) fn query<T>(
     input: Query<'_>,
     mut decode: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
 ) -> OverlayResult<Vec<T>> {
+    query_until(connection, work, kind, input, |row| {
+        decode(row).map(ControlFlow::Continue)
+    })
+}
+/// [`query`] whose `decode` may break with the last row it wants: the rows
+/// after it are not read.
+pub(crate) fn query_until<T>(
+    connection: &Connection,
+    work: &RefCell<DatabaseWork>,
+    kind: StatementKind,
+    input: Query<'_>,
+    mut decode: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<ControlFlow<T, T>>,
+) -> OverlayResult<Vec<T>> {
     let mut rows = Vec::new();
-    run(connection, work, kind, input, &mut |row| {
-        rows.push(decode(row)?);
-        Ok(())
-    })?;
+    run(
+        connection,
+        work,
+        kind,
+        input,
+        &mut |row| match decode(row)? {
+            ControlFlow::Continue(value) => {
+                rows.push(value);
+                Ok(ControlFlow::Continue(()))
+            }
+            ControlFlow::Break(value) => {
+                rows.push(value);
+                Ok(ControlFlow::Break(()))
+            }
+        },
+    )?;
     Ok(rows)
 }
 /// Runs and counts one statement. It is one function for all of them: only what
@@ -110,7 +136,7 @@ fn run(
     work: &RefCell<DatabaseWork>,
     kind: StatementKind,
     input: Query<'_>,
-    row: &mut dyn FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<()>,
+    row: &mut dyn FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<ControlFlow<()>>,
 ) -> OverlayResult<()> {
     let Query {
         sql,
@@ -169,7 +195,9 @@ fn run(
                 if measured {
                     observe_row(&mut observed, next)?;
                 }
-                row(next)?;
+                if matches!(row(next)?, ControlFlow::Break(())) {
+                    break;
+                }
             }
             Ok(())
         })();

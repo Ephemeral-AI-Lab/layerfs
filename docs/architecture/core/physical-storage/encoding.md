@@ -71,6 +71,7 @@ for one whole-file or chunk payload:
 | 2 Depth cap 0 | the role's delta depth is 0: FULL |
 | 3 Candidate | chunk: the first advisory predecessor only; whole file: the advisory list, else the content-signature ring (`Candidates::find`) |
 | 3a Losing base | a chunk base whose last 8 trials in this Save lost is skipped, then retried after 1, 2, 4, … offers (at most 2^16); a win saving less than 1/8 of the FULL record is stored but counts as a loss |
+| 3b Losing file | once the last 32 trials of one file lost, whatever their bases, its chunks are skipped and retried in the same way, after at most 8 offers (`LOSING_FILE_MAX_GAP_LOG2 = 3`; a 64-offer gap was tried and rejected at a 13.3 % residual), until one wins or the file ends ([`delta/losing.rs`](../../../../core/crates/layerfs-storage/src/encoding/delta/losing.rs) holds both runs): new bytes at many places of a file are each offered another base. A skipped base is not located with its wave either ([`prepare/wave.rs`](../../../../core/crates/layerfs-storage/src/save/prepare/wave.rs)) |
 | 4 Eligibility | stored, same role, below the depth cap; else FULL |
 | 5 Chain budget | from stored record sizes; a delta candidate that does not fit is replaced by its chain's independent root; still over budget: FULL |
 | 6 One trial | the base is read and authenticated, then one PREFIX frame is built; chain plus object must still fit |

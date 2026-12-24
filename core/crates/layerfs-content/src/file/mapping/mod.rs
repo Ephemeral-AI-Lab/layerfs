@@ -34,3 +34,4 @@ pub use read::{
     read_range, read_range_within, PageCache, RangeCursor, ReadCounters, ReadStream,
     READ_NAVIGATION_CACHE_PAGES, READ_NAVIGATION_WAVE, READ_WAVE_BYTES, READ_WAVE_OBJECTS,
 };
+pub(crate) use walk::{MappingWalk, PageSource, SinglePage};

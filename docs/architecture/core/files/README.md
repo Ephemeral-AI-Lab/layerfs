@@ -224,4 +224,4 @@ of at most 120 s.
 
 | Page | What it covers |
 | --- | --- |
-| [Edits](edits.md) | `file/edit` (localized edits, plans, runs, backed state, cost) and `file/mapping` (extent-page layout and the streaming builder). |
+| [Edits](edits.md) | `file/edit` (localized edits, plans, runs, held pages, cost) and `file/mapping` (extent-page layout and the streaming builder). |
