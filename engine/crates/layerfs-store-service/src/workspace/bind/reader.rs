@@ -5,10 +5,10 @@ use layerfs_history::{BranchId, BranchSnapshot, HistoryCatalog};
 use layerfs_storage::{read::CapturedLocators, Diagnostics, KeptReads, ReadCache, Storage};
 use std::{
     sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Condvar, Mutex, OnceLock, PoisonError,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 pub struct StoreReader {
@@ -16,6 +16,7 @@ pub struct StoreReader {
     pub(super) history: Arc<dyn HistoryCatalog>,
     closed: Option<Box<dyn FnOnce() + Send>>,
     usable: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+    stop: Option<Arc<dyn Fn() + Send + Sync>>,
     reopens: bool,
 }
 impl StoreReader {
@@ -25,6 +26,7 @@ impl StoreReader {
             history,
             closed: None,
             usable: None,
+            stop: None,
             reopens: false,
         }
     }
@@ -47,6 +49,13 @@ impl StoreReader {
     pub(super) fn usable(&self) -> bool {
         self.usable.as_ref().is_none_or(|usable| usable())
     }
+    /// Ends the demand this reader is running, from any thread, and every
+    /// later one, by ending its connection for good (PostgreSQL). Without
+    /// it a close waits as long as the running demand takes.
+    pub fn with_stop(mut self, stop: impl Fn() + Send + Sync + 'static) -> Self {
+        self.stop = Some(Arc::new(stop));
+        self
+    }
     pub fn on_close(mut self, closed: impl FnOnce() + Send + 'static) -> Self {
         self.closed = Some(Box::new(closed));
         self
@@ -66,11 +75,30 @@ struct State {
     /// long as it is mounted (see [`ReadSession::cached`]).
     cache: Option<KeptReads>,
 }
+/// How long a close waits for the demand its reader is running before it
+/// ends that demand with its connection ([`StoreReader::with_stop`]).
+const CLOSE_WAIT: Duration = Duration::from_secs(2);
+
 pub(crate) struct ReadSession {
     pub index: usize,
     state: Mutex<State>,
+    /// Whether a demand runs, and its end, which a close waits for. A leaf
+    /// lock: nothing is taken or run while it is held.
+    running: Mutex<bool>,
+    ended: Condvar,
+    /// The reader's own [`StoreReader::with_stop`].
+    stop: Option<Arc<dyn Fn() + Send + Sync>>,
     counts: Arc<Counts>,
     failure: OnceLock<Arc<PortError>>,
+    /// Set for good once this session starts to close: a demand that has not
+    /// begun then never does, so a close waits for at most the one demand
+    /// already running. The fetches behind a mount's reads watch it too
+    /// (layerfs-project#413).
+    closing: Arc<AtomicBool>,
+    /// Held by whoever closes this session until its reader is closed or
+    /// handed on, so a second close, or the set's stop, returns only then.
+    /// Taken before the session's state and the set's, never under either.
+    pub(super) closer: Mutex<()>,
     pub requests: AtomicU64,
     pub wait_ns: AtomicU64,
 }
@@ -78,12 +106,17 @@ impl ReadSession {
     pub fn new(index: usize, reader: StoreReader, counts: Arc<Counts>) -> Self {
         Self {
             index,
+            running: Mutex::new(false),
+            ended: Condvar::new(),
+            stop: reader.stop.clone(),
             state: Mutex::new(State {
                 reader: Some(reader),
                 cache: None,
             }),
             counts,
             failure: OnceLock::new(),
+            closing: Arc::default(),
+            closer: Mutex::new(()),
             requests: AtomicU64::new(0),
             wait_ns: AtomicU64::new(0),
         }
@@ -114,6 +147,14 @@ impl ReadSession {
         );
         if let Some(error) = self.failure.get() {
             return Err(error.clone());
+        }
+        // Said before `closing` is looked at: a close that sees no demand
+        // running knows that none will begin.
+        let _running = Running::new(self);
+        if self.closing.load(Ordering::Acquire) {
+            return Err(Arc::new(PortError::ReadAdmission(
+                ReadAdmissionError::Stopped,
+            )));
         }
         let reader = reader
             .as_ref()
@@ -348,15 +389,49 @@ impl ReadSession {
     pub fn close(&self) -> Result<(), Arc<PortError>> {
         self.release().map(drop)
     }
+    /// Whether this session has started to close.
+    pub fn closing(&self) -> &Arc<AtomicBool> {
+        &self.closing
+    }
     /// Closes this session and hands back its reader, which served without
     /// a failure; a failed or poisoned session keeps its cause and gives none.
+    /// It waits for the demand running now; the ones queued behind it are
+    /// refused `Stopped`. A demand still running after [`CLOSE_WAIT`] ends
+    /// with its reader's connection, when the reader has a stop, and that
+    /// reader is closed here, not handed back. The caller holds no lock
+    /// another session needs.
     pub fn release(&self) -> Result<Option<StoreReader>, Arc<PortError>> {
+        self.start_close();
+        let stopped = self.stop_running();
         let mut state = self.lock()?;
         if let Some(cause) = self.failure.get() {
             return Err(cause.clone());
         }
         state.cache = None;
-        Ok(state.reader.take())
+        let reader = state.reader.take();
+        drop(state);
+        Ok(reader.filter(|_| !stopped))
+    }
+    /// Starts to close: no demand begins from here on.
+    pub fn start_close(&self) {
+        self.closing.store(true, Ordering::Release);
+    }
+    /// Whether the running demand had to be stopped.
+    fn stop_running(&self) -> bool {
+        let Some(stop) = &self.stop else {
+            return false;
+        };
+        let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        let (running, _) = self
+            .ended
+            .wait_timeout_while(running, CLOSE_WAIT, |running| *running)
+            .unwrap_or_else(PoisonError::into_inner);
+        let late = *running;
+        drop(running);
+        if late {
+            stop();
+        }
+        late
     }
     pub fn quarantined(&self) -> bool {
         self.failure.get().is_some() || self.state.is_poisoned()
@@ -377,6 +452,28 @@ impl ReadSession {
             .reader
             .as_ref()
             .map(|r| r.storage.diagnostics())
+    }
+}
+/// One demand running, until it drops.
+struct Running<'a>(&'a ReadSession);
+impl<'a> Running<'a> {
+    fn new(session: &'a ReadSession) -> Self {
+        let running = Self(session);
+        running.set(true);
+        running
+    }
+    fn set(&self, running: bool) {
+        *self
+            .0
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = running;
+    }
+}
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.set(false);
+        self.0.ended.notify_all();
     }
 }
 fn uncertain(error: &PortError) -> bool {

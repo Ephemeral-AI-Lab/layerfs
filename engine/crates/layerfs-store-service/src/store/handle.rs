@@ -292,6 +292,13 @@ impl Store {
         self.mount_on_writer = true;
         self
     }
+    /// Calls `paused` once whenever the read-aheads behind its Workspaces'
+    /// reads have paused ([`CanonicalCache::on_read_pause`]). Application
+    /// assembly calls this once, before any Workspace is served; a later
+    /// call changes nothing.
+    pub fn on_read_pause(&self, paused: impl Fn() + Send + Sync + 'static) {
+        self.cache.on_read_pause(paused);
+    }
     /// Where this Store's merges spill past their resident bound: a private,
     /// local, disk-backed folder, the one holding this process's overlay
     /// template. Application assembly calls this once, before any call is
@@ -499,6 +506,11 @@ impl Store {
     pub fn close_reader(&self, workspace: WorkspaceId) -> Result<(), Arc<PortError>> {
         self.readers.close(workspace)
     }
+    /// No demand of `workspace`'s reader begins from here on; its close is
+    /// still to come.
+    pub(crate) fn start_close_reader(&self, workspace: WorkspaceId) {
+        self.readers.start_close(workspace);
+    }
     pub(crate) fn reader(
         &self,
         workspace: Option<WorkspaceId>,
@@ -517,7 +529,9 @@ impl Store {
     pub fn reader_failures(&self) -> Vec<(usize, Arc<PortError>)> {
         self.readers.failures()
     }
-    /// Whole-Store shutdown only. Workspace unmount must not stop other readers.
+    /// Closes every reader, for a caller that is done with the whole Store.
+    /// Only tests call it: a daemon that ends closes its Workspaces
+    /// ([`Self::close_workspaces`]), and its other readers go with the Store.
     pub fn stop_reads(&self) {
         self.readers.stop();
     }

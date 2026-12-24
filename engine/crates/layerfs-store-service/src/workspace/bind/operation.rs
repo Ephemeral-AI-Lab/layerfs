@@ -8,7 +8,7 @@ use layerfs_storage::read::CapturedLocators;
 use layerfs_vfs::{CanonicalClient, Workspace, WorkspaceResult};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, PoisonError,
 };
 
 pub struct BoundWorkspace {
@@ -177,6 +177,41 @@ impl StoreOperation {
     }
     pub const fn overlay(&self) -> &OwnerClient {
         &self.owner
+    }
+}
+
+/// Workspaces an orderly end closes at the same time.
+const CLOSERS: usize = 16;
+impl Store {
+    /// Closes every one of `workspaces`, at most [`CLOSERS`] at once, as a
+    /// daemon does when it ends, and then releases the Store's producer
+    /// ([`Self::release_producer`], after every close handed its own to it).
+    /// Every reader starts to close before the first is waited for, so no
+    /// fetch begins any more, and one that waits for its running demand holds
+    /// no other Workspace's close: those give their mount intents back
+    /// meanwhile (layerfs-project#413). This returns once every one has
+    /// closed. A failed close is not repeated.
+    pub fn close_workspaces(&self, workspaces: Vec<Arc<BoundWorkspace>>) {
+        for workspace in &workspaces {
+            self.start_close_reader(workspace.identity);
+        }
+        let helpers = workspaces.len().min(CLOSERS).saturating_sub(1);
+        let left = Mutex::new(workspaces.into_iter());
+        let close = || loop {
+            let next = (left.lock().unwrap_or_else(PoisonError::into_inner)).next();
+            let Some(workspace) = next else { return };
+            let _ = workspace.close();
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..helpers {
+                // One that cannot start leaves its share to the others.
+                let _ = std::thread::Builder::new()
+                    .name("layerfs-close".into())
+                    .spawn_scoped(scope, close);
+            }
+            close();
+        });
+        self.release_producer();
     }
 }
 

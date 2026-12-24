@@ -5,4 +5,5 @@ mod installed;
 mod kernel_guard;
 mod lazy_writer;
 mod object_demand_errors;
+mod reader_close;
 mod verified_reads;

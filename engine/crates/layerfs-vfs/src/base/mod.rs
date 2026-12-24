@@ -1,8 +1,10 @@
 //! Responsibility-scoped implementation modules and reexports.
+pub(crate) mod ahead;
 pub(crate) mod batch;
 pub(crate) mod cache;
 pub(crate) mod earlier;
 pub(crate) mod fetch;
+pub(crate) mod fetchers;
 pub(crate) mod file_facts;
 pub(crate) mod inode_memo;
 pub(crate) mod link_counts;

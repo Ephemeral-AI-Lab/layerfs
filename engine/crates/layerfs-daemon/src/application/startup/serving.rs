@@ -105,7 +105,8 @@ pub(super) fn assemble_export(setup: &DaemonSetup) -> std::io::Result<Option<Arc
 /// outlives the daemon, so the names a killed daemon's spills left there are
 /// swept here, before any merge. Every daemon path (a Store opened at
 /// startup, installed, or kept after a late install failure) builds its
-/// Service here, so none merges without the folder.
+/// Service here, so none merges without the folder. A pause of the Store's
+/// read-aheads is noted in `quiet` as a Commit is, so the heap is trimmed.
 pub fn service(
     store: Arc<Store>,
     owner: &Owner,
@@ -113,7 +114,10 @@ pub fn service(
     export: Option<&Arc<ExportServing>>,
     serial_low_water: u64,
     overlay: &str,
+    quiet: &Arc<super::trim::Quiet>,
 ) -> Arc<Service> {
+    let quiet = quiet.clone();
+    store.on_read_pause(move || quiet.note());
     store.set_serial_low_water(serial_low_water);
     if let Some(folder) = std::path::Path::new(overlay).parent() {
         let scratch = layerfs_persistence::MergeScratch::local(folder.to_path_buf());

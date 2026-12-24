@@ -37,6 +37,8 @@ pub struct CanonicalCache {
     /// Inode values walks of an inode table checked, by table and serial,
     /// within their own fixed share of this allowance (#287).
     pub(crate) inodes: crate::base::inode_memo::InodeMemo,
+    /// The threads its clients' read-aheads behind the reads run on (#413).
+    pub(crate) fetchers: crate::base::fetchers::Fetchers,
 }
 impl CanonicalCache {
     /// Selects one allowance, shared across all clients retaining this owner.
@@ -58,7 +60,14 @@ impl CanonicalCache {
             }),
             decoded: layerfs_content::filesystem::tree::pages::decoded::DecodedPages::new(decoded),
             inodes: crate::base::inode_memo::InodeMemo::new(bytes),
+            fetchers: Default::default(),
         }
+    }
+    /// Calls `paused` once whenever a thread that fetches behind the reads
+    /// (#413) has had nothing to fetch for a second: what the cache dropped
+    /// can be given back to the system. Only the first call is kept.
+    pub fn on_read_pause(&self, paused: impl Fn() + Send + Sync + 'static) {
+        self.fetchers.on_pause(Box::new(paused));
     }
     /// Cumulative shared-owner counters and current logical cache charge.
     /// Charges and counters are not a measured allocation or residency bound.
