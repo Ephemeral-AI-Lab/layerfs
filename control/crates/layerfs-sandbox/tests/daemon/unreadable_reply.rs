@@ -71,6 +71,7 @@ fn an_sdk_refusal_passes_through_only_for_attach_with_and_drain() {
         cause: OperationCause::Unexpected(Reply::SdkRefused(unsupported.clone())),
     };
     let attach = Request::AttachWith {
+        io_uring: false,
         token: token(),
         writeback: true,
         name: None,

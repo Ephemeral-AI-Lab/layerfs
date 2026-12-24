@@ -161,14 +161,15 @@ impl Service {
                 relinquish_unknown,
             } => self.force_unmount(*token, *relinquish_unknown),
             Request::Attach(token) => crate::telemetry::timed("sandbox.mount.attach", |timing| {
-                self.attach(*token, None, (false, false), None, timing)
+                self.attach(*token, None, (false, false, false), None, timing)
             }),
             Request::AttachNamed { token, name } => {
                 crate::telemetry::timed("sandbox.mount.attach", |timing| {
-                    self.attach(*token, Some(name.as_str()), (false, false), None, timing)
+                    self.attach(*token, Some(name.as_str()), (false, false, false), None, timing)
                 })
             }
             Request::AttachWith {
+                io_uring,
                 token,
                 writeback,
                 name,
@@ -178,7 +179,7 @@ impl Service {
                 self.attach(
                     *token,
                     name.as_deref(),
-                    (*writeback, *allow_other),
+                    (*writeback, *allow_other, *io_uring),
                     target.as_deref(),
                     timing,
                 )

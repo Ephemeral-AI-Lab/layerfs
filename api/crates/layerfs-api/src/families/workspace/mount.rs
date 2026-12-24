@@ -37,6 +37,7 @@ pub(crate) const CALL: Call = call(
         opt("path", Text).redact_path(),
         opt("name", Name),
         opt("writeback", Bool),
+        opt("io_uring", Bool),
         opt("allow_other", Bool),
         opt("force", Bool),
     ],
@@ -50,6 +51,8 @@ pub(crate) const CALL: Call = call(
 /// Runs `workspace.mount`: the handle `<sandbox>:<name>` (`host:<name>`
 /// on this host), the name the Branch's own made valid when none is
 /// given; `writeback` mounts it with the kernel's writeback cache;
+/// `io_uring` selects FUSE-over-io_uring on a Linux host mount, with no
+/// fallback when the kernel or route does not support it;
 /// `allow_other` (#1207) mounts a host Workspace so other identities enter
 /// it under kernel permission checks (WSL's `\\wsl.localhost` server, which
 /// Windows programs reach it through, among them): Linux only, with
@@ -60,8 +63,9 @@ pub(crate) const CALL: Call = call(
 /// `--host`, runs another build and serves Workspaces (§3.4).
 /// Exactly one of `sandbox` and `host` names where it mounts, and `path`
 /// goes only with `host`: each refused `InvalidInput` before any effect.
-/// So does `allow_other` without `host`; on a host that serves its
-/// Workspaces over NFS (macOS) it is refused `Unsupported`.
+/// So do `allow_other` and `io_uring` without `host`; `io_uring` off Linux,
+/// and `allow_other` on a host that serves its Workspaces over NFS (macOS),
+/// are refused `Unsupported`.
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let text = |name: &str| args.get_text(name).map(str::to_owned);
     let (sandbox, host) = (text("sandbox"), args.get_bool("host"));
@@ -77,6 +81,16 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     }
     if !host && text("path").is_some() {
         return refuse("--path names a host mount's folder: it goes with --host");
+    }
+    let io_uring = args.get_bool("io_uring");
+    if io_uring && !host {
+        return refuse("--io-uring selects a host mount's FUSE transport: it goes with --host");
+    }
+    if io_uring && !cfg!(target_os = "linux") {
+        return Err(refused(
+            "Unsupported",
+            "--io-uring is a host mount option on Linux with FUSE-over-io_uring; mount without it",
+        ));
     }
     let allow_other = args.get_bool("allow_other");
     if allow_other && !host {
@@ -99,6 +113,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         name: text("name"),
         caller: text(crate::dispatch::CALLER),
         writeback: args.get_bool("writeback"),
+        io_uring,
         allow_other,
         force: args.get_bool("force"),
     };

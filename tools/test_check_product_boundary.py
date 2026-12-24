@@ -1318,7 +1318,7 @@ class DurablePersistenceEdges(unittest.TestCase):
 
 
 class FuserSourcePin(unittest.TestCase):
-    REV = "7393bca050fcbd0ed2a03f7e79bec0f8bd9755c4"
+    REV = "211c8a008627ba69cbe8a37fb572ffdfbed9c761"
     MANIFEST = "engine/crates/layerfs-fuse/Cargo.toml"
 
     def check(self, spec, root=None, lock_source=None, config=None):

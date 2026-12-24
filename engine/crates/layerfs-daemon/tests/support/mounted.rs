@@ -178,6 +178,7 @@ impl Harness {
         writeback: bool,
     ) -> Result<Success, Failure> {
         self.service.execute_control(&Request::AttachWith {
+            io_uring: false,
             token,
             writeback,
             name: None,
@@ -188,6 +189,7 @@ impl Harness {
     /// One Attach at an explicit mount target, attempted once.
     pub fn try_attach_at(&self, token: WorkspaceToken, target: &Path) -> Result<Success, Failure> {
         self.service.execute_control(&Request::AttachWith {
+            io_uring: false,
             token,
             writeback: false,
             name: None,

@@ -114,6 +114,7 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
             name: "feature-login".into(),
         },
         Request::AttachWith {
+            io_uring: false,
             token,
             writeback: true,
             name: None,
@@ -121,6 +122,7 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
             allow_other: false,
         },
         Request::AttachWith {
+            io_uring: false,
             token,
             writeback: false,
             name: None,
@@ -128,6 +130,7 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
             allow_other: false,
         },
         Request::AttachWith {
+            io_uring: false,
             token,
             writeback: true,
             name: Some("feature-login".into()),
@@ -136,6 +139,7 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
         },
         // host mode `--path`: an explicit mount point travels exactly
         Request::AttachWith {
+            io_uring: false,
             token,
             writeback: false,
             name: Some("feature-login".into()),
@@ -144,6 +148,7 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
         },
         // host mode `--allow-other` (#1207), with and without a target
         Request::AttachWith {
+            io_uring: false,
             token,
             writeback: false,
             name: Some("feature-login".into()),
@@ -151,6 +156,7 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
             allow_other: true,
         },
         Request::AttachWith {
+            io_uring: false,
             token,
             writeback: true,
             name: Some("feature-login".into()),
@@ -235,6 +241,7 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
                 name: name.into(),
             },
             Request::AttachWith {
+                io_uring: false,
                 token,
                 writeback: true,
                 name: Some(name.into()),
@@ -256,6 +263,7 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
         let call = Call {
             id: 1,
             request: Request::AttachWith {
+                io_uring: false,
                 token,
                 writeback: false,
                 name: None,
@@ -279,6 +287,7 @@ fn an_attach_without_a_target_keeps_its_original_record() {
         Call {
             id: 7,
             request: Request::AttachWith {
+                io_uring: false,
                 token,
                 writeback: true,
                 name: None,
@@ -320,6 +329,51 @@ fn an_attach_without_a_target_keeps_its_original_record() {
         }
     }
 }
+#[test]
+fn an_io_uring_attach_has_distinct_record_kinds_and_roundtrips() {
+    let token = WorkspaceToken {
+        workspace: WorkspaceId::from_authority([5; 32]).unwrap(),
+        namespace: 9,
+    };
+    for (expected, target, allow_other) in [
+        (26, None, false),
+        (27, Some("/mnt/work"), false),
+        (28, None, true),
+        (29, Some("/mnt/work"), true),
+    ] {
+        let call = Call {
+            id: 7,
+            request: Request::AttachWith {
+                io_uring: true,
+                token,
+                writeback: true,
+                name: None,
+                target: target.map(str::to_owned),
+                allow_other,
+            },
+        };
+        let bytes = call.encode().unwrap();
+        assert_eq!(bytes[5 + 8], expected);
+        match Call::decode(&bytes).unwrap().request {
+            Request::AttachWith {
+                io_uring,
+                token: decoded_token,
+                writeback,
+                target: decoded_target,
+                allow_other: decoded_allow_other,
+                ..
+            } => {
+                assert!(io_uring);
+                assert_eq!(decoded_token, token);
+                assert!(writeback);
+                assert_eq!(decoded_target.as_deref(), target);
+                assert_eq!(decoded_allow_other, allow_other);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
 #[test]
 fn replies_preserve_scoped_status_conflict_and_known_publication() {
     let binding = binding();

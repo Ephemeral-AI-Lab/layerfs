@@ -166,6 +166,7 @@ fn a_killed_daemon_s_workspace_name_mounts_again() {
     let refusal = dispatch::call(
         fixture.host.clone(),
         Call::Mount {
+            io_uring: false,
             branch: Some("b1".to_owned()),
             name: Some("w".to_owned()),
             writeback: false,

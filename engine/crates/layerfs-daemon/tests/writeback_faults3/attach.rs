@@ -57,6 +57,7 @@ fn writeback_attach_without_kernel_serving_releases_binding() {
     };
     let during = listing(&rig.fixture.directory);
     let refused = plain.execute_control(&Request::AttachWith {
+        io_uring: false,
         token,
         writeback: true,
         name: None,

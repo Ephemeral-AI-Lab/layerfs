@@ -397,6 +397,7 @@ fn an_explicit_target_is_adopted_and_kept() {
     let token = bind(&service, 61, rig.branch);
     let attach_at = |target: &Path| {
         service.execute_control(&Request::AttachWith {
+            io_uring: false,
             token,
             writeback: false,
             name: None,
@@ -478,6 +479,7 @@ fn an_explicit_target_is_held_by_one_workspace() {
     let service = rig.service(Arc::new(ExportServing::start(config)));
     let attach_at = |token: WorkspaceToken, target: &Path| {
         service.execute_control(&Request::AttachWith {
+            io_uring: false,
             token,
             writeback: false,
             name: None,

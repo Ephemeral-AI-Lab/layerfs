@@ -38,7 +38,7 @@ fn absent() -> Errno {
 
 impl Filesystem for KernelFilesystem {
     fn init(&mut self, _: &Request, config: &mut KernelConfig) -> io::Result<()> {
-        let negotiated = crate::mount::negotiate(config, self.writeback)?;
+        let negotiated = crate::mount::negotiate(config, self.writeback, self.io_uring)?;
         self.negotiation
             .set(negotiated)
             .map_err(|_| io::Error::other("duplicate kernel initialization"))

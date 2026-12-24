@@ -55,6 +55,9 @@ pub struct SessionConfig {
     /// A kernel that does not offer it fails the handshake with
     /// [`crate::mount::WRITEBACK_ABSENT`]; there is no fallback.
     pub writeback: bool,
+    /// Use FUSE-over-io_uring instead of `/dev/fuse` reads. A kernel without
+    /// it fails the handshake `Unsupported`; there is no fallback.
+    pub io_uring: bool,
     /// [`crate::mount::Mounting::User`] only: mount with `allow_other`, so
     /// identities other than the owner's enter under kernel permission
     /// checks (#1207). A direct mount always has it; this is ignored there.
@@ -230,7 +233,7 @@ impl SessionObserver {
             loops,
             serving: !detached
                 && loops.is_some_and(|loops| {
-                    loops.phase == SessionPhase::Serving && loops.entered == RECEIVE_LOOPS
+                    loops.phase == SessionPhase::Serving && loops.entered == loops.configured
                 }),
             detached,
             work: self.queue.work(),

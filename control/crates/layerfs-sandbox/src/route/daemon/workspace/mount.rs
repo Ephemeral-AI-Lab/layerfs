@@ -15,6 +15,9 @@ pub struct WorkspaceApi<'a> {
     /// A mount through this channel asks for the kernel's writeback cache
     /// ([`Request::AttachWith`]); false keeps [`Request::Attach`].
     pub writeback: bool,
+    /// A host mount through this channel uses FUSE-over-io_uring
+    /// ([`Request::AttachWith`]); a Sandbox or NFS route refuses it.
+    pub io_uring: bool,
     /// The existing empty folder a mount through this channel attaches at
     /// (a host mount's `--path`, [`Request::AttachWith`]'s `target`); none
     /// mounts in the daemon's mount home.
@@ -37,6 +40,7 @@ impl<'a> WorkspaceApi<'a> {
             control,
             place: MountPlace::default(),
             writeback: false,
+            io_uring: false,
             target: None,
             allow_other: false,
         }
@@ -61,6 +65,12 @@ impl<'a> WorkspaceApi<'a> {
     #[must_use]
     pub fn with_writeback(mut self, writeback: bool) -> Self {
         self.writeback = writeback;
+        self
+    }
+    /// Mounts through this channel use FUSE-over-io_uring when `io_uring`.
+    #[must_use]
+    pub fn with_io_uring(mut self, io_uring: bool) -> Self {
+        self.io_uring = io_uring;
         self
     }
     /// Mounts through this channel ask for `allow_other` when

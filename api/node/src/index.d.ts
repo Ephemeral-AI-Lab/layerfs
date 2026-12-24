@@ -438,6 +438,8 @@ export interface WorkspaceMountOptions extends CallOptions {
   path?: string;
   name?: string;
   writeback?: boolean;
+  /** Linux host mounts only: use FUSE-over-io_uring, with no fallback. */
+  io_uring?: boolean;
   allow_other?: boolean;
   force?: boolean;
 }

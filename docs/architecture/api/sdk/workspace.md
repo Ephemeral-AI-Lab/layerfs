@@ -149,8 +149,8 @@ $ layerfs workspace list
 Mount a project's Branch in a Sandbox, or on this host.
 
 ```text
-CLI     layerfs workspace mount <project> <branch> (--sandbox S | --host [--path P] [--allow-other]) [--name N] [--writeback] [--force]
-Node    await layerfs.workspace.mount(project, branch, { sandbox, host, path, name, writeback, allow_other, force })
+CLI     layerfs workspace mount <project> <branch> (--sandbox S | --host [--path P] [--allow-other] [--io-uring]) [--name N] [--writeback] [--force]
+Node    await layerfs.workspace.mount(project, branch, { sandbox, host, path, name, writeback, io_uring, allow_other, force })
 ```
 
 | Argument | Kind | Rule |
@@ -162,6 +162,7 @@ Node    await layerfs.workspace.mount(project, branch, { sandbox, host, path, na
 | `path` option | text | with `host` only: an existing empty directory the caller owns, where it mounts; the call log keeps only its length |
 | `name` option | name | the Workspace's name within its Sandbox (1 to 63 lowercase letters, digits, `_`, `.` or `-`, starting and ending with a letter or digit); default: the Branch's name made valid: lowercased, each character outside the Workspace name alphabet (lowercase letters, digits, `_`, `.`, `-`) replaced by `-` |
 | `writeback` option | bool | mount with the kernel's writeback cache; default off (below) |
+| `io_uring` option | bool | with `host` on Linux only: use FUSE-over-io_uring instead of `/dev/fuse` reads; default off; an unsupported kernel or route is refused without fallback (below) |
 | `allow_other` option | bool | with `host` on Linux only: mount with FUSE `allow_other`, so other identities (WSL's `\\wsl.localhost` server among them) enter it under the files' permissions; default off (below) |
 | `force` option | bool | end the Store's daemon in that Sandbox, closing its Workspaces, when it is busy or, with `host`, runs another build and serves Workspaces (below), or was started with another address or login of its PostgreSQL Store; default off |
 
@@ -233,6 +234,20 @@ Workspaces once it is
 ([`record/built_ins.rs`](../../../../control/crates/layerfs-sandbox/src/record/built_ins.rs)
 `forget_gone`), and the next host mount from its Store closes it the same
 way and starts another.
+
+**`--io-uring`** (#361; opt-in, default off, host mode on Linux only). This
+selects FUSE-over-io_uring on kernels that provide it (6.14+): the kernel
+registers shared submission/completion queues with `/dev/fuse`, request
+headers and payloads stay in their own buffers, and session service workers
+run filesystem callbacks instead of parking ring threads. The default mount
+keeps ordinary `/dev/fuse` reads. The option is `InvalidInput` with
+`--sandbox`, `Unsupported` off Linux, and `Unsupported` at
+`attach:io-uring` on NFS, without FUSE serving, or when the kernel cannot
+negotiate/register it; no path silently retries the ordinary channel. The
+worker frame carries `io_uring` only when true; `AttachWith` uses record
+kinds 26–29, preserving kinds 22–25 byte for byte. A Ready or Status receipt
+shows `FUSE_OVER_IO_URING` as selected bit `1 << 41`; the mount's persistent
+record stores no transport choice.
 
 **`--allow-other`** (#1207; opt-in, default off, host mode on Linux only).
 A default host mount admits only processes of the caller's own uid (the
@@ -320,7 +335,7 @@ once and publishes nothing, after which the unmount can follow.
 Workspace. A merged Commit that changes a file the
 kernel still references is refused `Busy`. The worker frame carries
 `writeback` only when true; the daemon client then sends
-`Request::AttachWith { token, writeback: true }` instead of
+`Request::AttachWith { token, writeback: true, io_uring: false }` instead of
 `Request::Attach`. Later calls read `writeback` from the daemon's Ready or
 Status receipt (`selected` bit `1 << 16`); the Workspace's record does not
 store it. The daemon refuses it `Unsupported` where it serves Workspaces

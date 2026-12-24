@@ -17,6 +17,7 @@ pub fn workspace(control: &mut Control) -> InternalWorkspaceApi<'_> {
         control,
         place: MountPlace::default(),
         writeback: false,
+        io_uring: false,
         target: None,
         allow_other: false,
     })
@@ -46,6 +47,12 @@ impl InternalWorkspaceApi<'_> {
     #[must_use]
     pub fn with_writeback(mut self, writeback: bool) -> Self {
         self.0.writeback = writeback;
+        self
+    }
+    /// Mounts through this channel use FUSE-over-io_uring when `io_uring`.
+    #[must_use]
+    pub fn with_io_uring(mut self, io_uring: bool) -> Self {
+        self.0.io_uring = io_uring;
         self
     }
     /// Mounts through this channel ask for `allow_other` when

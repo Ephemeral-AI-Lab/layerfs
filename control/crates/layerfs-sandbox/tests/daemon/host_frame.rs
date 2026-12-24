@@ -97,6 +97,7 @@ fn a_commit_frame_names_detail_only_when_asked() {
 #[test]
 fn a_mount_frame_names_writeback_only_when_asked() {
     let mount = |writeback| Call::Mount {
+        io_uring: false,
         branch: Some("dev".to_owned()),
         name: Some("w2".to_owned()),
         writeback,
@@ -124,8 +125,32 @@ fn a_mount_frame_names_writeback_only_when_asked() {
 }
 
 #[test]
+fn a_mount_frame_names_io_uring_only_when_asked() {
+    let mount = |io_uring| Call::Mount {
+        branch: Some("dev".to_owned()),
+        name: Some("w2".to_owned()),
+        writeback: false,
+        io_uring,
+        allow_other: false,
+        workspaces: None,
+        target: None,
+        force: false,
+        caller: None,
+    };
+    let frame = print(&encode(&sent(mount(false), Message::Absent)).unwrap());
+    assert!(!frame.contains("io_uring"), "{frame}");
+    let frame = print(&encode(&sent(mount(true), Message::Absent)).unwrap());
+    assert!(frame.contains(r#""io_uring":true"#), "{frame}");
+    assert_eq!(decode(&parse(&frame).unwrap()).unwrap().call, mount(true));
+    // An older caller's frame has no field and retains the default transport.
+    let plain = frame.replace(r#""io_uring":true,"#, "");
+    assert_eq!(decode(&parse(&plain).unwrap()).unwrap().call, mount(false));
+}
+
+#[test]
 fn a_mount_frame_names_allow_other_only_when_asked() {
     let mount = |allow_other| Call::Mount {
+        io_uring: false,
         branch: Some("dev".to_owned()),
         name: Some("w2".to_owned()),
         writeback: false,
@@ -161,6 +186,7 @@ fn a_frame_reads_back_to_its_request() {
         Call::ListWorkspaces { path: None },
         Call::Capacity,
         Call::Mount {
+            io_uring: false,
             branch: Some("dev".to_owned()),
             name: Some("w2".to_owned()),
             writeback: true,
@@ -172,6 +198,7 @@ fn a_frame_reads_back_to_its_request() {
         },
         // a host mount at its `--path`, forced (one-root §3.4)
         Call::Mount {
+            io_uring: false,
             branch: Some("dev".to_owned()),
             name: Some("w3".to_owned()),
             writeback: false,

@@ -40,6 +40,7 @@ pub fn call(host: Host, call: Call) -> Outcome {
             branch,
             name,
             writeback,
+            io_uring,
             allow_other,
             workspaces,
             target,
@@ -50,7 +51,7 @@ pub fn call(host: Host, call: Call) -> Outcome {
             branch.as_deref(),
             name.as_deref(),
             (
-                (writeback, allow_other),
+                (writeback, allow_other, io_uring),
                 force,
                 workspaces,
                 target.as_deref(),

@@ -484,6 +484,11 @@ const ARGS: &[(&str, &str, &str)] = &[
     ),
     (
         "workspace.mount",
+        "io_uring",
+        "with --host on Linux: use FUSE-over-io_uring (kernel 6.14+); an unsupported kernel or route is refused without falling back to /dev/fuse",
+    ),
+    (
+        "workspace.mount",
         "allow_other",
         "with --host on Linux: let other identities enter the mount under its files' permissions, as Windows programs do through \\\\wsl.localhost on WSL2; needs the line user_allow_other in /etc/fuse.conf",
     ),

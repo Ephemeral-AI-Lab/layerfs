@@ -60,6 +60,7 @@ fn host(home: &Path, url: &str) -> Host {
 
 fn mount(name: &str) -> Call {
     Call::Mount {
+        io_uring: false,
         branch: Some("dev".to_owned()),
         name: Some(name.to_owned()),
         writeback: false,

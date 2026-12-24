@@ -47,6 +47,8 @@ pub struct KernelFilesystem {
     /// The mount negotiates the kernel writeback cache: every WRITE is a
     /// write-out of cached pages at the kernel's offset.
     pub(super) writeback: bool,
+    /// The mount negotiates FUSE-over-io_uring.
+    pub(super) io_uring: bool,
     /// Write-out WRITEs this mount refused, by serial; writeback only.
     pub(super) writeouts: Writeouts,
 }
@@ -56,6 +58,7 @@ impl KernelFilesystem {
         services: Arc<dyn MountServices>,
         identity: Identity,
         writeback: bool,
+        io_uring: bool,
     ) -> Result<Self, DispatchError> {
         if identity.root != queue.identity().root_serial() {
             return Err(DispatchError::Stale);
@@ -76,6 +79,7 @@ impl KernelFilesystem {
             accounting,
             deferred: Deferred::default(),
             writeback,
+            io_uring,
             writeouts: Writeouts::default(),
         })
     }

@@ -155,20 +155,25 @@ impl Call {
                 out.blob(checked_mount_name(name)?.as_bytes())?;
             }
             Request::AttachWith {
+                io_uring,
                 token,
                 writeback,
                 name,
                 target,
                 allow_other,
             } => {
-                // Without a target the record keeps its original form (22);
-                // `allow_other` is its own pair of kinds (24, 25), so a
-                // mount without it is the record it always was (#1207).
-                let kind = match (*allow_other, target.is_some()) {
-                    (false, false) => 22,
-                    (false, true) => 23,
-                    (true, false) => 24,
-                    (true, true) => 25,
+                // Without io_uring or allow_other the record keeps its
+                // original form (22, 23); each later option has its own
+                // kinds, so every older mount remains byte for byte equal.
+                let kind = match (*io_uring, *allow_other, target.is_some()) {
+                    (false, false, false) => 22,
+                    (false, false, true) => 23,
+                    (false, true, false) => 24,
+                    (false, true, true) => 25,
+                    (true, false, false) => 26,
+                    (true, false, true) => 27,
+                    (true, true, false) => 28,
+                    (true, true, true) => 29,
                 };
                 out.byte(kind)?;
                 put_token(&mut out, *token)?;
@@ -286,7 +291,8 @@ impl Call {
                 token: token(&mut input)?,
                 name: checked_mount_name(&input.text(MOUNT_NAME_LIMIT)?)?.to_owned(),
             },
-            kind @ (22..=25) => Request::AttachWith {
+            kind @ (22..=29) => Request::AttachWith {
+                io_uring: kind >= 26,
                 token: token(&mut input)?,
                 writeback: boolean(&mut input)?,
                 name: match boolean(&mut input)? {
@@ -294,13 +300,13 @@ impl Call {
                     false => None,
                 },
                 target: match kind {
-                    23 | 25 => Some(
+                    23 | 25 | 27 | 29 => Some(
                         checked_mount_target(&input.text(crate::daemon::MOUNT_DIRECTORY_LIMIT)?)?
                             .to_owned(),
                     ),
                     _ => None,
                 },
-                allow_other: kind >= 24,
+                allow_other: matches!(kind, 24 | 25 | 28 | 29),
             },
             19 => Request::Drain(token(&mut input)?),
             10 => Request::Locate(history(WorkspaceId::from_authority(input.array()?))?),
@@ -606,6 +612,9 @@ pub enum Request {
     /// daemon refuses it `Unsupported` on the NFS route or when the kernel
     /// does not offer it, with no fallback.
     AttachWith {
+        /// Use FUSE-over-io_uring; record kinds 26–29 keep all older forms
+        /// unchanged. Unsupported kernels and non-FUSE routes refuse it.
+        io_uring: bool,
         /// The bound Workspace to mount.
         token: WorkspaceToken,
         /// Negotiate the kernel writeback cache for this mount.

@@ -225,6 +225,7 @@ fn mount(home: &Path, name: &str) -> Result<SdkValue, SdkRefusal> {
         others: Vec::new(),
     };
     let call = Call::Mount {
+        io_uring: false,
         branch: Some("dev".to_owned()),
         name: Some(name.to_owned()),
         writeback: false,

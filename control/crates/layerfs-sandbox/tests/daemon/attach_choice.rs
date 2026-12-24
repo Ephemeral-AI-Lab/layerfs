@@ -69,10 +69,14 @@ fn serve(stream: TcpStream, seen: &Sent) {
 
 /// The one request a mount of `name` on a channel with `writeback` sends.
 fn sent(writeback: bool, name: Option<&str>) -> Request {
-    sent_with(writeback, false, name)
+    sent_profile(writeback, false, false, name)
 }
 /// [`sent`] on a channel that also asks for `allow_other`.
 fn sent_with(writeback: bool, allow_other: bool, name: Option<&str>) -> Request {
+    sent_profile(writeback, allow_other, false, name)
+}
+/// [`sent`] with the complete kernel mount profile.
+fn sent_profile(writeback: bool, allow_other: bool, io_uring: bool, name: Option<&str>) -> Request {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = listener.local_addr().unwrap();
     let seen: Sent = Arc::default();
@@ -94,6 +98,7 @@ fn sent_with(writeback: bool, allow_other: bool, name: Option<&str>) -> Request 
     let mut control = controls.lend().unwrap();
     let mut api = WorkspaceApi::from_control(&mut control)
         .with_writeback(writeback)
+        .with_io_uring(io_uring)
         .with_allow_other(allow_other);
     let answer = match name {
         Some(name) => api.attach_named(token(), name),
@@ -125,6 +130,7 @@ fn a_writeback_mount_asks_for_writeback_with_and_without_a_name() {
     assert_eq!(
         sent(true, None),
         Request::AttachWith {
+            io_uring: false,
             token: token(),
             writeback: true,
             name: None,
@@ -135,6 +141,7 @@ fn a_writeback_mount_asks_for_writeback_with_and_without_a_name() {
     assert_eq!(
         sent(true, Some("feature-login")),
         Request::AttachWith {
+            io_uring: false,
             token: token(),
             writeback: true,
             name: Some("feature-login".into()),
@@ -145,10 +152,28 @@ fn a_writeback_mount_asks_for_writeback_with_and_without_a_name() {
 }
 
 #[test]
+fn an_io_uring_mount_asks_for_it_with_and_without_a_name() {
+    for name in [None, Some("feature-login")] {
+        assert_eq!(
+            sent_profile(false, false, true, name),
+            Request::AttachWith {
+                io_uring: true,
+                token: token(),
+                writeback: false,
+                name: name.map(str::to_owned),
+                target: None,
+                allow_other: false,
+            }
+        );
+    }
+}
+
+#[test]
 fn an_allow_other_mount_asks_for_it_with_and_without_a_name() {
     assert_eq!(
         sent_with(false, true, None),
         Request::AttachWith {
+            io_uring: false,
             token: token(),
             writeback: false,
             name: None,
@@ -159,6 +184,7 @@ fn an_allow_other_mount_asks_for_it_with_and_without_a_name() {
     assert_eq!(
         sent_with(false, true, Some("feature-login")),
         Request::AttachWith {
+            io_uring: false,
             token: token(),
             writeback: false,
             name: Some("feature-login".into()),

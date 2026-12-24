@@ -26,6 +26,13 @@ once on its connection's worker thread; a refusal is
 | `ForceUnmount` | One abort, then the same teardown | [`forced.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/forced.rs) |
 | `Fork`, `History`, `Branches` | Refused `Invalid`: Store calls run in the caller's process | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
 
+`AttachWith { io_uring: true }` selects FUSE-over-io_uring on a Linux host
+mount. Its record kinds are 26/27 without `allow_other` (without/with a
+target) and 28/29 with it; kinds 22–25 retain their old bytes. NFS, a daemon
+without FUSE serving and a kernel that cannot negotiate or register the
+transport refuse `Unsupported` at `attach:io-uring`, with no ordinary-channel
+fallback.
+
 ## Registry
 
 ```text

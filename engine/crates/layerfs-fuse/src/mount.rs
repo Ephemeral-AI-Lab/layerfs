@@ -279,7 +279,11 @@ pub const WRITEBACK_ABSENT: &str = "kernel writeback cache not offered";
 pub fn writeback_absent(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::Unsupported && error.to_string() == WRITEBACK_ABSENT
 }
-pub(crate) fn negotiate(config: &mut KernelConfig, writeback: bool) -> io::Result<Negotiation> {
+pub(crate) fn negotiate(
+    config: &mut KernelConfig,
+    writeback: bool,
+    io_uring: bool,
+) -> io::Result<Negotiation> {
     let offered = config.capabilities();
     let defaults = InitFlags::FUSE_ASYNC_READ | InitFlags::FUSE_BIG_WRITES;
     if !offered.contains(defaults) {
@@ -289,6 +293,12 @@ pub(crate) fn negotiate(config: &mut KernelConfig, writeback: bool) -> io::Resul
         ));
     }
     let mut selected = defaults | (offered & InitFlags::FUSE_MAX_PAGES);
+    if io_uring {
+        config
+            .add_capabilities(InitFlags::FUSE_OVER_IO_URING)
+            .map_err(|_| io::Error::new(io::ErrorKind::Unsupported, "FUSE_OVER_IO_URING absent"))?;
+        selected |= InitFlags::FUSE_OVER_IO_URING;
+    }
     let background = if writeback {
         config
             .add_capabilities(InitFlags::FUSE_WRITEBACK_CACHE)

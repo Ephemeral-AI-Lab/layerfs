@@ -42,18 +42,23 @@ impl KernelSession {
                 },
             })
         };
-        let filesystem =
-            match KernelFilesystem::new(queue.clone(), services, identity, config.writeback) {
-                Ok(filesystem) => filesystem,
-                Err(error) => {
-                    return Err(unmounted(
-                        AttachPhase::Filesystem,
-                        io::Error::other(error),
-                        false,
-                        &queue,
-                    ))
-                }
-            };
+        let filesystem = match KernelFilesystem::new(
+            queue.clone(),
+            services,
+            identity,
+            config.writeback,
+            config.io_uring,
+        ) {
+            Ok(filesystem) => filesystem,
+            Err(error) => {
+                return Err(unmounted(
+                    AttachPhase::Filesystem,
+                    io::Error::other(error),
+                    false,
+                    &queue,
+                ))
+            }
+        };
         if owned {
             if let Err(cause) = mount::create_directory(&config.directory) {
                 return Err(unmounted(AttachPhase::Directory, cause, false, &queue));
@@ -125,7 +130,10 @@ impl KernelSession {
         // mount owner; without it (user) only the owner's identity enters,
         // and a user mount that asked for it admits others too (#1207).
         options.acl = SessionACL::All;
+        // Ring mode uses these as callback service workers; its queue count
+        // comes from online CPUs, so keep the ordinary request concurrency.
         options.n_threads = Some(RECEIVE_LOOPS);
+        options.io_uring = config.io_uring;
         // The session takes the only descriptor: losing it aborts the connection.
         let kernel = match Session::from_fd(filesystem, device, SessionACL::All, options) {
             Ok(kernel) => kernel,
@@ -164,7 +172,7 @@ impl KernelSession {
             Err(cause) => return Err(session.abandon(AttachPhase::Spawn, cause)),
         }
         let loops = monitor.wait_ready(config.ready_wait);
-        if loops.phase != SessionPhase::Serving || loops.entered != RECEIVE_LOOPS {
+        if loops.phase != SessionPhase::Serving || loops.entered != loops.configured {
             let cause = io::Error::other(format!("receive loops not serving: {loops:?}"));
             return Err(session.abandon(AttachPhase::Serving, cause));
         }

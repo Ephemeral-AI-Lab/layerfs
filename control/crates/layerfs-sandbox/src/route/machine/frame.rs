@@ -105,6 +105,7 @@ fn fields(call: &Call, sent: &Message, sandbox: Option<&str>) -> Vec<(&'static s
             branch,
             name,
             writeback,
+            io_uring,
             allow_other,
             workspaces,
             target,
@@ -118,6 +119,9 @@ fn fields(call: &Call, sent: &Message, sandbox: Option<&str>) -> Vec<(&'static s
             // only when asked: a default mount's frame is as before
             if *writeback {
                 fields.push(("writeback", SdkValue::Bool(true)));
+            }
+            if *io_uring {
+                fields.push(("io_uring", SdkValue::Bool(true)));
             }
             if *allow_other {
                 fields.push(("allow_other", SdkValue::Bool(true)));
@@ -338,6 +342,7 @@ fn call(op: Op, more: &SdkValue) -> Call {
             branch: text("branch"),
             name: text("name"),
             writeback: more.get_bool("writeback"),
+            io_uring: more.get_bool("io_uring"),
             allow_other: more.get_bool("allow_other"),
             workspaces: more
                 .get_int("workspaces")

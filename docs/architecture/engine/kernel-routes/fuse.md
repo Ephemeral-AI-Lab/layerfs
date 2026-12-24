@@ -2,11 +2,11 @@
 
 > **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
 
-The FUSE route of [Kernel routes](README.md): one Workspace over one `/dev/fuse` connection with the owner-authorized patched fuser 0.18.0.
+The FUSE route of [Kernel routes](README.md): one Workspace over one FUSE connection with the owner-authorized patched fuser 0.18.0. Requests use `/dev/fuse` reads by default, or registered io_uring queues for a Linux host mount that opts in.
 
 | | |
 | --- | --- |
-| Source | [`layerfs-fuse/src`](../../../../engine/crates/layerfs-fuse/src) (`session/`, `dispatch/`, `request/`, `mount/`, `coherence/`), [fuser fork](https://github.com/Ephemeral-AI-Lab/fuser/blob/7393bca050fcbd0ed2a03f7e79bec0f8bd9755c4) |
+| Source | [`layerfs-fuse/src`](../../../../engine/crates/layerfs-fuse/src) (`session/`, `dispatch/`, `request/`, `mount/`, `coherence/`), [fuser fork](https://github.com/Ephemeral-AI-Lab/fuser/blob/211c8a008627ba69cbe8a37fb572ffdfbed9c761) |
 
 `attributes`, `mount`, `request` and `session` are `#[cfg(target_os = "linux")]`;
 `coherence` and `dispatch` build everywhere
@@ -44,14 +44,40 @@ fuse -> workspace, never back.
 
 | Negotiated value | Value | Source |
 | --- | --- | --- |
-| Flags | `FUSE_ASYNC_READ`, `FUSE_BIG_WRITES`, plus `FUSE_MAX_PAGES` when offered; a kernel missing either required flag fails INIT `Unsupported`. Nothing else, except `FUSE_WRITEBACK_CACHE` (bit 16, `WRITEBACK_CACHE` in the protocol) for a mount attached with `writeback: true`; a kernel that does not offer it fails INIT and the Attach is refused `Unsupported` | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
+| Flags | `FUSE_ASYNC_READ`, `FUSE_BIG_WRITES`, plus `FUSE_MAX_PAGES` when offered; a kernel missing either required flag fails INIT `Unsupported`. Optional additions are `FUSE_WRITEBACK_CACHE` (bit 16, `WRITEBACK_CACHE` in the protocol) for `writeback: true` and `FUSE_OVER_IO_URING` (bit 41) for `io_uring: true`. A kernel that cannot provide a requested option fails INIT and the Attach is refused `Unsupported`, with no fallback | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
 | `max_write`, `max_readahead` | `READ_WINDOW` (128 KiB) | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
 | `max_background`, `congestion_threshold` | 1, 1; a writeback mount uses `WRITEBACK_BACKGROUND` (4) for both, chosen by an exploratory measurement | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
 | Time granularity; `page_size` | 1 ns; `sysconf(PAGE_SIZE)` for the symlink-target limit | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
-| Receive loops | `RECEIVE_LOOPS` = `RECEIVE_SLOTS` = 2 | [`state.rs`](../../../../engine/crates/layerfs-fuse/src/session/state.rs), [`disposition.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/disposition.rs) |
+| Receive loops | The ordinary channel configures `RECEIVE_LOOPS` = `RECEIVE_SLOTS` = 2. Ring mode retains two callback service workers and additionally enters one plain receiver plus one queue thread per online CPU; the Ready receipt reports that total | [`state.rs`](../../../../engine/crates/layerfs-fuse/src/session/state.rs), [`disposition.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/disposition.rs), [fuser `session/uring.rs`](https://github.com/Ephemeral-AI-Lab/fuser/blob/211c8a008627ba69cbe8a37fb572ffdfbed9c761/src/session/uring.rs) |
 
 Serving is returned only after the mount exists, INIT completed and every
 receive loop entered; a spawn or a probe of the mount is not that evidence.
+
+### Optional FUSE-over-io_uring (#361)
+
+`SessionConfig::io_uring` is set only by `workspace.mount --host --io-uring`
+on Linux. INIT requests `FUSE_OVER_IO_URING`; the fuser transport then
+registers one shared-memory submission/completion queue pair per online CPU
+with the FUSE connection, with fixed request headers and payload buffers.
+Kernel-provided offsets, lengths and queue indices are validated before any
+buffer access. A request is decoded from its separate header and payload
+without joining them, and its reply is committed on the originating queue.
+
+Filesystem callbacks run on per-session service workers, so a Store wait or
+Workspace lock never parks a ring thread. Queue threads hand work to those
+workers and keep polling; the session's existing request owner, ordered
+Workspace jobs and per-request cancellation fences remain unchanged. Normal
+teardown stops queue entry, drains every worker and then joins the lifecycle;
+a stopped service is not restarted.
+
+The option composes with writeback and `allow_other`. The API refuses it
+without `--host` and off Linux; the daemon refuses it on NFS or without FUSE
+serving. An unsupported INIT, unavailable ring operation or registration
+failure from `ENOSYS` or `ErrorKind::Unsupported` is `Unsupported` at
+`attach:io-uring`: the bind is released by the same refused-attach path as
+other unsupported profiles, and the request is never retried through ordinary
+reads. Other setup failures retain their original error. Kernels without FUSE-over-io_uring
+therefore need an explicit mount without `--io-uring`.
 
 ## Drain, force and invalidation (`session/drain.rs`, `force.rs`, `invalidate.rs`)
 
@@ -273,23 +299,24 @@ route.
 ## Fuser Git dependency
 
 `layerfs-fuse` uses the organization's [fuser fork](https://github.com/Ephemeral-AI-Lab/fuser)
-at fixed revision [`7393bca050fcbd0ed2a03f7e79bec0f8bd9755c4`](https://github.com/Ephemeral-AI-Lab/fuser/blob/7393bca050fcbd0ed2a03f7e79bec0f8bd9755c4),
+at fixed revision [`211c8a008627ba69cbe8a37fb572ffdfbed9c761`](https://github.com/Ephemeral-AI-Lab/fuser/blob/211c8a008627ba69cbe8a37fb572ffdfbed9c761),
 package version 0.18.0. The dependency is declared directly in
 [its manifest](../../../../engine/crates/layerfs-fuse/Cargo.toml); the
 [root lockfile](../../../../Cargo.lock) records that Git source and commit.
 There is no local vendor, patch application or crates.io override. The branch
 name is not the dependency identity and no published package is required. The
-fork's tag [`v0.18.0-layerfs.1`](https://github.com/Ephemeral-AI-Lab/fuser/tree/v0.18.0-layerfs.1)
+fork's tag [`v0.18.0-layerfs.3`](https://github.com/Ephemeral-AI-Lab/fuser/tree/v0.18.0-layerfs.3)
 keeps the revision reachable; fork rulesets refuse branch force-pushes and tag
 moves or deletions.
 
-The fork owns three changes independently of LayerFS:
+The fork owns four changes independently of LayerFS:
 
 | Change | Behavior | Used here |
 | --- | --- | --- |
-| [Signed timestamps](https://github.com/Ephemeral-AI-Lab/fuser/blob/7393bca050fcbd0ed2a03f7e79bec0f8bd9755c4/src/time.rs) | Count nanoseconds forward from a negative whole second and avoid signed-minimum negation overflow. | Signed mtimes; the adapter's own [timestamp conversion](../../../../engine/crates/layerfs-fuse/src/attributes.rs) follows the same rule. |
-| [Session lifecycle](https://github.com/Ephemeral-AI-Lab/fuser/blob/7393bca050fcbd0ed2a03f7e79bec0f8bd9755c4/src/session/lifecycle.rs) | Additive `Session::into_runner`, `SessionRunner` and `SessionMonitor`; all-loop startup observation and retained original receiver joins and cleanup outcomes. `Session::run` remains available. | [Attach and the fence watcher](../../../../engine/crates/layerfs-fuse/src/session/attach.rs), [session facts](../../../../engine/crates/layerfs-fuse/src/session/state.rs) and [drain](../../../../engine/crates/layerfs-fuse/src/session/drain.rs). |
-| [Receive buffer](https://github.com/Ephemeral-AI-Lab/fuser/blob/7393bca050fcbd0ed2a03f7e79bec0f8bd9755c4/src/read_buf.rs) | Receive loops allocate `max_write + 4096` after INIT; the handshake keeps the maximum buffer. | Two loops, each negotiated to 128 KiB + 4 KiB, rather than 16 MiB + 4 KiB. |
+| [Signed timestamps](https://github.com/Ephemeral-AI-Lab/fuser/blob/211c8a008627ba69cbe8a37fb572ffdfbed9c761/src/time.rs) | Count nanoseconds forward from a negative whole second and avoid signed-minimum negation overflow. | Signed mtimes; the adapter's own [timestamp conversion](../../../../engine/crates/layerfs-fuse/src/attributes.rs) follows the same rule. |
+| [Session lifecycle](https://github.com/Ephemeral-AI-Lab/fuser/blob/211c8a008627ba69cbe8a37fb572ffdfbed9c761/src/session/lifecycle.rs) | Additive `Session::into_runner`, `SessionRunner` and `SessionMonitor`; all-loop startup observation and retained original receiver joins and cleanup outcomes. `Session::run` remains available. | [Attach and the fence watcher](../../../../engine/crates/layerfs-fuse/src/session/attach.rs), [session facts](../../../../engine/crates/layerfs-fuse/src/session/state.rs) and [drain](../../../../engine/crates/layerfs-fuse/src/session/drain.rs). |
+| [Receive buffer](https://github.com/Ephemeral-AI-Lab/fuser/blob/211c8a008627ba69cbe8a37fb572ffdfbed9c761/src/read_buf.rs) | Receive loops allocate `max_write + 4096` after INIT; the handshake keeps the maximum buffer. | Two loops, each negotiated to 128 KiB + 4 KiB, rather than 16 MiB + 4 KiB. |
+| [FUSE-over-io_uring](https://github.com/Ephemeral-AI-Lab/fuser/blob/211c8a008627ba69cbe8a37fb572ffdfbed9c761/src/session/uring.rs) | Opt-in per-CPU registered rings, split request decoding and per-session callback workers; no fallback when negotiation or registration fails. | `SessionConfig::io_uring`, the selected bit 41 in Ready/Status, and Linux host mounts made with `--io-uring`. |
 
 A monitor deadline returns a snapshot; it does not cancel, detach, retry or
 release the runner. Mount and connection disposition still belong to the caller.

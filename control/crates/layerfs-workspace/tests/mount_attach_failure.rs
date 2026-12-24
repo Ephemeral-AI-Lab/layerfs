@@ -362,6 +362,7 @@ fn mount(
     let answer = dispatch::call(
         host,
         Call::Mount {
+            io_uring: false,
             branch: Some("dev".to_owned()),
             name: None,
             writeback: false,

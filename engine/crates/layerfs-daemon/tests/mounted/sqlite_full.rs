@@ -240,6 +240,7 @@ fn run(forced: bool, device: bool) {
             drain_wait: Duration::from_secs(3),
             control: layerfs_fuse::mount::CONTROL.into(),
             writeback: false,
+            io_uring: false,
             allow_other: false,
         },
         queue.clone(),

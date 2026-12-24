@@ -82,9 +82,10 @@ impl WorkspaceApi<'_> {
         token: WorkspaceToken,
         name: Option<String>,
     ) -> Result<ReadyMount, Box<OperationFailure>> {
-        let with = self.writeback || self.target.is_some() || self.allow_other;
+        let with = self.writeback || self.io_uring || self.target.is_some() || self.allow_other;
         let request = match (with, name) {
             (true, name) => Request::AttachWith {
+                io_uring: self.io_uring,
                 token,
                 writeback: self.writeback,
                 name,

@@ -165,6 +165,10 @@ fn host_mount_refusals_come_before_any_effect() {
     let (code, message) = refused(&home, "workspace.mount", &shared);
     assert_eq!(code, "InvalidInput", "{message}");
     assert!(message.contains("--host"), "{message}");
+    let ring = mount(&[("sandbox", t("s1")), ("io_uring", SdkValue::Bool(true))]);
+    let (code, message) = refused(&home, "workspace.mount", &ring);
+    assert_eq!(code, "InvalidInput", "{message}");
+    assert!(message.contains("--host"), "{message}");
     // `--path` must be an existing empty directory the caller owns
     let full = home.join("full");
     std::fs::create_dir(&full).unwrap();
@@ -179,6 +183,14 @@ fn host_mount_refusals_come_before_any_effect() {
     }
     assert_eq!(std::fs::read(full.join("kept")).unwrap(), b"x");
     // macOS serves host Workspaces over NFS: no writeback, refused first
+    if !cfg!(target_os = "linux") {
+        let args = mount(&[
+            ("host", SdkValue::Bool(true)),
+            ("io_uring", SdkValue::Bool(true)),
+        ]);
+        let (code, message) = refused(&home, "workspace.mount", &args);
+        assert_eq!(code, "Unsupported", "{message}");
+    }
     if cfg!(target_os = "macos") {
         let args = mount(&[
             ("host", SdkValue::Bool(true)),

@@ -99,8 +99,8 @@ pub fn mount(
     host: &Host,
     branch: Option<&str>,
     name: Option<&str>,
-    ((writeback, allow_other), force, workspaces, target): (
-        (bool, bool),
+    ((writeback, allow_other, io_uring), force, workspaces, target): (
+        (bool, bool, bool),
         bool,
         Option<u32>,
         Option<&str>,
@@ -215,6 +215,7 @@ pub fn mount(
         let mut api = workspace(&mut control)
             .placed(place)
             .with_writeback(writeback)
+            .with_io_uring(io_uring)
             .with_allow_other(allow_other)
             .at_target(target.map(str::to_owned));
         api.mount_named(

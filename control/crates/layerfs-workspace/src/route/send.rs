@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// `workspace.mount(project, branch, { sandbox, host, path, name,
-/// writeback, allow_other })`.
+/// writeback, io_uring, allow_other })`.
 #[derive(Clone, Debug, Default)]
 pub struct MountRequest {
     /// The project, `<store>/<project>`.
@@ -39,6 +39,9 @@ pub struct MountRequest {
     /// Mount it with the kernel's writeback cache; the daemon refuses it
     /// `Unsupported` where it cannot serve it.
     pub writeback: bool,
+    /// Use FUSE-over-io_uring for a Linux host mount; a kernel or route
+    /// without it refuses `Unsupported`, with no fallback to `/dev/fuse`.
+    pub io_uring: bool,
     /// A host mount with `allow_other` (#1207), so identities other than
     /// the caller's (WSL's `\\wsl.localhost` server among them) enter under
     /// kernel permission checks; the daemon refuses it `Unsupported` off
@@ -204,14 +207,17 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
     let home = home.to_path_buf();
     let project = request.project.as_str();
     let branch = request.branch.as_deref().unwrap_or("");
-    // every suggested mount keeps the caller's writeback and allow_other
-    // choices
-    let flag = match (request.writeback, request.allow_other) {
+    // every suggested mount keeps the caller's kernel profile choices
+    let mut flag = match (request.writeback, request.allow_other) {
         (false, false) => "",
         (true, false) => " --writeback",
         (false, true) => " --allow-other",
         (true, true) => " --writeback --allow-other",
-    };
+    }
+    .to_owned();
+    if request.io_uring {
+        flag.push_str(" --io-uring");
+    }
     // a host mount (H-2): its refusals before any effect, then the
     // built-in environment, made on first use
     let target = match request.host {
@@ -247,7 +253,7 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
     // default the Branch's own, made valid
     let named = match &request.name {
         Some(text) => WorkspaceName::parse(text)?,
-        None => default_name_of((project, &place), branch, flag)?,
+        None => default_name_of((project, &place), branch, &flag)?,
     };
     if request.host {
         // the project and where its Store's daemon may run, read before
@@ -308,6 +314,7 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
         branch: request.branch.clone(),
         name: Some(named.as_str().to_owned()),
         writeback: request.writeback,
+        io_uring: request.io_uring,
         allow_other: request.allow_other,
         workspaces: Some(k),
         target,
@@ -408,6 +415,12 @@ fn host_target(request: &MountRequest) -> Result<Option<String>> {
         return Err(refused(
             "Unsupported",
             "--host runs a Workspace's daemon and commands as the calling user, never as root: mount as an ordinary user, or in a Sandbox with --sandbox",
+        ));
+    }
+    if request.io_uring && !cfg!(target_os = "linux") {
+        return Err(refused(
+            "Unsupported",
+            "--io-uring requires a Linux FUSE host mount with FUSE-over-io_uring; mount without it or use Linux",
         ));
     }
     if request.writeback && cfg!(target_os = "macos") {

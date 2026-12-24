@@ -262,6 +262,7 @@ impl Control {
         target: Option<&Path>,
     ) -> Reply {
         self.call(Request::AttachWith {
+            io_uring: false,
             token,
             writeback,
             name: name.map(str::to_owned),
@@ -508,6 +509,7 @@ fn a_user_daemon_shares_its_mount_only_when_asked_and_allowed() {
     let allowed = layerfs_os::share::allows_other_here().unwrap();
     let point = fs::canonicalize(&target).unwrap();
     let shared = control.call(Request::AttachWith {
+        io_uring: false,
         token,
         writeback: false,
         name: Some("shared".into()),

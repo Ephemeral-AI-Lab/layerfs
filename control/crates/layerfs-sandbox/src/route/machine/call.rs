@@ -169,11 +169,13 @@ pub enum Call {
     /// Store (#1277) or a host daemon of another build that serves
     /// Workspaces, closing them (§3.4; a frame carries it only when true);
     /// `allow_other` asks a host mount for `allow_other` (#1207; a frame
-    /// carries it only when true).
+    /// carries it only when true). `io_uring` selects FUSE-over-io_uring
+    /// for a Linux host mount, also carried only when true.
     Mount {
         branch: Option<String>,
         name: Option<String>,
         writeback: bool,
+        io_uring: bool,
         allow_other: bool,
         workspaces: Option<u32>,
         target: Option<String>,

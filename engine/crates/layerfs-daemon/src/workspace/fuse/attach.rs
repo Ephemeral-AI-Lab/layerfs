@@ -41,7 +41,7 @@ impl Service {
         &self,
         token: WorkspaceToken,
         name: Option<&str>,
-        (writeback, allow_other): (bool, bool),
+        (writeback, allow_other, io_uring): (bool, bool, bool),
         target: Option<&str>,
         timing: &layerfs_telemetry::timer::TimingScope<'_, layerfs_telemetry::timer::Active>,
     ) -> Result<Success, Failure> {
@@ -51,6 +51,13 @@ impl Service {
             }
         }
         if let Some(export) = self.export.clone() {
+            if io_uring {
+                return self.refuse_attach(
+                    token,
+                    "attach:io-uring",
+                    "FUSE-over-io_uring is unavailable on the NFS route; mount without --io-uring",
+                );
+            }
             if writeback {
                 return self.refuse_writeback(
                     token,
@@ -62,6 +69,13 @@ impl Service {
             });
         }
         let Some(serving) = self.kernel.clone() else {
+            if io_uring {
+                return self.refuse_attach(
+                    token,
+                    "attach:io-uring",
+                    "FUSE-over-io_uring requires FUSE kernel serving, which this daemon has not assembled",
+                );
+            }
             if writeback {
                 return self.refuse_writeback(
                     token,
@@ -82,7 +96,7 @@ impl Service {
                 &serving,
                 (token, name, target),
                 &workspace,
-                (writeback, allow_other),
+                (writeback, allow_other, io_uring),
             )
         }) {
             Ok(attached) => {
@@ -99,6 +113,16 @@ impl Service {
                     let outcome = self.refuse_writeback(
                         token,
                         "the kernel does not offer the FUSE writeback cache",
+                    );
+                    custody.disarm();
+                    return outcome;
+                }
+                if matches!(&failure, Failure::Kernel(kernel) if kernel.phase == "attach:io-uring")
+                {
+                    let outcome = self.refuse_attach(
+                        token,
+                        "attach:io-uring",
+                        "the kernel does not offer FUSE-over-io_uring; mount without --io-uring",
                     );
                     custody.disarm();
                     return outcome;
@@ -150,7 +174,7 @@ impl Service {
         serving: &KernelServing,
         (token, name, target): (WorkspaceToken, Option<&str>, Option<&str>),
         workspace: &Arc<BoundWorkspace>,
-        (writeback, allow_other): (bool, bool),
+        (writeback, allow_other, io_uring): (bool, bool, bool),
     ) -> Result<Attached, Stop> {
         let point =
             MountPoint::select(&serving.config.mounts, &self.targets, (token, name, target))
@@ -235,6 +259,7 @@ impl Service {
                 drain_wait: config.drain_wait,
                 control: config.control.clone(),
                 writeback,
+                io_uring,
                 allow_other,
             },
             queue,
@@ -285,6 +310,8 @@ impl Service {
         }
         let phase = if writeback && layerfs_fuse::mount::writeback_absent(&failure.cause) {
             "attach:writeback"
+        } else if io_uring && failure.cause.kind() == std::io::ErrorKind::Unsupported {
+            "attach:io-uring"
         } else if failure.mounted {
             "attach:session"
         } else {
