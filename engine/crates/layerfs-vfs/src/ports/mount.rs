@@ -1,9 +1,9 @@
 //! External engine/Store boundaries; the receive worker running a request
 //! awaits its ports.
 use crate::{
-    BaseView, KernelDirectoryWindow, KernelMutationOutcome, KernelReadFailure, KernelReadOperation,
-    KernelReadOutcome, KernelVisitRequest, KernelWindow, NameBytes, VisitFacts, WorkspaceError,
-    WriteData,
+    requests::Declined, BaseView, KernelDirectoryWindow, KernelMutationOutcome, KernelReadFailure,
+    KernelReadOperation, KernelReadOutcome, KernelVisitRequest, KernelWindow, NameBytes,
+    VisitFacts, WorkspaceError, WriteData,
 };
 use layerfs_overlay::{
     KernelCookieOffer, KernelDirectoryAttribute, KernelDirectoryAttributeCandidate,
@@ -291,12 +291,13 @@ pub trait RequestServices: Send + Sync {
     ) -> ServiceFuture<'_, ServiceReply<()>>;
     /// One unused inode serial for a creating mutation. Local while the bound
     /// Workspace's reserved range lasts; a refill is one bounded allocator
-    /// write that never waits, and one call makes at most one. `None` is that
-    /// allocator's exact contended refusal with no local range: nothing was
-    /// reserved and no mutation was attempted. An implementation may also
-    /// refill early while a range lasts; an error from that attempt other
-    /// than contention is returned after its serial was taken.
-    fn reserve_serial(&self) -> Result<Option<u64>, ServiceError>;
+    /// write that never waits, and one call makes at most one. The inner error
+    /// is that allocator's definite refusal with no local range, `Contended`
+    /// or `NoSpace`: nothing was reserved and no mutation was attempted. An
+    /// implementation may also refill early while a range lasts; an error from
+    /// that attempt other than such a refusal is returned after its serial was
+    /// taken.
+    fn reserve_serial(&self) -> Result<Result<u64, Declined>, ServiceError>;
     /// Releases one publication ticket after its single reply attempt.
     fn reply_attempted(&self, publication: Publication) -> ServiceFuture<'_, ServiceReply<()>>;
 }

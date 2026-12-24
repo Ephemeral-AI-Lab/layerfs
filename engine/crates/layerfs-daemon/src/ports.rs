@@ -12,6 +12,7 @@ use layerfs_vfs::ports::mount::{
     BaseDemandFailed, Fence, Fenced, MountServices, RequestServices, ServiceError, ServiceFuture,
     ServiceReply,
 };
+use layerfs_vfs::requests::Declined;
 use layerfs_vfs::{
     BaseView, JobOutcome, KernelDirectoryRead, KernelDirectoryWindow, KernelInput,
     KernelMutationOutcome, KernelReadOperation, KernelReadOutcome, KernelVisitRequest,
@@ -372,19 +373,21 @@ impl RequestServices for FilesystemPort {
             false,
         )
     }
-    fn reserve_serial(&self) -> Result<Option<u64>, ServiceError> {
+    fn reserve_serial(&self) -> Result<Result<u64, Declined>, ServiceError> {
         self.fenced(true)?;
         match self.0.take_serial() {
-            Ok((serial, None)) => Ok(Some(serial)),
+            Ok((serial, None)) => Ok(Ok(serial)),
             // A refused early refill reserved nothing and is not asked
             // again: this create keeps the serial it took.
-            Ok((serial, Some(early))) if writer_contended(&early) => Ok(Some(serial)),
+            Ok((serial, Some(early))) if refill_refused(&early).is_some() => Ok(Ok(serial)),
             // Any other early failure is this create's original error; its
             // serial is spent. As on the exhausted path, the request service
             // retains it and the mount then serves nothing further.
             Ok((_, Some(early))) => Err(Box::new(early)),
-            Err(error) if writer_contended(&error) => Ok(None),
-            Err(error) => Err(Box::new(error)),
+            Err(error) => match refill_refused(&error) {
+                Some(declined) => Ok(Err(declined)),
+                None => Err(Box::new(error)),
+            },
         }
     }
     /// The attempt is one short job of this thread with no SQL; the last
@@ -401,17 +404,21 @@ impl RequestServices for FilesystemPort {
         })
     }
 }
-/// An exact SQLite `Busy` at the refill's one BEGIN: nothing was reserved.
-/// Admission itself queues the refill with no time limit (#352 F-040); only
-/// a writer outside the cooperative lock can still refuse it this way.
-fn writer_contended(error: &WorkspaceError) -> bool {
+/// A refill's definite refusal, after which nothing is reserved; any other
+/// failure is `None`.
+///
+/// `Busy` at the refill's one BEGIN: admission itself queues the refill with
+/// no time limit (#352 F-040); only a writer outside the cooperative lock can
+/// still refuse it this way. `Capacity`: the Store was full, or has no serial
+/// left, and the write was rolled back. A rollback that failed is
+/// `UnknownOutcome` instead.
+fn refill_refused(error: &WorkspaceError) -> Option<Declined> {
     let WorkspaceError::Service(error) = error else {
-        return false;
+        return None;
     };
-    matches!(
-        error
-            .downcast_ref::<Arc<crate::store::PortError>>()
-            .map(Arc::as_ref),
-        Some(crate::store::PortError::History(HistoryError::Busy))
-    )
+    match error.downcast_ref::<Arc<PortError>>()?.as_ref() {
+        PortError::History(HistoryError::Busy) => Some(Declined::Contended),
+        PortError::History(HistoryError::Capacity(_)) => Some(Declined::NoSpace),
+        _ => None,
+    }
 }

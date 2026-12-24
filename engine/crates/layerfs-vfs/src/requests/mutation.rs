@@ -37,6 +37,8 @@ pub enum Declined {
     /// returned direct SQLite Full after known rollback and allocation
     /// observation. SQL/transient allocation work is paid; no filesystem
     /// mutation or publication ticket exists. Unknown outcomes stay retained.
+    /// Or the serial allocator's Store was full: its write was rolled back,
+    /// nothing was reserved.
     NoSpace,
     /// The serial allocator's writer was contended; nothing was reserved.
     Contended,
@@ -250,8 +252,8 @@ impl Custody {
         let fresh = match &self.request.input {
             MutationInput::Named(operation) if operation.creates() => {
                 match self.services.reserve_serial()? {
-                    Some(serial) => Some(serial),
-                    None => return Ok(Some(Declined::Contended)),
+                    Ok(serial) => Some(serial),
+                    Err(declined) => return Ok(Some(declined)),
                 }
             }
             _ => None,

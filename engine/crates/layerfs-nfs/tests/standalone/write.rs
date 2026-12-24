@@ -1652,7 +1652,10 @@ impl layerfs_vfs::ports::mount::RequestServices for CountingRequest {
         self.counts.forget.fetch_add(1, Ordering::AcqRel);
         self.inner.forget(mount, serial, count, lookup_owner)
     }
-    fn reserve_serial(&self) -> Result<Option<u64>, layerfs_vfs::ports::mount::ServiceError> {
+    fn reserve_serial(
+        &self,
+    ) -> Result<Result<u64, layerfs_vfs::requests::Declined>, layerfs_vfs::ports::mount::ServiceError>
+    {
         self.inner.reserve_serial()
     }
     fn reply_attempted(

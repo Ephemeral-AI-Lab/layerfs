@@ -81,7 +81,7 @@ impl RequestServices for ObserveRequest {
     fn failed_base_read(&self, step: ServiceError) -> ServiceError {
         self.inner.failed_base_read(step)
     }
-    fn reserve_serial(&self) -> Result<Option<u64>, ServiceError> {
+    fn reserve_serial(&self) -> Result<Result<u64, layerfs_vfs::requests::Declined>, ServiceError> {
         self.inner.reserve_serial()
     }
     fn mutate_visit(
