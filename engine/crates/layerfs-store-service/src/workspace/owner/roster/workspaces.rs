@@ -212,7 +212,7 @@ impl Workspaces {
             .unwrap_or_else(|| Path::new("."))
             .join(format!("{namespace}.sqlite"));
         let shared = Arc::new(Shared::new(namespace, self.reclaimer.clone()));
-        let Some((pager_kib, open_guard)) = self.cache.begin_open(namespace, shared.clone()) else {
+        let Some(pager_kib) = self.cache.begin_open(namespace, shared.clone()) else {
             let mut state = self.state.lock().map_err(|_| OwnerError::Stopped)?;
             let _ = state.slots.remove(&namespace);
             drop(state);
@@ -222,13 +222,13 @@ impl Workspaces {
             pager_kib,
             ..self.profile
         };
-        let started = Owner::start_copy(&path, &self.template, profile, shared.clone()).result;
-        drop(open_guard);
-        let owner = match started {
+        let owner = match Owner::start_copy(&path, &self.template, profile, shared.clone()).result {
             Ok(owner) => owner,
             Err(cause) => {
                 shared.cache.finish_open();
                 self.cache.unregister(namespace);
+                self.cache.rebalance_now();
+                self.cache.wake();
                 return Err(self.fail(namespace, cause));
             }
         };
@@ -236,9 +236,10 @@ impl Workspaces {
         let backing = match Backing::new(path, namespace, incarnation, Arc::downgrade(self)) {
             Ok(backing) => Arc::new(backing),
             Err(cause) => {
-                if owner.stop().is_ok() {
-                    self.cache.unregister(namespace);
-                }
+                let _ = owner.stop();
+                self.cache.unregister(namespace);
+                self.cache.rebalance_now();
+                self.cache.wake();
                 return Err(self.fail(namespace, OwnerError::Io(cause)));
             }
         };
@@ -376,9 +377,7 @@ impl Workspaces {
         };
         let client = owner.client();
         let result = owner.stop();
-        if result.is_ok() {
-            self.cache.unregister(namespace);
-        }
+        self.cache.unregister(namespace);
         self.cache.rebalance_now();
         self.cache.wake();
         let mut observed = client.diagnostics()?;
@@ -445,31 +444,5 @@ impl Workspaces {
             Some(cause) => Err(cause),
             None => Ok(()),
         }
-    }
-
-    /// Returns the dynamic cache controller's current target and applied sizes
-    /// for all mounted Workspaces.
-    pub fn cache_status(&self) -> super::cache_watcher::CacheBudgetStatus {
-        self.cache.status()
-    }
-
-    /// Forces a dynamic cache rebalance using `memory` (or live host memory if
-    /// `None`) after advancing the internal idle clock by `advance_ms`.
-    pub fn rebalance_cache_with_memory(
-        &self,
-        memory: Option<layerfs_os::process::MemoryInfo>,
-        advance_ms: u64,
-    ) -> super::cache_watcher::CacheBudgetStatus {
-        self.cache.rebalance_with(memory, advance_ms)
-    }
-
-    /// Queries the live SQLite `PRAGMA cache_size` on mounted `namespace`, if open.
-    pub fn query_overlay_cache_size(&self, namespace: i64) -> Option<i64> {
-        let shared = self.cache.get_shared(namespace)?;
-        let guard = shared.state.lock().ok()?;
-        if guard.stopping {
-            return None;
-        }
-        guard.db.as_deref()?.query_cache_size().ok()
     }
 }

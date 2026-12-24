@@ -21,27 +21,6 @@ pub(crate) fn monotonic_ms() -> u64 {
     u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Snapshot of one live Workspace's cache budget state.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CacheMountStatus {
-    pub namespace: i64,
-    pub target_kib: u32,
-    pub applied_kib: u32,
-    pub activity_work: u64,
-    pub busy: bool,
-}
-
-/// Snapshot of the global dynamic cache controller state and every live mount.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CacheBudgetStatus {
-    pub pressure: MemoryPressure,
-    pub total_budget_kib: u32,
-    pub idle_kib: u32,
-    pub per_mount_cap_kib: u32,
-    pub resume_kib: u32,
-    pub mounts: Vec<CacheMountStatus>,
-}
-
 /// Lock-free activity counters attached to one Workspace's [`Shared`].
 pub struct CacheState {
     pub(crate) target_kib: AtomicU32,
@@ -143,9 +122,7 @@ pub(crate) struct CacheCoordinator {
     mounts: Weak<Mutex<BTreeMap<i64, Arc<Shared>>>>,
     rebalance_lock: Arc<Mutex<()>>,
     total_budget_kib: AtomicU32,
-    memory_override: Mutex<Option<MemoryInfo>>,
     event_pressure: Mutex<Option<(MemoryPressure, u64)>>,
-    time_offset_ms: AtomicU64,
     last_decay_ms: AtomicU64,
     was_critical: AtomicBool,
 }
@@ -166,9 +143,7 @@ impl CacheCoordinator {
             mounts,
             rebalance_lock,
             total_budget_kib: AtomicU32::new(init_regime.total_budget_kib),
-            memory_override: Mutex::new(None),
             event_pressure: Mutex::new(None),
-            time_offset_ms: AtomicU64::new(0),
             last_decay_ms: AtomicU64::new(monotonic_ms()),
             was_critical: AtomicBool::new(init_regime.critical_release),
         }
@@ -216,18 +191,7 @@ impl CacheCoordinator {
     }
 
     fn now_ms(&self) -> u64 {
-        monotonic_ms().saturating_add(self.time_offset_ms.load(Ordering::Relaxed))
-    }
-
-    fn advance_clock_ms(&self, delta_ms: u64) {
-        self.time_offset_ms.fetch_add(delta_ms, Ordering::Relaxed);
-    }
-
-    fn set_memory_override(&self, override_info: Option<MemoryInfo>) {
-        *self
-            .memory_override
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = override_info;
+        monotonic_ms()
     }
 
     fn record_pressure_event(&self, pressure: MemoryPressure) {
@@ -242,13 +206,6 @@ impl CacheCoordinator {
     }
 
     fn sample_memory(&self) -> Option<MemoryInfo> {
-        if let Some(override_info) = *self
-            .memory_override
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-        {
-            return Some(override_info);
-        }
         let now = monotonic_ms();
         let ev = {
             let mut slot = self
@@ -312,12 +269,8 @@ impl CacheWatcher {
         })
     }
 
-    pub(crate) fn begin_open(
-        &self,
-        namespace: i64,
-        shared: Arc<Shared>,
-    ) -> Option<(u32, MutexGuard<'_, ()>)> {
-        let guard = self
+    pub(crate) fn begin_open(&self, namespace: i64, shared: Arc<Shared>) -> Option<u32> {
+        let _guard = self
             .rebalance_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -342,7 +295,7 @@ impl CacheWatcher {
             let _ = plan_and_apply(&self.coordinator, &self.mounts, memory, now, false);
             return None;
         }
-        Some((reserved, guard))
+        Some(reserved)
     }
 
     pub(crate) fn unregister(&self, namespace: i64) {
@@ -356,67 +309,18 @@ impl CacheWatcher {
             .remove(&namespace);
     }
 
-    pub(crate) fn get_shared(&self, namespace: i64) -> Option<Arc<Shared>> {
-        self.mounts
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&namespace)
-            .cloned()
-    }
-
     pub(crate) fn wake(&self) {
         let _ = self.coordinator.monitor.wake();
     }
 
-    pub(crate) fn rebalance_now(&self) -> CacheBudgetStatus {
+    pub(crate) fn rebalance_now(&self) {
         let _guard = self
             .rebalance_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let memory = self.coordinator.sample_memory();
         let now = self.coordinator.now_ms();
-        let (snapshot, plan) = plan_and_apply(&self.coordinator, &self.mounts, memory, now, false);
-        build_status(&self.coordinator, &snapshot, &plan, now)
-    }
-
-    pub(crate) fn rebalance_with(
-        &self,
-        memory: Option<MemoryInfo>,
-        advance_ms: u64,
-    ) -> CacheBudgetStatus {
-        let _guard = self
-            .rebalance_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        self.coordinator.set_memory_override(memory);
-        if advance_ms > 0 {
-            self.coordinator.advance_clock_ms(advance_ms);
-        }
-        let effective_memory = self.coordinator.sample_memory();
-        let force_release =
-            effective_memory.is_some_and(|m| m.pressure == MemoryPressure::Critical);
-        let now = self.coordinator.now_ms();
-        let (snapshot, plan) = plan_and_apply(
-            &self.coordinator,
-            &self.mounts,
-            effective_memory,
-            now,
-            force_release,
-        );
-        build_status(&self.coordinator, &snapshot, &plan, now)
-    }
-
-    pub(crate) fn status(&self) -> CacheBudgetStatus {
-        let _guard = self
-            .rebalance_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let snapshot = snapshot_mounts(&self.mounts);
-        let memory = self.coordinator.sample_memory();
-        let now = self.coordinator.now_ms();
-        let activities = collect_activities(&snapshot);
-        let plan = compute_budgets(self.coordinator.ceiling_kib, memory, now, &activities);
-        build_status(&self.coordinator, &snapshot, &plan, now)
+        let _ = plan_and_apply(&self.coordinator, &self.mounts, memory, now, false);
     }
 
     pub(crate) fn stop(&self) {
@@ -499,6 +403,9 @@ fn collect_activities(snapshot: &[Arc<Shared>]) -> Vec<MountActivity> {
             namespace: s.namespace,
             last_active_ms: s.cache.last_active_ms.load(Ordering::Relaxed),
             activity_work: s.cache.activity_work.load(Ordering::Relaxed),
+            // Maintenance holds keep a Workspace non-idle across long
+            // captures/unmounts; ordinary foreground jobs already protect
+            // themselves by holding `shared.state` (blocking `try_lock`).
             in_flight: s.held.load(Ordering::Relaxed) > 0,
         })
         .collect()
@@ -574,21 +481,66 @@ fn apply_plan(
         }
     }
     let budget = u64::from(plan.regime.total_budget_kib);
+    let mut stuck_used: u64 = 0;
+    let mut non_stuck_target_sum: u64 = 0;
+    for (shared, &target) in snapshot.iter().zip(&plan.targets_kib) {
+        let applied = shared.cache.applied_kib.load(Ordering::Relaxed);
+        if applied > target {
+            stuck_used = stuck_used.saturating_add(u64::from(applied));
+        } else {
+            non_stuck_target_sum = non_stuck_target_sum.saturating_add(u64::from(target));
+        }
+    }
+    let rem_budget = budget.saturating_sub(stuck_used);
+    let eff_targets: Vec<u32> = if stuck_used > 0 && non_stuck_target_sum > rem_budget {
+        snapshot
+            .iter()
+            .zip(&plan.targets_kib)
+            .map(|(shared, &target)| {
+                let applied = shared.cache.applied_kib.load(Ordering::Relaxed);
+                if applied > target {
+                    target
+                } else if rem_budget == 0 {
+                    0
+                } else {
+                    u32::try_from((u64::from(target) * rem_budget) / non_stuck_target_sum)
+                        .unwrap_or(u32::MAX)
+                }
+            })
+            .collect()
+    } else {
+        plan.targets_kib.clone()
+    };
+    if stuck_used > 0 && non_stuck_target_sum > rem_budget {
+        for (shared, &eff_target) in snapshot.iter().zip(&eff_targets) {
+            let applied = shared.cache.applied_kib.load(Ordering::Relaxed);
+            let floor_target = eff_target.max(1);
+            if applied > floor_target && applied <= shared.cache.target_kib.load(Ordering::Relaxed)
+            {
+                apply_one_mount(shared, floor_target);
+            }
+        }
+    }
     let mut used: u64 = snapshot
         .iter()
         .map(|s| u64::from(s.cache.applied_kib.load(Ordering::Relaxed)))
         .sum();
-    for (shared, &target) in snapshot.iter().zip(&plan.targets_kib) {
-        let applied = shared.cache.applied_kib.load(Ordering::Relaxed);
-        if target <= applied {
-            continue;
-        }
-        let grant = u64::from(target - applied).min(budget.saturating_sub(used));
-        if grant == 0 {
-            continue;
-        }
-        if apply_one_mount(shared, applied + grant as u32) {
-            used = used.saturating_add(grant);
+    // Reserve newly opening mounts (`applied == 0`) before growing existing
+    // mounts so concurrent opens are not starved when locked mounts reduce
+    // available headroom.
+    for opening_only in [true, false] {
+        for (shared, &target) in snapshot.iter().zip(&eff_targets) {
+            let applied = shared.cache.applied_kib.load(Ordering::Relaxed);
+            if (applied == 0) != opening_only || target <= applied {
+                continue;
+            }
+            let grant = u64::from(target - applied).min(budget.saturating_sub(used));
+            if grant == 0 {
+                continue;
+            }
+            if apply_one_mount(shared, applied + grant as u32) {
+                used = used.saturating_add(grant);
+            }
         }
     }
 }
@@ -608,40 +560,16 @@ fn apply_one_mount(shared: &Arc<Shared>, target: u32) -> bool {
             shared.cache.applied_kib.store(target, Ordering::Relaxed);
             true
         }
-        None if shared.cache.opening.load(Ordering::Relaxed) => {
+        // Only grant the initial reservation during `begin_open` (before
+        // `start_copy` opens the connection with that `pager_kib`). Once
+        // reserved, keep `applied_kib` intact until `state.db` is installed so
+        // concurrent rebalances cannot under-count or desync the opening DB.
+        None if shared.cache.opening.load(Ordering::Relaxed)
+            && shared.cache.applied_kib.load(Ordering::Relaxed) == 0 =>
+        {
             shared.cache.applied_kib.store(target, Ordering::Relaxed);
             true
         }
         None => false,
-    }
-}
-
-fn build_status(
-    coord: &CacheCoordinator,
-    snapshot: &[Arc<Shared>],
-    plan: &BudgetPlan,
-    now: u64,
-) -> CacheBudgetStatus {
-    let mounts = snapshot
-        .iter()
-        .zip(&plan.targets_kib)
-        .map(|(s, &computed_target)| {
-            let elapsed = now.saturating_sub(s.cache.last_active_ms.load(Ordering::Relaxed));
-            CacheMountStatus {
-                namespace: s.namespace,
-                target_kib: computed_target,
-                applied_kib: s.cache.applied_kib.load(Ordering::Relaxed),
-                activity_work: s.cache.activity_work.load(Ordering::Relaxed),
-                busy: s.held.load(Ordering::Relaxed) > 0 || elapsed < plan.regime.idle_after_ms,
-            }
-        })
-        .collect();
-    CacheBudgetStatus {
-        pressure: plan.regime.pressure,
-        total_budget_kib: plan.regime.total_budget_kib,
-        idle_kib: plan.regime.idle_kib,
-        per_mount_cap_kib: plan.regime.per_mount_cap_kib,
-        resume_kib: coord.resume_kib.load(Ordering::Relaxed),
-        mounts,
     }
 }

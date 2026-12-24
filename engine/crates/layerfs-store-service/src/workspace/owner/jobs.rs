@@ -187,22 +187,6 @@ impl Owner {
     pub fn profile(&self) -> &DatabaseProfile {
         &self.profile
     }
-    /// Dynamic page-cache budget state for this owner's Workspace pool.
-    pub fn cache_status(&self) -> Option<super::roster::cache_watcher::CacheBudgetStatus> {
-        self.client.cache_status()
-    }
-    /// Forces a cache rebalance using optional memory override and clock advance.
-    pub fn rebalance_cache_with_memory(
-        &self,
-        memory: Option<layerfs_os::process::MemoryInfo>,
-        advance_ms: u64,
-    ) -> Option<super::roster::cache_watcher::CacheBudgetStatus> {
-        self.client.rebalance_cache_with_memory(memory, advance_ms)
-    }
-    /// Queries live SQLite `PRAGMA cache_size` for mounted `namespace`.
-    pub fn query_overlay_cache_size(&self, namespace: i64) -> Option<i64> {
-        self.client.query_overlay_cache_size(namespace)
-    }
     pub fn stop(self) -> Result<(), OwnerError> {
         if let Some(pool) = self.client.roster() {
             pool.stop()
@@ -221,24 +205,6 @@ impl Drop for Owner {
     }
 }
 impl OwnerClient {
-    /// Dynamic page-cache budget state for this owner's Workspace pool.
-    pub fn cache_status(&self) -> Option<super::roster::cache_watcher::CacheBudgetStatus> {
-        self.roster().map(|w| w.cache_status())
-    }
-    /// Forces a cache rebalance using optional memory override and clock advance.
-    pub fn rebalance_cache_with_memory(
-        &self,
-        memory: Option<layerfs_os::process::MemoryInfo>,
-        advance_ms: u64,
-    ) -> Option<super::roster::cache_watcher::CacheBudgetStatus> {
-        self.roster()
-            .map(|w| w.rebalance_cache_with_memory(memory, advance_ms))
-    }
-    /// Queries live SQLite `PRAGMA cache_size` for mounted `namespace`.
-    pub fn query_overlay_cache_size(&self, namespace: i64) -> Option<i64> {
-        self.roster()
-            .and_then(|w| w.query_overlay_cache_size(namespace))
-    }
     pub(super) fn roster(&self) -> Option<&Arc<super::roster::workspaces::Workspaces>> {
         match &self.context {
             Context::Roster(pool) => Some(pool),
