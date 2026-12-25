@@ -6,11 +6,19 @@
 //! Hard links, renames of the file, deep paths and hostile names are in the
 //! `writeback_faults` area.
 #![cfg(target_os = "linux")]
+use crate::hold_dirty::hold_dirty_pages;
+use crate::reply_gate::{hold_next, WRITE};
 use crate::rig::{bash_in, passed, root, Rig};
-use crate::{file, published, published_any, same_bytes};
+use crate::writer::Writer;
+use crate::{file, published, published_any, revision, same_bytes};
+use layerfs_protocol::daemon::{CommitControl, Request};
+use nix::mount::{mount, umount2, MntFlags, MsFlags};
 use std::{
     fs::{self, OpenOptions},
     os::unix::fs::FileExt,
+    sync::mpsc,
+    thread,
+    time::Duration,
 };
 
 #[test]
@@ -58,6 +66,89 @@ fn a_file_under_a_renamed_directory_is_drained_at_its_current_name() {
     same_bytes(file(&tree, "moved/file"), b"BASEMORE", "moved file");
     drop(open);
     rig.unmount(&ready);
+    rig.finish();
+}
+
+/// A merge renamed the directories of two open files, and something is mounted
+/// over the first. The drain names both from the live view, is refused at the
+/// first and must not touch the second: an `fsync` whose answer nobody records
+/// could consume a write-out error for good. The reply to the next write-out is
+/// held, so a drain that went on would not answer.
+///
+/// Each file has a directory of its own. To mount over the first the kernel
+/// looks its new directory up, and a file beside it would have a kernel name
+/// again: the drain would rightly write it out before it asks the live view.
+///
+/// Another process holds the files open (`writer.rs`).
+#[test]
+fn a_refused_drain_leaves_the_files_after_it_alone() {
+    let rig = Rig::built("wb-refused", |source| {
+        for (directory, file) in [("one", "a"), ("two", "b")] {
+            fs::create_dir(source.join(directory)).unwrap();
+            fs::write(source.join(directory).join(file), file).unwrap();
+        }
+        fs::write(source.join("other"), b"other").unwrap();
+    });
+    let ready = rig.mount_writeback(1);
+    let other = rig.mount(2);
+    let mut writer = Writer::open(root(&ready), &["one/a", "two/b"]);
+    writer.write(0, 1, "1");
+    writer.write(1, 1, "1");
+    passed(
+        &bash_in(
+            crate::mounted::COMMAND,
+            root(&other),
+            "mv one first && mv two second",
+        ),
+        "another Workspace renames both directories",
+    );
+    rig.committed(other.token, "the other Workspace publishes the renames");
+    rig.commit(ready.token).expect("merged with the renames");
+    // The kernel may write a dirty page out whenever it weighs the mount.
+    let held = hold_dirty_pages(root(&ready));
+    let before = revision(&rig, ready.token);
+    writer.write(0, 2, "2");
+    writer.write(1, 2, "2");
+    let covered = root(&ready).join("first/a");
+    let over = root(&other).join("other");
+    mount(
+        Some(&over),
+        &covered,
+        None::<&str>,
+        MsFlags::MS_BIND,
+        None::<&str>,
+    )
+    .unwrap();
+
+    let hold = hold_next(WRITE);
+    let (service, token) = (rig.harness.service.clone(), ready.token);
+    let (tell, answer) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tell.send(service.execute_control(&Request::Commit(CommitControl {
+            caller: None,
+            token,
+            force: false,
+            message: None,
+            expected: None,
+        })));
+    });
+    let refused = answer.recv_timeout(Duration::from_secs(5));
+    let after = revision(&rig, ready.token);
+    drop(hold);
+    umount2(&covered, MntFlags::MNT_DETACH).unwrap();
+    let refused = refused.expect("the refused drain touched the file after it");
+    let reason = format!("{:?}", refused.expect_err("first/a is not reached"));
+    assert!(reason.contains("by its live name /first/a"), "{reason}");
+    let dirty = held.as_ref().err();
+    assert_eq!(after, before, "nothing written out; not kept: {dirty:?}");
+
+    let tree = published(&rig, ready.token, "nothing mounted over it any more");
+    same_bytes(file(&tree, "first/a"), b"a12", "the first file");
+    same_bytes(file(&tree, "second/b"), b"b12", "the second file");
+    drop(writer);
+    drop(held);
+    rig.unmount(&ready);
+    rig.unmount(&other);
     rig.finish();
 }
 

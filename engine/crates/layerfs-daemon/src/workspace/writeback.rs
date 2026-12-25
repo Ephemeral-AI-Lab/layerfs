@@ -54,7 +54,8 @@
 //! name left (unlinked) is skipped: it is not committed. One that no name
 //! reaches refuses `Busy` naming what is known. The drain runs on the
 //! control thread, never on a receive loop, under no Workspace lock and no
-//! mutation hold, and its descriptors live only for their one `fsync`. Its
+//! mutation hold; its files are opened on a thread of its own
+//! ([`write_out_each`]), and its descriptors live only for their one `fsync`. Its
 //! duration follows the dirty bytes: each `fsync` waits for the kernel to
 //! write that file's dirty pages out, so a large unwritten file makes the
 //! Commit, status or unmount that drains wait for its write-out.
@@ -343,35 +344,41 @@ impl Service {
             client.writable_kernel_names(route, commit)
         })?;
         let mut unreached = Vec::new();
-        for file in open {
-            match write_out(&directory, &file.paths, file.serial) {
-                Ok(answered) => self.note_fsync(token, file.serial, answered, &mut drained)?,
-                Err(reason) => unreached.push((file.serial, reason)),
+        write_out_each(&directory, &open, phase, |serial, answer| {
+            match answer {
+                Ok(answered) => self.note_fsync(token, serial, answered, &mut drained)?,
+                Err(reason) => unreached.push((serial, reason)),
             }
-        }
+            Ok(())
+        })?;
         if unreached.is_empty() {
             return Ok(drained);
         }
         // No kernel name reached these: their live-view names, walked the
         // same way.
         let serials: Vec<u64> = unreached.iter().map(|(serial, _)| *serial).collect();
-        let live = self.live_paths(&workspace, &serials)?;
-        for (serial, reason) in unreached {
-            let paths = live.get(&serial).map(std::slice::from_ref).unwrap_or(&[]);
-            if paths.is_empty() {
-                return Err(Failure::kernel(ControlCode::Busy, phase, reason));
-            }
-            match write_out(&directory, paths, serial) {
-                Ok(answered) => self.note_fsync(token, serial, answered, &mut drained)?,
-                Err(again) => {
-                    return Err(Failure::kernel(
-                        ControlCode::Busy,
-                        phase,
-                        format!("{reason}; by its live name {again}"),
-                    ));
+        let mut live = self.live_paths(&workspace, &serials)?;
+        let files: Vec<KernelNames> = (serials.iter())
+            .map(|&serial| KernelNames {
+                serial,
+                paths: live.remove(&serial).into_iter().collect(),
+            })
+            .collect();
+        let mut missed = unreached.into_iter().zip(&files);
+        write_out_each(&directory, &files, phase, |serial, answer| {
+            let first = missed.next();
+            match (answer, first) {
+                (Ok(answered), _) => self.note_fsync(token, serial, answered, &mut drained),
+                (Err(again), Some(((_, reason), file))) => {
+                    let detail = match file.paths.is_empty() {
+                        true => reason,
+                        false => format!("{reason}; by its live name {again}"),
+                    };
+                    Err(Failure::kernel(ControlCode::Busy, phase, detail))
                 }
+                (Err(again), None) => Err(Failure::kernel(ControlCode::Busy, phase, again)),
             }
-        }
+        })?;
         Ok(drained)
     }
     /// A file open for writing with no kernel name left that still has
@@ -692,6 +699,107 @@ fn rendered(components: &[Vec<u8>]) -> String {
         path.push_str(&String::from_utf8_lossy(component));
     }
     path
+}
+
+/// Writes `files` out one after the other ([`write_out`]) and gives `note` each
+/// serial and answer. The next file is opened only once `note` accepted the
+/// answer: an `fsync` consumes the error the kernel keeps on a file, so none may
+/// run whose answer would not be recorded. An error from `note` ends the drain
+/// there.
+///
+/// The files are opened by one thread that lives for this call and has a
+/// descriptor table of its own. An `fsync` through the daemon's own mount
+/// sleeps in the kernel until the daemon answers the write-out, and no signal
+/// ends that sleep. Were the daemon killed then, a thread that shared its table
+/// would keep `/dev/fuse` open, so the connection, the sleep and the process
+/// would never end. This way the process's end closes `/dev/fuse`, the kernel
+/// ends the connection, and the `fsync` fails. Where the thread cannot get such
+/// a table the old fault remains, which is said once on standard error.
+fn write_out_each(
+    directory: &std::path::Path,
+    files: &[KernelNames],
+    phase: &'static str,
+    mut note: impl FnMut(u64, Result<bool, String>) -> Result<(), Failure>,
+) -> Result<(), Failure> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    std::thread::scope(|scope| {
+        let (ask, asked) = std::sync::mpsc::channel::<&KernelNames>();
+        let (tell, answers) = std::sync::mpsc::channel();
+        let writes = move || {
+            #[cfg(target_os = "linux")]
+            leave_descriptors();
+            for file in asked {
+                if tell
+                    .send(write_out(directory, &file.paths, file.serial))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        };
+        std::thread::Builder::new()
+            .name("layerfs-drain".into())
+            .spawn_scoped(scope, writes)
+            .map_err(|error| {
+                Failure::kernel(
+                    ControlCode::Failed,
+                    phase,
+                    format!("cannot start the drain's thread: {error}"),
+                )
+            })?;
+        for file in files {
+            // Neither end closes before this loop does, unless the thread
+            // panicked: the scope panics then too.
+            let Some(answer) = ask.send(file).ok().and_then(|()| answers.recv().ok()) else {
+                break;
+            };
+            note(file.serial, answer)?;
+        }
+        Ok(())
+    })
+}
+/// Gives the drain's thread its own descriptor table ([`own_descriptors`]), or
+/// says once that it could not.
+#[cfg(target_os = "linux")]
+fn leave_descriptors() {
+    use std::io::Write as _;
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if let Err(error) = own_descriptors() {
+        SAID.call_once(|| {
+            // A log that cannot be written must not fail the drain.
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "layerfs-daemon: a drain shares the daemon's descriptors, so a daemon killed \
+                 during one may not end: {error}"
+            );
+        });
+    }
+}
+/// Gives the calling thread a copy of the process's descriptor table and closes
+/// everything above standard error in the copy. The process's own table stays as
+/// it is, and so do its record locks, which belong to that table. A copy that
+/// closes runs its file's `flush`. When the listing fails the thread keeps the
+/// copies until it ends.
+///
+/// Only for a new thread of a process with other threads: it holds no
+/// descriptor yet that this would close under it, and there is a table to leave.
+#[cfg(target_os = "linux")]
+fn own_descriptors() -> std::io::Result<()> {
+    use std::os::fd::RawFd;
+    nix::sched::unshare(nix::sched::CloneFlags::CLONE_FILES)?;
+    let mut copies = Vec::new();
+    for entry in std::fs::read_dir("/proc/thread-self/fd")? {
+        let name = entry?.file_name();
+        copies.extend(name.to_str().and_then(|name| name.parse::<RawFd>().ok()));
+    }
+    for copy in copies.into_iter().filter(|copy| *copy > 2) {
+        // Linux frees the number whatever `close` answers. The listing's own is
+        // closed already and answers `EBADF`.
+        let _ = nix::unistd::close(copy);
+    }
+    Ok(())
 }
 
 /// One file's write-out: walked to through the mount by one of `paths`

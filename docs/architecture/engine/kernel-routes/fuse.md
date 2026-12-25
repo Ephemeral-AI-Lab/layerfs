@@ -470,6 +470,18 @@ drain lasts as long as the kernel takes to write the dirty bytes out: each
 Commit, status (`Drain`) or unmount that drains wait for it; the reserved
 recovery slot serves `Drain` for status all the same.
 
+The files are opened and `fsync`ed, one after the other, on a thread that lives
+for that part of the drain and has a descriptor table of its own, without
+`/dev/fuse` (`unshare` with `CLONE_FILES`, then a `close` of each copy). That
+`fsync` sleeps in the kernel, where no signal ends it, until the daemon's
+workers answer. If the daemon is killed then, its end closes `/dev/fuse`, the kernel
+aborts the connection, the `fsync` fails and the process ends. A thread that
+shared the table would hold `/dev/fuse` open and wait for workers that are
+gone: neither the process nor any program waiting on the mount would end. That
+is still so where the thread cannot get its own table (a system call filter
+that refuses `unshare`, no memory, no `/proc`); the daemon says so once on its
+standard error.
+
 A merged Commit of a writeback Workspace refuses `LiveConflict` (`Busy`)
 when a regular file the merge changes is referenced by the kernel (a lookup
 with a count, or an open file of the mount): its cached pages and size could

@@ -4,6 +4,7 @@
 #![cfg(target_os = "linux")]
 use crate::hold_dirty::hold_dirty_pages;
 use crate::rig::{pattern, root, Rig};
+use crate::writer::Writer;
 use crate::{file, published, revision, same_bytes, PAGE};
 use std::{
     fs::{self, OpenOptions},
@@ -25,21 +26,18 @@ fn rig(label: &str) -> Rig {
 fn bytes_of_an_open_unsynced_descriptor_are_committed() {
     let rig = rig("wb-descriptor");
     let ready = rig.mount_writeback(1);
-    let path = root(&ready).join("data");
-    let handle = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&path)
-        .unwrap();
+    // The kernel may write a dirty page of a mount whenever it weighs it
+    // (`support/hold_dirty.rs`).
+    let held = hold_dirty_pages(root(&ready));
+    if let Err(why) = &held {
+        println!("dirty pages not held: {why}");
+    }
+    let mut writer = Writer::open(root(&ready), &["data"]);
     let before = revision(&rig, ready.token);
     let mut expected = pattern(3, 3 * PAGE + 11);
-    handle
-        .write_all_at(b"held-in-the-kernel", (PAGE + 7) as u64)
-        .unwrap();
+    writer.write(0, PAGE + 7, "held-in-the-kernel");
     expected[PAGE + 7..PAGE + 25].copy_from_slice(b"held-in-the-kernel");
-    handle
-        .write_all_at(b"past-the-end", (5 * PAGE) as u64)
-        .unwrap();
+    writer.write(0, 5 * PAGE, "past-the-end");
     expected.resize(5 * PAGE, 0);
     expected.extend_from_slice(b"past-the-end");
     assert_eq!(
@@ -49,7 +47,8 @@ fn bytes_of_an_open_unsynced_descriptor_are_committed() {
     );
     let tree = published(&rig, ready.token, "unsynced descriptor");
     same_bytes(file(&tree, "data"), &expected, "published after the drain");
-    drop(handle);
+    drop(writer);
+    drop(held);
     rig.unmount(&ready);
     rig.finish();
 }

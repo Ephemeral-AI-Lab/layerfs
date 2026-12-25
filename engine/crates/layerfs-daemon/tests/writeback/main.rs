@@ -35,11 +35,13 @@ mod capture;
 mod drain;
 mod failures;
 mod in_flight;
+mod killed;
 mod lifecycle;
 mod merge;
 mod negotiation;
 mod replaced;
 mod semantics;
+mod writer;
 
 use layerfs_daemon::workspace::Success;
 use layerfs_protocol::daemon::{Reply, WorkspaceToken};
