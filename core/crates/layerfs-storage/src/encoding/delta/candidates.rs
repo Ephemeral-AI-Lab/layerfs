@@ -356,8 +356,25 @@ impl Candidates {
     /// never proposes an object it may still hold unpublished, so admission adds
     /// no early seal to the Save that admits (#88).
     pub fn propose(&self, target_id: ObjectId, signature: &[u64; 8]) -> Option<ObjectId> {
-        let found = self.find(target_id, signature)?;
-        Some(self.admitted.get(&found).copied().unwrap_or(found))
+        self.propose_with_admission(target_id, signature)
+            .map(|(id, _)| id)
+    }
+
+    /// Like [`Self::propose`], and also reports whether the proposed entry was
+    /// admitted before the current Save began without rescanning all slots.
+    pub fn propose_with_admission(
+        &self,
+        target_id: ObjectId,
+        signature: &[u64; 8],
+    ) -> Option<(ObjectId, bool)> {
+        let (found, age) = self.find_with_age(target_id, signature)?;
+        if let Some(&proposal) = self.admitted.get(&found) {
+            return Some((proposal, true));
+        }
+        let earlier = self.save_floor.is_some_and(|floor| {
+            self.stamp > 0 && (age as u64) < self.stamp && self.stamp - age as u64 <= floor
+        });
+        Some((found, earlier))
     }
 
     /// Admits a PREFIX winner stored against `proposal`, an entry an earlier
@@ -483,6 +500,14 @@ impl Candidates {
     /// holding its hash, so an older version is reached only through a hash
     /// no newer version holds.
     pub fn find(&self, target_id: ObjectId, signature: &[u64; 8]) -> Option<ObjectId> {
+        self.find_with_age(target_id, signature).map(|(id, _)| id)
+    }
+
+    fn find_with_age(
+        &self,
+        target_id: ObjectId,
+        signature: &[u64; 8],
+    ) -> Option<(ObjectId, usize)> {
         let query = fold(signature);
         // (overlap, age, identity): age 0 is the entry inserted last.
         let mut best: Option<(usize, usize, ObjectId)> = None;
@@ -510,6 +535,6 @@ impl Candidates {
                 best = Some((overlap, age, entry.id));
             }
         }
-        best.map(|(_, _, id)| id)
+        best.map(|(_, age, id)| (id, age))
     }
 }

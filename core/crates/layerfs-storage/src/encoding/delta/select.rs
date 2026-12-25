@@ -566,7 +566,7 @@ pub(crate) fn select_after_trial(
     // The payload's own signature, computed at most once for this object: the
     // caller may have computed it to ask the winner cache a question before this
     // selection ran, and the cache is exactly what consumes it here.
-    let prehashed = input.signature;
+    let mut prehashed = input.signature;
     let full = match input.full.take() {
         Some(full) => full,
         None => prepare_full(canonical, role, input.capacities, encode, input.profile)?,
@@ -585,10 +585,10 @@ pub(crate) fn select_after_trial(
         return Ok(full);
     }
     let raw = raw_payload(canonical, role)?;
-    // The ring's proposal and the payload's signature when the similarity ring
-    // proposed the candidate: such an object that wins as PREFIX may join the
-    // ring itself (#88).
-    let mut from_ring: Option<(ObjectId, [u64; 8])> = None;
+    // The ring's proposal, the payload's signature, and whether the proposal
+    // was admitted before this Save began: such an object that wins as PREFIX
+    // may join the ring itself (#88) without rescanning all slots.
+    let mut from_ring: Option<(ObjectId, [u64; 8], bool)> = None;
     let candidate = match role {
         // The caller already knows the correspondence, so exactly the first
         // supplied candidate is considered - but only after the same eligibility
@@ -625,13 +625,13 @@ pub(crate) fn select_after_trial(
                 return Ok(full);
             }
             None => {
-                let sig = prehashed.unwrap_or_else(|| signature(raw));
+                let sig = *prehashed.get_or_insert_with(|| signature(raw));
                 input.candidates.ensure_loaded(input.connection)?;
-                let found = input.candidates.propose(id, &sig);
+                let found = input.candidates.propose_with_admission(id, &sig);
                 match found {
-                    Some(id) => match probe(input, id, role)? {
+                    Some((id, earlier)) => match probe(input, id, role)? {
                         true => {
-                            from_ring = Some((id, sig));
+                            from_ring = Some((id, sig, earlier));
                             Some(id)
                         }
                         false => None,
@@ -741,7 +741,7 @@ pub(crate) fn select_after_trial(
         );
         input.counters.note_depth(role, depth);
         input.counters.prefix_selected = input.counters.prefix_selected.saturating_add(1);
-        if let (Some((proposal, sig)), PackLane::WholeFile) = (from_ring, lane) {
+        if let (Some((proposal, sig, earlier)), PackLane::WholeFile) = (from_ring, lane) {
             // A PREFIX winner the ring proposed a base for joins the ring when
             // that proposal came from an earlier Save, so the next version at a
             // new path finds this one rather than the first (#88). Proposals of
@@ -751,7 +751,7 @@ pub(crate) fn select_after_trial(
             // Save admits is never proposed back to it (`Candidates::propose`).
             // An object whose declared base was used never enters the ring.
             input.candidates.ensure_loaded(input.connection)?;
-            if input.candidates.admitted_before_save(proposal) {
+            if earlier {
                 input.candidates.admit(id, sig, proposal);
             }
         }
@@ -759,8 +759,9 @@ pub(crate) fn select_after_trial(
     } else {
         input.counters.full_losses = input.counters.full_losses.saturating_add(1);
         if lane == PackLane::WholeFile {
+            let sig = *prehashed.get_or_insert_with(|| signature(raw));
             input.candidates.ensure_loaded(input.connection)?;
-            input.candidates.insert(id, signature(raw));
+            input.candidates.insert(id, sig);
         }
         input.counters.note_depth(role, 0);
         Ok(full)

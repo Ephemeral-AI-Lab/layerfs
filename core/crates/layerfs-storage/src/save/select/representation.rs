@@ -52,13 +52,20 @@ impl State<'_> {
         let mut full = self.take_ahead(object.id())?;
         let mut ring_lost = false;
         let sig = if PackLane::for_role(object.role()) == PackLane::WholeFile {
-            let sig = signature(raw_payload(object.canonical(), object.role())?);
             // An unloaded ring means this Save has inserted nothing, so what it
             // would propose is no object pending here; selection loads it if
-            // its fallback needs it (#352 record 034, S1-b).
-            let mut proposed = match self.candidates.needs_load() || base.is_some() {
-                true => None,
-                false => self.candidates.propose(object.id(), &sig),
+            // its fallback needs it (#352 record 034, S1-b). A declared base
+            // that selection acquires is tried before the ring, so skip
+            // computing a signature that declared-base winners never use.
+            let (sig, mut proposed) = if self.candidates.needs_load()
+                || base.is_some()
+                || self.declared_acquired(object.role(), &advisory[..declared])?
+            {
+                (None, None)
+            } else {
+                let sig = signature(raw_payload(object.canonical(), object.role())?);
+                let proposed = self.candidates.propose(object.id(), &sig);
+                (Some(sig), proposed)
             };
             // A proposal this Save still holds would be sealed and published
             // below before selection may use it. When no PREFIX record can beat
@@ -77,11 +84,7 @@ impl State<'_> {
                         &mut self.profile,
                     )?,
                 };
-                if prefix_cannot_win(record.lane, record.record.len())
-                    || self.declared_acquired(object.role(), &advisory[..declared])?
-                {
-                    // A declared candidate selection acquires is tried before
-                    // the ring, which it then never asks (#810).
+                if prefix_cannot_win(record.lane, record.record.len()) {
                     proposed = None;
                 } else if let Some(id) = proposed {
                     // A base this Save stored FULL and still keeps is tried
@@ -131,7 +134,7 @@ impl State<'_> {
                 let _site = storage.source.locate_site(LocateSite::Proposal);
                 self.storage.source.locate(&[id])?;
             }
-            Some(sig)
+            sig
         } else {
             None
         };
