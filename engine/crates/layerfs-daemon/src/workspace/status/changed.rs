@@ -452,17 +452,20 @@ impl Service {
         let entries = (changes.into_iter())
             .map(|(path, (change, folder))| (path, change, folder))
             .collect();
-        // Each job has its own short observation. A moving namespace cannot
-        // prove a negative for the selected subtree across those observations.
-        if under.is_some() {
-            let end = self.job(route, |client, route| client.observe_state(route))?;
-            partial |= end.revision != state.revision
-                || end.active != state.active
-                || end.installed != state.installed
-                || end.captured != state.captured
-                || end.consolidating != state.consolidating
-                || end.base_root != state.base_root;
-        }
+        // A Commit holding sealed rows (`captured`) or folding them back
+        // (`consolidating`) hides them from the active generation read; a
+        // state that moved during the read also cannot prove completeness.
+        let end = self.job(route, |client, route| client.observe_state(route))?;
+        partial |= state.captured.is_some()
+            || state.consolidating.is_some()
+            || end.captured.is_some()
+            || end.consolidating.is_some()
+            || end.revision != state.revision
+            || end.active != state.active
+            || end.installed != state.installed
+            || end.captured != state.captured
+            || end.consolidating != state.consolidating
+            || end.base_root != state.base_root;
         Ok(Changed {
             entries,
             partial,
