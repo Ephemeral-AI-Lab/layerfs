@@ -10,8 +10,9 @@
 //!   now overlaps another route or address is refused, naming the clash:
 //!   nothing is renumbered.
 //! - A slot is one /31 of the pool: the host end `.2k`, the guest `.2k+1`,
-//!   the lowest `k` whose host address no `lfs*` link holds. The address on
-//!   the link is the allocation; the kernel frees it with the link.
+//!   the lowest `k` whose host address no `lfs*` link holds, nor a link that
+//!   went while they were read. The address on the link is the allocation;
+//!   the kernel frees it with the link.
 use std::fmt;
 use std::net::Ipv4Addr;
 
@@ -98,6 +99,51 @@ pub struct Facts {
     pub routes: Vec<Ipv4Net>,
     /// Every other IPv4 address, as the network it is in.
     pub addresses: Vec<Ipv4Net>,
+    /// Addresses read whose link was not among the links: gone with it, but
+    /// their slots are not given out, should the kernel have left a link out
+    /// of a list that changed while it was read.
+    pub unlinked: Vec<Ipv4Addr>,
+}
+
+impl Facts {
+    /// The facts of a namespace's IPv4 routes (each with its output link, if
+    /// it has one), its addresses (each with its link) and its links (index
+    /// and name), which must be read last: other Sandboxes start and end
+    /// meanwhile, and a route or an address whose link is not in `links`
+    /// went with that link, so it is no clash. A route that names no one
+    /// link (`blackhole`, multipath) is the machine's.
+    pub fn of(
+        routes: &[(Ipv4Net, Option<u32>)],
+        addresses: &[(u32, Ipv4Net)],
+        links: &[(u32, &str)],
+    ) -> Self {
+        let name = |index: u32| links.iter().find(|(at, _)| *at == index).map(|(_, n)| *n);
+        let foreign = |index: u32| name(index).is_some_and(|name| !is_link(name));
+        let held = |index: u32| {
+            (addresses.iter())
+                .filter(|(at, _)| *at == index)
+                .map(|(_, net)| *net)
+                .collect()
+        };
+        Self {
+            links: (links.iter())
+                .filter(|(_, name)| is_link(name))
+                .map(|(index, name)| ((*name).to_owned(), held(*index)))
+                .collect(),
+            routes: (routes.iter())
+                .filter(|(net, link)| net.prefix > 0 && link.is_none_or(foreign))
+                .map(|(net, _)| net.base())
+                .collect(),
+            addresses: (addresses.iter())
+                .filter(|(index, _)| foreign(*index))
+                .map(|(_, net)| net.base())
+                .collect(),
+            unlinked: (addresses.iter())
+                .filter(|(index, _)| name(*index).is_none())
+                .map(|(_, net)| net.address)
+                .collect(),
+        }
+    }
 }
 
 /// The /16 the namespace's Sandboxes use (see the module docs).
@@ -169,6 +215,7 @@ fn clash(pool: &Ipv4Net, facts: &Facts) -> Option<String> {
 pub fn slot(pool: Ipv4Net, facts: &Facts) -> Result<(Ipv4Addr, Ipv4Addr), String> {
     let held: Vec<Ipv4Addr> = (facts.links.iter())
         .flat_map(|(_, addresses)| addresses.iter().map(|net| net.address))
+        .chain(facts.unlinked.iter().copied())
         .collect();
     let base = u32::from(pool.network());
     let size = 1u64 << (32 - u32::from(pool.prefix));
