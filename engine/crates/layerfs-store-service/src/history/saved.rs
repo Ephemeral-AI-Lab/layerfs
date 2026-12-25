@@ -53,6 +53,9 @@ pub fn record(store: &Arc<Store>, node: NodeId) -> Result<SdkValue> {
 /// Resolve a saved start through its branch context. First-parent branch history
 /// admits inherited Commits; second parents remain named links, not listing rows.
 /// Main admits publication Layers only. No global-id bypass of project ownership.
+/// A Commit another Branch recorded is asked of the catalog's first-parent
+/// lineage within `LOOKUP_WORK` steps of the head; the walk reads each node
+/// for everything else.
 pub fn resolve_context(
     store: &Arc<Store>,
     stack: &LayerStackRecord,
@@ -81,8 +84,21 @@ pub fn resolve_context(
         if record.stack != stack.id {
             return Err(args::invalid("Commit belongs to another project"));
         }
-        if branch != MAIN && record.meta.branch == Some(args::branch(store, stack, branch)?.id) {
-            return Ok(wanted);
+        if branch != MAIN {
+            if record.meta.branch == Some(args::branch(store, stack, branch)?.id) {
+                return Ok(wanted);
+            }
+            // An inherited Commit: the indexed first-parent runs answer from
+            // the head's line and the Commit's, without a read per Commit
+            // between (#407). Anything else takes the walk and its refusals.
+            if let NodeId::Commit(head) = head {
+                let within = store
+                    .published(|history| history.first_parent_within(head, id, LOOKUP_WORK))
+                    .map_err(args::published)?;
+                if within {
+                    return Ok(wanted);
+                }
+            }
         }
     }
 

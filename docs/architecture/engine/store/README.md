@@ -103,6 +103,10 @@ open, filled once by `backfill_lineage`
 ([`records.rs`](../../../../engine/crates/layerfs-persistence/src/history/lineage/records.rs),
 [`ancestry.rs`](../../../../engine/crates/layerfs-persistence/src/history/lineage/ancestry.rs),
 [`backfill.rs`](../../../../engine/crates/layerfs-persistence/src/history/lineage/backfill.rs)).
+`first_parent_within` reads the head's and the Commit's lineage rows under the
+caller's bound ([`commit.rs`](../../../../engine/crates/layerfs-persistence/src/history/graph/commit.rs)):
+a Commit that many or more first-parent steps below the head is outside it
+without a walk.
 
 ### The publish lane in a Commit
 

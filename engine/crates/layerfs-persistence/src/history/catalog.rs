@@ -528,6 +528,15 @@ impl HistoryCatalog for HistoryProvider {
         }
     }
 
+    fn first_parent_within(
+        &self,
+        head: CommitId,
+        commit: CommitId,
+        steps: usize,
+    ) -> HistoryResult<bool> {
+        self.read(|tx| commit::ancestry_within(tx, Some(head), commit, steps))
+    }
+
     fn node_path_removals(
         &self,
         stack: LayerStackId,
