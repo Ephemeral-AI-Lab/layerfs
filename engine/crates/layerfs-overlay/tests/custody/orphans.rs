@@ -1372,3 +1372,193 @@ fn deferred_orphan_terminal_unmount_disposes_cleanly() {
     db.release_base_source(source).unwrap();
     db.close_database().unwrap();
 }
+
+#[test]
+fn kernel_forget_batch_updates_counts_reclaims_orphans_and_rolls_back_atomically() {
+    let temp = Temp::new();
+    let db = temp.db();
+    db.open_workspace([187; 32]).unwrap();
+    let mount = db.create_kernel_mount(1).unwrap();
+    let source = db.acquire_base_source(1).unwrap();
+
+    // 10: held twice; 11: deferred orphan; 12: materialized payload orphan; 13: held once.
+    put(&db, source, plain(12, 64, 1), Some((0, vec![0xAA; 64]))).unwrap();
+    kernel_lookup_file(&db, mount, 10, 16);
+    kernel_lookup_file(&db, mount, 10, 16);
+    kernel_lookup_file(&db, mount, 11, 16);
+    unlink_with_lookup(&db, source, 11, 16);
+    kernel_lookup_file(&db, mount, 12, 64);
+    kernel_lookup_file(&db, mount, 12, 64);
+    unlink_with_lookup(&db, source, 12, 64);
+    kernel_lookup_file(&db, mount, 13, 16);
+    assert_eq!(db.resources().unwrap().open.kernel_entries, 5);
+
+    // Failures must roll back prior decrements in the same batch.
+    assert!(matches!(
+        db.kernel_forget_batch(mount, &[(10, 1), (13, 2)]),
+        Err(OverlayError::Invalid("kernel lookup underflow"))
+    ));
+    assert!(matches!(
+        db.kernel_forget_batch(mount, &[(10, 1), (999, 1)]),
+        Err(OverlayError::Stale)
+    ));
+    assert!(matches!(
+        db.kernel_forget_batch(mount, &[(10, 1), (13, 0)]),
+        Err(OverlayError::Invalid("zero kernel forget"))
+    ));
+    assert_eq!(db.resources().unwrap().open.kernel_entries, 5);
+
+    // One batch drops deferred & materialized orphans together in at most 1 transaction.
+    let before_orphan_batch = db.diagnostics();
+    db.kernel_forget_batch(mount, &[(10, 1), (11, 1), (12, 2)])
+        .unwrap();
+    let orphan_work = db.diagnostics().since(&before_orphan_batch);
+    assert_eq!(
+        orphan_work.statements[StatementKind::Begin as usize].executions,
+        1
+    );
+    assert_eq!(db.resources().unwrap().open.kernel_entries, 3);
+    // One orphan was reclaimed inline; the second stays queued for maintain().
+    assert_eq!(db.deferred_orphan_counts(), (1, 2));
+    maintain(&db);
+    assert_eq!(db.deferred_orphan_counts(), (0, 2));
+    assert_eq!(db.resources().unwrap().counts.payload_cells, 0);
+
+    // Pure lookup drops start zero SQLite transactions, and 10 still had count 1 left.
+    let before_pure = db.diagnostics();
+    db.kernel_forget_batch(mount, &[(10, 1), (13, 1)]).unwrap();
+    let pure_work = db.diagnostics().since(&before_pure);
+    assert_eq!(
+        pure_work.statements[StatementKind::Begin as usize].executions,
+        0
+    );
+    assert_eq!(db.resources().unwrap().open.kernel_entries, 1);
+
+    db.revoke_kernel_mount(mount).unwrap();
+    db.release_base_source(source).unwrap();
+    db.close().unwrap();
+}
+
+#[test]
+fn release_kernel_mount_batches_100_and_65536_lookups_in_o1_transaction() {
+    // 1) 100 lookups + open files (including unlinked payload orphan) + open directory.
+    let temp = Temp::new();
+    let db = temp.db();
+    db.open_workspace([188; 32]).unwrap();
+    let mount = db.create_kernel_mount(1).unwrap();
+    let source = db.acquire_base_source(1).unwrap();
+
+    put(&db, source, plain(100, 64, 1), Some((0, vec![0xBB; 64]))).unwrap();
+    for serial in 100..200_u64 {
+        kernel_lookup_file(&db, mount, serial, 64);
+    }
+    let open_ro = db
+        .open_kernel_visit(mount, 901, 100, false, |_, _| {
+            Ok(KernelDecision::Finished {
+                inode: Some(plain(100, 64, 1)),
+                value: (),
+            })
+        })
+        .open_candidate
+        .unwrap()
+        .owner_id();
+    unlink_with_lookup(&db, source, 100, 64);
+    let open_rw = db
+        .open_kernel_visit(mount, 902, 101, true, |_, _| {
+            Ok(KernelDecision::Finished {
+                inode: Some(plain(101, 64, 1)),
+                value: (),
+            })
+        })
+        .open_candidate
+        .unwrap()
+        .owner_id();
+    let open_dir = db
+        .opendir_kernel_visit(mount, 903, 1, |_, _| {
+            Ok(KernelDecision::Finished {
+                inode: Some(Inode {
+                    serial: 1,
+                    kind: InodeKind::Directory,
+                    mode: 0o755,
+                    mtime_seconds: 1,
+                    mtime_nanoseconds: 2,
+                    nlink: 2,
+                    size: 0,
+                    inherited_cutoff: 0,
+                    born: 0,
+                    entries: 0,
+                    subdirs: 0,
+                }),
+                value: (),
+            })
+        })
+        .directory_candidate
+        .unwrap()
+        .owner_id();
+
+    let lookups_100: Vec<(u64, u64)> = (100..200_u64).map(|serial| (serial, 1)).collect();
+    assert!(matches!(
+        db.release_kernel_mount(mount, &[(100, open_ro), (101, 999_999)], &[], &[]),
+        Err(OverlayError::Stale)
+    ));
+    let before_open = db.resources().unwrap().open;
+    assert_eq!(
+        (
+            before_open.file_handles,
+            before_open.directory_handles,
+            before_open.kernel_entries
+        ),
+        (2, 1, 101)
+    );
+
+    let before_100 = db.diagnostics();
+    db.release_kernel_mount(
+        mount,
+        &[(100, open_ro), (101, open_rw)],
+        &[(1, open_dir)],
+        &lookups_100,
+    )
+    .unwrap();
+    let work_100 = db.diagnostics().since(&before_100);
+    assert_eq!(
+        work_100.statements[StatementKind::Begin as usize].executions,
+        1
+    );
+    let after_100 = db.resources().unwrap();
+    assert_eq!(
+        (
+            after_100.open.file_handles,
+            after_100.open.directory_handles,
+            after_100.open.kernel_entries
+        ),
+        (0, 0, 1)
+    );
+    assert_eq!(after_100.counts.payload_cells, 0);
+    db.revoke_kernel_mount(mount).unwrap();
+    db.release_base_source(source).unwrap();
+    db.close().unwrap();
+
+    // 2) 65,536 clean lookups release in one job and 0 SQLite transactions.
+    let temp64 = Temp::new();
+    let db64 = temp64.db();
+    db64.open_workspace([189; 32]).unwrap();
+    let mount64 = db64.create_kernel_mount(1).unwrap();
+    let mut lookups_64k = Vec::with_capacity(65_536);
+    for serial in 10..65_546_u64 {
+        kernel_lookup_file(&db64, mount64, serial, 0);
+        lookups_64k.push((serial, 1));
+    }
+    assert_eq!(db64.resources().unwrap().open.kernel_entries, 65_537);
+
+    let before_64k = db64.diagnostics();
+    db64.release_kernel_mount(mount64, &[], &[], &lookups_64k)
+        .unwrap();
+    let work_64k = db64.diagnostics().since(&before_64k);
+    assert_eq!(
+        work_64k.statements[StatementKind::Begin as usize].executions,
+        0
+    );
+    assert_eq!(db64.resources().unwrap().open.kernel_entries, 1);
+    db64.revoke_kernel_mount(mount64).unwrap();
+    db64.close().unwrap();
+}

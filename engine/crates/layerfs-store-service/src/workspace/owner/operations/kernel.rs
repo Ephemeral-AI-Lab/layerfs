@@ -87,6 +87,30 @@ impl OwnerClient {
             db.kernel_forget_owner(mount, serial, count, lookup_owner)
         })
     }
+    /// Decrements a batch of lookup references under one owner job.
+    pub fn kernel_forget_batch(
+        &self,
+        route: Route,
+        mount: KernelMount,
+        forgets: Vec<(u64, u64)>,
+    ) -> Result<(), OwnerError> {
+        self.call(route, ServiceClass::General, None, move |db| {
+            db.kernel_forget_batch(mount, &forgets)
+        })
+    }
+    /// Releases held descriptors and lookup references of one mount together.
+    pub fn kernel_release_mount(
+        &self,
+        route: Route,
+        mount: KernelMount,
+        files: Vec<(u64, u64)>,
+        directories: Vec<(u64, u64)>,
+        lookups: Vec<(u64, u64)>,
+    ) -> Result<(), OwnerError> {
+        self.call(route, ServiceClass::General, None, move |db| {
+            db.release_kernel_mount(mount, &files, &directories, &lookups)
+        })
+    }
     pub fn kernel_retained_mount(
         &self,
         route: Route,

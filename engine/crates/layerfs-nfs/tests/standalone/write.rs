@@ -1652,6 +1652,25 @@ impl layerfs_vfs::ports::mount::RequestServices for CountingRequest {
         self.counts.forget.fetch_add(1, Ordering::AcqRel);
         self.inner.forget(mount, serial, count, lookup_owner)
     }
+    fn forget_batch(
+        &self,
+        mount: layerfs_overlay::KernelMount,
+        forgets: Vec<(u64, u64)>,
+    ) -> layerfs_vfs::ports::mount::ServiceFuture<'_, layerfs_vfs::ports::mount::ServiceReply<()>>
+    {
+        self.counts.forget.fetch_add(1, Ordering::AcqRel);
+        self.inner.forget_batch(mount, forgets)
+    }
+    fn release_mount(
+        &self,
+        mount: layerfs_overlay::KernelMount,
+        files: Vec<(u64, u64)>,
+        directories: Vec<(u64, u64)>,
+        lookups: Vec<(u64, u64)>,
+    ) -> layerfs_vfs::ports::mount::ServiceFuture<'_, layerfs_vfs::ports::mount::ServiceReply<()>>
+    {
+        self.inner.release_mount(mount, files, directories, lookups)
+    }
     fn reserve_serial(
         &self,
     ) -> Result<Result<u64, layerfs_vfs::requests::Declined>, layerfs_vfs::ports::mount::ServiceError>

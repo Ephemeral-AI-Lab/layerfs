@@ -292,6 +292,9 @@ impl Rig {
             .kernel_mount(self.bound.route(), self.mount.root_serial())
             .unwrap();
     }
+    pub fn owner_work(&self) -> layerfs_daemon::OwnerWork {
+        self.client.diagnostics().unwrap()
+    }
     /// Revokes the engine mount, closes the Workspace and stops the owner.
     /// Returns the Store readers still open or quarantined afterwards.
     pub fn stop(self, served: Released) -> (Released, u64) {

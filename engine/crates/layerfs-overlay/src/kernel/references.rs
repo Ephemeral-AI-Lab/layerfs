@@ -184,6 +184,34 @@ impl Overlay {
         }
         self.unreferenced(serial, ReferenceKind::Lookup)
     }
+    /// Decrements or drops one lookup row inside a checked mount fence.
+    fn forget_one(
+        &self,
+        mount: KernelMount,
+        serial: u64,
+        count: u64,
+        expected_owner: Option<u64>,
+    ) -> OverlayResult<()> {
+        integer(serial)?;
+        let mut state = self.open.borrow_mut();
+        let ended = state.kernel.change(serial, |held| {
+            let KernelReference { owner, count: held } = *held.ok_or(OverlayError::Stale)?;
+            if expected_owner.is_some_and(|expected| expected != owner) {
+                return Err(OverlayError::Stale);
+            }
+            let count = held
+                .checked_sub(count)
+                .ok_or(OverlayError::Invalid("kernel lookup underflow"))?;
+            let ended = count == 0 && serial != mount.root;
+            Ok(((!ended).then_some(KernelReference { owner, count }), ended))
+        })?;
+        drop(state);
+        // The release changes no lifecycle, capture or base reader.
+        if ended {
+            self.kernel_lookup_ended(serial)?;
+        }
+        Ok(())
+    }
     /// Exact no-reply kernel decrement. Failure retains the original caller's
     /// record; it never compensates an unavailable send/delivery outcome.
     pub fn kernel_forget(&self, mount: KernelMount, serial: u64, count: u64) -> OverlayResult<()> {
@@ -206,23 +234,54 @@ impl Overlay {
             // not, and the lookup row the request names. Anything else is
             // Stale.
             self.check_kernel_attached(mount)?;
-            integer(serial)?;
-            let mut state = self.open.borrow_mut();
-            let ended = state.kernel.change(serial, |held| {
-                let KernelReference { owner, count: held } = *held.ok_or(OverlayError::Stale)?;
-                if expected_owner.is_some_and(|expected| expected != owner) {
-                    return Err(OverlayError::Stale);
-                }
-                let count = held
-                    .checked_sub(count)
-                    .ok_or(OverlayError::Invalid("kernel lookup underflow"))?;
-                let ended = count == 0 && serial != mount.root;
-                Ok(((!ended).then_some(KernelReference { owner, count }), ended))
-            })?;
-            drop(state);
-            // The release changes no lifecycle, capture or base reader.
-            if ended {
-                self.kernel_lookup_ended(serial)?;
+            self.forget_one(mount, serial, count, expected_owner)
+        })
+    }
+    /// Batch no-reply kernel lookup decrements under one mount fence and one
+    /// cleanup transaction.
+    pub fn kernel_forget_batch(
+        &self,
+        mount: KernelMount,
+        forgets: &[(u64, u64)],
+    ) -> OverlayResult<()> {
+        if forgets.iter().any(|&(_, count)| count == 0) {
+            return Err(OverlayError::Invalid("zero kernel forget"));
+        }
+        self.atomic_cleanup(|| {
+            self.check_kernel_attached(mount)?;
+            for &(serial, count) in forgets {
+                self.forget_one(mount, serial, count, None)?;
+            }
+            Ok(())
+        })
+    }
+    /// Releases one mount's open descriptors and lookup references together
+    /// under one mount fence and cleanup transaction before revoke.
+    pub fn release_kernel_mount(
+        &self,
+        mount: KernelMount,
+        files: &[(u64, u64)],
+        directories: &[(u64, u64)],
+        lookups: &[(u64, u64)],
+    ) -> OverlayResult<()> {
+        if lookups.iter().any(|&(_, count)| count == 0) {
+            return Err(OverlayError::Invalid("zero kernel forget"));
+        }
+        self.atomic_cleanup(|| {
+            self.check_kernel_attached(mount)?;
+            for &(serial, handle) in files {
+                let file = self.kernel_file_row(mount, serial, handle)?;
+                self.close_held_file(file)?;
+            }
+            for &(serial, handle) in directories {
+                self.close_kernel_directory_inner(crate::KernelDirectory {
+                    mount,
+                    owner: handle,
+                    serial,
+                })?;
+            }
+            for &(serial, count) in lookups {
+                self.forget_one(mount, serial, count, None)?;
             }
             Ok(())
         })

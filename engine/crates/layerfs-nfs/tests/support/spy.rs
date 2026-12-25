@@ -252,6 +252,22 @@ impl RequestServices for Request {
     ) -> ServiceFuture<'_, ServiceReply<()>> {
         self.inner.forget(mount, serial, count, lookup_owner)
     }
+    fn forget_batch(
+        &self,
+        mount: KernelMount,
+        forgets: Vec<(u64, u64)>,
+    ) -> ServiceFuture<'_, ServiceReply<()>> {
+        self.inner.forget_batch(mount, forgets)
+    }
+    fn release_mount(
+        &self,
+        mount: KernelMount,
+        files: Vec<(u64, u64)>,
+        directories: Vec<(u64, u64)>,
+        lookups: Vec<(u64, u64)>,
+    ) -> ServiceFuture<'_, ServiceReply<()>> {
+        self.inner.release_mount(mount, files, directories, lookups)
+    }
     fn reserve_serial(&self) -> Result<Result<u64, layerfs_vfs::requests::Declined>, ServiceError> {
         let refuse = self
             .watch

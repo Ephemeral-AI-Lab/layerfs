@@ -222,11 +222,12 @@ impl Kernel {
         }
     }
     fn release_collected(&self, collected: Vec<u64>) {
+        if collected.is_empty() {
+            return;
+        }
         self.collected
             .fetch_add(collected.len() as u64, Ordering::Relaxed);
-        for serial in collected {
-            self.forget(serial, 1);
-        }
+        self.forget_batch(collected.into_iter().map(|serial| (serial, 1)).collect());
     }
     /// Records that `serial` is now reached as `new_name` in `to` rather than as
     /// `name` in `from` (RENAME). Only the name that moved leaves the index:
@@ -252,6 +253,14 @@ impl Kernel {
     }
     pub(crate) fn forget(&self, serial: u64, count: u64) {
         self.forget_owner(serial, count, None);
+    }
+    pub(crate) fn forget_batch(&self, forgets: Vec<(u64, u64)>) {
+        if forgets.is_empty() {
+            return;
+        }
+        if let Ok((services, _)) = self.request() {
+            drop(wait(services.forget_batch(self.mount, forgets)));
+        }
     }
     fn forget_owner(&self, serial: u64, count: u64, owner: Option<u64>) {
         if let Ok((services, _)) = self.request() {

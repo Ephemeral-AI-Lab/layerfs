@@ -250,7 +250,7 @@ kernel request (FUSE loop or NFS export)
 | `read_visit`, `close_file` | READ window, RELEASE |
 | `base` | The immutable base view through pooled Store readers borrowed per demand |
 | `recognize` | Compare written bytes with committed content to form `WriteClaims`; no SQL, outside the owner job |
-| `forget`, `reserve_serial`, `reply_attempted` | `kernel_forget`; one inode serial (one early refill at low water); settle a reply ticket |
+| `forget`, `forget_batch`, `release_mount`, `reserve_serial`, `reply_attempted` | `kernel_forget` / `kernel_forget_batch` / `release_kernel_mount`; one inode serial (one early refill at low water); settle a reply ticket |
 
 The fence is consulted only at owner admission, Store reader admission and
 `reserve_serial`; an admitted job is always awaited. A failed Store read
