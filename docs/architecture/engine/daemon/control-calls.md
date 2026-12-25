@@ -173,6 +173,7 @@ else stream active entries and inodes (64-row windows):
   changed name -> parent path + name;  changed file -> its path
   base directory whose mode moved -> its path
   base paths: bounded base walk (WALK 4096, DEPTH 256)
+state job again after the windows: active moved -> never clean, truncated
 reply Dirty(DirtyReport { paths <= 256, inodes, entries,
                           pending_merge, truncated })
 ```
@@ -182,9 +183,12 @@ with the Workspace. No-op rows (an unbound local inode, a base directory
 with an unchanged mode) neither refuse nor truncate. An in-flight capture
 (`captured`) or a failed Commit's capture folding back (`consolidating`)
 refuses unmount and sets `truncated`. The active windows still list later
-changes but cannot enumerate the captured paths. The whole Unmount
-runs under a maintenance hold, and a refused one hands the queue back to the
-reclaim thread as the hold ends
+changes but cannot enumerate the captured paths. A Commit that captures while
+the check reads does the same: the check compares the active generation at its
+end with the one it began with, since a refused Commit gives its changes back.
+If that Commit published, nothing it captured is left, and an Unmount with no
+later change closes. The whole Unmount runs under a maintenance hold, and a
+refused one hands the queue back to the reclaim thread as the hold ends
 (#679, [`normal.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/normal.rs)).
 Force skips it. Source:
 [`dirty.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/dirty.rs).

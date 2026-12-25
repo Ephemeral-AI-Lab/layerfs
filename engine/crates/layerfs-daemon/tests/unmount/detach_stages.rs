@@ -43,11 +43,9 @@
 use crate::holds;
 use crate::installed;
 use crate::mounted;
+use crate::store_gate::{Gate, Gated};
 #[path = "../support/kernel/read_pressure.rs"]
 mod read_pressure;
-#[allow(dead_code)]
-#[path = "../support/gate/store.rs"]
-mod store_gate;
 use layerfs_daemon::{
     store::{Store, StoreReader},
     workspace::Failure,
@@ -76,7 +74,6 @@ use std::{
     thread::{self},
     time::{Duration, Instant},
 };
-use store_gate::{Gate, Gated};
 
 /// Every bounded readiness or completion observation of the tests.
 const WAIT: Duration = Duration::from_secs(5);
