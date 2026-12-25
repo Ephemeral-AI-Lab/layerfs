@@ -1,6 +1,6 @@
 //! A Store port's definite refusal for lack of space reaches an SDK file
 //! write as `Capacity`, not `Unknown` (#379). `Unknown` would also keep the
-//! call's private Workspace.
+//! call's private Workspace. A busy Store's refusal is `Busy` the same way.
 use layerfs_history::HistoryError;
 use layerfs_storage::{port::PersistenceError, StorageError};
 use layerfs_store_service::{filesystem::change::mutation::failure, store::PortError};
@@ -28,6 +28,13 @@ fn a_storage_capacity_refusal_is_capacity() {
         failure(service(PortError::Storage(storage))).code,
         "Capacity"
     );
+}
+
+#[test]
+fn a_busy_store_port_is_busy() {
+    let port = |error| failure(service(error)).code;
+    assert_eq!(port(PortError::History(HistoryError::Busy)), "Busy");
+    assert_eq!(port(PortError::Storage(StorageError::Busy)), "Busy");
 }
 
 #[test]

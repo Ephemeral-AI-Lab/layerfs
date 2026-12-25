@@ -110,17 +110,16 @@ fn store_refusal(error: &WorkspaceError) -> Option<(&'static str, &'static str)>
     let WorkspaceError::Service(inner) = error else {
         return None;
     };
-    let busy = ("Busy", "the Store is busy");
+    let busy = (
+        "Busy",
+        "the Store is busy with another operation. Nothing was changed; retrying the call is safe",
+    );
     let capacity = ("Capacity", "the Store has no space for this change");
     match inner.downcast_ref::<std::sync::Arc<PortError>>()?.as_ref() {
-        PortError::History(error) => match error.cause() {
-            HistoryError::Busy | HistoryError::BusyOp(_) | HistoryError::BusyWorkingRows(_) => {
-                Some(busy)
-            }
-            HistoryError::Capacity(_) => Some(capacity),
-            _ => None,
-        },
-        PortError::Storage(layerfs_storage::StorageError::Busy) => Some(busy),
+        port if port.is_busy() => Some(busy),
+        PortError::History(error) if matches!(error.cause(), HistoryError::Capacity(_)) => {
+            Some(capacity)
+        }
         PortError::Storage(error) if error.is_capacity_refusal() => Some(capacity),
         _ => None,
     }

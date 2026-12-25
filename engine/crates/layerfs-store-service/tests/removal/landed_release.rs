@@ -5,11 +5,12 @@ use crate::path_checked_heads::store_over;
 use crate::support::{write, Fixture};
 use layerfs_history::records::{GcIntent, GcScopeKind, PathRemovalOutcome, PathRemovalRequest};
 use layerfs_history::*;
-use layerfs_protocol::sdk::SdkValue;
+use layerfs_protocol::sdk::{SdkCall, SdkRefusal, SdkValue};
+use layerfs_store_service::telemetry::{mark_phases, Recording};
 use layerfs_store_service::{lookup, OwnerConfig};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 enum LockAt {
@@ -104,7 +105,7 @@ fn text(value: &str) -> SdkValue {
 /// A project of `files` files `/a0`, `/a1`, … with Branches `left` and
 /// `right` that each added a file of their own name, served over [`Locked`].
 fn locked_fixture(label: &str, files: usize, at: LockAt) -> (Fixture, Arc<AtomicUsize>) {
-    let mut fixture = Fixture::new(label, |source| {
+    let fixture = Fixture::new(label, |source| {
         for n in 0..files {
             std::fs::write(source.join(format!("a{n}")), "a\n").unwrap();
         }
@@ -114,6 +115,11 @@ fn locked_fixture(label: &str, files: usize, at: LockAt) -> (Fixture, Arc<Atomic
         fixture.fork(side);
         fixture.apply(side, vec![write(&format!("/{side}"), "s\n")]);
     }
+    locked(fixture, at)
+}
+
+/// `fixture` served over [`Locked`], with its count of calls to refuse.
+fn locked(mut fixture: Fixture, at: LockAt) -> (Fixture, Arc<AtomicUsize>) {
     let refuse = Arc::new(AtomicUsize::new(0));
     let path = fixture.host.config.path.clone();
     let counter = refuse.clone();
@@ -128,7 +134,7 @@ fn locked_fixture(label: &str, files: usize, at: LockAt) -> (Fixture, Arc<Atomic
     (fixture, refuse)
 }
 
-fn refused_write(label: &str, at: LockAt) -> SdkValue {
+fn refused_write(label: &str, at: LockAt) -> SdkRefusal {
     let (fixture, refuse) = locked_fixture(label, 1, at);
     let store = &fixture.service.store;
     let stack = lookup::project(store, "installed").unwrap();
@@ -155,12 +161,12 @@ fn refused_write(label: &str, at: LockAt) -> SdkValue {
     let retry = fixture.apply("left", vec![write("/n", "new")]);
     assert_eq!(retry.get_text("kind"), Some("Committed"));
     fixture.cleanup();
-    refusal.detail
+    refusal
 }
 
 #[test]
 fn a_write_refused_at_its_reservation_is_busy_and_keeps_nothing() {
-    let detail = refused_write("busy-reservation", LockAt::Reservation);
+    let detail = refused_write("busy-reservation", LockAt::Reservation).detail;
     assert_eq!(detail.get_int("index"), Some(0));
     assert_eq!(detail.get_text("op"), Some("write"));
     assert_eq!(detail.get_text("path"), Some("/n"));
@@ -168,7 +174,95 @@ fn a_write_refused_at_its_reservation_is_busy_and_keeps_nothing() {
 
 #[test]
 fn a_write_refused_at_save_is_busy_and_keeps_nothing() {
-    refused_write("busy-save", LockAt::Save(Mutex::new(None)));
+    let refusal = refused_write("busy-save", LockAt::Save(Mutex::new(None)));
+    assert!(refusal.message.contains("Storage(Busy)"), "{refusal:?}");
+}
+
+/// Runs `file.apply` of `changes` on `left` with `mark` told each phase of
+/// its Commit.
+fn apply_marked(
+    fixture: &Fixture,
+    changes: Vec<SdkValue>,
+    mark: impl Fn(&'static str, bool) + 'static,
+) -> SdkRefusal {
+    let recording = Recording::start();
+    mark_phases(Some(Box::new(mark)));
+    let answer = fixture.try_call(
+        "file.apply",
+        vec![
+            ("branch", text("left")),
+            ("changes", SdkValue::List(changes)),
+        ],
+    );
+    mark_phases(None);
+    drop(recording);
+    answer.expect_err("a write of this call met a held write lock")
+}
+
+/// A file write whose Branch moved merges, and the merge needs a serial of
+/// its own: this call edits a file with two names, and the call that landed
+/// first replaced both. That reservation meets a busy Store.
+#[test]
+fn a_write_refused_at_its_merges_reservation_is_busy_and_keeps_nothing() {
+    let lines = |first: &str, last: &str| format!("{first}\n2\n3\n4\n5\n6\n7\n8\n{last}\n");
+    let fixture = Fixture::new("busy-merge", |source| {
+        std::fs::write(source.join("one"), lines("1", "9")).unwrap();
+        std::fs::hard_link(source.join("one"), source.join("two")).unwrap();
+        2
+    });
+    fixture.fork("left");
+    let (fixture, reserve) = locked(fixture, LockAt::Reservation);
+    let scratch = layerfs_persistence::MergeScratch::local(fixture.host.directory.clone());
+    fixture.service.store.set_merge_scratch(scratch);
+    let rm = |path: &str| SdkValue::map([("op", text("rm")), ("path", text(path))]);
+    let theirs = SdkCall {
+        method: "file.apply".into(),
+        args: SdkValue::map([
+            ("project", text("installed")),
+            ("branch", text("left")),
+            (
+                "changes",
+                SdkValue::List(vec![
+                    rm("/one"),
+                    rm("/two"),
+                    write("/one", lines("1", "theirs")),
+                ]),
+            ),
+        ]),
+    };
+    let armed = reserve.clone();
+    let refused = std::thread::scope(|scope| {
+        let (go, asked) = mpsc::channel::<()>();
+        let (landed, seen) = mpsc::channel::<()>();
+        let (service, theirs) = (&fixture.service, &theirs);
+        scope.spawn(move || {
+            asked.recv_timeout(Duration::from_secs(30)).unwrap();
+            layerfs_store_service::families::call(service, theirs).unwrap();
+            landed.send(()).unwrap();
+        });
+        let ours = vec![write("/one", lines("ours", "9"))];
+        apply_marked(&fixture, ours, move |name, end| match (name, end) {
+            ("capture", false) => {
+                go.send(()).unwrap();
+                seen.recv_timeout(Duration::from_secs(30)).unwrap();
+            }
+            ("merge", false) => armed.store(1, Ordering::SeqCst),
+            _ => {}
+        })
+    });
+    assert_eq!(reserve.load(Ordering::SeqCst), 0, "the merge reserved");
+    assert_eq!(refused.code, "Busy", "{refused:?}");
+    let store = &fixture.service.store;
+    let stack = lookup::project(store, "installed").unwrap();
+    let left = lookup::branch(store, &stack, "left").unwrap();
+    assert!(store
+        .history()
+        .gc_intents(GcScopeKind::Branch, left.id.as_slice())
+        .unwrap()
+        .is_empty());
+    let retry = fixture.apply("left", vec![write("/n", "new")]);
+    assert_eq!(retry.get_text("kind"), Some("Committed"));
+    fixture.cleanup();
 }
 
 /// Each publishing call, with both its release and the mark after it refused:
