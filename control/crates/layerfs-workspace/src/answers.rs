@@ -170,15 +170,20 @@ pub fn state(activity: &str, phase: Option<&str>, since_ms: Option<i64>, ws: &st
 /// `drain` is the message of a writeback Workspace's refused drain, else
 /// null. `changes` is the
 /// first [`layerfs_home::reply::values::SHOWN`] entries of the daemon's one bounded read, each `{ path,
-/// change, type }`; `changes_count` is the number read, given only past
-/// those shown; `partial` says the read hit its bound.
+/// change, type }`; `changes_count` is the number read, given past those
+/// shown and beside a `partial` list that holds any; `partial` says the read
+/// hit its bound or a Commit holds changes it cannot list.
 pub fn status(answer: &SdkValue, ws: &str) -> SdkValue {
     let entries = match answer.get("changes") {
         Some(SdkValue::List(entries)) => entries.clone(),
         _ => Vec::new(),
     };
     let partial = answer.get_bool("partial");
-    let (changes, changes_count) = layerfs_home::reply::values::shown(entries, 0, partial);
+    let (changes, changes_count) = match layerfs_home::reply::values::shown(entries, 0, partial) {
+        // a partial list with nothing in it has no number to give
+        (changes, SdkValue::Int(0)) => (changes, SdkValue::Null),
+        shown => shown,
+    };
     let activity = snake(answer.get_text("activity").unwrap_or("Idle"));
     let overlay = take(answer, "overlay");
     let pending = overlay.get_bool("pendingMerge");

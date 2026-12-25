@@ -4,7 +4,10 @@
 //! change named by its path with its kind and whether it is a folder.
 //!
 //! At most [`ROWS`] overlay rows are read, changed name bindings first,
-//! then changed inodes; `partial` says rows were left unread. A changed
+//! then changed inodes; `partial` says rows were left unread, or that a
+//! Commit held changes the read cannot list: one in flight, a refused one
+//! still folding back, one that captured during the read, or one whose merge
+//! conflicted and is the local base until a Commit publishes it. A changed
 //! name is one entry: a whiteout over a name the base binds is `removed`, a
 //! name the base did not bind is `added`, a name the base binds rebound to
 //! another inode is `modified`; a folder renamed or removed is that one
@@ -105,9 +108,12 @@ pub(crate) struct Page {
 pub(crate) struct Changed {
     /// The changes, in path order.
     pub entries: Vec<Change>,
-    /// Whether a row's path was not found, or, read as no page, whether
-    /// overlay rows were left unread.
+    /// Whether a row's path was not found or, read as no page, overlay rows
+    /// were left unread.
     pub partial: bool,
+    /// Whether a Commit held changes the read cannot list. The answer is
+    /// `partial` then too, but reading on is worth it: the rest is listed.
+    pub held: bool,
     /// Where the next read starts, when rows were left unread.
     pub next: Option<Position>,
 }
@@ -452,10 +458,20 @@ impl Service {
         let entries = (changes.into_iter())
             .map(|(path, (change, folder))| (path, change, folder))
             .collect();
-        // Each job has its own short observation. A moving namespace cannot
-        // prove a negative for the selected subtree across those observations.
+        // Each job has its own short observation, and the windows hold active
+        // rows only. What a Commit captured is in none of them until it
+        // published or, refused, gave it back: the read cannot call its list
+        // complete when it began with such a capture or one was taken since.
+        // Nor when a Commit's merge conflicted: that published nothing and
+        // left the merge as the local base, in no row and uncommitted.
+        let end = self.job(route, |client, route| client.observe_state(route))?;
+        let held = state.captured.is_some()
+            || state.consolidating.is_some()
+            || end.active != state.active
+            || state.base_root != *binding.effective_root.as_bytes();
+        // A moving namespace cannot prove a negative for the selected subtree
+        // across those observations.
         if under.is_some() {
-            let end = self.job(route, |client, route| client.observe_state(route))?;
             partial |= end.revision != state.revision
                 || end.active != state.active
                 || end.installed != state.installed
@@ -466,6 +482,7 @@ impl Service {
         Ok(Changed {
             entries,
             partial,
+            held,
             next,
         })
     }

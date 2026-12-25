@@ -91,6 +91,18 @@ for the same inode on another page
 suppresses its inode row only if that binding is in scope. Exhausting the subtree
 proves absence. A directory-walk limit leaves the report partial.
 
+A change report, with or without a path filter and on every page, lists the
+active generation's rows. The changes a Commit captured are not among them
+until it publishes them or, refused, folds them back, though they are still
+uncommitted. A Commit whose merge conflicted does neither: it leaves the
+merge as the local base, in no row, until a later Commit publishes it. So the
+report is `partial` when its first state read finds a capture in flight
+(`captured`) or folding back (`consolidating`), when the local base is not the
+root the Workspace is bound to, or when the active generation at its end is
+not the one it began with: a Commit captured in between. Each page checks its
+own reads
+([`changed.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/changed.rs)).
+
 | Call | Reads | Settles |
 | --- | --- | --- |
 | `Status(token)` | Registry copy (binding, activity, epoch, last publication, `MountStatus` from maintained counters: no syscall, SQL job or kernel request) and one engine `observe_state()` job, which drains no queued maintenance (#679) | Nothing; a failed engine read goes in `local_failure` |

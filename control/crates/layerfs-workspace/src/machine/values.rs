@@ -256,7 +256,7 @@ pub fn unmounted_reclaimed(
 pub fn uncommitted(listed: usize, cut: bool) -> String {
     let changes = match (listed, cut) {
         (0, true) => {
-            "uncommitted change(s) that could not be listed (a Commit may be running)".to_owned()
+            "uncommitted change(s) that could not be listed (a Commit may be running, or a merge is pending)".to_owned()
         }
         (_, true) => format!("{listed} or more uncommitted change(s)"),
         (_, false) => format!("{listed} uncommitted change(s)"),

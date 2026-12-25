@@ -225,9 +225,26 @@ fn a_dirty_refusal_message_counts_what_it_lists() {
     );
 }
 
+/// While a Commit runs the overlay read finds nothing and says `partial`: the
+/// status says so too, and gives no number, never "0".
+#[test]
+fn a_status_during_a_commit_never_counts_zero() {
+    let status = answers::status(
+        &SdkValue::map([
+            ("activity", SdkValue::text("Committing")),
+            ("changes", SdkValue::List(Vec::new())),
+            ("partial", SdkValue::Bool(true)),
+        ]),
+        "box:agent",
+    );
+    assert_eq!(status.get("changes"), Some(&SdkValue::List(Vec::new())));
+    assert_eq!(status.get("partial"), Some(&SdkValue::Bool(true)));
+    assert_eq!(status.get("changes_count"), Some(&SdkValue::Null));
+}
+
 /// While a Commit runs, the daemon's check omits what it captured and says
-/// `truncated`, and the overlay read finds nothing and calls itself whole.
-/// The refusal gives no number then, never "0", and "or more" beside the
+/// `truncated`, and the overlay read finds nothing and says `partial`, or
+/// not when the Commit gave its changes back between the two. The refusal gives no number then, never "0", and "or more" beside the
 /// changes made since.
 #[test]
 fn a_dirty_refusal_during_a_commit_never_counts_zero() {
@@ -247,22 +264,23 @@ fn a_dirty_refusal_during_a_commit_never_counts_zero() {
         })))
         .unwrap_err()
     };
-    let read = |entries: Vec<SdkValue>| {
+    let read = |entries: Vec<SdkValue>, partial: bool| {
         SdkValue::map([
             ("entries", SdkValue::List(entries)),
-            ("partial", SdkValue::Bool(false)),
+            ("partial", SdkValue::Bool(partial)),
         ])
     };
     let unlisted = "uncommitted change(s) that could not be listed";
-    for read in [Some(read(Vec::new())), None] {
+    let none = |partial| Some(read(Vec::new(), partial));
+    for read in [none(true), none(false), None] {
         let refusal = dirty_fields(report(&[]), read.as_ref());
         assert!(refusal.message.starts_with(unlisted), "{}", refusal.message);
         let next = refusal.detail.get("next").unwrap();
         assert_eq!(next.get("changes"), Some(&SdkValue::List(Vec::new())));
         assert_eq!(next.get("changes_count"), None, "{next:?}");
     }
-    let later = read(vec![change("/later.txt", "file")]);
-    for read in [Some(later), None] {
+    let later = |partial| Some(read(vec![change("/later.txt", "file")], partial));
+    for read in [later(true), later(false), None] {
         let refusal = dirty_fields(report(&["/later.txt"]), read.as_ref());
         assert!(
             refusal
