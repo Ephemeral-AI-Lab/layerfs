@@ -201,8 +201,8 @@ fn host_holders(home: &Path, name: &str) -> Result<Vec<String>> {
             ));
         }
     }
-    // after the leases: a SQLite host mount in another process holds its
-    // Store's lease until its daemon is recorded, so one of the reads sees it
+    // after the leases: a SQLite host mount holds its Store's lease until
+    // its daemon is recorded, so one of the two reads sees it
     for sandbox in inventory::sandboxes_on(home, name)? {
         blocking.push(format!("Sandbox {sandbox}"));
     }

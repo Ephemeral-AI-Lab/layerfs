@@ -57,6 +57,10 @@ name = "kernel_mount_routes"
 path = "tests/standalone/kernel_mount_routes.rs"
 
 [[test]]
+name = "mount_and_stop"
+path = "tests/standalone/mount_and_stop.rs"
+
+[[test]]
 name = "mount_control"
 path = "tests/standalone/mount_control.rs"
 
