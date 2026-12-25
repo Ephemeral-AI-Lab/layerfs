@@ -5,6 +5,7 @@
 #[path = "../support/complete/bytes.rs"]
 mod bytes;
 mod changed_activity;
+mod changed_partial;
 mod commit;
 mod conflict_markers;
 mod failures;
@@ -12,6 +13,10 @@ mod failures;
 #[allow(dead_code)]
 #[path = "../support/complete/fixture.rs"]
 mod fixture;
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+#[path = "../support/gate/history.rs"]
+mod history_gate;
 mod install;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
@@ -38,6 +43,10 @@ mod rewind;
 #[allow(dead_code)]
 #[path = "../support/mounted_commit.rs"]
 mod rig;
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+#[path = "../support/gate/store.rs"]
+mod store_gate;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
 #[path = "../support/install/host.rs"]

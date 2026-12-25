@@ -724,7 +724,7 @@ either side (`store upgrade` is not needed first;
 
 | Refusal | When |
 | --- | --- |
-| `Dirty` | uncommitted changes and no `--discard`: `changes` (the first 20 entries, as `status` lists them), `changes_count`, `pending_merge`, and a `fix` naming `workspace commit`; while a Commit runs, what it captured is not listed: the message says `or more`, or that the changes could not be listed, with no `changes_count`; never for a Workspace whose daemon is gone (it is closed with its overlay) |
+| `Dirty` | uncommitted changes and no `--discard`: `changes` (the first 20 entries, as `status` lists them), `changes_count`, `pending_merge`, and a `fix` naming `workspace commit`; while a Commit runs or its merge is pending, what it holds is not listed: the message says `or more`, or that the changes could not be listed, with no `changes_count`; never for a Workspace whose daemon is gone (it is closed with its overlay) |
 | `Busy` | without `--force`, commands run (foreground or detached background descendants; `running`, the exec ids; for a named Workspace a `fix` of `layerfs workspace cancel <sandbox>:<name>`); another unmount is in progress; a process holds the mount (`detail.phase` `unmount:kernel`; the message keeps what the operating system said, without the advice macOS `umount` adds to use `diskutil`): what follows depends on the Sandbox's recorded route ([`send.rs`](../../../../control/crates/layerfs-workspace/src/route/send.rs) `held_fix`). Over NFS (`macos-host`) one forced client unmount ends the Workspace and leaves the holder running: the message says so and that it drops every uncommitted change, including any written after the refusal, and the `fix` is `layerfs workspace commit <workspace> && layerfs workspace unmount <workspace> --discard --force`, which keeps the changes made until the Commit (only the forced unmount when the call had `--discard`). Over FUSE the kernel refuses a forced detach while the holder lives (`Failed`, the Workspace stays mounted), and one forced attempt on a connection with no abort control (fusectl not mounted, `force:capability`) leaves the Workspace `Retained`, refusing every later unmount; so the message says to stop the holder and unmount again, and the `fix` names no `--force`: `layerfs workspace commit <workspace> # keeps the changes; once that process has stopped: layerfs workspace unmount <workspace>` (`layerfs workspace unmount <workspace> --discard # once that process has stopped` when the call had `--discard`) |
 | `Failed` | a `--writeback` Workspace without `--discard`: writing out failed (`phase: unmount:drain`), or a write refused at write-out has not yet refused a Commit (`phase: unmount:writeback`; its `fix` names `workspace commit`, which reports it once so that the unmount can follow, and `unmount --discard`, which drops it). The Workspace stays mounted and the next call is sent again |
 | `Unknown` | the worker's answer was lost, or with `--force` a command's cancel was not confirmed (`running`): call `unmount` again, a recorded outcome is answered as it was. Or an earlier Commit's custody is unresolved (`detail.phase` `admission` or `force:custody`): nothing was unmounted; `workspace commit` runs its resolution |
@@ -762,8 +762,12 @@ What a Commit would capture now, from one bounded read of the overlay (256
 rows). `changes` is the first 20 entries read, each `{path, change}`
 (`added`, `modified`, `removed`) with `type: "dir"` for a folder; an entry is
 not a file count: a renamed or removed folder is one entry.
-`changes_count` is given when more than the 20 shown were read, and
-`partial: true` when the bound was hit. `branch_moved: true` when the Branch
+`partial: true` is given when the bound was hit, or when a Commit held changes
+the read cannot list: one that runs, was refused a moment ago, left a merge
+conflict, or whose outcome is not known yet ([Status](../../engine/daemon/control-calls.md#status)).
+`changes_count`, the number read, is given when more than the 20 shown were
+read or beside a `partial` list that holds any.
+`branch_moved: true` when the Branch
 gained Commits since the mount (a Commit will merge). `state` is left out
 when `ready`: `busy` with its `op` (`{name, phase, started_at}`: `mount` in
 `attach`, `commit` in `flush`, `publish` or `invalidate`, `unmount` in
@@ -843,7 +847,8 @@ names is listed once, by that binding when it is in scope. A changed inode
 without an in-scope binding row is reported by one visible name under `--path`,
 including when another hard link to that inode lies outside the selected path.
 A completed search with no visible name yields no row. `partial: true` reports
-an incomplete path search or unread bindings. A base file changed and then removed can be listed twice,
+an incomplete path search, unread bindings, or changes a Commit held while the
+page was read. A base file changed and then removed can be listed twice,
 `removed` on its whiteout's page and `modified` on a later one; the first
 listed is the change. Like `status`, it is answered while a `sandbox
 create` or `remove` holds the Sandbox and starts no machine; a worker of an

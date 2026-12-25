@@ -30,14 +30,11 @@
 //! table. They belong to this process, whose exit closes its own connection.
 //! So this test is the only one in its binary.
 #![cfg(target_os = "linux")]
-#[allow(dead_code)]
-#[path = "../support/gate/history.rs"]
-mod history_gate;
+use crate::history_gate::{self, Point};
 use crate::installed;
 use crate::model;
 use crate::mounted;
 use crate::rig;
-use history_gate::Point;
 use layerfs_daemon::{
     store::{ReaderFactory, ReleasedOwner, Store, StoreReader},
     workspace::Service,
