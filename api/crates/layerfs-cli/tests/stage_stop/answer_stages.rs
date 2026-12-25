@@ -36,7 +36,7 @@ fn answered_then_a_second_signal_keeps_the_code_and_the_output() {
         let answer = json::parse(ended.stdout.trim())
             .unwrap_or_else(|e| panic!("{tag}: the answer is cut: {e:?}: {ended:?}"));
         assert!(answer.get("commit").is_some(), "{tag}: {answer:?}");
-        let _ = std::fs::remove_dir_all(&home);
+        crate::common::remove_home(&home);
         let _ = std::fs::remove_dir_all(&src);
     }
 }
@@ -92,7 +92,7 @@ fn a_signal_after_a_failed_wait_exits_3(signal: Signal) {
             .contains("layerfs: waiting for SIGINT and SIGTERM failed"),
         "the failed wait was not reported: {ended:?}"
     );
-    let _ = std::fs::remove_dir_all(&home);
+    crate::common::remove_home(&home);
     let _ = std::fs::remove_dir_all(&src);
 }
 
@@ -123,7 +123,7 @@ fn a_signal_after_the_answer_changes_nothing_when_the_wait_failed() {
             .contains("layerfs: waiting for SIGINT and SIGTERM failed"),
         "the failed wait was not reported: {ended:?}"
     );
-    let _ = std::fs::remove_dir_all(&home);
+    crate::common::remove_home(&home);
     let _ = std::fs::remove_dir_all(&src);
 }
 
@@ -153,6 +153,6 @@ fn a_signal_pending_when_the_wait_fails_ends_the_call_after_the_report() {
             .contains("layerfs: waiting for SIGINT and SIGTERM failed"),
         "the pending signal ended the call before the failed wait was reported: {ended:?}"
     );
-    let _ = std::fs::remove_dir_all(&home);
+    crate::common::remove_home(&home);
     let _ = std::fs::remove_dir_all(&src);
 }

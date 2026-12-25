@@ -1,7 +1,7 @@
 //! The read habits agents bring to the CLI: several globs to one
 //! `file glob`, `grep -i` and `-n`, a `file read --limit` past 2000 lines,
 //! and the message of a publication of main.
-use crate::common::{bare_layerfs, run, run_with_stdin, tempdir, text};
+use crate::common::{bare_layerfs, remove_home, run, run_with_stdin, tempdir, text};
 use layerfs_home::json;
 use layerfs_protocol::sdk::SdkValue;
 use std::path::Path;
@@ -49,6 +49,7 @@ fn session(label: &str) -> std::path::PathBuf {
         &["project", "init", "s/p", source.to_str().unwrap()],
     ));
     ok(call(&home, &["branch", "fork", "s/p", "dev"]));
+    std::fs::remove_dir_all(source).unwrap();
     home
 }
 
@@ -107,6 +108,7 @@ fn glob_takes_several_patterns_and_a_last_folder_and_answers_entries() {
         "{}",
         text(&both.stderr)
     );
+    remove_home(&home);
 }
 
 #[test]
@@ -141,6 +143,7 @@ fn grep_takes_i_and_n_and_read_takes_a_limit_past_2000() {
     let none = file(&home, "read", &["/many", "--limit", "0"], b"");
     assert_eq!(none.status.code(), Some(125));
     assert!(text(&none.stderr).contains("`limit` is 1 or more"));
+    remove_home(&home);
 }
 
 #[test]
@@ -163,4 +166,5 @@ fn a_publication_shows_the_message_of_the_commit_it_published() {
     assert_eq!(got.get_text("root").map(str::len), Some(64), "{got:?}");
     let listed = ok(call(&home, &["commit", "list", "s/p", "main"]));
     assert!(listed.contains(": corpus: 12 files"), "{listed}");
+    remove_home(&home);
 }

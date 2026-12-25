@@ -226,10 +226,21 @@ fn wait_held(child: &mut Child, min_threads: usize, ready: impl Fn() -> bool) {
     }
 }
 
+/// Removes the folder `home` was named in, and `home` with it.
+fn removed(home: &Path) {
+    common::remove_home(home);
+    std::fs::remove_dir(home.parent().unwrap()).unwrap();
+}
+
 /// Holds `layerfs <words>` at its write of a refusal to a full standard
 /// error (a home that does not exist and that the call creates), then
-/// sends `signals`.
-fn held(tag: &str, words: &[&str], min_threads: usize, signals: &[Signal]) -> (Child, File) {
+/// sends `signals`. The home comes back too, for [`removed`].
+fn held(
+    tag: &str,
+    words: &[&str],
+    min_threads: usize,
+    signals: &[Signal],
+) -> (Child, File, PathBuf) {
     let home = tempdir(tag).join("missing");
     // the first run of a fresh binary waits on the system's check of it
     let _ = common::run(&mut layerfs(&home, &["--version"]));
@@ -245,23 +256,24 @@ fn held(tag: &str, words: &[&str], min_threads: usize, signals: &[Signal]) -> (C
         signal(&child, *which);
         std::thread::sleep(Duration::from_millis(100));
     }
-    (child, reader)
+    (child, reader, home)
 }
 
 #[test]
 fn another_call_keeps_the_default_a_signal_ends_it() {
     for (which, tag) in [(Signal::SIGINT, "int"), (Signal::SIGTERM, "term")] {
         let tag = format!("default-get-{tag}");
-        let (child, reader) = held(&tag, &["store", "get", "shop", "--json"], 1, &[which]);
+        let (child, reader, home) = held(&tag, &["store", "get", "shop", "--json"], 1, &[which]);
         let (status, _) = drain(reader, child);
         assert_eq!(status.signal(), Some(which as i32), "{status:?}");
+        removed(&home);
     }
 }
 
 #[test]
 fn stoppable_call_blocks_a_signal_and_after_its_answer_one_changes_nothing() {
     let words = ["store", "upgrade", "shop", "--json"];
-    let (mut child, reader) = held("answered", &words, 2, &[Signal::SIGINT]);
+    let (mut child, reader, home) = held("answered", &words, 2, &[Signal::SIGINT]);
     wait_signals(&mut child);
     let early = child.try_wait().unwrap();
     let (status, stderr) = drain(reader, child);
@@ -274,6 +286,7 @@ fn stoppable_call_blocks_a_signal_and_after_its_answer_one_changes_nothing() {
     let refusal = last_json(&stderr);
     assert_ne!(refusal.get_text("error"), Some("Stopped"), "{refusal:?}");
     assert_ne!(refusal.get_text("error"), Some("Unknown"), "{refusal:?}");
+    removed(&home);
 }
 
 /// F4: a process still writing its answer (here to a full standard error)
@@ -285,10 +298,11 @@ fn while_its_answer_is_blocked_a_second_signal_ends_it_unknown() {
     for (which, tag) in [(Signal::SIGINT, "int"), (Signal::SIGTERM, "term")] {
         let words = ["store", "upgrade", "shop", "--json"];
         let tag = format!("answered-twice-{tag}");
-        let (mut child, reader) = held(&tag, &words, 2, &[which, which]);
+        let (mut child, reader, home) = held(&tag, &words, 2, &[which, which]);
         let status = common::ended(&mut child);
         drop(reader);
         assert_eq!(status.code(), Some(3), "{status:?}");
+        removed(&home);
     }
 }
 
@@ -423,6 +437,8 @@ fn at_failpoint(home: &Path, tag: &str, n: u32) -> (Child, std::os::unix::net::U
     let stream = ready.recv_timeout(DEADLINE).unwrap_or_else(|_| {
         panic!("the failpoint gate {n} was not reached (or sent no readiness line) within {DEADLINE:?}")
     });
+    // connected: the socket's name is needed no more
+    std::fs::remove_dir_all(dir).unwrap();
     (child, stream)
 }
 
@@ -527,6 +543,7 @@ fn one_signal_at_check_stops_and_exits_130() {
                 }),
             },
         );
+        removed(&home);
     }
 }
 
@@ -634,6 +651,7 @@ fn a_second_signal_exits_at_once_without_answering_and_next_upgrade_converges() 
                 }),
             },
         );
+        removed(&home);
     }
 }
 
@@ -708,6 +726,7 @@ fn a_killed_command_is_adopted_by_the_next_upgrade() {
             }),
         },
     );
+    removed(&home);
 }
 
 #[test]
@@ -849,4 +868,6 @@ fn sigkill_at_convert_rolls_back_and_at_commit_keeps_upgraded() {
             }),
         },
     );
+    removed(&home);
+    removed(&home_commit);
 }
