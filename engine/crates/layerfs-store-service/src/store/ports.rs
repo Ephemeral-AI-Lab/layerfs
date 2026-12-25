@@ -140,6 +140,23 @@ impl Store {
     pub fn ports_for(self: &Arc<Self>, scope: ObjectId, workspace: WorkspaceId) -> Arc<StorePorts> {
         self.ports_in(scope, Some(workspace), None)
     }
+    /// [`Self::ports_for`] for a Commit that holds the publication lane. A
+    /// SQLite connection opens under that same lane, so a pooled reader the
+    /// Commit had to open, or a pool slot held by one that is opening, would
+    /// wait for the Commit itself, for good. The control reader of such a
+    /// Store has been open since the Store opened, and none of its demands
+    /// waits for the lane. A PostgreSQL connection opens without the lane:
+    /// there the Workspace's readers serve, and no control reader opens (#95).
+    pub(crate) fn ports_in_lane(
+        self: &Arc<Self>,
+        scope: ObjectId,
+        workspace: WorkspaceId,
+    ) -> Arc<StorePorts> {
+        match self.readers.open_without_lane() {
+            true => self.ports_for(scope, workspace),
+            false => self.ports(scope),
+        }
+    }
     pub(crate) fn captured_ports_for(
         self: &Arc<Self>,
         scope: ObjectId,

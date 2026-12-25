@@ -9,20 +9,15 @@ use layerfs_history::{
 use layerfs_overlay::Capture;
 use layerfs_storage::Save;
 use layerfs_telemetry::timer::{Active, TimingScope};
-use layerfs_vfs::{CanonicalCache, CanonicalClient, ConstructedObjects, WorkspaceError};
+use layerfs_vfs::{ConstructedObjects, WorkspaceError};
 use std::sync::{atomic::Ordering, Arc};
 use {
-    super::{super::bind::run::checked_base, captured::Candidate},
+    super::captured::Candidate,
     crate::store::{
         BoundWorkspace, CommitError, CommitFailure, CommitOptions, CommitPhase, CommitSuccess,
         MergeReport,
     },
 };
-
-/// The private cache allowance of one validation over a built set: the
-/// candidate's root, the pages down to its root inode and that directory's
-/// first page and attributes.
-const VALIDATION_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
 /// The node a Branch answers as its head: its head Commit, else its base
 /// Layer (`branch get`, `--expected`).
@@ -474,7 +469,14 @@ impl BoundWorkspace {
                 retained.phase = CommitPhase::Validate;
                 let early_target = if merge.is_some() { &current } else { &snapshot };
                 let early = phase(timing, "validate", || {
-                    self.validate_candidate(early_target, root, capture, &original_base, staged())
+                    self.validate_candidate(
+                        early_target,
+                        root,
+                        capture,
+                        &original_base,
+                        staged(),
+                        false,
+                    )
                 })?;
                 let early = (Self::target_key(early_target, root), early);
                 let mut fused_outcome = None;
@@ -541,6 +543,7 @@ impl BoundWorkspace {
                                     capture,
                                     &original_base,
                                     staged(),
+                                    false,
                                 )
                             })?;
                             (Self::target_key(&again.current, again.root), checked)
@@ -712,7 +715,14 @@ impl BoundWorkspace {
                 early.1
             } else {
                 phase(timing, "validate.lane", || {
-                    self.validate_candidate(target, candidate, capture, &original_base, staged())
+                    self.validate_candidate(
+                        target,
+                        candidate,
+                        capture,
+                        &original_base,
+                        staged(),
+                        lane.is_some(),
+                    )
                 })?
             });
             // A merge installs a root other than our own. Rows written since
@@ -865,59 +875,6 @@ impl BoundWorkspace {
             namespace: None,
             replaced,
         })
-    }
-
-    /// Checks the candidate root as the next base of `target` and prepares
-    /// its local install; reads only immutable objects. What `built` holds
-    /// (the objects this Commit's construction built, which its Save has
-    /// finished) is checked from those bytes; anything else is read through
-    /// the Workspace's own reader, opened at bind (#95: a Commit opens no
-    /// control reader for them). The checks are the same either way, and the
-    /// install gets the ordinary client: the built set is not kept.
-    pub(super) fn validate_candidate(
-        &self,
-        target: &BranchSnapshot,
-        candidate: FilesystemRootId,
-        capture: Capture,
-        original_base: &layerfs_vfs::BaseView,
-        built: Option<Arc<ConstructedObjects>>,
-    ) -> Result<layerfs_vfs::PreparedBase, CommitError> {
-        let mut next = target.clone();
-        next.effective_root = candidate.0;
-        let ports = self.store.ports_for(target.scope, self.identity);
-        let ordinary = ports.client();
-        // A private allowance: the built bytes reach the shared cache only
-        // once the Commit is published (`admit_constructed`).
-        let client = match built {
-            Some(objects) => Arc::new(CanonicalClient::with_cache(
-                Arc::new(super::captured::Built {
-                    objects,
-                    store: ordinary.clone(),
-                }),
-                Some(ports.clone()),
-                Arc::new(CanonicalCache::new(VALIDATION_CACHE_BYTES)),
-            )),
-            None => ordinary.clone(),
-        };
-        let checked =
-            checked_base(client.clone(), &next).map_err(|error| CommitError::Content {
-                error,
-                provider: ports
-                    .failure()
-                    .unwrap_or_else(|error| Some(Arc::new(error))),
-            })?;
-        if checked.root().root_inode() != original_base.root().root_inode() {
-            return Err(CommitError::Context(
-                "candidate changes root inode identity",
-            ));
-        }
-        let prepared = self
-            .workspace
-            .scoped(client)
-            .map_err(CommitError::Workspace)?
-            .prepare_base_install(capture, candidate)
-            .map_err(CommitError::Workspace)?;
-        Ok(prepared.with_client(ordinary))
     }
 
     /// What a validation depends on: the target's head, base, root, scope
