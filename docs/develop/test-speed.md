@@ -53,13 +53,15 @@ By change kind:
 
 ## 4. Run the selection cheaply
 
-- **Build the one shape, run the selection.** Build with
-  `cargo +1.85.1 test --locked --workspace --tests --no-run` and the
-  repository profile, never narrowed by `-p`, `--exclude` or `--test`: a
-  narrowed build resolves features differently, so on a warm target
-  `-p <top crate>` recompiled 131 crates and `--workspace --test <target>`
-  127, each leaving a second variant of them in the target
-  ([measurements](../../skills/develop-in-layerfs/experiments/rust-build-shape.md)).
+- **Build only what you run, in the one shape.** Build the selection with
+  `cargo +1.85.1 test --locked --workspace --test <target> --no-run` (or
+  `--lib`, `--bin <name>`) and the repository profile; everything is
+  `--tests` instead. Always `--workspace`, never `-p` or `--exclude`: those
+  resolve features differently and leave a second variant of crates in the
+  target. With `--workspace`, a selection reused a warm build whole on
+  2026-12-25 (0 crates recompiled); on 2026-12-13 it had recompiled 127, for
+  a reason not found, so look at the crate count when it seems slow
+  ([measurements](../../skills/develop-in-layerfs/experiments/rust-two-stores.md#does-a-narrowed-build-reuse-the-saved-one)).
   The `--no-run` output names every executable; run the selected ones
   directly (`target/debug/deps/<target>-<hash> <filter>`), each command under
   120 s; the `SLOW` list in [tools/ci_tests.py](../../tools/ci_tests.py)
