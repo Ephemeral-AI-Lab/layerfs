@@ -17,12 +17,15 @@ use layerfs_vfs::{
     WriteData,
 };
 use std::{
+    collections::VecDeque,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Mutex,
     },
     time::Duration,
 };
+
+pub type ReadError = fn() -> ServiceError;
 
 /// What the spy saw.
 #[derive(Default)]
@@ -53,6 +56,7 @@ pub struct Watch {
     /// One directory window that, once read, waits before the export sees it.
     pub pause_directory: Mutex<Option<PauseMutation>>,
     pub obscure_file_close: AtomicBool,
+    pub fail_reads: Mutex<VecDeque<Option<ReadError>>>,
     pub file_closes: Mutex<Vec<u64>>,
     /// Store readers a request took for a base demand: at most one per reply,
     /// never one per listed name.
@@ -148,6 +152,9 @@ impl RequestServices for Request {
         length: u32,
     ) -> ServiceFuture<'_, ServiceReply<Arc<KernelWindow>>> {
         self.watch.reads.lock().unwrap().push((offset, length));
+        if let Some(Some(make_err)) = self.watch.fail_reads.lock().unwrap().pop_front() {
+            return Box::pin(async move { Err(make_err()) });
+        }
         let pause = self.watch.pause_read.lock().unwrap().take();
         if let Some(pause) = pause {
             pause.entered.send(handle.unwrap()).unwrap();

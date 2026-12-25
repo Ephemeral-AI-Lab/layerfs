@@ -63,7 +63,8 @@ read-only export answers each changing procedure `NFS3ERR_ROFS`
 | Record over `RECORD_LIMIT` (2 MiB) | Read error; the connection ends | [`rpc.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/rpc.rs) |
 
 `Reader` bounds-checks every read and declared length; `Writer` pads opaque
-data to four bytes. A reply is written as one last fragment.
+data to four bytes and lets `READ` fill transfer windows directly into the
+reply buffer. A reply is written as one last fragment.
 
 A call is framed from the bytes one `read` delivered: the connection keeps them
 in [`rpc::Records`](../../../../engine/crates/layerfs-nfs/src/protocol/rpc.rs), so a call
