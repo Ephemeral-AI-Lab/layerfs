@@ -337,6 +337,13 @@ impl ReadSet {
         })
     }
 
+    /// Whether this Store's readers open without its publication lane: the
+    /// shared ones (PostgreSQL) do; a SQLite one takes the lane to open, and
+    /// its control reader was given to [`Self::new`] open.
+    pub fn open_without_lane(&self) -> bool {
+        self.shared
+    }
+
     /// Opens one idle reader after readiness on shared readers (PostgreSQL,
     /// #64). Once per Store, only when the pool is still empty and has room;
     /// an unknown-outcome failure consumes one pool slot for the daemon's life.
