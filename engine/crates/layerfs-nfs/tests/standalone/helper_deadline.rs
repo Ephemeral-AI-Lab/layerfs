@@ -3,7 +3,7 @@
 #[path = "../support/rig.rs"]
 mod rig;
 use layerfs_daemon::workspace::{
-    ExportServing, ExportServingConfig, Failure, Helper, Mounter, HELPER_WAIT,
+    Configured, ExportServing, ExportServingConfig, Failure, Helper, Mounter, HELPER_WAIT,
 };
 use layerfs_history::WorkspaceId;
 use layerfs_protocol::daemon::{
@@ -43,6 +43,7 @@ fn run_case(label: &str, helper: Helper, before: impl FnOnce()) -> (String, Moun
             unmount: helper,
             force: Helper::words("true").unwrap(),
             flush: None,
+            configured: Configured::default(),
         },
     ))));
     let token = match service
@@ -274,6 +275,7 @@ fn timed_out_helper_when_mount_remains_stays_retained_reaps_zombie_and_forces_cl
                     format!("rm -f {}", table.display()),
                 ]),
                 flush: None,
+                configured: Configured::default(),
             },
         );
         config.helper_wait = Duration::from_millis(100);
@@ -415,6 +417,7 @@ fn timed_out_helper_when_mount_already_gone_completes_teardown() {
                 ]),
                 force: Helper::words("true").unwrap(),
                 flush: None,
+                configured: Configured::default(),
             },
         );
         config.helper_wait = Duration::from_millis(100);
@@ -524,6 +527,7 @@ fn a_helper_still_running_never_proves_a_vanished_mount_gone() {
                 ]),
                 force: Helper::words("true").unwrap(),
                 flush: None,
+                configured: Configured::default(),
             },
         );
         config.helper_wait = Duration::from_millis(100);
@@ -617,6 +621,7 @@ fn a_lazily_detached_force_helper_never_completes_teardown() {
                     "-l".into(),
                 ]),
                 flush: None,
+                configured: Configured::default(),
             },
         );
         config.mount_table = Some(table.clone());
@@ -736,6 +741,7 @@ fn canonical_mount_paths_and_unreadable_table_preserve_detach_safety() {
                 unmount: Helper(vec!["sh".into(), "-c".into(), "exit 1".into()]),
                 force: Helper(vec!["sh".into(), "-c".into(), "exit 1".into()]),
                 flush: None,
+                configured: Configured::default(),
             },
         );
         config.mount_table = Some(table.clone());
@@ -843,6 +849,7 @@ fn a_listed_canonical_mount_stays_retained_when_the_mount_point_does_not_resolve
                 unmount: Helper(vec!["sh".into(), "-c".into(), "exit 1".into()]),
                 force: Helper::words("true").unwrap(),
                 flush: None,
+                configured: Configured::default(),
             },
         );
         config.mount_table = Some(table.clone());
@@ -1001,6 +1008,7 @@ fn a_forced_detach_that_failed_is_asked_again_by_the_next_force() {
                     ),
                 ]),
                 flush: None,
+                configured: Configured::default(),
             },
         );
         config.mount_table = Some(table.clone());
@@ -1135,6 +1143,7 @@ fn killed_force_helper(label: &'static str, seed: u8, kill: Kill) {
                     ),
                 ]),
                 flush: None,
+                configured: Configured::default(),
             },
         );
         (config.helper_wait, config.reap_wait) = match kill {

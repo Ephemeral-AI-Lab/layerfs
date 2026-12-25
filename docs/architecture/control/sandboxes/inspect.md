@@ -284,13 +284,13 @@ and its `os/` files: the confined open, the `stat`, and the mount table.
 | Names of a folder (`Opened::names`) | `getdents64` (rustix `RawDir`): no `fstat` of the folder, which libc's `fdopendir` would make | `readdir` (`nix::dir::Dir`) |
 | Two mounts (`Stat::apart_from`) | by mount id: a file of an overlay's lower layer or a btrfs subvolume has its own device and is no mount | by device |
 | Another process's root (`confined::root_of`) | `/proc/<pid>` opened as a folder, then `root`, `mountinfo` and `stat` through it; root only | `Unsupported`: no Sandbox has a root of its own |
-| Mount table (`confined::mounts`, `parse_mounts`) | `/proc/self/mountinfo`, read as a file: each mount's id, point and type | one run of `/sbin/mount` per files request with a path: fixed path, no environment but `LC_ALL=C`, no input, 500 ms, then killed and reaped (`darwin::mount_table`). A run that fails or is late answers no table, and a mount is then told by its device after a `stat` |
+| Mount table (`confined::mounts`, `parse_mounts`) | `/proc/self/mountinfo`, read as a file: each mount's id, point and type | non-blocking `getfsstat(2)` (`MNT_NOWAIT`) in `layerfs-os` (`process::mount_table`), spawning no `/sbin/mount` process and contacting no mounted server. An error answers no table, and a mount is then told by its device after a `stat` |
 
-`getfsstat(MNT_NOWAIT)`, the system call under `mount`, is not called: no
-dependency of `layerfs-sandbox` wraps it without `unsafe`, and the
-crate's one `unsafe` module stays `seccomp.rs`. `mount` reads the same
-table and asks no mounted server. `rustix` is a Linux-only dependency of
-the crate for `statx`, which `nix` does not wrap, and for `RawDir`.
+`layerfs-sandbox` itself still does not call `getfsstat` directly: `layerfs-os`
+wraps it in its audited `process/darwin.rs`, so `layerfs-sandbox`'s one `unsafe`
+module stays `seccomp.rs`. `mount` reads the same table and asks no mounted
+server. `rustix` is a Linux-only dependency of the crate for `statx`, which
+`nix` does not wrap, and for `RawDir`.
 
 ## Invariants
 
@@ -335,7 +335,7 @@ the crate for `statx`, which `nix` does not wrap, and for `RawDir`.
 | A Sandbox's root, stopped Sandbox or a reused process id | `Unavailable`; its home is still read | `root.rs` |
 | A Sandbox's root, reader not root or refused by the kernel | `Unsupported` with the reason | `confined::root_of` |
 | Linux before 5.8, a view that crosses mounts | `Unsupported` (`statx` names no mount id) | `confined.rs` `Base::over` |
-| macOS mount table | one run of `/sbin/mount`, 500 ms; none read: mounts told by device | `darwin::mount_table` |
+| macOS mount table | non-blocking `getfsstat(2)` (`MNT_NOWAIT`) via `layerfs_os::process::mount_table`; on error: mounts told by device | `layerfs_os::process::mount_table` |
 | `machine_stats`, `machine_space`, `sandboxes_live` request | at most 4096 names in a list (`MOST`), each a valid Store or Sandbox name, else `InvalidInput` | `live.rs` |
 | A worker of a build without a kind | `InvalidInput`, "no inspect kind"; `sandboxes_live` (`live.rs`) shows it as `live: null`, `live_reason: "invalid_input"` | `route.rs` `serve` |
 | macOS memory | one run of `/usr/sbin/sysctl` per `machine_stats` request on a macOS side; a failed run is `memory_total` and `memory_used` `null`, `resources.reason` `memory_not_read` | `host.rs` |

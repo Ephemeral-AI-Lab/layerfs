@@ -67,12 +67,15 @@ pub(super) fn assemble_export(setup: &DaemonSetup) -> std::io::Result<Option<Arc
     };
     if let Some(mount) = helper(NFS_MOUNT) {
         mounter.mount = mount;
+        mounter.configured.mount = true;
     }
     if let Some(unmount) = helper(NFS_UNMOUNT) {
         mounter.unmount = unmount;
+        mounter.configured.unmount = true;
     }
     if let Some(force) = helper(NFS_FORCE) {
         mounter.force = force;
+        mounter.configured.force = true;
     }
     mounter.flush = helper(NFS_FLUSH);
     let mut config = ExportServingConfig::new(

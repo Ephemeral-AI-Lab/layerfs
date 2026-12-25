@@ -13,9 +13,14 @@ use std::{
 
 /// The daemon's startup line; the address follows it.
 pub(crate) const MARKER: &[u8] = b"LAYERFS_DAEMON_LISTEN ";
-/// Pause between two reads of a starting daemon's output: a look takes some
-/// 30 µs, and what the daemon's line waits for the next one is the caller's.
-const PAUSE: Duration = Duration::from_millis(1);
+/// Maximum pause between two reads of a starting daemon's output.
+const MAX_PAUSE: Duration = Duration::from_millis(10);
+/// For the first [`FAST_WINDOW`] the pause stays at most [`FAST_PAUSE`]: a
+/// daemon usually listens within tens of milliseconds, and a doubling pause
+/// would see its line up to [`MAX_PAUSE`] late. A read of the few lines
+/// appended since the last look costs microseconds.
+const FAST_PAUSE: Duration = Duration::from_millis(1);
+const FAST_WINDOW: Duration = Duration::from_millis(200);
 
 /// Waits until `log` names the daemon's loopback address, the daemon is no
 /// longer alive (as `alive` reports), or `wait` ends.
@@ -24,11 +29,13 @@ pub(crate) fn await_listener(
     wait: Duration,
     alive: &dyn Fn() -> bool,
 ) -> Result<u16, RuntimeError> {
-    let deadline = Instant::now() + wait;
+    let started = Instant::now();
+    let deadline = started + wait;
     let mut file = File::open(log)?;
     let mut offset = 0u64;
     let mut line = Vec::new();
     let mut chunk = [0u8; 4096];
+    let mut pause = Duration::from_micros(250);
     loop {
         file.seek(SeekFrom::Start(offset))?;
         loop {
@@ -64,6 +71,12 @@ pub(crate) fn await_listener(
         if Instant::now() >= deadline {
             return Err(io::Error::from(io::ErrorKind::TimedOut).into());
         }
-        std::thread::sleep(PAUSE);
+        std::thread::sleep(pause);
+        let cap = if started.elapsed() < FAST_WINDOW {
+            FAST_PAUSE
+        } else {
+            MAX_PAUSE
+        };
+        pause = (pause * 2).min(cap);
     }
 }
