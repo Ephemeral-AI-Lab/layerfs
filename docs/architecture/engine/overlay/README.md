@@ -4,6 +4,8 @@
 
 Each mounted Workspace's own disposable SQLite file of changed names, inodes, bytes and operation records, plus the in-memory open state beside it, served one short job at a time under one lock.
 
+In the experimental Linux `smb-acl` build, [two opaque Samba fields](../../../../engine/crates/layerfs-overlay/src/backing/smb.rs) share the inode's publication transaction. A foreign key binds each value to an inode and generation. A failed Commit folds the fields independently before retiring that generation. Hard links share one inode. A fresh inode at the same path receives no descriptor from its predecessor.
+
 | | |
 | --- | --- |
 | Layer | [Engine](../README.md) |

@@ -229,6 +229,11 @@ fn admit_open(
     ordinary_session: bool,
     wait: bool,
 ) -> Result<(Option<Writer>, Option<FileIdentity>), BackendError> {
+    #[cfg(windows)]
+    if !ordinary_session {
+        layerfs_win32::private::check(path.parent().ok_or(BackendError::Integrity)?)
+            .map_err(|_| BackendError::Integrity)?;
+    }
     let writer = if ordinary_session || !sidecar(path, "-shm").exists() {
         let lane = if wait {
             Writer::acquire(path)?
@@ -372,7 +377,7 @@ impl Session {
         creation_acquisition: crate::SqliteAcquisitionSchema,
         mode: OpenMode,
     ) -> Result<Self, BackendError> {
-        if !cfg!(any(target_os = "macos", target_os = "linux")) {
+        if !cfg!(any(target_os = "macos", target_os = "linux", windows)) {
             return Err(BackendError::Integrity);
         }
         // First WAL access can occur while applying connection settings.

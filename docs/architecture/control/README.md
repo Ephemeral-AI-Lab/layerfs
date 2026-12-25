@@ -2,6 +2,10 @@
 
 > **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
 
+The [experimental Windows control crate](../engine/kernel-routes/winfsp.md#route-and-ownership) owns a separate native home and one process per host mount. Recovery requires a released owner lease and reuses the registered WinFsp device and case settings. The pending-data route checks the base before publishing a fresh registration.
+
+For the opt-in [SMB route](../../../control/crates/layerfs-windows/src/smb), the private Windows registration selects an independent WSL home. The Windows owner forwards management calls to the Linux CLI, which uses the Linux host Workspace and local SQLite Store. A mount-scoped Samba process exports only that Workspace. Guests receive data access through a SID-restricted invitation. Store access, Commit and unmount stay with the owner. With `--file-acls` the NT token carries the local account SID, and share access limits and file DACLs both apply. An SMB owner holds a non-shareable writer lease. Explicit pending recovery after a Windows owner or Samba failure requires the live Linux Workspace ID, project, Branch, path, FUSE device, kernel boot identity and an unmoved base. The replacement owner starts with no guests. See [operation and limits](../../../tools/windows-smb/cli.md).
+
 **The question this layer answers:** Which machines, Stores, projects,
 Sandboxes and buckets exist, where does each call run, and how does it
 reach a machine, a daemon or a bucket?

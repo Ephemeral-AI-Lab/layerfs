@@ -4,6 +4,7 @@
 //! acquisition port. This module holds the resident side only: one read window
 //! per stream, one write window, and the counters that describe them. Each
 //! port call is one attempt; nothing here repeats a unit that failed.
+use super::host::Metadata;
 use crate::error::{acquisition, malformed, ProjectError as Failure, SourceRefusal};
 use crate::{NamespaceWork, RetainedAcquisition};
 use layerfs_content::ObjectId;
@@ -13,10 +14,9 @@ use layerfs_storage::port::acquisition::{
     WRITE_ROW_BYTES, WRITE_WINDOW_BYTES, WRITE_WINDOW_ROWS,
 };
 use layerfs_storage::port::PersistenceError;
-use std::{
-    cell::Cell, collections::VecDeque, ffi::OsString, fs::Metadata, os::unix::ffi::OsStringExt,
-    os::unix::fs::MetadataExt, path::PathBuf,
-};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::{cell::Cell, collections::VecDeque};
 
 /// Rows the job queue or one resident child buffer may hold.
 pub(crate) const WINDOW_ROWS: usize = 512;
@@ -377,7 +377,7 @@ pub(crate) fn window_full(rows: usize, held: usize, bytes: usize) -> bool {
 fn changed_source(error: AcquisitionError, path: impl Fn(u64) -> Option<Vec<u8>>) -> Failure {
     if let AcquisitionError::Changed { position } = error {
         if let Some(path) = path(position) {
-            let path = PathBuf::from(OsString::from_vec(path));
+            let path = super::host::display(path);
             return Failure::refused(SourceRefusal::Changed, path);
         }
     }

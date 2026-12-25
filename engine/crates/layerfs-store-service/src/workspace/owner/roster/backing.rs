@@ -42,7 +42,12 @@ impl Backing {
             }
             (metadata.dev(), metadata.ino(), metadata.nlink())
         };
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        let (device, inode, links) = {
+            let (device, inode) = layerfs_win32::ntfs::checked_file(&file, &path)?.identity;
+            (device, inode, 1)
+        };
+        #[cfg(not(any(unix, windows)))]
         let (device, inode, links) = (0, 0, 0);
         if !metadata.is_file() || links != 1 {
             return Err(io::Error::new(
@@ -69,7 +74,9 @@ impl Backing {
         self.closed.store(true, Ordering::Release);
     }
     fn delete(&self) -> io::Result<()> {
+        #[cfg(unix)]
         let metadata = std::fs::symlink_metadata(&self.path)?;
+        #[cfg(unix)]
         let original = self
             .file
             .as_ref()
@@ -90,12 +97,21 @@ impl Backing {
                 ));
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let held = self.file.as_ref().expect("retained identity file");
+            if layerfs_win32::ntfs::checked_file(held, &self.path)?.identity
+                != (self.device, self.inode)
+            {
+                return Err(io::Error::other("overlay deletion identity"));
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "overlay deletion platform",
         ));
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         std::fs::remove_file(&self.path)
     }
 }

@@ -1,0 +1,16 @@
+[package]
+name = "layerfs-winfsp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+layerfs-content = { path = "../../../core/crates/layerfs-content" }
+layerfs-overlay = { path = "../layerfs-overlay" }
+layerfs-win32 = { path = "../layerfs-win32" }
+layerfs-vfs = { path = "../layerfs-vfs" }
+
+[target.'cfg(windows)'.build-dependencies]
+cc = "=1.4.5"

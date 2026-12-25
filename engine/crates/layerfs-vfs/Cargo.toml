@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+smb-acl = ["layerfs-overlay/smb-acl"]
+
 [dependencies]
 layerfs-content = { path = "../../../core/crates/layerfs-content" }
 layerfs-overlay = { path = "../layerfs-overlay" }

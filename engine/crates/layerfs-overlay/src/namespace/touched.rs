@@ -60,6 +60,11 @@ fn name_bits(parent: i64, name: &[u8]) -> [(usize, u64); 2] {
     })
 }
 impl Touched {
+    #[cfg(windows)]
+    pub(crate) fn restored(&mut self) {
+        self.all = true;
+        self.names = vec![u64::MAX; NAME_BITS / 64].into_boxed_slice();
+    }
     /// False only when no inode row of `serial` exists in any generation.
     pub fn inode(&self, serial: i64) -> bool {
         self.all || marked(&self.inodes, serial)

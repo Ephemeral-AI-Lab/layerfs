@@ -66,7 +66,7 @@ fn initialize(path: &Path, config: ProfileConfig, template: Option<&Path>) -> Cr
     let mut work = CreationWork::default();
     let mut allocation = None;
     let result = (|| {
-        if !cfg!(any(target_os = "macos", target_os = "linux")) {
+        if !cfg!(any(target_os = "macos", target_os = "linux", windows)) {
             return Err(crate::OverlayError::UnsupportedPlatform);
         }
         let mut options = OpenOptions::new();
@@ -130,6 +130,10 @@ fn initialize(path: &Path, config: ProfileConfig, template: Option<&Path>) -> Cr
         )?;
         if template.is_none() {
             crate::backing::batch::batch(&connection, &sql, include_str!("../../sql/schema.sql"))?;
+            #[cfg(windows)]
+            connection.execute_batch(super::windows::WINDOWS_SCHEMA)?;
+            #[cfg(all(target_os = "linux", feature = "smb-acl"))]
+            connection.execute_batch(super::smb::SCHEMA)?;
         }
         profile.schema_version =
             super::profile::readback(&connection, &sql, "PRAGMA user_version", |row| row.get(0))?;
@@ -170,6 +174,8 @@ fn initialize(path: &Path, config: ProfileConfig, template: Option<&Path>) -> Cr
             open: RefCell::new(crate::open::OpenState::default()),
             work: RefCell::new(*sql.borrow()),
             payload_work: Cell::new(crate::PayloadWork::default()),
+            #[cfg(windows)]
+            recovery: RefCell::new(None),
             quarantined: Cell::new(false),
             workspace: Cell::new(None),
             maintenance_ready: Cell::new(false),

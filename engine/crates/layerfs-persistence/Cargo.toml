@@ -25,6 +25,9 @@ native-tls = "=0.2.18"
 tokio = { version = "=1.54.1", features = ["rt", "net", "sync", "time"] }
 tokio-postgres = "=0.7.18"
 
+[target.'cfg(windows)'.dependencies]
+layerfs-win32 = { path = "../layerfs-win32" }
+
 [dev-dependencies]
 blake3 = { version = "=1.8.5", default-features = false }
 

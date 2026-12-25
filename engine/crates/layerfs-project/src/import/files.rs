@@ -18,7 +18,7 @@ use crate::error::ProjectError as Failure;
 use crate::error::{content, malformed, storage, SourceRefusal};
 use crate::{
     batch::{BatchProducer, Event, ImportBatch, QUEUE_SLOTS},
-    import::{git_index::GitIndexes, observe::InitStep, sha1::Sha1},
+    import::{git_index::GitIndexes, observe::InitStep},
     namespace::ImportProgress,
 };
 use layerfs_content::{construct_stream, ObjectId};
@@ -27,9 +27,7 @@ use layerfs_storage::{Save, Storage};
 use layerfs_telemetry::timer::Timing;
 use std::{
     collections::VecDeque,
-    ffi::{OsStr, OsString},
-    fs::{self, File},
-    os::unix::ffi::{OsStrExt, OsStringExt},
+    fs::File,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -48,12 +46,12 @@ struct Job {
     stamp: Stamp,
 }
 impl Job {
-    fn of(job: acquisition::Job) -> Self {
-        Self {
+    fn of(job: acquisition::Job) -> Result<Self, Failure> {
+        Ok(Self {
             id: job.position,
             stamp: Stamp::from_identity(&job.host),
-            path: PathBuf::from(OsString::from_vec(job.host_path)),
-        }
+            path: PathBuf::from(super::host::owned(job.host_path)?),
+        })
     }
 }
 
@@ -86,7 +84,10 @@ pub(crate) fn save_files(
     let mut logical = std::thread::scope(|workers| -> Result<u128, Failure> {
         let mut feed = Some(feed);
         // The bytes of the indexes set aside.
+        #[cfg(unix)]
         let mut aside = 0u128;
+        #[cfg(windows)]
+        let aside = 0u128;
         // Each job's constructor, in job order: noted while the job queue is
         // held, so the notes come in the order the jobs were fed.
         let (took, taken) = mpsc::channel::<(u64, usize)>();
@@ -154,13 +155,14 @@ pub(crate) fn save_files(
                 let job = match held.take() {
                     Some(job) => job,
                     None => match host_files.next()? {
-                        Some(job) => Job::of(job),
+                        Some(job) => Job::of(job)?,
                         None => {
                             feed = None;
                             break;
                         }
                     },
                 };
+                #[cfg(unix)]
                 if indexes.set_aside(&job.path, job.id, job.stamp) {
                     counters.built(job.stamp.len);
                     aside += u128::from(job.stamp.len);
@@ -276,7 +278,7 @@ fn check_aliases(backing: &Backing<'_>, progress: &mut ImportProgress) -> Result
         };
         let parent = entry.key.parent.ok_or_else(malformed)?;
         if directory.as_ref().is_none_or(|(held, _)| *held != parent) {
-            let path = OsString::from_vec(backing.directory_path(parent)?);
+            let path = super::host::owned(backing.directory_path(parent)?)?;
             directory = Some((parent, PathBuf::from(path)));
         }
         if first.is_none_or(|(held, _)| held != canonical) {
@@ -286,8 +288,8 @@ fn check_aliases(backing: &Backing<'_>, progress: &mut ImportProgress) -> Result
         let (Some((_, directory)), Some((_, stamp))) = (&directory, &first) else {
             return Err(malformed());
         };
-        let path = directory.join(OsStr::from_bytes(&entry.key.name));
-        if !stamp.matches_file(&fs::symlink_metadata(&path)?) {
+        let path = directory.join(super::host::from_bytes(&entry.key.name)?);
+        if !stamp.matches_file(&super::host::symlink_metadata(&path)?) {
             return Err(Failure::refused(SourceRefusal::Changed, path));
         }
         logical += u128::from(stamp.len);
@@ -300,7 +302,8 @@ struct StopReader<'a, R> {
     stop: Option<&'a AtomicBool>,
     since_check: usize,
     /// git's digest of the content, when an index asks for it.
-    blob: Option<Sha1>,
+    #[cfg(unix)]
+    blob: Option<super::sha1::Sha1>,
 }
 
 impl<R: std::io::Read> std::io::Read for StopReader<'_, R> {
@@ -308,6 +311,7 @@ impl<R: std::io::Read> std::io::Read for StopReader<'_, R> {
         const CHUNK: usize = 8 << 20;
         let max = buf.len().min(CHUNK);
         let n = self.inner.read(&mut buf[..max])?;
+        #[cfg(unix)]
         if let Some(blob) = &mut self.blob {
             blob.update(&buf[..n]);
         }
@@ -340,18 +344,31 @@ fn construct_file(
     if Instant::now() >= deadline {
         return Err(Failure::Deadline);
     }
+    #[cfg(unix)]
     let file = File::open(&job.path)?;
-    let metadata = file.metadata()?;
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _ = indexes;
+        File::options()
+            .read(true)
+            .custom_flags(super::windows::OPEN_REPARSE_POINT)
+            .open(&job.path)?
+    };
+    let metadata = super::host::file_metadata(&file)?;
     if !job.stamp.matches_file(&metadata) {
         return Err(Failure::refused(SourceRefusal::Changed, &job.path));
     }
+    #[cfg(unix)]
     let tracked = indexes.find(&job.path)?;
+    #[cfg(unix)]
     let looked_at = tracked.as_ref().filter(|entry| !entry.unchanged(&metadata));
     let mut reader = StopReader {
         inner: file,
         stop,
         since_check: 0,
-        blob: looked_at.map(|_| Sha1::blob(job.stamp.len)),
+        #[cfg(unix)]
+        blob: looked_at.map(|_| super::sha1::Sha1::blob(job.stamp.len)),
     };
     let (result, _) = Timing::disabled("history.import_file", |scope| {
         construct_stream(
@@ -363,21 +380,27 @@ fn construct_file(
         )
     });
     let StopReader {
-        inner: file, blob, ..
+        inner: file,
+        #[cfg(unix)]
+        blob,
+        ..
     } = reader;
     if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
         return Err(Failure::History(layerfs_history::HistoryError::Stopped));
     }
     let built = result.map_err(content)?;
     if built.logical_len != job.stamp.len
-        || !job.stamp.matches_file(&file.metadata()?)
-        || !job.stamp.matches_file(&fs::symlink_metadata(&job.path)?)
+        || !job.stamp.matches_file(&super::host::file_metadata(&file)?)
+        || !job
+            .stamp
+            .matches_file(&super::host::symlink_metadata(&job.path)?)
     {
         return Err(Failure::refused(SourceRefusal::Changed, &job.path));
     }
     if Instant::now() >= deadline {
         return Err(Failure::Deadline);
     }
+    #[cfg(unix)]
     if let Some(entry) = tracked {
         if blob.is_none_or(|content| entry.names(content)) {
             entry.fill(job.id, &job.stamp)?;

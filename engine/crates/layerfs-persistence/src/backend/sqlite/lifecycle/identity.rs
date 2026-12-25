@@ -37,7 +37,14 @@ impl FileIdentity {
                 ino: metadata.ino(),
             }))
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let _ = metadata;
+            let file = std::fs::File::open(path)?;
+            let (dev, ino) = layerfs_win32::ntfs::checked_file(&file, path)?.identity;
+            Ok(Some(Self { dev, ino }))
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = metadata;
             Ok(None)

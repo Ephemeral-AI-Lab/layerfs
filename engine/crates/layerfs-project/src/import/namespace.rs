@@ -100,6 +100,12 @@ pub(crate) fn build_namespace<'a>(
         .ok_or(Failure::Capacity)?;
     progress.tick()?;
     let save = store.begin_save().map_err(storage)?.publishing_in_flights();
+    #[cfg(windows)]
+    let written = {
+        let _ = indexes;
+        Vec::<Written>::new()
+    };
+    #[cfg(unix)]
     let written = indexes.save(root_serial, store, &save, progress)?;
     let built = {
         let mut sink = save.sink();

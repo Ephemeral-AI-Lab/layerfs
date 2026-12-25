@@ -120,6 +120,9 @@ AI_AUTHOR = "AI author: a commit's author is a person (owner, 2026-12-06)"
 # Their siblings stay unsafe-free. The comment in a lint name (`unsafe_code`) is not
 # the bare word, so attr lines never trip the scan once comments are stripped.
 UNSAFE_AUDITED_MODULE = {
+    # #1217 spike only. Keep driver callbacks separate from volume queries.
+    "layerfs-winfsp": ("src/native.rs",),
+    "layerfs-win32": ("src/ntfs.rs", "src/private.rs", "src/writer.rs", "src/child.rs"),
     "layerfs-storage": ("src/encoding/codec.rs",),
     "layerfs-persistence": ("src/backend/sqlite/lifecycle/file_control.rs",),
     "layerfs-os": (
@@ -131,6 +134,7 @@ UNSAFE_AUDITED_MODULE = {
     "layerfs-sandbox": ("src/backend/namespaces/seccomp.rs",),
 }
 UNSAFE_FREE_CRATES = (
+    "layerfs-windows",
     "layerfs-content",
     "layerfs-telemetry",
     "layerfs-project",
@@ -150,6 +154,9 @@ UNSAFE_FREE_CRATES = (
     "layerfs-inspect",
 )
 UNSAFE_ROOT_ATTR = {
+    "layerfs-windows": "#![forbid(unsafe_code)]",
+    "layerfs-winfsp": "#![deny(unsafe_code)]",
+    "layerfs-win32": "#![deny(unsafe_code)]",
     "layerfs-storage": "#![deny(unsafe_code)]",
     "layerfs-content": "#![forbid(unsafe_code)]",
     "layerfs-telemetry": "#![forbid(unsafe_code)]",
@@ -181,8 +188,15 @@ ALLOWED_DEPENDENCIES = {
     "layerfs-content": {"layerfs-telemetry"},
     "layerfs-storage": {"layerfs-content", "layerfs-telemetry"},
     "layerfs-history": {"layerfs-content"},
-    "layerfs-persistence": {"layerfs-storage", "layerfs-history", "layerfs-content", "layerfs-telemetry"},
+    "layerfs-persistence": {
+        "layerfs-storage",
+        "layerfs-history",
+        "layerfs-content",
+        "layerfs-telemetry",
+        "layerfs-win32",
+    },
     "layerfs-project": {
+        "layerfs-win32",
         "layerfs-content",
         "layerfs-storage",
         "layerfs-history",
@@ -191,16 +205,19 @@ ALLOWED_DEPENDENCIES = {
         "layerfs-protocol",
         "layerfs-os",
     },
-    "layerfs-overlay": set(),
+    "layerfs-win32": set(),
+    "layerfs-overlay": {"layerfs-win32"},
     # Workspace filesystem semantics with the route-neutral kernel ports FUSE
     # and NFS serve over (#828: was layerfs-workspace and layerfs-mount-ports).
     "layerfs-vfs": {"layerfs-content", "layerfs-overlay", "layerfs-telemetry"},
     "layerfs-fuse": {"layerfs-content", "layerfs-overlay", "layerfs-vfs"},
     # The NFS export reuses the kernel ports and operations; never fuse or daemon.
     "layerfs-nfs": {"layerfs-content", "layerfs-overlay", "layerfs-vfs"},
+    "layerfs-winfsp": {"layerfs-content", "layerfs-overlay", "layerfs-vfs", "layerfs-win32"},
     # The Store engine (#352 F-020): the SDK's Store calls in-process and the
     # Store/overlay ports daemon Workspace Commits use; it opens the Store.
     "layerfs-store-service": {
+        "layerfs-win32",
         "layerfs-overlay",
         "layerfs-vfs",
         "layerfs-protocol",
@@ -234,7 +251,20 @@ ALLOWED_DEPENDENCIES = {
     # The SDK call surface (#536): the call table and its call machinery
     # over the control crates (#101), and the guest worker's server, whose
     # Store operations take the caller's place view.
+    "layerfs-windows": {
+        "layerfs-daemon",
+        "layerfs-store-service",
+        "layerfs-win32",
+        "layerfs-winfsp",
+        "layerfs-overlay",
+        "layerfs-persistence",
+        "layerfs-project",
+        "layerfs-history",
+        "layerfs-storage",
+        "layerfs-telemetry",
+    },
     "layerfs-api": {
+        "layerfs-windows",
         "layerfs-home",
         "layerfs-machine",
         "layerfs-store",
@@ -325,6 +355,8 @@ LAYER = {
     "layerfs-daemon": ENGINE,
     "layerfs-fuse": ENGINE,
     "layerfs-nfs": ENGINE,
+    "layerfs-win32": ENGINE,
+    "layerfs-winfsp": ENGINE,
     "layerfs-overlay": ENGINE,
     "layerfs-persistence": ENGINE,
     "layerfs-project": ENGINE,
@@ -339,6 +371,7 @@ LAYER = {
     "layerfs-sandbox": CONTROL,
     "layerfs-workspace": CONTROL,
     "layerfs-inspect": CONTROL,
+    "layerfs-windows": CONTROL,
     # The public surface under api/crates: the call surface and the 2.0 front
     # ends (#533), the `layerfs` binary and the Node binding.
     "layerfs-api": API,
@@ -436,6 +469,7 @@ def dependency_violations(source):
         return [(1, f"crate missing from layer map: {name}")]
     kinds = ("dependencies", "build-dependencies", "dev-dependencies")
     sections = [(key, manifest.get(key, {})) for key in kinds]
+    windows = manifest.get("target", {}).get("cfg(windows)", {}).get("dependencies")
     for target in manifest.get("target", {}).values():
         sections.extend((key, target.get(key, {})) for key in kinds)
     found = []
@@ -443,6 +477,12 @@ def dependency_violations(source):
         for alias, specification in section.items():
             dependency = specification.get("package", alias) if isinstance(specification, dict) else alias
             found.extend(layer_violations(name, dependency, kind))
+            if (
+                dependency in {"layerfs-winfsp", "layerfs-win32", "layerfs-windows"}
+                and kind != "dev-dependencies"
+                and section is not windows
+            ):
+                found.append((1, f"Windows spike dependency outside cfg(windows): {name} -> {dependency}"))
             if LAYER[name] == CORE and dependency == "rusqlite":
                 found.append((1, f"rusqlite dependency in core crate {name}"))
             if kind == "dev-dependencies":
@@ -627,7 +667,7 @@ def unsafe_violations(path, source):
         return found
     relative = Path(*path.parts[path.parts.index("src") :])
     code = "\n".join(line.split("//", 1)[0] for line in source.splitlines())
-    if UNSAFE.search(code) and (crate in UNSAFE_FREE_CRATES or str(relative) not in UNSAFE_AUDITED_MODULE[crate]):
+    if UNSAFE.search(code) and (crate in UNSAFE_FREE_CRATES or relative.as_posix() not in UNSAFE_AUDITED_MODULE[crate]):
         found.append((1, "unsafe outside the audited module boundary; see core/AGENTS.md"))
     if relative == Path("src/lib.rs") and UNSAFE_ROOT_ATTR[crate] not in source:
         found.append((1, f"crate root must declare {UNSAFE_ROOT_ATTR[crate]}"))
@@ -1690,7 +1730,7 @@ def retired_name_findings(root):
         if not path.is_file():
             continue
         try:
-            source = path.read_text()
+            source = path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             continue
         found += [(relative, line, reason) for line, reason in retired_name_violations(relative, source)]
@@ -1733,7 +1773,7 @@ def commits_in(root, revisions):
 def ai_co_authors_main(root, target):
     """`--ai-co-authors [RANGE|FILE]`: refuse AI credit in a range's commits or in one message file."""
     if Path(target).is_file():
-        checked = [(target, "", Path(target).read_text())]
+        checked = [(target, "", Path(target).read_text(encoding="utf-8"))]
     else:
         checked = commits_in(root, target)
     found = [
@@ -1772,7 +1812,9 @@ def source_findings(root, files):
     found = []
     for path in files:
         relative = path.relative_to(root)
-        found.extend((relative, line, reason) for line, reason in violations(relative, path.read_text()))
+        found.extend(
+            (relative, line, reason) for line, reason in violations(relative, path.read_text(encoding="utf-8"))
+        )
     return found
 
 
@@ -1796,28 +1838,34 @@ def main():
             print(f"crates/{name}: {RETIRED_PACKAGE}")
             failures += 1
     manifests = {root / "Cargo.toml" for root in crate_directories(root) if (root / "Cargo.toml").is_file()}
-    packages = {manifest.parent: tomllib.loads(manifest.read_text())["package"]["name"] for manifest in manifests}
+    packages = {
+        manifest.parent: tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]["name"]
+        for manifest in manifests
+    }
     for manifest in sorted(manifests):
-        manifest_text = manifest.read_text()
+        manifest_text = manifest.read_text(encoding="utf-8")
         for line, reason in dependency_violations(manifest_text) + fault_feature_violations(manifest_text):
             print(f"{manifest.relative_to(root)}:{line}: {reason}")
             failures += 1
     root_manifest = root / "Cargo.toml"
     if root_manifest.is_file():
-        for line, reason in fault_feature_violations(root_manifest.read_text()):
+        for line, reason in fault_feature_violations(root_manifest.read_text(encoding="utf-8")):
             print(f"{root_manifest.relative_to(root)}:{line}: {reason}")
             failures += 1
     parsed = {
-        str(path.relative_to(root)): tomllib.loads(path.read_text()) for path in manifests | {root / "Cargo.toml"}
+        path.relative_to(root).as_posix(): tomllib.loads(path.read_text(encoding="utf-8"))
+        for path in manifests | {root / "Cargo.toml"}
     }
     config = root / ".cargo/config.toml"
-    config = tomllib.loads(config.read_text()) if config.is_file() else {}
-    for name, reason in fuser_source_violations(parsed, tomllib.loads((root / "Cargo.lock").read_text()), config):
+    config = tomllib.loads(config.read_text(encoding="utf-8")) if config.is_file() else {}
+    for name, reason in fuser_source_violations(
+        parsed, tomllib.loads((root / "Cargo.lock").read_text(encoding="utf-8")), config
+    ):
         print(f"{name}:1: {reason}")
         failures += 1
     for package in packages:
         for path in sorted((package / "tests").rglob("*.rs")):
-            for line, reason in test_path_violations(path, path.read_text(), packages):
+            for line, reason in test_path_violations(path, path.read_text(encoding="utf-8"), packages):
                 print(f"{path.relative_to(root)}:{line}: {reason}")
                 failures += 1
     for relative, line, reason in retired_name_findings(root)[1]:

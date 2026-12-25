@@ -291,6 +291,21 @@ impl Overlay {
                 .any(|inode| inode.serial == replaced && source.created_above(inode.born));
             self.record_predecessor(moved, replaced, fresh)?;
         }
+        #[cfg(all(target_os = "linux", feature = "smb-acl"))]
+        if let Some((serial, dos, value)) = &changes.smb {
+            layer(*serial)?;
+            self.put_smb(*serial, state.active, *dos, value)?;
+        }
+        #[cfg(windows)]
+        if let Some((serial, sd)) = &changes.windows_acl {
+            layer(*serial)?;
+            self.put_acl(*serial, state.active, sd)?;
+        }
+        #[cfg(windows)]
+        if let Some((serial, flags)) = changes.windows_flags {
+            layer(serial)?;
+            self.put_flags(serial, state.active, flags)?;
+        }
         if let Some((serial, cell)) = &changes.cell {
             self.put_cell(integer(*serial)?, layer(*serial)?, cell)?;
         }

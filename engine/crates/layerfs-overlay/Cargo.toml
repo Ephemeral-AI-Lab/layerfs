@@ -6,12 +6,18 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+smb-acl = []
+
 [dependencies]
 blake3 = { version = "=1.8.5", default-features = false }
 nix = { version = "=0.31.3", default-features = false, features = ["fs"] }
 rusqlite = { version = "=0.40.2", features = ["cache", "limits", "blob"] }
 
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+[target.'cfg(windows)'.dependencies]
+layerfs-win32 = { path = "../layerfs-win32" }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 rusqlite = { version = "=0.40.2", features = ["bundled"] }
 
 [[test]]

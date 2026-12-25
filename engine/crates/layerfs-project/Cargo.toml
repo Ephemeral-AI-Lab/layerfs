@@ -16,6 +16,9 @@ layerfs-persistence = { path = "../layerfs-persistence" }
 layerfs-protocol = { path = "../layerfs-protocol" }
 layerfs-os = { path = "../layerfs-os" }
 
+[target.'cfg(windows)'.dependencies]
+layerfs-win32 = {path="../layerfs-win32"}
+
 [dev-dependencies]
 sha2 = "=0.11.0"
 # Only the PostgreSQL tests use it directly (schema cleanup).

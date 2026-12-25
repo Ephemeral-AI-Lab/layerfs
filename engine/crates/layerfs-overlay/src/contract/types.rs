@@ -127,6 +127,15 @@ pub struct DirectoryEntryChange {
 /// windows bound one job; they are not Workspace totals.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Changes {
+    /// Inode, DOS (true) or NT security (false), opaque value from Samba.
+    #[cfg(all(target_os = "linux", feature = "smb-acl"))]
+    pub smb: Option<(u64, bool, Vec<u8>)>,
+    /// A Windows self-relative descriptor in the same publication as its inode.
+    #[cfg(windows)]
+    pub windows_acl: Option<(u64, Vec<u8>)>,
+    /// Zero explicitly clears flags inherited from the base.
+    #[cfg(windows)]
+    pub windows_flags: Option<(u64, u32)>,
     /// Semantically removed non-root inode; distinguishes zero-count root metadata.
     pub detached: Option<u64>,
     /// A directory moved to another parent, or renamed in its own, by this

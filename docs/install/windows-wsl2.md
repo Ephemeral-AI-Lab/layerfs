@@ -2,7 +2,9 @@
 
 > **Status:** Current general guide.
 
-LayerFS does not yet build as a native Windows binary (`#![cfg(unix)]`; see
+For the separate experimental native x64 build, see the [WinFsp development guide](../../engine/crates/layerfs-winfsp/cli.md). The default backend uses its own Windows Store. The [optional SMB backend](../../tools/windows-smb/cli.md) exports an independent WSL Workspace to Windows.
+
+The released CLI requires a Unix host (see
 [2.0.0 limitations](../versioned/2.0.0/limitations.md#not-verified)). On
 Windows, run LayerFS **inside WSL2**, where it runs as a standard Linux host
 (`linux-host`) with kernel FUSE mounts and, as root, Linux `namespaces`
