@@ -35,6 +35,7 @@ mod capture;
 mod drain;
 mod failures;
 mod in_flight;
+mod killed;
 mod lifecycle;
 mod merge;
 mod negotiation;

@@ -34,6 +34,8 @@ pub use identity::{pid, LocalProcess, Stat};
 #[cfg(unix)]
 pub use inherit::close_inherited;
 #[cfg(target_os = "linux")]
+pub use inherit::leave_descriptors;
+#[cfg(target_os = "linux")]
 pub use linux::{boot, processes, stat};
 pub use retained::Retained;
 pub use trim::{trim, TRIMS};

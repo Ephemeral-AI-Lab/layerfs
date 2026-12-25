@@ -6,6 +6,9 @@
 //! stderr close-on-exec in the child, between its fork and its exec, so its
 //! program starts with descriptors 0-2 only. Marking, not closing, keeps
 //! the standard library's own exec-error pipe working until the exec.
+//! [`leave_descriptors`] is the same for one thread: it leaves the table the
+//! process shares, so the process's end closes those descriptors although
+//! this thread cannot end yet.
 //! This crate's second audited `unsafe` file.
 use nix::libc;
 use std::io;
@@ -33,6 +36,43 @@ pub fn close_inherited(command: &mut Command) -> io::Result<()> {
         });
     }
     Ok(())
+}
+
+/// Gives the calling thread a descriptor table of its own that holds only
+/// descriptors 0-2, by one `close_range(3, ~0, CLOSE_RANGE_UNSHARE)`; the
+/// process's table and its descriptors stay as they are. From then on the
+/// thread can use only descriptors it opens itself: a number from before names
+/// nothing here, or another file.
+///
+/// Call it only first thing on a thread started for one piece of work, while the
+/// process has other threads: a thread alone in its process has no table to
+/// leave, so it would close the process's own descriptors. A copy that closes
+/// runs its file's `flush`, so a file open in this process on a network or FUSE
+/// mount writes its dirty pages out and is waited for. When the call is refused
+/// (a kernel before 5.9, a system call filter, no memory) nothing changed.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub fn leave_descriptors() -> io::Result<()> {
+    /// `CLOSE_RANGE_UNSHARE` from `<linux/close_range.h>` (Linux 5.9).
+    const CLOSE_RANGE_UNSHARE: libc::c_uint = 1 << 1;
+    // SAFETY: a plain system call with no pointer argument. The table is shared
+    // with the process's other threads (this function's condition), so the
+    // kernel gives this thread a copy first and closes the range in that copy
+    // only: no descriptor another thread uses closes, and this thread holds
+    // none yet. Record locks stay too: they belong to the table they were
+    // taken with.
+    let left = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            3 as libc::c_uint,
+            libc::c_uint::MAX,
+            CLOSE_RANGE_UNSHARE,
+        )
+    };
+    match left {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 /// This process's descriptors above 2, from the kernel's listing. On Linux

@@ -19,6 +19,7 @@ use std::{
 
 /// The operation codes of `fuse_in_header`.
 pub const RENAME: u32 = 12;
+pub const WRITE: u32 = 16;
 pub const CREATE: u32 = 35;
 /// No gate waits longer: a test that lost its release fails, it never hangs.
 const LIMIT: Duration = Duration::from_secs(20);
