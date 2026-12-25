@@ -258,6 +258,9 @@ impl Kernel {
     /// one it does not hold is a companion's (see `crate::apple_double`).
     /// Only a `._` name asks the view.
     fn kept_name(&self, parent: u64, name: &[u8]) -> Result<Kept, Status> {
+        if crate::apple_double::companions::companion(parent) {
+            return Err(Status::NotDir);
+        }
         if !(self.refuses_apple_double() && names::apple_double(name)) || name.len() > 255 {
             return Ok(Kept::Ordinary);
         }
