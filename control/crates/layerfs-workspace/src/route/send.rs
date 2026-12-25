@@ -274,8 +274,13 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
     if let Ok(project_ref) = layerfs_home::names::ProjectRef::parse(project) {
         layerfs_store::admin::record::settle::settle_dead(&home, project_ref.store.as_str())?;
     }
-    let (store, dial_revision, k, added) = {
+    let (store, dial_revision, k, added, _host_mount) = {
         let _lock = layerfs_home::lock::home::take(&home)?;
+        // a stopped host machine takes no mount of any Store; a stop from
+        // here on sees this one until it returns, its daemon recorded
+        let host_mount = layerfs_sandbox::record::built_ins::is_host(name)
+            .then(|| layerfs_sandbox::lifecycle::host_mount::begin(&home))
+            .transpose()?;
         let target = layerfs_store::admin::route::resolve::target(&home, project)?;
         target.record.unblocked()?;
         let _sandbox = layerfs_sandbox::record::lock(&home, name)?;
@@ -302,7 +307,7 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
             record.with_daemon_entry(entry).write(&home)?;
         }
         let dial_revision = target.record.dial_revision().map(str::to_owned);
-        (target.store, dial_revision, k, added)
+        (target.store, dial_revision, k, added, host_mount)
     };
     let call = Call::Mount {
         branch: request.branch.clone(),
