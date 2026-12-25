@@ -1283,7 +1283,9 @@ path form of the handle is gone: `<sandbox>:/path` is refused
   caller: on macOS a loopback NFS mount (`--writeback` is `Unsupported`);
   on Linux FUSE as this user through the setuid `fusermount3`
   (`--writeback` allowed), the daemon in a session of its own. It is
-  refused `Unsupported` on Windows and as root, before any effect. It
+  refused `Unsupported` on Windows and as root, before any effect, and
+  `Unavailable` (`fix`: `layerfs machine start <host machine>`) while the
+  host machine is stopped, whatever its Store. It
   mounts at `<home>/sandbox/host/workspaces/<name>`, or at `--path P`,
   which must be an existing empty directory the caller owns (checked and
   resolved to its real path before any effect; `--path` without `--host`
@@ -1613,7 +1615,9 @@ positional `machine`, except `create`, which takes `name` and `platform`.
   that answers and is this CLI's build, then by their records), and answers
   `closed` and `left`; it is never refused for Sandboxes. `--force`, for a
   worker that does not answer, stops the machine without asking it and
-  answers `closed`, `unknown_workspaces` and its count. It runs under the
+  answers `closed`, `unknown_workspaces` and its count. On the host machine
+  what still uses it, a host mount that is starting too, makes it `InUse`,
+  the machine `stopped` all the same. It runs under the
   machine's `start.lock` and removes `worker.json`: a later call that needs
   the machine is `Unavailable` until `machine start`, the only call that
   starts one.

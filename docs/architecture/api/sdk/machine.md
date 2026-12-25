@@ -659,7 +659,10 @@ first (as a forced `sandbox remove`); once the worker is stopped, what is
 left is closed by its records (the home's record goes and its retired
 tombstone is written). The host machine stops nothing but ends this home's
 host Sandboxes; `docker` ends its worker container only; `lima` and
-`apple-container` end the worker and VM. It runs under `start.lock` and
+`apple-container` end the worker and VM. On the host machine a Store or
+host environment still in use, or a `workspace mount --host` that is still
+starting, is `InUse`, saying which; the machine is `stopped` all the
+same, and takes no new host mount. It runs under `start.lock` and
 removes `worker.json`: a later call that needs the machine is `Unavailable`
 until `machine start`. It answers `closed` (the Sandboxes it closed) and
 `left` (one sentence for each it skipped or could not close, such as a

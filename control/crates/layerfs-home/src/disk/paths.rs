@@ -87,6 +87,12 @@ pub fn host_worker_startup_lock(home: &Path) -> PathBuf {
     machine_dir(home, crate::names::HOST_MACHINE).join("worker-start.lock")
 }
 
+/// Held shared by each host mount until its daemon is recorded, so that a
+/// stop of the host machine sees it.
+pub fn host_mount_lock(home: &Path) -> PathBuf {
+    machine_dir(home, crate::names::HOST_MACHINE).join("mount.lock")
+}
+
 /// The native worker's last failed background start (#833): what failed,
 /// written by the caller that started it or by the worker before its
 /// endpoints were published, and removed by the next worker that publishes

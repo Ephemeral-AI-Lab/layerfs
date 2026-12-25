@@ -313,17 +313,19 @@ layerfs machine create dev lima --cpus 4 --memory 8G --disk 40G
 
 The OS host is enabled on a new home. Starting it explicitly enables it and verifies
 the host worker. Idle worker exit leaves the host enabled. Stopping records
-`stopped` before the worker drains. New local SQLite Store calls, maintenance operations, and new Sandboxes
-on this host then receive `Unavailable` with a start command. A previously admitted
+`stopped` before the worker drains. New local SQLite Store calls, maintenance operations, new Sandboxes
+on this host, and new host mounts (`workspace mount --host`) of any Store,
+a PostgreSQL one too, then receive `Unavailable` with a start command. A previously admitted
 call finishes. The stopping process's own idle Store copies close first; an
 SDK app's call still running holds the host. If holders remain, stop reports
 `InUse` with the Sandbox names and Store process IDs (or the Store and why
 it could not be closed or read), and the host stays stopped. A later stop checks again.
 The built-in host environment is a holder only while a daemon of it runs: unmount
-its Workspaces, and its daemons end by themselves once idle.
+its Workspaces, and its daemons end by themselves once idle. A host mount that
+is still starting, from any process, is a holder too: stop again once it has ended.
 A forced stop performs the host Sandbox teardown and records its outcomes.
 A later explicit forced stop can reconcile an uncertain previous stop after
-its owner exits. Direct PostgreSQL calls continue while the host is stopped.
+its owner exits. Direct PostgreSQL calls other than a host mount continue while the host is stopped.
 
 ### Routes
 

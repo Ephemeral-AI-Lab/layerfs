@@ -353,9 +353,10 @@ is in the home; a worker's root that holds a sqlite Store's file keeps
 | `sandbox/<n>/lock` | the Sandbox and Workspace records | 120 s, `Unavailable` | [`record/sandbox.rs`](../../../../control/crates/layerfs-sandbox/src/record/sandbox.rs) |
 | `sandbox/<n>/serve.lock` | a Sandbox start, Workspace mount or Sandbox removal (the discovery turn) | 60 s, `Busy` | [`record/discovery.rs`](../../../../control/crates/layerfs-store/src/data/project/record/discovery.rs) |
 | `machine/<host machine>/serve.lock` | the first host mount's create of the built-in host environment (`ensure_host`); concurrent first mounts wait on it | 60 s, `Busy` | [`lifecycle/create.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/create.rs) |
+| `machine/<host machine>/mount.lock` | a host mount of any Store, held shared from its admission (under the home lock, on a host machine that is not stopped) until its daemon is recorded; `machine stop` looks once whether one is held, after it recorded `stopped` | none | [`lifecycle/host_mount.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/host_mount.rs) |
 | `store/<s>/open/<pid>` | a lease: this process uses the Store | taken under the Store lock | [`lease.rs`](../../../../control/crates/layerfs-store/src/admin/open/lease.rs) |
 
-`generation` is a seventh lock file, a leaf: its `flock` is taken last, for
+`generation` is an eighth lock file, a leaf: its `flock` is taken last, for
 one read and one write, and nothing is taken while it is held
 ([the generation counter](#the-generation-counter)).
 

@@ -66,6 +66,8 @@ steps.
     forward.log, forward.1.log what a lima machine's ssh forwards said, and its one rotated file
   machine/<host>/serve.lock    taken by the first host mount while it makes the built-in
                                host environment (concurrent first mounts wait on it)
+  machine/<host>/mount.lock    held (shared) by each host mount until its daemon is recorded,
+                               so a stop of the host machine sees a mount that is starting
   machine/<host>/run/          the host machine's Sandboxes' run folders and image cache
                                (<host> is macos-host or linux-host)
     layerfs-<id16>-<sandbox>/  one run folder per Sandbox (the host environment's too)
