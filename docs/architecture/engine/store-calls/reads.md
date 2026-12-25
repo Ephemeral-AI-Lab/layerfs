@@ -197,6 +197,7 @@ fs.diff_files {left, right}          branch.diff_commits / diff_branches
 | --- | --- | --- |
 | Whole-text bound for a line diff | `MAXIMUM_TEXT_BYTES` 1 MiB | [`compare/text.rs`](../../../../core/crates/layerfs-content/src/compare/text.rs) |
 | Kept plans | `PLANS` = 4, least recently used out; a difference over `MAXIMUM_CHANGED` (65,536) or without recorded bindings takes the full walk, kept as `None` | [`plans.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/compare/plans.rs), [`compare/changes.rs`](../../../../core/crates/layerfs-content/src/compare/changes.rs) |
+| Rows read ahead | A page gathers at most `ROWS_AHEAD` (64) rows, and never more than one past its `limit`, before it decides them: their contents' lengths in one demand, then the contents together, at most `CONTENT_BYTES` (128 KiB) of stored bytes or one row at a time; the call keeps no pack caches from one demand to the next. Rows ahead are read object by object, as guesses (`StorePorts::guess`: an object's own failure is not the call's); once one fails, the page goes back to its last decided row and on with one row after another, each read when the page comes to it, so it refuses only where a row needs what failed (layerfs-project#448) | [`diff.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/compare/diff.rs) |
 | Byte-equality payload per query | `CONTENT_QUERY_BYTES` 64 MiB; beyond it the answer is `Capacity`, never a guessed change | [`facts.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/facts.rs) |
 | Listing | A directory whose only change is its children is not listed; equal bytes under different roots count as unchanged; `hunks: false` lists paths only | [`diff.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/compare/diff.rs) |
 | Cursor | The last listed path; a later page enters only directories on its path | same |
@@ -251,7 +252,7 @@ held twice while the memo answers, then beside their decoded rows: about
 | Cache | Lifetime | Holds | Source |
 | --- | --- | --- | --- |
 | `Memo` | One call or page | Upper pages of inode and directory B-trees | [`positional.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/tree/positional.rs) |
-| `Cached` | One call | Pack bodies, decoded groups, decode arena | [`cache.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/cache.rs) |
+| `Cached` | One call; `commit.diff` and `branch.diff_*` pages keep none ([rows read ahead](#compare)) | Pack bodies, decoded groups, decode arena | [`cache.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/cache.rs) |
 | `search::Reuse` | One grep call | Scan results by content identity, up to 48 KiB | [`search.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/text/search.rs) |
 | Difference plans | Process | Up to 4 by root pair | [`plans.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/compare/plans.rs) |
 | Page boundaries | Process | Up to 128 per kind, held by a weak Store reference | [`boundaries.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/paged/boundaries.rs), [`boundaries.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/compare/boundaries.rs) |

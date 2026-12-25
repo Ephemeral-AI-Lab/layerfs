@@ -165,7 +165,8 @@ hint can make naming give up, never give a wrong path.
 ```text
  Plan::make(hints, left, right)
    inode_differences --> changed serials (<= 65,536)
-   per side, per serial: climb checked bindings to /  --> dirty names
+   per level of folders, up to /: one question of hints for its serials,
+     then both trees check the recorded names together --> dirty names
    any binding missing --> None (use a full walk)
  ChangeWalk: stack of frames; next_pair() -> (path, L, R)
    enter(pair): same serial with a plan -> seek and merge dirty names
@@ -181,6 +182,27 @@ hint can make naming give up, never give a wrong path.
 | `ChangeWalk::full` | both trees, listings merged by name in windows | same |
 | `ChangeWalk::prelocating` | a full walk whose caller enters every folder: each listing window (64 names) prelocates its folders' listings, both sides, in one demand (#355; the merge time phase's derived-artifact walk) | same |
 | `enter_from(pair, from)` | a resumed page: names at or after `from` | same |
+| `planned_page(..).reading_ahead(resume, scope)` | an SDK page: before a window is read, the walk's next windows of up to 64 names, over as many folders as they lie in, are taken from the plan and their pages read level by level together into the caller's memo | same, [`ahead.rs`](../../../../core/crates/layerfs-content/src/compare/ahead.rs) |
+
+`Plan::make` checks up to `CHECKED_NAMES` (1,024) recorded names at a time
+([`climb.rs`](../../../../core/crates/layerfs-content/src/compare/climb.rs)):
+one descent of both inode tables for their folders, then one of the folders'
+listings, a demand for each level. The reads of a plan follow the depth of
+the tree and its changed pages, not the changed names (layerfs-project#448).
+When a page fails, the names are checked again one after another, the left
+tree first, then the right one, each level by level, and what that meets
+first decides: an inode before the failed page with a name not recorded still
+means a full walk. A reader that has not every object's own result in one
+demand (`reads_each_at_once`, a merge's Save) checks one name after another
+from the start.
+
+Reading ahead changes no answer. The walk still reads and checks every page
+itself, now mostly from the memo, and a page that could not be read ahead
+refuses only where the walk comes to it. What the plan does not hold (a name
+that moved without a change to its inode, a folder replaced by another one)
+is read where the walk reaches it. Reads ahead ask for each object's own
+result (`read_canonical_each`), so an object that fails there does not make
+the caller's later demands fail.
 
 A plan depends only on the two immutable roots, so the engine keeps plans by
 root pair ([`compare/plans.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/compare/plans.rs)).
@@ -238,6 +260,7 @@ deletion spends no table cells and remains exact.
 | Marker check above the text merge limit | Pending conflict paths are read in 1 MiB windows on one mapping walk per file, whose pages are fetched ahead to the end of the file in calls of up to 32, with bounded mapping and parser state; a scan stops after the window holding the first NUL or invalid UTF-8 byte, having read no payload past it | [`markers.rs`](../../../../core/crates/layerfs-content/src/merge/decide/markers.rs) |
 | Line-diff table | `MAXIMUM_DIFF_CELLS` 2^20 cells, then unique-line matching | same |
 | Changed inodes a plan accepts | `MAXIMUM_CHANGED` 65,536; past it `Plan::make` is `None` and the caller walks fully | [`changes.rs`](../../../../core/crates/layerfs-content/src/compare/changes.rs) |
+| Recorded names checked together | `CHECKED_NAMES` 1,024, at most 8 MiB of pages in one demand (checked at compile time) | [`climb.rs`](../../../../core/crates/layerfs-content/src/compare/climb.rs) |
 | Comparison memo | `MEMO_PAGES` 256; a batch size mismatch is `BatchCardinality` | [`memo.rs`](../../../../core/crates/layerfs-content/src/compare/memo.rs) |
 | Objects one cross-version demand carries | 128 (the directory window; 1 MiB of pages, one storage `PREPARED_LEAVES` window); a wider wave takes more demands | [`across.rs`](../../../../core/crates/layerfs-content/src/compare/across.rs) |
 | `/.lww` files per load | `MAXIMUM_RULE_FILES` 16, includes counted | [`rule/lww.rs`](../../../../core/crates/layerfs-content/src/merge/rule/lww.rs) |

@@ -19,7 +19,7 @@ use layerfs_content::{
 use layerfs_protocol::sdk::SdkRefusal;
 use layerfs_storage::ReadCache;
 use std::{
-    cell::{RefCell, RefMut},
+    cell::{Cell, RefCell, RefMut},
     collections::HashMap,
     sync::Arc,
 };
@@ -453,5 +453,105 @@ impl AuthenticatedObjects for Cached<'_> {
         }
         self.with(|cache| self.ports.objects_with(cache, ids, bytes))
             .map_err(|error| error.object_demand())
+    }
+}
+
+/// A reader for a caller that goes ahead of what it answers. Ahead
+/// ([`Self::ahead`]) every object is read for itself, and a failure is not
+/// the call's ([`StorePorts::guess`]): damage to a pack can fail every object
+/// of it, or the demand as a whole, when a demand names many, and not when
+/// it names what one row needs. The caller then goes back and reads each
+/// object where it needs it. From the first such failure on
+/// ([`Self::failed`]) nothing is read while ahead. No pack cache is kept
+/// from one demand to the next, so an object is then read as if it were the
+/// call's only one.
+pub struct Together<'r> {
+    ports: &'r StorePorts,
+    guess: Arc<StorePorts>,
+    ahead: Cell<bool>,
+    failed: Cell<bool>,
+}
+
+/// Not read: the caller is ahead of its need and an object failed before.
+const NOT_AHEAD: ContentError = ContentError::ProviderFailure {
+    what: "an object read ahead failed",
+};
+
+impl<'r> Together<'r> {
+    pub fn new(ports: &'r StorePorts) -> Self {
+        Self {
+            ports,
+            guess: ports.guess(),
+            ahead: Cell::new(false),
+            failed: Cell::new(false),
+        }
+    }
+
+    /// Whether something ahead failed.
+    pub fn failed(&self) -> bool {
+        self.failed.get()
+    }
+
+    /// Runs `reads`, which the caller does not need yet. Their failure ends
+    /// reading ahead, also when it is no object's: a page of an invalid form.
+    pub fn ahead<T, E>(&self, reads: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+        self.ahead.set(true);
+        let read = reads();
+        self.ahead.set(false);
+        self.failed.set(self.failed.get() || read.is_err());
+        read
+    }
+}
+
+impl AuthenticatedObjects for Together<'_> {
+    fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+        if !self.ahead.get() {
+            return self.ports.read_canonical_batch(ids);
+        }
+        if self.failed.get() {
+            return Err(NOT_AHEAD);
+        }
+        self.read_canonical_each(ids)?.into_iter().collect()
+    }
+
+    fn read_canonical_each(&self, ids: &[ObjectId]) -> ContentResult<Vec<ContentResult<Vec<u8>>>> {
+        let read = ReadCache::new()
+            .map_err(|error| Arc::new(PortError::Storage(error)))
+            .and_then(|mut cache| self.guess.objects_each_with(&mut cache, ids));
+        let failed = !matches!(&read, Ok(each) if each.iter().all(Result::is_ok));
+        self.failed.set(self.failed.get() || failed);
+        Ok(read
+            .map_err(|error| error.object_demand())?
+            .into_iter()
+            .map(|read| read.map_err(|error| error.object_demand()))
+            .collect())
+    }
+
+    fn reads_each_at_once(&self) -> bool {
+        self.guess.reads_each_at_once()
+    }
+
+    fn canonical_lengths(&self, ids: &[ObjectId]) -> ContentResult<Option<Vec<usize>>> {
+        let lengths = self.guess.canonical_lengths(ids);
+        self.failed.set(self.failed.get() || lengths.is_err());
+        lengths.map_err(|error| error.object_demand())
+    }
+
+    /// Refused past `bytes` before anything is fetched (#272).
+    fn read_canonical_batch_within(
+        &self,
+        ids: &[ObjectId],
+        bytes: usize,
+        scope: layerfs_telemetry::timer::TimingScope<'_>,
+    ) -> ContentResult<Vec<Vec<u8>>> {
+        if !self.ahead.get() {
+            return self.ports.read_canonical_batch_within(ids, bytes, scope);
+        }
+        if self.failed.get() {
+            return Err(NOT_AHEAD);
+        }
+        let read = self.guess.read_canonical_batch_within(ids, bytes, scope);
+        self.failed.set(self.failed.get() || read.is_err());
+        read
     }
 }

@@ -1,11 +1,13 @@
 #[allow(dead_code)]
 #[path = "../support/verify/adversary.rs"]
 mod adversary;
+mod budget_first;
 mod cached_each;
 mod construction_edit;
 mod context;
 mod context_corrupt;
 mod counts;
+mod diff_reads;
 mod fault_drop;
 mod fault_kill;
 #[allow(dead_code)]
