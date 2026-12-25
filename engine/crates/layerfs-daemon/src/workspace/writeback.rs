@@ -44,7 +44,9 @@
 //! walked at its current name. The file must also be on the mount's own
 //! device (the mount directory's `st_dev`), so nothing mounted below the
 //! Workspace is opened. A file with several names is tried by each until
-//! one passes. A file none of its kernel names reaches (none recorded:
+//! one passes. A name the kernel does not have yet, because it is still
+//! applying the CREATE or RENAME that made it, is waited for ([`settle`]).
+//! A file none of its kernel names reaches (none recorded:
 //! opened by a name since unlinked, its other names never looked up; or
 //! each one gone under it, a directory above it renamed by a merge) is
 //! named from the live view instead, as the dirty check names it, its
@@ -719,32 +721,95 @@ fn write_out(
 }
 /// Opens the regular file `serial` at `path` below `directory`, one
 /// component at a time, following no symlink and opening no FIFO or device
-/// for reading.
+/// for reading. The daemon records a CREATE's or RENAME's new name before it
+/// replies, and until the kernel has applied that reply it still has the old
+/// answer for the name. After an answer that can be such an old one the path is
+/// walked once more, now waiting in each directory for the change the kernel is
+/// making there ([`settle`]). Any other failure starts no second walk.
 #[cfg(target_os = "linux")]
 fn open_named(
     directory: &std::path::Path,
     path: &[Vec<u8>],
     serial: u64,
 ) -> Result<std::os::fd::OwnedFd, String> {
+    match walk_named(directory, path, serial, false) {
+        Err(Missed::Name(_)) => walk_named(directory, path, serial, true),
+        walked => walked,
+    }
+    .map_err(|missed| match missed {
+        Missed::Name(reason) | Missed::Failed(reason) => reason,
+    })
+}
+/// Why a walk did not reach its file.
+#[cfg(target_os = "linux")]
+enum Missed {
+    /// A name is missing, names something else or may not be opened, which can
+    /// be the kernel's old answer for a name that is being made or replaced.
+    Name(String),
+    /// Anything else.
+    Failed(String),
+}
+#[cfg(target_os = "linux")]
+impl Missed {
+    fn new(error: nix::errno::Errno, reason: String) -> Self {
+        use nix::errno::Errno;
+        match error {
+            // The last two: what a rename replaces is a symlink, or a file or
+            // directory this daemon may not open.
+            Errno::ENOENT | Errno::ELOOP | Errno::EACCES => Self::Name(reason),
+            _ => Self::Failed(reason),
+        }
+    }
+}
+/// Waits for the change the kernel is making in the directory `at`, if any. It
+/// holds the directory's lock from before it sends a CREATE or RENAME until it
+/// has applied the reply, and listing a directory takes that lock, so one
+/// listing call returns after the change. A directory that cannot be listed is
+/// not waited for.
+#[cfg(target_os = "linux")]
+fn settle(at: &std::os::fd::OwnedFd) {
+    use std::os::fd::AsRawFd;
+    let _ = std::fs::read_dir(format!("/proc/thread-self/fd/{}", at.as_raw_fd()))
+        .map(|mut entries| entries.next());
+}
+/// One walk of [`open_named`]; `waiting` settles each directory before a name
+/// is looked up in it.
+#[cfg(target_os = "linux")]
+fn walk_named(
+    directory: &std::path::Path,
+    path: &[Vec<u8>],
+    serial: u64,
+    waiting: bool,
+) -> Result<std::os::fd::OwnedFd, Missed> {
     use nix::{
         fcntl::{open, openat, OFlag},
         sys::stat::{fstat, Mode, SFlag},
     };
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
-    let (leaf, parents) = path.split_last().ok_or("an empty name")?;
+    let (leaf, parents) = path
+        .split_last()
+        .ok_or_else(|| Missed::Failed("an empty name".into()))?;
     let walk = OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
     let mut at = open(directory, walk, Mode::empty())
-        .map_err(|error| format!("cannot open the mount directory: {error}"))?;
+        .map_err(|error| Missed::Failed(format!("cannot open the mount directory: {error}")))?;
     let device = fstat(&at)
-        .map_err(|error| format!("cannot read the mount directory's attributes: {error}"))?
+        .map_err(|error| {
+            Missed::Failed(format!(
+                "cannot read the mount directory's attributes: {error}"
+            ))
+        })?
         .st_dev;
     for component in parents {
+        if waiting {
+            settle(&at);
+        }
         at = openat(&at, OsStr::from_bytes(component), walk, Mode::empty()).map_err(|error| {
-            format!(
-                "cannot walk to {}: {error}",
-                String::from_utf8_lossy(component)
-            )
+            let name = String::from_utf8_lossy(component);
+            Missed::new(error, format!("cannot walk to {name}: {error}"))
         })?;
+    }
+    if waiting {
+        settle(&at);
     }
     let file = openat(
         &at,
@@ -752,8 +817,9 @@ fn open_named(
         OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|error| format!("cannot open it to write it out: {error}"))?;
-    let stat = fstat(&file).map_err(|error| format!("cannot read its attributes: {error}"))?;
+    .map_err(|error| Missed::new(error, format!("cannot open it to write it out: {error}")))?;
+    let stat = fstat(&file)
+        .map_err(|error| Missed::Failed(format!("cannot read its attributes: {error}")))?;
     // The kernel inode of a serial other than the root is the serial plus
     // one (`layerfs_vfs::inode_number`, on both kernel routes); a file open
     // for writing is never the root directory. The device is the mount's own.
@@ -761,7 +827,7 @@ fn open_named(
         || Some(stat.st_ino) != serial.checked_add(1)
         || stat.st_dev != device
     {
-        return Err("the name now names another file".into());
+        return Err(Missed::Name("the name now names another file".into()));
     }
     Ok(file)
 }
