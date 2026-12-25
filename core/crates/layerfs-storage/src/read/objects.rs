@@ -22,7 +22,7 @@ use std::{
 
 /// Decode workspaces of finished reads, kept for the next read (F-043), as many
 /// as concurrent readers need ([`RegionPool`]).
-static IDLE_DECODE: RegionPool<DecompressionWorkspace> = RegionPool::new();
+static IDLE_DECODE: RegionPool<DecompressionWorkspace> = RegionPool::for_reads();
 
 /// A decode workspace: an idle one when there is one (so its region is already
 /// resident and its decoder started), which goes back when dropped.

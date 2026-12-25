@@ -1,6 +1,4 @@
-//! The idle codec-region bound: one region is always kept for the next user
-//! (F-043), spares only while others are still borrowing, and a burst leaves
-//! one behind once it ends.
+//! Save pools shrink after bursts (F-043); read decoders survive between bursts (#461).
 use layerfs_storage::encoding::{
     regions::RegionPool, CodecProfile, CompressionWorkspace, DecompressionWorkspace,
     DECODE_WORKSPACE_BYTES,
@@ -49,10 +47,10 @@ fn a_borrower_without_a_region_still_ends_its_borrow() {
     assert_eq!(pool.idle(), 1);
 }
 
-/// Kept decoders follow the rule of plain regions: each reader at work holds
-/// one, a burst of readers leaves one, and readers that take turns share it.
+/// Two waves of real decodes: the second uses every retained workspace without
+/// reinitialization. Reading serially afterwards must not shrink the pool.
 #[test]
-fn decoders_are_kept_by_the_same_bound() {
+fn read_decoders_survive_quiescence_up_to_the_cpu_bound() {
     let capacities = StorageCapacities::from_policy(StoragePolicy::new(1, 131_072, 8, 4)).unwrap();
     let profile = CodecProfile::whole_file(&capacities);
     let raw = [7_u8; 4_000];
@@ -60,7 +58,10 @@ fn decoders_are_kept_by_the_same_bound() {
         .unwrap()
         .compress(profile, &raw)
         .unwrap();
-    let pool = RegionPool::<DecompressionWorkspace>::new();
+    let pool = RegionPool::for_reads();
+    let processors = std::thread::available_parallelism().map_or(1, usize::from);
+    let width = processors.min(6) + 1;
+    let retained = processors.min(width);
     let read = || {
         let kept = pool.borrow();
         let mut decoder = kept.unwrap_or_else(|| DecompressionWorkspace::new().unwrap());
@@ -68,16 +69,26 @@ fn decoders_are_kept_by_the_same_bound() {
         assert_eq!(decoder.workspace_bytes(), DECODE_WORKSPACE_BYTES);
         decoder
     };
-    let burst: Vec<_> = (0..6).map(|_| read()).collect();
+    let burst: Vec<_> = (0..width).map(|_| read()).collect();
     assert_eq!(pool.idle(), 0);
     for decoder in burst {
         pool.give_back(Some(decoder));
     }
-    assert_eq!(pool.idle(), 1);
-    for _ in 0..3 {
-        let decoder = read();
-        assert_eq!(pool.idle(), 0);
+    assert_eq!(pool.idle(), retained);
+    let second: Vec<_> = (0..retained)
+        .map(|_| {
+            let mut kept = pool.borrow().expect("read workspace survived the idle gap");
+            assert_eq!(kept.decompress(profile, &frame, raw.len()).unwrap(), raw);
+            kept
+        })
+        .collect();
+    assert!(pool.borrow().is_none());
+    pool.give_back(None);
+    for decoder in second {
         pool.give_back(Some(decoder));
-        assert_eq!(pool.idle(), 1);
+    }
+    for _ in 0..3 {
+        pool.give_back(Some(read()));
+        assert_eq!(pool.idle(), retained);
     }
 }

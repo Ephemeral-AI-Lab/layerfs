@@ -8,12 +8,10 @@
 //! a zstd context. A read's region is kept with its decoder: a read of one
 //! small file would else spend more on starting a decoder than on decoding.
 //!
-//! The idle regions are bounded by what is in use now, not by the CPU count:
-//! a returned region is kept only while no more regions are idle than are
-//! still lent out, and one is always kept. A process that saves or reads one
-//! at a time reuses that one region; overlapping work keeps up to one spare
-//! per user; when the last user returns, a single region stays. There is
-//! never more than one idle region per available CPU.
+//! Save pools shrink to one idle region after a burst (F-043). The read
+//! pool keeps initialized decoders across bursts, up to one per available
+//! CPU: simultaneous small reads need not fault fresh 1 MiB arenas and
+//! initialize decoder contexts again. Neither policy preallocates regions.
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// CPUs this process may use, asked once: on Linux each question reads the
@@ -21,7 +19,15 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 static PROCESSORS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
 /// Idle regions of one kind and the number lent out.
-pub struct RegionPool<R = Vec<u64>>(Mutex<Regions<R>>);
+pub struct RegionPool<R = Vec<u64>> {
+    state: Mutex<Regions<R>>,
+    retention: Retention,
+}
+
+enum Retention {
+    WhileBorrowed,
+    AcrossReadBursts,
+}
 
 struct Regions<R> {
     idle: Vec<R>,
@@ -31,14 +37,21 @@ struct Regions<R> {
 impl<R> RegionPool<R> {
     /// An empty pool.
     pub const fn new() -> Self {
-        Self(Mutex::new(Regions {
-            idle: Vec::new(),
-            lent: 0,
-        }))
+        Self::empty(Retention::WhileBorrowed)
+    }
+
+    const fn empty(retention: Retention) -> Self {
+        Self {
+            state: Mutex::new(Regions {
+                idle: Vec::new(),
+                lent: 0,
+            }),
+            retention,
+        }
     }
 
     fn regions(&self) -> MutexGuard<'_, Regions<R>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Counts one more user and gives it an idle region if there is one.
@@ -59,7 +72,10 @@ impl<R> RegionPool<R> {
             let mut regions = self.regions();
             regions.lent = regions.lent.saturating_sub(1);
             regions.idle.extend(region);
-            let bound = regions.lent.clamp(1, processors);
+            let bound = match self.retention {
+                Retention::WhileBorrowed => regions.lent.clamp(1, processors),
+                Retention::AcrossReadBursts => processors,
+            };
             let keep = bound.min(regions.idle.len());
             regions.idle.split_off(keep)
         };
@@ -69,6 +85,13 @@ impl<R> RegionPool<R> {
     /// Regions idle now.
     pub fn idle(&self) -> usize {
         self.regions().idle.len()
+    }
+}
+
+impl RegionPool<super::codec::DecompressionWorkspace> {
+    /// Only reads keep initialized decoders across bursts; Saves use plain regions.
+    pub const fn for_reads() -> Self {
+        Self::empty(Retention::AcrossReadBursts)
     }
 }
 

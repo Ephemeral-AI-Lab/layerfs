@@ -41,13 +41,15 @@ zstd FFI inventory and each block has a SAFETY note. A failed codec call is
 returned; no other codec is tried. Finished workspace regions go to a
 process-wide idle list per kind
 ([`regions.rs`](../../../../core/crates/layerfs-storage/src/encoding/regions.rs),
-F-043), bounded by what is in use: a returned region is kept only while no more
-are idle than are still lent out, one is always kept, and there is never more
-than one idle region per available CPU. A Save or read that runs alone reuses
-the one kept region; after a burst of concurrent Saves a single region stays.
-A read's decode region is kept with the decoder in it, so a read of one small
-file does not start another; every decode resets the decoder first, as between
-two objects of one read. A Save's regions are kept without a zstd context.
+F-043). The two Save lists keep plain regions without zstd contexts, at most
+one per still-active borrower (at least one when available), capped by the
+available CPU count. Once the last Save ends, each list shrinks to one.
+The separate read list retains initialized decode workspaces across idle gaps,
+up to one per available CPU. It grows only on demand: a serial workload does
+not allocate a decoder per CPU. This avoids restarting decoders and touching
+fresh 1 MiB regions between waves of small reads (#461), at the cost of
+retaining those regions and their decoder contexts. Each decode still resets
+the decoder first, as between two objects of one read.
 
 | Record per lane (LE `u32` lengths) | Layout |
 | --- | --- |
