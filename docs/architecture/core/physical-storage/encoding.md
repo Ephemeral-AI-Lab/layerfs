@@ -231,8 +231,22 @@ PostgreSQL refuses a record whose depth, as the Save counted it, is past the
 Store's own cap, and one whose base is not stored where the Save found it when it
 packed the record
 ([postgresql.md](../../engine/store/postgresql.md)). It does not count the
-chain again. So one thing is noticed nowhere: a chain that one writer alone,
-which never reads back, counts too short.
+chain again. A Save with one writer never reads back, so selection itself
+compares (#1477): the base of a file, a chunk or an inode leaf is read before
+the delta on it is made, and that read counts the records it walks. A base it
+finds at the cap or past it that was counted below carries no delta, and
+`counted_short` in the counters of the Save says so: it is 0 unless a count was
+wrong. That costs no read: the number is there. The byte budgets are asked of
+what the read charged too, for a base over one as a refusal for work
+(`work_exceeded`; a leaf whose base the reader itself refuses is only stored
+whole). So a wrong count that is not noticed is one whose chain, as the read
+found it, stays within the cap and the budgets. The read finds the records at
+the places this Save has kept. Were a kept place wrong, the count and the read
+could agree on the same wrong number, and a record past the cap could be stored;
+no way is known to make one wrong. A page has no second count to compare: its
+depth and its bytes are those of the read. For a page or leaf rebuilt before,
+the part below it is what was counted then, so an entry kept with a wrong count
+is noticed nowhere.
 
 A base can also be remembered and gone. A handle keeps the places of objects
 it located or stored in its locator cache from Save to Save (within one, also

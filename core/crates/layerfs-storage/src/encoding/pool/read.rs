@@ -44,6 +44,7 @@ pub struct PoolReader {
     values: HashMap<u32, [u8; INODE_VALUE_BYTES]>,
     chain_encoded: u64,
     chain_canonical: u64,
+    chain_depth: u8,
     /// Chains rebuilt ahead by [`Self::prepare_leaves`], by root, whose
     /// ordinals all have their values in `values`; taken by the leaf's own
     /// reconstruction. At most one window ([`PREPARED_LEAVES`]).
@@ -203,6 +204,13 @@ impl PoolReader {
     /// that dependent will charge instead of a worst-case per-record estimate.
     pub fn chain_encoded_bytes(&self) -> u64 {
         self.chain_encoded
+    }
+
+    /// Depth and canonical work of the chain the last reconstruction read: its
+    /// records counted, and below an element the reader rebuilt before, what was
+    /// counted then.
+    pub(crate) fn chain_read(&self) -> (u8, u64) {
+        (self.chain_depth, self.chain_canonical)
     }
 
     /// The stored value of every one of these distinct ordinals, in the order
@@ -680,6 +688,7 @@ impl PoolReader {
         };
         self.chain_canonical = rebuilt.canonical_work;
         self.chain_encoded = rebuilt.encoded_work;
+        self.chain_depth = rebuilt.facts.last().map_or(0, |facts| facts.depth);
         // One lookup resolves the ordinals of every body this rebuild read.
         // Each of those elements is then rebuilt to canonical bytes and
         // checked against its own identity, the root last: a valid dependent

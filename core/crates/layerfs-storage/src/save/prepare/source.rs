@@ -169,6 +169,9 @@ impl Source for WaveSource<'_> {
     fn unsettled(&self, id: ObjectId) -> bool {
         self.fetch.save_settles() && (self.packer.holds(id) || self.fetch.held_has(&id))
     }
+    fn recounts(&self, base: ObjectId) -> bool {
+        self.fetch.save_settles() && !self.unsettled(base)
+    }
     fn unpublished(&self, id: ObjectId) -> bool {
         self.packer.location(id).is_some() || self.fetch.unpublished(id)
     }

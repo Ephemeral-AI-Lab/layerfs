@@ -350,6 +350,15 @@ pub fn delta(before: SaveCounters, after: SaveCounters) -> Option<SdkValue> {
         ("payload".to_owned(), payload),
         ("metadata".to_owned(), metadata),
     ];
+    // Only where there is one: a wrong count, which nothing is known to make
+    // (layerfs#1477).
+    let short = |saved: &SaveCounters| saved.delta.counted_short + saved.pool.counted_short;
+    if short(&after) != short(&before) {
+        fields.push((
+            "counted_short".to_owned(),
+            less(short(&after), short(&before)),
+        ));
+    }
     // Merge path naming (#352): merges, walk fallbacks, inodes named, the
     // distinct inodes climbed, recorded-binding reads and object read demands.
     let (a, b) = (&after.merge, &before.merge);
