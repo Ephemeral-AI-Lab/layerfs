@@ -169,11 +169,9 @@ fn on_postgresql(tag: &str, checks: bool) {
 
 /// A plain Save on SQLite, which has no wave in flight: the base waits in
 /// this Save's open pack while the other writer stores it, and the late leaves
-/// come after. They are made on the record the Store has, the other writer's.
-/// Selection stores its own record of the base first. With its checks off the
-/// last one refuses the Save: it asks only whether the base is this Save's and
-/// not sent. A choice kept until the base was stored passes, and reads back.
-/// A control: with the checks on it passes without the fix too.
+/// come after. The base in the open group is no base at all (`WaveSource::own`):
+/// with the checks off the late leaves are stored whole, and with them on
+/// selection stores its own record of the base first. Every leaf reads back.
 fn on_sqlite(checks: bool) {
     // With 60 leaves and more the base is published before the other comes.
     let refused: Vec<_> = [0, 10, 30]
@@ -181,9 +179,10 @@ fn on_sqlite(checks: bool) {
         .map(|more| (more, on_sqlite_after(more, checks)))
         .collect();
     eprintln!("RACED {{\"case\":\"sqlite\",\"checks\":{checks},\"refused_after\":{refused:?}}}");
-    let expected = !checks && !is_kept();
-    let as_expected = |(_, refused): &(u64, bool)| *refused == expected;
-    assert!(refused.iter().all(as_expected), "refused: {refused:?}");
+    assert!(
+        refused.iter().all(|(_, refused)| !*refused),
+        "refused: {refused:?}"
+    );
 }
 
 /// Whether the Save was refused, with `more` leaves after the base in it.

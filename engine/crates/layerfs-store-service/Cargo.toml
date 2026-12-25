@@ -38,6 +38,10 @@ name = "snapshot_reads_replay"
 path = "tests/standalone/snapshot_reads_replay.rs"
 
 [[test]]
+name = "diff_page_memory"
+path = "tests/standalone/diff_page_memory.rs"
+
+[[test]]
 name = "writer_reopen_sweep"
 path = "tests/standalone/writer_reopen_sweep.rs"
 

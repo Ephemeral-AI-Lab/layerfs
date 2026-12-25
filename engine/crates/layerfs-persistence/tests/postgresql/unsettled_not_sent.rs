@@ -7,10 +7,11 @@
 //! The tests `…_backstop_alone_…` run with selection's own checks off
 //! (`Storage::set_save_settles`): the Save is refused instead of storing a
 //! record nobody could read (`save/publish/backstop.rs`), and succeeds when it
-//! is made again.
+//! is made again. Where the base itself waits in this Save's open group, it is
+//! no base, and the new file is stored whole (`WaveSource::own`).
 use crate::chains::{hinted, noise, url, whole, Store};
+use crate::unsettled_bases::{alone, is_alone, is_kept, kept, version, Race, Raced, UNREADABLE};
 use crate::unsettled_bases::{cap, checks, chunk_chain, chunk_version};
-use crate::unsettled_bases::{is_kept, kept, version, Race, Raced, UNREADABLE, UNSTORED};
 use layerfs_content::{file::mapping::encode_chunk_object, FinalizedObject, ObjectRole};
 use layerfs_history::HistoryCatalogConfig;
 use layerfs_persistence::{
@@ -147,7 +148,7 @@ fn reads_back(reader: &Storage, objects: &[FinalizedObject]) {
 }
 
 fn on_sqlite(edited: usize, refusal: Option<&str>) {
-    let tag = format!("file-{edited}-{}", refusal.is_some());
+    let tag = format!("file-{edited}-{}-{}", refusal.is_some(), is_alone());
     over_sqlite(&tag, StoragePolicy::default(), |provider| {
         a_file_not_sent_yet(provider, edited, refusal);
     });
@@ -183,7 +184,11 @@ fn over_sqlite(tag: &str, policy: StoragePolicy, race: impl Fn(&Arc<dyn PackPers
 
 fn on_postgresql(edited: usize, refusal: Option<&str>) {
     let Some(url) = url() else { return };
-    let case = format!("not_sent_{edited}_{}", refusal.is_some());
+    let case = format!(
+        "not_sent_{edited}_{}_alone{}",
+        refusal.is_some(),
+        is_alone()
+    );
     let store = Store::with_policy(&url, &case, StoragePolicy::default());
     let provider: Arc<dyn PackPersistence> = store.handles.storage.clone();
     a_file_not_sent_yet(&provider, edited, refusal);
@@ -211,7 +216,17 @@ fn postgresql_a_late_index_proposes_a_file_through_one_not_sent_yet() {
 
 #[test]
 fn sqlite_backstop_alone_a_file_not_sent_yet() {
-    on_sqlite(cap(), Some(UNSTORED));
+    alone(|| on_sqlite(cap(), None));
+}
+
+#[test]
+fn postgresql_backstop_alone_a_file_not_sent_yet() {
+    alone(|| on_postgresql(cap(), None));
+}
+
+#[test]
+fn sqlite_kept_a_file_not_sent_yet() {
+    kept(|| alone(|| on_sqlite(cap(), None)));
 }
 
 #[test]
@@ -220,18 +235,8 @@ fn sqlite_backstop_alone_a_chain_through_a_file_not_sent_yet() {
 }
 
 #[test]
-fn postgresql_backstop_alone_a_file_not_sent_yet() {
-    on_postgresql(cap(), Some(UNSTORED));
-}
-
-#[test]
 fn postgresql_backstop_alone_a_chain_through_a_file_not_sent_yet() {
     on_postgresql(cap() - 1, Some(UNREADABLE));
-}
-
-#[test]
-fn sqlite_kept_a_file_not_sent_yet() {
-    kept(|| on_sqlite(cap(), Some(UNREADABLE)));
 }
 
 #[test]

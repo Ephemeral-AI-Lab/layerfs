@@ -536,14 +536,16 @@ fn past_the_cap(url: &str, tag: &str, listed: bool) -> Store {
     store
 }
 
-/// The last check alone: selection's own checks are off, the choice is kept
-/// across the landing of its base, and that base lost to a chain at the cap
-/// whose lists are too short. The same Save made again is stored.
-fn the_last_check_on_a_short_list(kind: usize) {
-    use crate::unsettled_bases::{checks, kept, Race, Raced, UNREADABLE};
+/// A record on a base in flight, which loses to a chain at the cap whose
+/// lists are too short. The record is noted, and before it is sent it is read
+/// on the chain the rows make, not on a list, and stored again whole: no chain
+/// past the cap, and nothing refused. With `last` selection's own checks are
+/// off, and the choice is kept across the landing of its base.
+fn a_noted_record_on_a_short_list(kind: usize, last: bool) {
+    use crate::unsettled_bases::{checks, kept, Race, Raced};
     let Some(url) = url() else { return };
     KIND.set(kind);
-    let store = a_list_of_another_chain(&url, &format!("sl_{kind}_last"), 0, cap() - 2);
+    let store = a_list_of_another_chain(&url, &format!("sl_{kind}_{last}"), 0, cap() - 2);
     let other = store.open();
     let race = Arc::new(Race::default());
     *race.before.lock().unwrap() = Some(Box::new(move || {
@@ -556,8 +558,8 @@ fn the_last_check_on_a_short_list(kind: usize) {
         race,
     }))
     .unwrap();
-    let ended = std::cell::RefCell::new(None);
     let send = || {
+        checks(&mine, !last);
         let save = mine.begin_save().unwrap();
         // The first one makes the Save look below the child.
         let beside = hinted(version(CHILD + 5), &version(CHILD));
@@ -569,41 +571,29 @@ fn the_last_check_on_a_short_list(kind: usize) {
             |seed: u64| crate::chains::whole(&crate::chains::noise(seed + 31, 128 * 1024 - 1));
         objects.extend((0..400).map(noise));
         objects.insert(310, on_the_last(CHILD + 2));
-        let mut sink = save.captured_sink();
-        let taken = objects
-            .into_iter()
-            .all(|object| sink.accept(object).is_ok());
-        ended.replace(Some(match taken {
-            true => save.finish().map(drop),
-            false => Err(save.take_failure().unwrap()),
-        }));
+        for object in objects {
+            let taken = save.captured_sink().accept(object).is_ok();
+            assert!(taken, "refused: {:?}", save.take_failure());
+        }
+        save.finish().expect("refused");
     };
-    kept(|| {
-        checks(&mine, false);
-        send();
-    });
-    let first = ended.take().unwrap();
+    match last {
+        true => kept(send),
+        false => send(),
+    }
+    let noted = mine.save_work().recent[0].selection.index.unsettled;
     println!(
-        "LAST {} {:?} child+1 {:?}",
+        "NOTED {} last {last}: {noted:?}, child+1 {:?}, child+2 {:?}",
         name_of(kind),
-        first.as_ref().map_err(|e| e.to_string()),
-        lengths(&store, CHILD + 1)
+        lengths(&store, CHILD + 1),
+        lengths(&store, CHILD + 2)
     );
     assert_eq!(lengths(&store, CHILD + 1).1, cap(), "the other writer's");
-    if first.is_ok() {
-        println!(
-            "LAST {} child+2 {:?}",
-            name_of(kind),
-            lengths(&store, CHILD + 2)
-        );
-    }
-    let error = first.expect_err("a chain past the cap").to_string();
-    assert!(error.contains(UNREADABLE), "{error}");
-    // Still without selection's own checks: the other writer's chain is
-    // stored now, and that is enough.
-    send();
-    ended.take().unwrap().expect("refused once more");
-    assert!(lengths(&store, CHILD + 2).1 <= cap());
+    assert!(
+        noted.iter().all(|count| *count > 0),
+        "not reached: {noted:?}"
+    );
+    assert_eq!(lengths(&store, CHILD + 2).1, 0, "on a chain at the cap");
     read_back(&store, CHILD, CHILD + 2);
 }
 /// The statement compares where the Save read a delta's base with that base's
@@ -756,7 +746,8 @@ macro_rules! kinds { ($($name:ident: $kind:expr, $cap:expr;)*) => { $(mod $name 
     #[test] fn past_the_cap_already_with_its_whole_list() { on_a_chain_past_the_cap($kind, true); }
     #[test] fn past_the_cap_already_with_no_list() { on_a_chain_past_the_cap($kind, false); }
     #[test] fn a_count_past_the_cap_is_refused() { a_count_past_the_cap($kind, $cap); }
-    #[test] fn the_last_check_alone_on_a_short_list() { the_last_check_on_a_short_list($kind); }
+    #[test] fn a_noted_record_on_a_short_list() { super::a_noted_record_on_a_short_list($kind, false); }
+    #[test] fn the_last_check_alone_on_a_short_list() { super::a_noted_record_on_a_short_list($kind, true); }
 })* } }
 macro_rules! shown { ($($name:ident: $kind:expr, $cap:expr;)*) => { $(mod $name {
     use super::*;

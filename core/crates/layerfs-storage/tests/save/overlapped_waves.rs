@@ -12,7 +12,7 @@ use layerfs_content::{
 use layerfs_storage::{port::*, Storage, StorageError};
 use metadata::MemoryMetadata;
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Condvar, Mutex,
@@ -36,6 +36,9 @@ pub(crate) enum Step {
     Other(Box<dyn FnOnce() + Send>),
 }
 
+/// Given the call that is about to read.
+pub(crate) type AtRead = Box<dyn FnMut(&'static str) -> Result<(), PersistenceError> + Send>;
+
 #[derive(Default)]
 pub(crate) struct Script {
     pub(crate) steps: Mutex<VecDeque<Step>>,
@@ -58,6 +61,11 @@ pub(crate) struct Script {
     /// Objects this Save sent whose registration another writer's preceded:
     /// not those it found stored before it made a record.
     pub(crate) lost: Mutex<Vec<ObjectId>>,
+    /// Runs just before each read of the Save, which fails with its error.
+    pub(crate) at_read: Mutex<Option<AtRead>>,
+    /// By object: what another writer stores first when a wave of the Save
+    /// carries it.
+    pub(crate) rivals: Mutex<BTreeMap<ObjectId, Vec<FinalizedObject>>>,
     /// Runs just before the Save reads the similarity index, once.
     pub(crate) at_index: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -130,6 +138,7 @@ impl PackPersistence for Peered {
         ids: &[ObjectId],
         out: &mut Vec<layerfs_storage::location::LocatedObject>,
     ) -> Result<(), PersistenceError> {
+        self.reads("locate")?;
         self.inner.locate(ids, out)
     }
     fn read_packs(
@@ -137,6 +146,7 @@ impl PackPersistence for Peered {
         ids: &[i64],
         out: &mut Vec<PersistedPack>,
     ) -> Result<(), PersistenceError> {
+        self.reads("read_packs")?;
         self.inner.read_packs(ids, out)
     }
     fn read_pack_selection(
@@ -144,6 +154,7 @@ impl PackPersistence for Peered {
         id: i64,
         plan: &mut dyn PackReadPlan,
     ) -> Result<PersistedPackRead, PersistenceError> {
+        self.reads("read_pack_selection")?;
         self.inner.read_pack_selection(id, plan)
     }
     fn read_scoped_pack(
@@ -151,6 +162,7 @@ impl PackPersistence for Peered {
         id: i64,
         plan: &mut dyn PackReadPlan,
     ) -> Result<AcquiredPackRead, PersistenceError> {
+        self.reads("read_scoped_pack")?;
         self.inner.read_scoped_pack(id, plan)
     }
     fn inode_values(
@@ -158,6 +170,7 @@ impl PackPersistence for Peered {
         ordinals: &[u32],
         out: &mut Vec<layerfs_storage::location::InodeValueRow>,
     ) -> Result<(), PersistenceError> {
+        self.reads("inode_values")?;
         self.inner.inode_values(ordinals, out)
     }
     fn signatures(
@@ -192,6 +205,13 @@ impl PackPersistence for Peered {
 }
 
 impl Peered {
+    /// Before a read of the Save's own handle.
+    fn reads(&self, call: &'static str) -> Result<(), PersistenceError> {
+        match self.script.at_read.lock().unwrap().as_mut() {
+            Some(at_read) if self.peer.is_some() => at_read(call),
+            _ => Ok(()),
+        }
+    }
     /// The Save's own handle publishes at once. The peer applies the next
     /// step of the script (its upload), then waits for the previous wave and
     /// commits after it, as a PostgreSQL peer does (`run_ordered`).
@@ -224,7 +244,14 @@ impl Peered {
                 other();
                 self.after_commit(batch, after)
             }
-            None => self.after_commit(batch, after),
+            None => {
+                let carried = batch.objects.iter().map(|row| row.object_id);
+                let theirs: Vec<_> = carried
+                    .filter_map(|id| script.rivals.lock().unwrap().remove(&id))
+                    .collect();
+                crate::unsettled_bases::other_stores(&self.inner, &theirs.concat());
+                self.after_commit(batch, after)
+            }
         };
         script.inside.fetch_sub(1, Ordering::SeqCst);
         script.returned.fetch_add(1, Ordering::SeqCst);

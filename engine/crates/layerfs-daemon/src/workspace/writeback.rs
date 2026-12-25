@@ -713,8 +713,8 @@ fn rendered(components: &[Vec<u8>]) -> String {
 /// ends that sleep. Were the daemon killed then, a thread that shared its table
 /// would keep `/dev/fuse` open, so the connection, the sleep and the process
 /// would never end. This way the process's end closes `/dev/fuse`, the kernel
-/// ends the connection, and the `fsync` fails. Where the kernel refuses such a
-/// table the thread shares the daemon's, which is said once on standard error.
+/// ends the connection, and the `fsync` fails. Where the thread cannot get such
+/// a table the old fault remains, which is said once on standard error.
 fn write_out_each(
     directory: &std::path::Path,
     files: &[KernelNames],
@@ -760,13 +760,13 @@ fn write_out_each(
         Ok(())
     })
 }
-/// Gives the drain's thread its own descriptor table, or says once that it
-/// could not.
+/// Gives the drain's thread its own descriptor table ([`own_descriptors`]), or
+/// says once that it could not.
 #[cfg(target_os = "linux")]
 fn leave_descriptors() {
     use std::io::Write as _;
     static SAID: std::sync::Once = std::sync::Once::new();
-    if let Err(error) = layerfs_os::process::leave_descriptors() {
+    if let Err(error) = own_descriptors() {
         SAID.call_once(|| {
             // A log that cannot be written must not fail the drain.
             let _ = writeln!(
@@ -776,6 +776,30 @@ fn leave_descriptors() {
             );
         });
     }
+}
+/// Gives the calling thread a copy of the process's descriptor table and closes
+/// everything above standard error in the copy. The process's own table stays as
+/// it is, and so do its record locks, which belong to that table. A copy that
+/// closes runs its file's `flush`. When the listing fails the thread keeps the
+/// copies until it ends.
+///
+/// Only for a new thread of a process with other threads: it holds no
+/// descriptor yet that this would close under it, and there is a table to leave.
+#[cfg(target_os = "linux")]
+fn own_descriptors() -> std::io::Result<()> {
+    use std::os::fd::RawFd;
+    nix::sched::unshare(nix::sched::CloneFlags::CLONE_FILES)?;
+    let mut copies = Vec::new();
+    for entry in std::fs::read_dir("/proc/thread-self/fd")? {
+        let name = entry?.file_name();
+        copies.extend(name.to_str().and_then(|name| name.parse::<RawFd>().ok()));
+    }
+    for copy in copies.into_iter().filter(|copy| *copy > 2) {
+        // Linux frees the number whatever `close` answers. The listing's own is
+        // closed already and answers `EBADF`.
+        let _ = nix::unistd::close(copy);
+    }
+    Ok(())
 }
 
 /// One file's write-out: walked to through the mount by one of `paths`

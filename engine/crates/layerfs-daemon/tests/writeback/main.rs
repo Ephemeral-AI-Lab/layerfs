@@ -41,6 +41,7 @@ mod merge;
 mod negotiation;
 mod replaced;
 mod semantics;
+mod writer;
 
 use layerfs_daemon::workspace::Success;
 use layerfs_protocol::daemon::{Reply, WorkspaceToken};

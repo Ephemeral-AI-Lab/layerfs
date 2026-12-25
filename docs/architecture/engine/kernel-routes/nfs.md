@@ -235,14 +235,15 @@ A `._` name the view holds (a file committed under that name, or made in the
 view by another route) is an ordinary Workspace file, never hidden: READDIR
 lists it, and LOOKUP, GETATTR, READ, WRITE, SETATTR, REMOVE and RENAME reach
 the engine as for any other name, so the two agree. To decide, LOOKUP, CREATE,
-REMOVE and RENAME of a `._` name ask the view first (one engine LOOKUP, also
-for a name that turns out to be a companion's or absent); only a name the view
-does not hold uses the companions.
+REMOVE, RENAME and a companion's LINK of a `._` name ask the view first (one
+engine LOOKUP, also for a name that turns out to be a companion's or absent);
+only a name the view does not hold uses the companions.
 
 | Case | Answer |
 | --- | --- |
 | CREATE of a `._` name the view holds | The ordinary CREATE of that file: UNCHECKED opens it (applying a requested size), GUARDED and EXCLUSIVE answer `NFS3ERR_EXIST`. No companion is made, so nothing shadows it; the attributes a macOS client then stores there go into the Workspace file and a Commit captures them, as on any NFSv3 server |
 | RENAME onto a `._` name the view holds | An ordinary RENAME that replaces it; onto a `._` name the view lacks it stays `NFS3ERR_ACCES` |
+| LINK of a companion onto a `._` name the view holds | `NFS3ERR_ACCES`; no companion name is added, so nothing shadows it |
 | A companion whose name the view gains later (an install, another route) | The real file answers that name; the companion is unreachable by it and goes with the export or orphan reclamation |
 
 | Bound | Value | Over the bound | Source |

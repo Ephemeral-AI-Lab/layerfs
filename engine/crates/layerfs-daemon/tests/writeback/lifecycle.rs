@@ -3,8 +3,10 @@
 //! before its dirty check, and the Commit before it holds the bytes; a
 //! discarding unmount drops the Workspace's changes without error.
 #![cfg(target_os = "linux")]
+use crate::hold_dirty::hold_dirty_pages;
 use crate::mounted::until;
 use crate::rig::{pattern, root, Rig};
+use crate::writer::Writer;
 use crate::{file, published, revision, same_bytes, PAGE};
 use layerfs_protocol::daemon::{ReadyMount, Reply};
 use std::{
@@ -29,13 +31,15 @@ fn quiet(rig: &Rig, ready: &ReadyMount) {
 fn a_drain_and_a_normal_unmount_write_unsynced_pages_out() {
     let rig = rig("wb-drain-status");
     let ready = rig.mount_writeback(1);
-    let mount = root(&ready);
-    let data = OpenOptions::new()
-        .write(true)
-        .open(mount.join("data"))
-        .unwrap();
+    // The kernel may write a dirty page of a mount whenever it weighs it
+    // (`support/hold_dirty.rs`).
+    let hold = hold_dirty_pages(root(&ready));
+    if let Err(why) = &hold {
+        println!("dirty pages not held: {why}");
+    }
+    let mut writer = Writer::open(root(&ready), &["data", "other"]);
     let before = revision(&rig, ready.token);
-    data.write_all_at(b"unsynced", 10).unwrap();
+    writer.write(0, 10, "unsynced");
     assert_eq!(revision(&rig, ready.token), before, "held in the kernel");
     let drained = rig.harness.try_drain(ready.token).unwrap();
     assert_eq!(drained.reply, Reply::Drained(ready.token));
@@ -47,12 +51,8 @@ fn a_drain_and_a_normal_unmount_write_unsynced_pages_out() {
     assert!(local.dirty_inodes >= 1, "{local:?}");
 
     // A normal unmount drains before its dirty check: `other` is listed.
-    let other = OpenOptions::new()
-        .write(true)
-        .open(mount.join("other"))
-        .unwrap();
     let held = revision(&rig, ready.token);
-    other.write_all_at(b"also-unsynced", 1).unwrap();
+    writer.write(1, 1, "also-unsynced");
     assert_eq!(revision(&rig, ready.token), held, "held in the kernel");
     match rig.harness.try_unmount_kept(ready.token).unwrap().reply {
         Reply::Dirty(report) => {
@@ -64,7 +64,8 @@ fn a_drain_and_a_normal_unmount_write_unsynced_pages_out() {
         }
         other => panic!("{other:?}"),
     }
-    drop((data, other));
+    drop(writer);
+    drop(hold);
     rig.unmount(&ready);
     rig.finish();
 }

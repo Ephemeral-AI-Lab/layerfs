@@ -290,7 +290,7 @@ impl State<'_> {
             );
             let past =
                 |error: &StorageError| matches!(error, StorageError::Integrity(limits::LEAF_DEPTH));
-            if parts.as_ref().err().is_some_and(past) && source.recounts(*id) {
+            if parts.as_ref().err().is_some_and(past) && source.recounts() {
                 self.pool_stats.counted_short += 1;
             }
             let Some((body, canonical)) = limits::within(parts)? else {

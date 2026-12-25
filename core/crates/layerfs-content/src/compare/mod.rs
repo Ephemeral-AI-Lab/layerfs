@@ -3,8 +3,10 @@
 //! Entry module: declarations and re-exports only.
 
 pub mod across;
+mod ahead;
 pub mod bytes;
 pub mod changes;
+mod climb;
 pub mod memo;
 pub mod named;
 pub mod pages;
@@ -12,6 +14,7 @@ pub mod text;
 pub mod tree;
 
 pub use across::{AcrossWork, DirectoryMemo, PathAcross, PathAnswer, VersionPath};
+pub use ahead::below;
 pub use bytes::{same_content, same_file_bytes, same_file_bytes_within};
 pub use changes::{BindingHints, ChangeWalk, Pair, Plan, MAXIMUM_CHANGED};
 pub use memo::{Memo, MEMO_PAGES};

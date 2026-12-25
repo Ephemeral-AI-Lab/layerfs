@@ -50,7 +50,7 @@ impl State<'_> {
         self.publish_wave()
     }
 
-    /// Publishes ready packs and the acknowledged bases needed to place held objects.
+    /// Publishes ready packs and the bases needed to place held objects.
     pub(crate) fn publish_wave(&mut self) -> StorageResult<()> {
         let flush = self.storage.work.span(super::super::Stage::Flush);
         // Keep the existing bounded partial queues until pressure, dependency
@@ -60,12 +60,9 @@ impl State<'_> {
         self.flush_signatures()?;
         drop(flush);
         self.register_ready(false)?;
-        // Held objects are selected against their bases' acknowledged
-        // representations (`select/representation.rs`): a captured wave is
-        // only sent above, so the waves in flight land first.
-        if !self.deferred.is_empty() {
-            self.land()?;
-        }
+        // A captured wave is only sent above. Held objects are selected
+        // against the representation of their bases this Save sent, and
+        // checked before they are sent themselves (`publish/unsettled.rs`).
         self.readmit_deferred()
     }
     /// Seals the lanes that hold the bases of the held objects, so the next
@@ -85,7 +82,7 @@ impl State<'_> {
         )?;
         Ok(())
     }
-    /// Selects every held object, once a publication published its base:
+    /// Selects every held object, once a publication carried its base:
     /// located together first, then each admitted as `admit` would.
     fn readmit_deferred(&mut self) -> StorageResult<()> {
         if self.deferred.is_empty() {
@@ -382,15 +379,19 @@ impl State<'_> {
     /// in the wave (never selected), and an ordinary role whose selection walks
     /// no base has one too. A program page's is its first advisory predecessor
     /// when stored with the page's role (`encoding::delta::program_page`); any
-    /// other object's is its first stored predecessor of an ordinary role,
-    /// unless the Save already knows its depth. An inode leaf is none: its
-    /// chain is located with the other leaves' (`prepare_bases`).
+    /// other object's is its first stored predecessor that this Save does not
+    /// hold, of an ordinary role, unless the Save already knows its depth. An
+    /// inode leaf is none: its chain is located with the other leaves'
+    /// (`prepare_bases`).
     fn walked_base(
         &self,
         object: &FinalizedObject,
         stored: &[ObjectLocation],
     ) -> Option<ObjectLocation> {
-        let base = stored.first().copied()?;
+        // Another writer's record of an object that waits here is no base, and a
+        // stale hint would have it looked up again, as this Save's.
+        let mut bases = stored.iter().copied();
+        let base = bases.find(|base| !self.packer.holds(base.object_id))?;
         if is_program_role(object.role()) {
             let first = object.predecessors().ids().next()?;
             return (base.object_id == first && base.role == object.role()).then_some(base);
