@@ -2,7 +2,7 @@
 //!
 //! A Workspace is dirty when its active generation holds a change a Commit
 //! would keep, a capture is still in flight or folding back after a failed
-//! Commit, or its local base differs from
+//! Commit or was taken while the check read, or its local base differs from
 //! the history binding (an unpublished conflicted merge). The changed paths
 //! are named from the same indexed windows a capture reads: a changed name is
 //! joined to its parent's path, a changed file to its own, and a base
@@ -153,12 +153,17 @@ impl Service {
             }
             truncated = files.len() + modes.len() > PATHS;
         }
+        // Each read above is a job of its own. A Commit that captured between
+        // two of them left its changes out of the later one, and gives them
+        // back if it fails: the reads then prove no Workspace clean.
+        let end = self.job(route, |client, route| client.observe_state(route))?;
+        let unlisted =
+            state.captured.is_some() || state.consolidating.is_some() || end.active != state.active;
         if names.is_empty()
             && files.is_empty()
             && modes.is_empty()
             && !truncated
-            && state.captured.is_none()
-            && state.consolidating.is_none()
+            && !unlisted
             && !moved
             && pending.is_none()
         {
@@ -209,8 +214,7 @@ impl Service {
         }
         paths.extend(pending.iter().flatten().cloned());
         // Active windows omit both in-flight and folding captures.
-        truncated |=
-            paths.len() > PATHS || state.captured.is_some() || state.consolidating.is_some();
+        truncated |= paths.len() > PATHS || unlisted;
         Ok(Some(DirtyReport {
             token,
             paths: paths.into_iter().take(PATHS).collect(),
