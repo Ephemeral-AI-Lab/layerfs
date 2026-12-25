@@ -1,17 +1,20 @@
 //! #1415: a call that published its change answers it when only the release of
 //! its own admission is refused. Another connection holds SQLite's write lock
 //! while the call releases, so the release meets a real `Busy`; the row it
-//! leaves behind holds nothing past this Store's next write.
+//! leaves behind holds nothing past this Store's next write. A call refused
+//! `Busy` before its change is stored answers `Busy` and keeps nothing.
 use crate::admission::fault::forward;
 use crate::path_checked_heads::store_over;
 use crate::support::{write, Fixture};
 use layerfs_history::records::{GcIntent, PathRemovalOutcome, PathRemovalRequest};
 use layerfs_history::*;
-use layerfs_protocol::sdk::SdkValue;
+use layerfs_protocol::sdk::{SdkCall, SdkRefusal, SdkValue};
+use layerfs_store_service::telemetry::{mark_phases, Recording};
 use layerfs_store_service::OwnerConfig;
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 /// A writer's catalog over `inner` whose next `refuse` admission clean-ups
@@ -21,12 +24,14 @@ struct Locked {
     inner: Arc<dyn HistoryCatalog>,
     path: PathBuf,
     refuse: Arc<AtomicUsize>,
+    /// As `refuse`, for serial reservations.
+    refuse_reserve: Arc<AtomicUsize>,
 }
 
 impl Locked {
-    fn locked<T>(&self, call: impl FnOnce() -> T) -> T {
+    fn locked<T>(&self, refuse: &AtomicUsize, call: impl FnOnce() -> T) -> T {
         let take = |left: usize| left.checked_sub(1);
-        if (self.refuse)
+        if refuse
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, take)
             .is_err()
         {
@@ -65,7 +70,6 @@ impl HistoryCatalog for Locked {
         published_layer(branch: BranchId, commit: CommitId) -> HistoryResult<Option<LayerId>>;
         overwritten(layer: LayerId, position: u64, limit: u16) -> HistoryResult<Vec<LayerId>>;
         merge_branch(request: &BranchMergeRequest) -> HistoryResult<BranchSnapshot>;
-        reserve_inodes(request: &ReserveRequest) -> HistoryResult<Reservation>;
         path_removals(stack: LayerStackId) -> HistoryResult<Vec<PathRemovalRecord>>;
         node_history_serial(node: NodeId) -> HistoryResult<Option<u64>>;
         gc_register(intent: &GcIntent) -> HistoryResult<()>;
@@ -73,12 +77,16 @@ impl HistoryCatalog for Locked {
         gc_remove_path(request: &PathRemovalRequest, checked: &[NodeId], intent: &GcIntent) -> HistoryResult<PathRemovalOutcome>;
     }
 
+    fn reserve_inodes(&self, request: &ReserveRequest) -> HistoryResult<Reservation> {
+        self.locked(&self.refuse_reserve, || self.inner.reserve_inodes(request))
+    }
+
     fn gc_release(&self, op_id: &[u8; 16]) -> HistoryResult<()> {
-        self.locked(|| self.inner.gc_release(op_id))
+        self.locked(&self.refuse, || self.inner.gc_release(op_id))
     }
 
     fn gc_mark_uncertain(&self, op_id: &[u8; 16]) -> HistoryResult<bool> {
-        self.locked(|| self.inner.gc_mark_uncertain(op_id))
+        self.locked(&self.refuse, || self.inner.gc_mark_uncertain(op_id))
     }
 }
 
@@ -87,9 +95,10 @@ fn text(value: &str) -> SdkValue {
 }
 
 /// A project of `files` files `/a0`, `/a1`, … with Branches `left` and
-/// `right` that each added a file of their own name, served over [`Locked`].
-fn locked_fixture(label: &str, files: usize) -> (Fixture, Arc<AtomicUsize>) {
-    let mut fixture = Fixture::new(label, |source| {
+/// `right` that each added a file of their own name, served over [`Locked`],
+/// with its counts of releases and of serial reservations to refuse.
+fn locked_fixture(label: &str, files: usize) -> (Fixture, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    let fixture = Fixture::new(label, |source| {
         for n in 0..files {
             std::fs::write(source.join(format!("a{n}")), "a\n").unwrap();
         }
@@ -99,17 +108,25 @@ fn locked_fixture(label: &str, files: usize) -> (Fixture, Arc<AtomicUsize>) {
         fixture.fork(side);
         fixture.apply(side, vec![write(&format!("/{side}"), "s\n")]);
     }
+    locked(fixture)
+}
+
+/// `fixture` served over [`Locked`], with its counts of releases and of
+/// serial reservations to refuse.
+fn locked(mut fixture: Fixture) -> (Fixture, Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let refuse = Arc::new(AtomicUsize::new(0));
     let path = fixture.host.config.path.clone();
-    let counter = refuse.clone();
+    let refuse_reserve = Arc::new(AtomicUsize::new(0));
+    let (counter, reserve) = (refuse.clone(), refuse_reserve.clone());
     fixture.service.store = store_over(&fixture.host, |inner| {
         Arc::new(Locked {
             inner,
             path,
             refuse: counter,
+            refuse_reserve: reserve,
         })
     });
-    (fixture, refuse)
+    (fixture, refuse, refuse_reserve)
 }
 
 /// Each publishing call, with both its release and the mark after it refused:
@@ -117,7 +134,7 @@ fn locked_fixture(label: &str, files: usize) -> (Fixture, Arc<AtomicUsize>) {
 /// removal meets no holder.
 #[test]
 fn a_landed_change_is_answered_when_its_release_is_refused() {
-    let (fixture, refuse) = locked_fixture("landed-release", 4);
+    let (fixture, refuse, _) = locked_fixture("landed-release", 4);
     let reads = |branch: &str, path: &str| {
         fixture
             .try_call(
@@ -169,10 +186,148 @@ fn a_landed_change_is_answered_when_its_release_is_refused() {
 /// overlay namespace are free: more such calls than there are slots all land.
 #[test]
 fn a_refused_release_keeps_no_call_slot() {
-    let (fixture, refuse) = locked_fixture("landed-release-slots", 1);
+    let (fixture, refuse, _) = locked_fixture("landed-release-slots", 1);
     for n in 0..=OwnerConfig::default().namespaces {
         refuse.store(1, Ordering::SeqCst);
         fixture.apply("left", vec![write("/n", format!("{n}\n"))]);
     }
     fixture.cleanup();
+}
+
+/// A file write whose serial reservation meets a busy Store changed nothing:
+/// it answers `Busy`, not `Unknown`, and keeps neither its Workspace nor its
+/// admission row. More such calls than there are slots leave a slot for the
+/// next write, and the project's next removal meets no holder.
+#[test]
+fn a_write_refused_at_its_reservation_is_busy_and_keeps_nothing() {
+    let (fixture, _, reserve) = locked_fixture("busy-reservation", 1);
+    for n in 0..=OwnerConfig::default().namespaces {
+        reserve.store(1, Ordering::SeqCst);
+        let refused = fixture
+            .try_call(
+                "file.apply",
+                vec![
+                    ("branch", text("left")),
+                    ("changes", SdkValue::List(vec![write("/n", "n\n")])),
+                ],
+            )
+            .expect_err("the reservation met a held write lock");
+        assert_eq!(reserve.load(Ordering::SeqCst), 0, "call {n} reserved");
+        assert_eq!(refused.code, "Busy", "call {n}: {refused:?}");
+    }
+    fixture
+        .try_call("project.hide_path", vec![("path", text("/a0"))])
+        .unwrap_or_else(|refusal| panic!("after the refusals: {refusal:?}"));
+    fixture.apply("left", vec![write("/n", "n\n")]);
+    fixture.cleanup();
+}
+
+/// Runs `file.apply` of `changes` on `left` with `mark` told each phase of
+/// its Commit.
+fn apply_marked(
+    fixture: &Fixture,
+    changes: Vec<SdkValue>,
+    mark: impl Fn(&'static str, bool) + 'static,
+) -> SdkRefusal {
+    let recording = Recording::start();
+    mark_phases(Some(Box::new(mark)));
+    let answer = fixture.try_call(
+        "file.apply",
+        vec![
+            ("branch", text("left")),
+            ("changes", SdkValue::List(changes)),
+        ],
+    );
+    mark_phases(None);
+    drop(recording);
+    answer.expect_err("a write of this call met a held write lock")
+}
+
+/// The refused call let its Workspace and admission row go: a removal of the
+/// project's path meets no holder, and the next write lands.
+fn kept_nothing(fixture: Fixture) {
+    fixture
+        .try_call("project.hide_path", vec![("path", text("/a0"))])
+        .unwrap_or_else(|refusal| panic!("after the refusal: {refusal:?}"));
+    fixture.apply("left", vec![write("/next", "n\n")]);
+    fixture.cleanup();
+}
+
+/// A file write whose Save meets a busy Store.
+#[test]
+fn a_write_refused_at_its_save_is_busy_and_keeps_nothing() {
+    let (fixture, _, _) = locked_fixture("busy-save", 1);
+    let path = fixture.host.config.path.clone();
+    let held = RefCell::new(None);
+    let refused = apply_marked(&fixture, vec![write("/n", "n\n")], move |name, end| match (
+        name, end,
+    ) {
+        ("producer", false) => {
+            let other = rusqlite::Connection::open(&path).unwrap();
+            other.execute_batch("BEGIN IMMEDIATE").unwrap();
+            held.replace(Some(other));
+        }
+        ("begin", true) => drop(held.take()),
+        _ => {}
+    });
+    assert_eq!(refused.code, "Busy", "{refused:?}");
+    assert!(refused.message.contains("Storage(Busy)"), "{refused:?}");
+    kept_nothing(fixture);
+}
+
+/// A file write whose Branch moved merges, and the merge needs a serial of
+/// its own: this call edits a file with two names, and the call that landed
+/// first replaced both. That reservation meets a busy Store.
+#[test]
+fn a_write_refused_at_its_merges_reservation_is_busy_and_keeps_nothing() {
+    let lines = |first: &str, last: &str| format!("{first}\n2\n3\n4\n5\n6\n7\n8\n{last}\n");
+    let fixture = Fixture::new("busy-merge", |source| {
+        std::fs::write(source.join("a0"), "a\n").unwrap();
+        std::fs::write(source.join("one"), lines("1", "9")).unwrap();
+        std::fs::hard_link(source.join("one"), source.join("two")).unwrap();
+        3
+    });
+    fixture.fork("left");
+    let (fixture, _, reserve) = locked(fixture);
+    let scratch = layerfs_persistence::MergeScratch::local(fixture.host.directory.clone());
+    fixture.service.store.set_merge_scratch(scratch);
+    let rm = |path: &str| SdkValue::map([("op", text("rm")), ("path", text(path))]);
+    let theirs = SdkCall {
+        method: "file.apply".into(),
+        args: SdkValue::map([
+            ("project", text("installed")),
+            ("branch", text("left")),
+            (
+                "changes",
+                SdkValue::List(vec![
+                    rm("/one"),
+                    rm("/two"),
+                    write("/one", lines("1", "theirs")),
+                ]),
+            ),
+        ]),
+    };
+    let armed = reserve.clone();
+    let refused = std::thread::scope(|scope| {
+        let (go, asked) = mpsc::channel::<()>();
+        let (landed, seen) = mpsc::channel::<()>();
+        let (service, theirs) = (&fixture.service, &theirs);
+        scope.spawn(move || {
+            asked.recv_timeout(Duration::from_secs(30)).unwrap();
+            layerfs_store_service::families::call(service, theirs).unwrap();
+            landed.send(()).unwrap();
+        });
+        let ours = vec![write("/one", lines("ours", "9"))];
+        apply_marked(&fixture, ours, move |name, end| match (name, end) {
+            ("capture", false) => {
+                go.send(()).unwrap();
+                seen.recv_timeout(Duration::from_secs(30)).unwrap();
+            }
+            ("merge", false) => armed.store(1, Ordering::SeqCst),
+            _ => {}
+        })
+    });
+    assert_eq!(reserve.load(Ordering::SeqCst), 0, "the merge reserved");
+    assert_eq!(refused.code, "Busy", "{refused:?}");
+    kept_nothing(fixture);
 }

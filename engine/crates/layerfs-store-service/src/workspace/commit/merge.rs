@@ -315,7 +315,11 @@ impl BoundWorkspace {
                 self.store.note_merge(&merged);
                 merged
             }
-            (Err(_), Some(error)) => return Err(CommitError::Workspace(error)),
+            // The refused reservation's own cause, as a construction keeps it:
+            // a definite refusal changed nothing and is not uncertain.
+            (Err(label), Some(error)) => {
+                return Err(super::captured::original_cause(label, Some(error), || None))
+            }
             (Err(_), None) if scratch.is_some() => {
                 let failure = scratch.expect("checked failure");
                 return Err(CommitError::Storage(failure.into()));

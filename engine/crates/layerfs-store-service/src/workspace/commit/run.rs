@@ -28,22 +28,6 @@ pub(super) fn answered(snapshot: &BranchSnapshot) -> NodeId {
         .map_or(NodeId::Layer(snapshot.branch.base_layer), NodeId::Commit)
 }
 
-/// A definite refusal for a lane or lock wait: a lock timeout, a busy lane
-/// or another live operation.
-fn busy(error: &CommitError) -> bool {
-    match error {
-        CommitError::History(error) => {
-            matches!(error.cause(), HistoryError::Busy | HistoryError::BusyOp(_))
-        }
-        CommitError::Storage(layerfs_storage::StorageError::Busy)
-        | CommitError::Construction {
-            storage: layerfs_storage::StorageError::Busy,
-            ..
-        } => true,
-        _ => false,
-    }
-}
-
 /// A fresh Commit attempt (#776 R1): 16 bytes from the kernel's random
 /// source. A failed read fails the Commit before anything is published.
 fn fresh_attempt() -> Result<CommitAttempt, CommitError> {
@@ -848,7 +832,7 @@ impl BoundWorkspace {
             // returns it at unmount or Store close if unused.
             if let Some(storage) = producer.take() {
                 if !retained.uncertain() && !retained.error.uncertain() {
-                    if busy(&retained.error) {
+                    if retained.error.busy() {
                         self.producer.keep(storage);
                     } else {
                         let _ = storage.release_kept_ordinals();

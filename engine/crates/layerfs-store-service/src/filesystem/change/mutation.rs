@@ -72,6 +72,10 @@ pub fn failure(e: WorkspaceError) -> SdkRefusal {
         WorkspaceError::Service(inner) if capacity(inner.as_ref()) => {
             ("Capacity", "the Store has no space for this change")
         }
+        WorkspaceError::Service(inner) if port(inner.as_ref()).is_some_and(|port| port.busy()) => (
+            "Busy",
+            "the Store is busy with another operation. Nothing was changed; retrying the call is safe",
+        ),
         _ => return args::refuse("Unknown", e.to_string(), SdkValue::Null),
     };
     args::refuse(code, message, SdkValue::Null)
@@ -103,13 +107,18 @@ pub fn read_failure(e: WorkspaceError) -> SdkRefusal {
     }
     refusal
 }
+/// The Store port's failure a Workspace service error carries.
+fn port<'a>(
+    inner: &'a (dyn std::error::Error + Send + Sync + 'static),
+) -> Option<&'a crate::store::PortError> {
+    inner
+        .downcast_ref::<std::sync::Arc<crate::store::PortError>>()
+        .map(std::sync::Arc::as_ref)
+}
 /// A Store port's definite refusal for lack of space (#379): the write had no
 /// effect, so it is `Capacity`, not `Unknown`.
 fn capacity(inner: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
-    match inner
-        .downcast_ref::<std::sync::Arc<crate::store::PortError>>()
-        .map(std::sync::Arc::as_ref)
-    {
+    match port(inner) {
         Some(crate::store::PortError::History(error)) => {
             matches!(error.cause(), layerfs_history::HistoryError::Capacity(_))
         }

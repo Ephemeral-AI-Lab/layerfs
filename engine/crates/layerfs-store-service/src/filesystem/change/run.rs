@@ -214,30 +214,7 @@ pub fn commit(
                     .as_ref()
                     .is_none_or(|held| !held.retained())
             {
-                let code = match &failure.error {
-                    crate::store::CommitError::History(
-                        layerfs_history::HistoryError::HeadMoved(_),
-                    ) => "HeadMoved",
-                    crate::store::CommitError::History(layerfs_history::HistoryError::Busy) => {
-                        "Busy"
-                    }
-                    // Spec 5: the project epoch moved (a removal raced this
-                    // write) or is gone after compaction; the Commit is
-                    // refused with the spec's `Conflict`, nothing written.
-                    crate::store::CommitError::History(
-                        layerfs_history::HistoryError::Conflict(_),
-                    ) => "Conflict",
-                    crate::store::CommitError::History(
-                        layerfs_history::HistoryError::Capacity(_),
-                    ) => "Capacity",
-                    crate::store::CommitError::Storage(error)
-                    | crate::store::CommitError::Construction { storage: error, .. }
-                        if error.is_capacity_refusal() =>
-                    {
-                        "Capacity"
-                    }
-                    _ => "Failed",
-                };
+                let code = commit_code(&failure.error);
                 let refusal = match &failure.error {
                     crate::store::CommitError::Storage(error) => args::spill_refusal(error),
                     _ => None,
@@ -619,6 +596,29 @@ fn change(
     }
     mutation.finish()?;
     Ok(result.map(|()| (replaced, preview)))
+}
+
+/// The code of a Commit refused with its Workspace settled: nothing was
+/// published. `Busy` whichever of its writes met the busy Store, a Save's as
+/// well as history's.
+fn commit_code(error: &crate::store::CommitError) -> &'static str {
+    use crate::store::CommitError;
+    use layerfs_history::HistoryError;
+    match error {
+        error if error.busy() => "Busy",
+        CommitError::History(HistoryError::HeadMoved(_)) => "HeadMoved",
+        // Spec 5: the project epoch moved (a removal raced this write) or is
+        // gone after compaction; the Commit is refused with the spec's
+        // `Conflict`, nothing written.
+        CommitError::History(HistoryError::Conflict(_)) => "Conflict",
+        CommitError::History(HistoryError::Capacity(_)) => "Capacity",
+        CommitError::Storage(error) | CommitError::Construction { storage: error, .. }
+            if error.is_capacity_refusal() =>
+        {
+            "Capacity"
+        }
+        _ => "Failed",
+    }
 }
 
 /// A refused change's refusal with the change named in its detail: its

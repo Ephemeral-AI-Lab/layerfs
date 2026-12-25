@@ -278,7 +278,34 @@ impl fmt::Display for CommitFailure {
 }
 impl std::error::Error for CommitFailure {}
 
+impl PortError {
+    /// A definite refusal before any effect, because another operation held
+    /// the Store: a lock timeout, a busy lane or another live operation.
+    pub(crate) fn busy(&self) -> bool {
+        match self {
+            Self::History(error) => history_busy(error),
+            Self::Storage(error) => matches!(error, StorageError::Busy),
+            _ => false,
+        }
+    }
+}
+fn history_busy(error: &HistoryError) -> bool {
+    matches!(error.cause(), HistoryError::Busy | HistoryError::BusyOp(_))
+}
 impl CommitError {
+    /// [`PortError::busy`], whichever of the Commit's Store calls met it.
+    pub(crate) fn busy(&self) -> bool {
+        match self {
+            Self::History(error) => history_busy(error),
+            Self::Content { provider, .. } => provider.as_ref().is_some_and(|port| port.busy()),
+            Self::Storage(StorageError::Busy)
+            | Self::Construction {
+                storage: StorageError::Busy,
+                ..
+            } => true,
+            _ => false,
+        }
+    }
     pub fn uncertain(&self) -> bool {
         match self {
             Self::Storage(error) => error.is_unknown_outcome(),

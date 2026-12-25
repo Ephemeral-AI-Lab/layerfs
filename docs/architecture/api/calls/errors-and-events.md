@@ -176,8 +176,10 @@ machine [`create.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/c
 and Sandbox [`create.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/create.rs) and
 [`remove.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/remove.rs).
 A read never clears an intent. An engine read that fails is a known `Failed`,
-never `Unknown` (`read_failure` in
+or `Busy` when it met a busy Store, never `Unknown` (`read_failure` in
 [`change/mutation.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/mutation.rs)).
+A file write whose serial reservation, Save or merge meets a busy Store is
+`Busy`: nothing was changed, and its private Workspace is closed.
 After an `Unknown` from `project.init` on a worker, a staged copy left by
 `send` `Unknown` (or `install` `Unavailable`) is recorded as an `init_staged`
 leftover and cleaned by `project.delete` or `store.remove` (the first failure
