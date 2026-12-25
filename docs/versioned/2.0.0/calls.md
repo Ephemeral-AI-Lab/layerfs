@@ -1394,8 +1394,9 @@ path form of the handle is gone: `<sandbox>:/path` is refused
 - `status` answers `changes`: the first 20 entries of one bounded read of
   256 overlay rows, each `{path, change}` (`added`, `modified`,
   `removed`) with `type: "dir"` for a folder; `changes_count` past the 20
-  shown, `partial: true` at the bound, `branch_moved: true` when the
-  Branch gained Commits since the mount, and `state` with its companion
+  shown or beside a `partial` list that holds any, `partial: true` at the
+  bound or while a Commit holds changes it cannot list, `branch_moved: true`
+  when the Branch gained Commits since the mount, and `state` with its companion
   when not ready (from the daemon's `activity`); a busy Workspace's `op`
   is `{name, phase, started_at}`: `mount` in `attach`, `commit` in `flush`,
   `publish` (capture, construction, Save, publication and install) or
@@ -1417,7 +1418,8 @@ path form of the handle is gone: `<sandbox>:/path` is refused
   default 100), changed names first and then changed inodes, in the
   overlay's order rather than path order, so a page can hold fewer
   entries than rows, or none under `--path`, while `next_cursor` leads
-  on. `partial: true` when a row's path was not found. A name whose
+  on. `partial: true` when a row's path was not found or a Commit holds
+  changes the page cannot list. A name whose
   folder was made or renamed on another page still has its path; a base
   file changed and then removed can be listed twice (`removed`, then
   `modified` on a later page), and the first listed is the change. The

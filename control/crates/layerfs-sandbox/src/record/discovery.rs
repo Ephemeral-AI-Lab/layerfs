@@ -84,6 +84,17 @@ pub fn daemon_record(directory: &Path, store: &str) -> Result<Option<DaemonRecor
     let value = read_record(&daemon_dir(directory, store).join("record.json"))?;
     Ok(value.as_ref().and_then(DaemonRecord::decode))
 }
+/// A daemon record this build cannot read names no daemon to dial: [`answer`]
+/// reads it as gone, and a mount's folder turn treats it as no recorded
+/// daemon.
+pub const UNREADABLE_RECORD: &str = "its record is not one this build reads";
+/// Whether a daemon of Store `store` is recorded in Sandbox folder
+/// `directory` by a record this build reads: `false` when none is recorded or
+/// its record is not one this build reads ([`answer`] reads that as gone;
+/// [`daemon_record`]'s error is taken the same way here).
+pub fn daemon_recorded(directory: &Path, store: &str) -> bool {
+    matches!(daemon_record(directory, store), Ok(Some(_)))
+}
 /// The Stores whose daemons Sandbox folder `directory` records.
 pub fn daemon_stores(directory: &Path) -> Result<Vec<String>> {
     let entries = match fs::read_dir(directory.join("daemon")) {
@@ -142,7 +153,7 @@ pub fn answer(
     let value = match daemon_record(directory, store) {
         Ok(Some(value)) => value,
         Ok(None) => return Ok(None),
-        Err(_) => return gone("its record is not one this build reads"),
+        Err(_) => return gone(UNREADABLE_RECORD),
     };
     let folder = daemon_dir(directory, store);
     let keys = match layerfs_home::secret::keys::daemon_keys(&folder) {
@@ -675,12 +686,11 @@ pub fn forget_orphan(host: &Host, path: &str, force: bool) -> Result<bool> {
         clear_point(host, (id, &directory), (name, Path::new(point)), force)?;
     }
     // its commands' output files, beside the environment's log
-    let scratch = (crate::lifecycle::registry::environment(host).ok())
-        .map(|runtime| crate::backend::select::scratch(&runtime));
+    let runtime = crate::lifecycle::registry::environment(host).ok();
     {
         let _sandbox = crate::record::lock_in(&directory, id)?;
-        if let (Some(wsid), Some(scratch)) = (record.id(), &scratch) {
-            crate::exec::output::remove(scratch, wsid)?;
+        if let (Some(wsid), Some(runtime)) = (record.id(), &runtime) {
+            crate::exec::output::remove(&crate::backend::select::scratch(runtime), wsid)?;
         }
         if let Some(overlay) = &overlay {
             remove_overlay(overlay)?;
@@ -688,6 +698,13 @@ pub fn forget_orphan(host: &Host, path: &str, force: bool) -> Result<bool> {
         forget_records(&json)?;
     }
     drop(turn);
+    // its commands' group is removed after the Sandbox folder's guard and its
+    // record lock are dropped: removing a cgroup waits on the kernel's one
+    // cgroup lock, and held under them every mount, unmount and Exec of the
+    // Sandbox would wait for it (N1)
+    if let (Some(wsid), Some(runtime)) = (record.id(), &runtime) {
+        runtime.forget_workspace(wsid);
+    }
     Ok(true)
 }
 /// The overlay file of Workspace `record` in the run folder of Sandbox

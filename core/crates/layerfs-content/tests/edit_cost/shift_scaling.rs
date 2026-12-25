@@ -2,7 +2,7 @@
 //! untouched subtrees, and is its work independent of the file size?
 //!
 //! Not a product test and not timing evidence. It drives the same public entry
-//! point the Workspace Commit uses (`apply_indexed_edits_view_backed` over a
+//! point the Workspace Commit uses (`apply_indexed_edits_view` over a
 //! retained `FileView`) with the shared in-memory helpers, and counts what the
 //! provider was asked for and what the consumer was handed. The counts are
 //! printed as `SHIFT ...` lines; run with `--nocapture`.
@@ -21,14 +21,12 @@ use layerfs_content::file::mapping::{
     chunk_canonical_len, decode_file_state, decode_node_with_context, encode_chunk_object,
     ExtentNode, ExtentSlice,
 };
-use layerfs_content::file::{
-    apply_indexed_edits_view_backed, IndexedEditRequest, IndexedEditSource,
-};
+use layerfs_content::file::{apply_indexed_edits_view, IndexedEditRequest, IndexedEditSource};
 use layerfs_content::{
     AuthenticatedObjects, ConstructionPolicy, ContentError, ContentResult, Edit, FileRun, FileView,
     ObjectId, ObjectRole,
 };
-use support::edit_runs::{Backing, Counted};
+use support::edit_runs::Counted;
 use support::{build_file, disabled_scope, edits::Edits, MemoryStore};
 
 const MIB: usize = 1024 * 1024;
@@ -288,10 +286,9 @@ fn case(fixture: &Fixture, mib: usize, label: &str, edit: Edit) {
             .expect("view");
     let policy = ConstructionPolicy::frozen_default();
     let mut output = MemoryStore::new();
-    let mut backing = Backing::default();
     let started = Instant::now();
     let result = disabled_scope(|scope| {
-        apply_indexed_edits_view_backed(
+        apply_indexed_edits_view(
             policy,
             &policy.capacities(),
             &reader,
@@ -301,7 +298,6 @@ fn case(fixture: &Fixture, mib: usize, label: &str, edit: Edit) {
                 source: &source,
             },
             &mut output,
-            &mut backing,
             scope.child("indexed-edit"),
         )
     })
@@ -424,8 +420,7 @@ fn case(fixture: &Fixture, mib: usize, label: &str, edit: Edit) {
         "SHIFT edit size_mib={mib} op={label} at={edit_start} removed={} added={} \
          base_read[{}] emitted[{}] source_bytes_served={} \
          counters[nodes_read={} nodes_created={} payloads_created={} payload_bytes={} \
-         peak_deferred_bytes={}] backing[calls={} max_batch_bytes={} records_left={}] \
-         result[tree_level={} pages={} pages_reused={} pages_new={} extents={} \
+         peak_deferred_bytes={}] result[tree_level={} pages={} pages_reused={} pages_new={} extents={} \
          new_payload_extents={new_payload_extents} partial_slices={partial_slices}] \
          right_of_edit[leaves={right_leaves} reused={right_reused} \
          reused_at_shifted_offset={right_shifted} branches={right_branches} \
@@ -441,9 +436,6 @@ fn case(fixture: &Fixture, mib: usize, label: &str, edit: Edit) {
         result.counters.payloads_created,
         result.counters.payload_bytes,
         result.counters.peak_deferred_bytes,
-        backing.calls,
-        backing.max_bytes,
-        backing.values.len(),
         after.level,
         after.pages.len(),
         pages_reused,

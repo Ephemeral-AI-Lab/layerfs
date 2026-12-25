@@ -33,6 +33,18 @@ pub struct Lease {
 }
 
 impl Lease {
+    /// One more use of this process's same lease, which this one keeps held
+    /// meanwhile: nothing is read or written.
+    pub fn share(&self) -> Lease {
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = self.path.as_ref().and_then(|path| held.get_mut(path)) {
+            *count += 1;
+        }
+        Lease {
+            path: self.path.clone(),
+        }
+    }
+
     /// Releases this use and reports failure to remove the last lease file.
     /// A file that is already absent is settled.
     pub fn release(mut self) -> Result<(), SdkRefusal> {

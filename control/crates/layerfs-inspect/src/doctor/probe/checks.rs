@@ -54,7 +54,7 @@ pub const CHECKS: &[Check] = &[
     check("daemon.login", Kind::Daemon, &[W], "the daemon was started before `store connect` last changed its Store's address or login"),
     check("workspace.listed", Kind::Workspace, &[E], "a recorded Workspace is not listed by its daemon, or a listed one is not recorded"),
     check("workspace.root", Kind::Workspace, &[E], "the Workspace's root does not answer"),
-    check("workspace.activity", Kind::Workspace, &[E], "an uncertain outcome or retained custody (Ephemeral-AI-Lab/layerfs#747)"),
+    check("workspace.activity", Kind::Workspace, &[E], "an uncertain outcome, a mount that a failed request stopped, or retained custody (Ephemeral-AI-Lab/layerfs#747)"),
     check("store.connection", Kind::Store, &[E], "the Store cannot be connected to or logged in to"),
     check("store.identity", Kind::Store, &[E], "the Store's id does not match its record"),
     check("store.format", Kind::Store, &[E], "the Store's format is not this build's"),

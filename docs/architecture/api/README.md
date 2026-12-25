@@ -22,7 +22,7 @@ The public surface: the `layerfs-api` call table with its one dispatcher, and th
           |                                         |
    layerfs-node (napi)                          layerfs-cli
           |                                         |
-   call_json (text)                     call_scoped (SdkValue)
+   call_json_cancellable (text)          call_cli_with_stop (SdkValue)
           v                                         v
            layerfs-api: table -> check -> scope -> home -> run once -> log
                              |
@@ -34,10 +34,10 @@ The public surface: the `layerfs-api` call table with its one dispatcher, and th
 
 | Part | What it holds | Source |
 | --- | --- | --- |
-| `families()` | the ten families in help order: `home`, `project`, `branch`, `commit`, `file`, `sandbox`, `workspace`, `machine`, `store`, `backup` | [`lib.rs`](../../../api/crates/layerfs-api/src/lib.rs) |
-| `calls/` | the table types, argument checks, folder scope, dispatcher, argv rendering, key casing, the short and long answer forms, refusals, text form, platform policy and call context; `calls/doctor/` holds the six doctors' shared answer, which is no family | [`dispatch/`](../../../api/crates/layerfs-api/src/dispatch), [Calls](calls/README.md) |
-| `<family>/` | one file per call, `<family>/<call>.rs`; the family's `mod.rs` lists them in help order. Each `run` builds one typed request and calls one control-crate function | [`src/`](../../../api/crates/layerfs-api/src), [SDK](sdk/README.md) |
-| Entry points | `calls()`, `find`, `table_json`; `call`, `call_scoped`, `call_json` and their `_with_stop`/`_cancellable` forms, re-exported from `run/entry.rs` | [`lib.rs`](../../../api/crates/layerfs-api/src/lib.rs), [`run/entry.rs`](../../../api/crates/layerfs-api/src/dispatch/run/entry.rs) |
+| `families()` | the ten families in help order: `home`, `project`, `branch`, `commit`, `file`, `sandbox`, `workspace`, `machine`, `store`, `backup` | [`families/mod.rs`](../../../api/crates/layerfs-api/src/families/mod.rs) |
+| `dispatch/` | the table types, argument checks, folder scope, dispatcher, argv rendering, key casing, the short and long answer forms, refusals, text form, platform policy and call context. The seven doctors share an [answer form](../../../api/crates/layerfs-api/src/dispatch/answer/doctor.rs) | [`dispatch/`](../../../api/crates/layerfs-api/src/dispatch), [Calls](calls/README.md) |
+| `families/<family>/` | Each call has one `<call>.rs` file in its family or a subfolder. The family's `mod.rs` lists the calls in help order. Each `run` builds a typed request for control | [`families/`](../../../api/crates/layerfs-api/src/families), [SDK](sdk/README.md) |
+| Entry points | `calls()`, `find` and `table_json` expose the table. Rust callers use `call`, `call_scoped`, `call_json` or their stop variants. The CLI uses `call_cli_with_stop` and Node uses `call_json_cancellable` | [`lib.rs`](../../../api/crates/layerfs-api/src/lib.rs), [`run/entry.rs`](../../../api/crates/layerfs-api/src/dispatch/run/entry.rs) |
 | Re-exports | the control-crate paths the front ends need (`home`, `worker`, `daemon`, `ProjectApi`, `WorkspaceApi`), so front ends reach control through this crate | [`lib.rs`](../../../api/crates/layerfs-api/src/lib.rs) |
 | Features | `machine` (machine calls; host builds only, not the guest worker), `tls` (`https://` remotes; on in the host's `layerfs`, `--features layerfs-cli/tls`; the guest worker is built without it and needs none, as the caller sends every bucket request); PostgreSQL Stores are always built, no feature | [`Cargo.toml`](../../../api/crates/layerfs-api/Cargo.toml) |
 
@@ -57,7 +57,7 @@ give each call's own arguments, answer and errors.
 | Uncertainty | `Unknown`, and a refusal with `attempted: true` (a field beside `error`, also in the long form's `detail`), mean the outcome is not known; `Unresolved` blocks later calls on that entity. Read state with `get`, `list` or `status` before acting again | [Uncertain outcomes](calls/errors-and-events.md#uncertain-outcomes) |
 | One attempt | a call runs once; nothing retries, refreshes or replays it | [`run/call.rs`](../../../api/crates/layerfs-api/src/dispatch/run/call.rs) |
 | Paging | every list (15 calls) takes `--limit N --cursor C` and answers `{ items, next_cursor }`; pass `next_cursor` back as `cursor`, and a null `next_cursor` is the last page. `limit` is at most 1000 (default 100, 200 for a log). `file.read` and `file.blame` page by a line window (`line`, `limit`) | [`dispatch/table.rs`](../../../api/crates/layerfs-api/src/dispatch/table.rs) `CURSOR`, [`cursor.rs`](../../../control/crates/layerfs-home/src/reply/cursor.rs) |
-| Events | `on_progress` (19 calls, `--progress` in the CLI), each event `{ phase, done, total }`, received before the call answers; an event never means the call finished. `workspace.exec` sends no output events: its output is in the answer (#1274) | [Errors and events](calls/errors-and-events.md) |
+| Events | Calls with `form.progress` in the table accept `on_progress` (`--progress` in the CLI). Events include `phase`, `done` and `total`. The answer confirms completion and carries `workspace.exec` output (#1274) | [Errors and events](calls/errors-and-events.md) |
 | Home | found in the LayerFS root: the root explicitly named, else `LAYERFS_ROOT`, else `$HOME/.layerfs` (absolute); the home is `<root>/home`, or the root while it holds `layerfs.json` | [`run/call.rs`](../../../api/crates/layerfs-api/src/dispatch/run/call.rs) `home` |
 | Scope | a client may be bound to one project, folder and Branch namespace: out-of-scope calls are `InvalidInput`, paths are relative to the folder and Branch names to the namespace | [`guard/scope.rs`](../../../api/crates/layerfs-api/src/dispatch/guard/scope.rs), [folder scope](calls/README.md#folder-scope) |
 | Call log | every call whose entry is not `quiet` (nine: `home.get`, `home.log`, `home.clear_log`, `home.move`, and the polled `sandbox.files`, `sandbox.log`, `machine.stats`, `machine.files`, `machine.log`) writes one line to `<home>/trace/calls.jsonl` when it ends (not with `LAYERFS_LOGS=0`) | [the call log](calls/README.md#the-call-log) |

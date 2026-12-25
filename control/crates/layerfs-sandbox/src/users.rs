@@ -172,18 +172,14 @@ fn forget(home: &Path, name: &str) -> Result<()> {
 }
 
 /// What holds host machine `name` once it is stopped: the Sandboxes still
-/// on it (the stop closed the others first), and each Store on it that a
-/// process holds. This process's own
+/// on it (the stop closed the others first; the host environment, which is
+/// never removed, only while a daemon of it runs), and each Store on it that
+/// a process holds. This process's own
 /// idle copies close first, as a move's settle does (Store I/O, so before
 /// any record lock); a Store that cannot be closed or read is a holder
 /// naming why.
 fn host_holders(home: &Path, name: &str) -> Result<Vec<String>> {
     let mut blocking = Vec::new();
-    for sandbox in inventory::sandboxes(home)? {
-        if sandbox.machine() == name {
-            blocking.push(format!("Sandbox {}", sandbox.name()));
-        }
-    }
     let stores = inventory::stores_on(home, name)?;
     // this process's own idle copies close first, as a move's settle does
     // (Store I/O, so before any record lock): only other processes and a
@@ -204,6 +200,11 @@ fn host_holders(home: &Path, name: &str) -> Result<Vec<String>> {
                 error.message
             ));
         }
+    }
+    // after the leases: a SQLite host mount holds its Store's lease until
+    // its daemon is recorded, so one of the two reads sees it
+    for sandbox in inventory::sandboxes_on(home, name)? {
+        blocking.push(format!("Sandbox {sandbox}"));
     }
     Ok(blocking)
 }

@@ -108,7 +108,11 @@ import: each step needs the one before.
 
    The folder path is absolute. Everything in it comes across: `.git`,
    hidden files, symlinks, modes; `.gitignore` filters nothing. Sockets and
-   devices are refused. After import, `main` is read-only.
+   devices are refused. After import, `main` is read-only. The git index is
+   written for the mounts, so `git status` in a new Workspace reads no
+   tracked file. A repository imported by a LayerFS older than this reads all
+   of them once in every new Workspace: run `git status` once in a Workspace,
+   commit it and publish that Branch.
 7. **The `setup` Branch.** Fork it and add the setup files with `file`
    calls: `/.lww` ([below](#5-the-lww-file)), additions to `.gitignore`, and
    the record in the project's agent guide ([below](#6-the-record)).

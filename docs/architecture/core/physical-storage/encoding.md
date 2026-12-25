@@ -45,6 +45,9 @@ F-043), bounded by what is in use: a returned region is kept only while no more
 are idle than are still lent out, one is always kept, and there is never more
 than one idle region per available CPU. A Save or read that runs alone reuses
 the one kept region; after a burst of concurrent Saves a single region stays.
+A read's decode region is kept with the decoder in it, so a read of one small
+file does not start another; every decode resets the decoder first, as between
+two objects of one read. A Save's regions are kept without a zstd context.
 
 | Record per lane (LE `u32` lengths) | Layout |
 | --- | --- |
@@ -68,6 +71,7 @@ for one whole-file or chunk payload:
 | 2 Depth cap 0 | the role's delta depth is 0: FULL |
 | 3 Candidate | chunk: the first advisory predecessor only; whole file: the advisory list, else the content-signature ring (`Candidates::find`) |
 | 3a Losing base | a chunk base whose last 8 trials in this Save lost is skipped, then retried after 1, 2, 4, … offers (at most 2^16); a win saving less than 1/8 of the FULL record is stored but counts as a loss |
+| 3b Losing file | once the last 32 trials of one file lost, whatever their bases, its chunks are skipped and retried in the same way, after at most 8 offers (`LOSING_FILE_MAX_GAP_LOG2 = 3`; a 64-offer gap was tried and rejected at a 13.3 % residual), until one wins or the file ends ([`delta/losing.rs`](../../../../core/crates/layerfs-storage/src/encoding/delta/losing.rs) holds both runs): new bytes at many places of a file are each offered another base. A skipped base is not located with its wave either ([`prepare/wave.rs`](../../../../core/crates/layerfs-storage/src/save/prepare/wave.rs)) |
 | 4 Eligibility | stored, same role, below the depth cap; else FULL |
 | 5 Chain budget | from stored record sizes; a delta candidate that does not fit is replaced by its chain's independent root; still over budget: FULL |
 | 6 One trial | the base is read and authenticated, then one PREFIX frame is built; chain plus object must still fit |
@@ -144,10 +148,9 @@ A ring proposal the Save itself stored FULL and has not published is never
 published early for its trial (#810,
 [`select/representation.rs`](../../../../core/crates/layerfs-storage/src/save/select/representation.rs),
 [`prepare/deferred.rs`](../../../../core/crates/layerfs-storage/src/save/prepare/deferred.rs)).
-Selection may use a base only once its first-wins representation is
-acknowledged, so the Save used to publish the proposal at once: one
-transaction, reservation and pack per similar file (614 of them for an npm
-install of 10,002 files). Now:
+Selection may use a base only once a publication carries it, so the Save
+used to publish the proposal at once: one transaction, reservation and pack
+per similar file (614 of them for an npm install of 10,002 files). Now:
 
 - an object whose declared predecessor selection acquires never asks the
   ring (the declared list is tried first), so its proposal is dropped;
@@ -167,10 +170,125 @@ install of 10,002 files). Now:
   hold. The last wave publishes once more before the sealed tail when it
   holds any.
 
-Every selection, depth and budget is the one the old order made: the trial
-of a held object runs after the publication, against whatever
-representation won, so a concurrent winner is re-based as before. Measured
-at e11d8c8d0f (one sample per cell, SQLite and PostgreSQL alike): records,
+The trial of a held object runs once the publication carrying its base is
+sent, and with one writer every selection, depth and budget is the one the
+old order made. A captured Save does not wait for it to land (#1439,
+[`publish/unsettled.rs`](../../../../core/crates/layerfs-storage/src/save/publish/unsettled.rs)):
+the trial runs against the representation this Save sent, and before the
+wave carrying the object is sent, its base has landed. If another writer
+stored that base first and a reader would refuse the object on the winner's
+chain (depth, canonical or encoded work), the object is stored again FULL. It
+is not selected again, so a race may store an object whole where a delta, on
+the winner's chain root or another candidate, was possible.
+The Save can also read such an object, or take it as a base itself, before it is
+sent. Once a wave lost something, it is therefore checked there too, when an
+object is offered for selection and when the Save is asked for objects
+(`State::check_noted`): the records sealed since then, each once. Until a wave
+loses something this is the test of one number. A record kept on a winner is
+sent with the depth the reader counted, not with the one of the choice.
+What this Save made and has not stored is what its id means to it: the
+location of another writer's record of the same object, wherever a read
+found it, is neither a base nor a chain cost (`WaveSource::own`), and an
+object still in an open group is no base at all, also as the root of another
+writer's chain that selection would re-base to (`chain_root`).
+An inode leaf copies from its base's stored body, whose ordinals differ
+between writers, so where its program would win, that base lands first and
+the leaf is selected again. A page whose declared base is still in an open
+group has no base: it is stored whole, and nothing is sealed for it. The base
+a *stored* record names is read as the Store has it, also where this Save
+holds a record of the same object (`Source::chain_base`), so its depth,
+bytes and ordinals are those every reader finds, and a chain that is legal in
+the Store never fails the Save. A base can also be one that another writer
+built on the very object being stored, both stored after this Save looked for
+it: the similarity index names such a file, and a declared base that lost can be
+one. It is not taken: the object is stored whole, and loses to the stored one.
+That asks whether the object is located here; if its location was dropped from
+the cache since, the base is taken, the record would close a cycle, and the last
+check, selection or the read of the winner refuses the Commit once. Made again
+it succeeds.
+
+A chain's depth is counted from the records, each at the place its row gives,
+never from an ancestor list; for a page or leaf the handle rebuilt before, the
+count of that rebuild is kept with it. An earlier build can have left a chain
+past the cap, or one over the byte budgets. A reader that walks its records
+refuses it. A file or chunk past the cap whose list is short can still be read by
+that list, on the record that lost, until the list goes; it is not repaired.
+Such a chain is no base: a file or chunk, or a page, starts again at the root of
+the chain, and an inode leaf is stored whole. So is any object whose chain is
+longer than the longest one any policy allows (50 deltas), where no walk looks
+for a root. As a base it never fails the Save: every walk names these refusals
+from one list, which selection asks ([`encoding/limits.rs`](../../../../core/crates/layerfs-storage/src/encoding/limits.rs)).
+Damage that the walk meets before a limit (a cycle, another role or identity, a
+record that cannot be read) does fail it. A base that is not stored fails a page,
+and a leaf beside another one; a file, a chunk or a lone leaf goes without it.
+
+As the winner of an object of this Save, such a chain does fail it, once: the
+Save reads every winner before it goes on. Made again, the Commit finds the
+object stored and takes it as it is, unread. No build stores such a chain now;
+an older one that writes at the same moment can.
+
+One check does not trust selection
+([`publish/backstop.rs`](../../../../core/crates/layerfs-storage/src/save/publish/backstop.rs)):
+a base not stored yet just before a record on it is packed is noted, and lands
+before that record is sent; a leaf's refuses the Save (`delta base not stored
+yet`). Once another writer was found to have stored an object of this Save, the
+reader itself reads each delta back before its pack is sent, from the bytes to
+be sent and on the chain the Store has, and compares the identity: every limit
+of a reader is asked by the reader. A noted record that fails is stored FULL, in
+groups with the others that fail at the same check; any other refuses the Save
+(`delta does not read back on its stored chain`, with what the reader said). A
+batch whose own call learns of the first such loss only after the check, while
+an older wave lands or an earlier part of a split batch is sent, goes without
+this. That is safe: the base of each of its deltas was stored by then, chosen so
+or landed first, a stored chain never changes, and a chain that crosses an
+object of this Save is noticed while selection walks it. The next Save starts
+without this: what the handle keeps from a Save is as the Store has it. A
+refused Save stores nothing of that publication. The same Commit made again
+meets the other writers' records as stored bases and succeeds.
+
+PostgreSQL refuses a record whose depth, as the Save counted it, is past the
+Store's own cap, and one whose base is not stored where the Save found it when it
+packed the record
+([postgresql.md](../../engine/store/postgresql.md)). It does not count the
+chain again. A Save with one writer never reads back, so selection itself
+compares (#1477): the base of a file, a chunk or an inode leaf, also one of this
+Save's own that is still in flight, is read before the delta on it is made, and
+that read counts the records it walks. A base it
+finds at the cap or past it that was counted below carries no delta, and
+`counted_short` in the counters of the Save says so: it is 0 unless a count was
+wrong. That costs no read: the number is there. The byte budgets are asked of
+what the read charged too, for a base over one as a refusal for work
+(`work_exceeded`; a leaf whose base the reader itself refuses is only stored
+whole). So a wrong count that is not noticed is one whose chain, as the read
+found it, stays within the cap and the budgets. The read finds the records at
+the places this Save has kept. Were a kept place wrong, the count and the read
+could agree on the same wrong number, and a record past the cap could be stored;
+no way is known to make one wrong. A page has no second count to compare: its
+depth and its bytes are those of the read. For a page or leaf rebuilt before,
+the part below it is what was counted then, so an entry kept with a wrong count
+is noticed nowhere.
+
+A base can also be remembered and gone. A handle keeps the places of objects
+it located or stored in its locator cache from Save to Save (within one, also
+in the window and the ring locators), and nothing tells it when a location row
+is removed from outside while the Store is open. No Save asks for it again: the publication does, in statements
+it sends anyway, and refuses the Save (`delta base is no longer stored; nothing
+was stored`, [sqlite.md](../../engine/store/sqlite.md#objects),
+[postgresql.md](../../engine/store/postgresql.md#delta-chains)). The failed
+Save drops what the handle remembered, so the same Save made again finds no
+base there and stores the object whole. A Workspace Commit that needs the lost
+version for something else as well stays refused (`ObjectMissing`). Not noticed: a base whose row is there
+and whose pack bytes were damaged after this handle kept them in memory (only
+a read of the base could tell; bytes read from the Store are authenticated),
+and, where a chain is walked by its records (SQLite, or no ancestor list), a
+lost row further down the chain of a stored base, which cannot be read either.
+
+One writer alone never reads back. It can wait for a base of its own to land,
+though, and a Save of more objects than the 14,336 locations it keeps
+(`SAVE_PUBLISHED_LOCATORS`) may then send a few more statements to look up its
+own objects again.
+
+Measured at e11d8c8d0f (one sample per cell, SQLite and PostgreSQL alike): records,
 roots and depth histograms are identical in B1, B4, B6, B6e, B6n and A2;
 fewer packs leave stored bytes equal or lower (B1 −16,144 B, B6e −18%, B6n
 −22%, B4 −64 B, B6 and A2 equal).
@@ -219,7 +337,7 @@ Decoded ordinary group bodies are kept in a `GroupCache` of 512 KiB.
 | Re-base | a candidate chain at its depth cap or budgets restarts at the whole page at its root (depth one) instead of storing the page whole; that program is kept only when it is at most half the whole record, else the page is stored whole (#758 fix 4) | [`delta/program_page.rs`](../../../../core/crates/layerfs-storage/src/encoding/delta/program_page.rs) |
 | Metadata chain budgets | depth 8 by default; 65,536 canonical and 139,281 encoded bytes | [`src/policy.rs`](../../../../core/crates/layerfs-storage/src/policy.rs) |
 | Read | rebuild the body from the chain, look up all ordinals in one call, rebuild the leaf, check its id; a demand of several leaves prepares up to 128 leaves (1 MiB of bodies) ahead and looks up their ordinals together. With a chain memo, the leaves of one such window also share the elements they rebuild (the versions of a page a merge compares share most of a chain, #1409); a leaf rebuilt on a shared element is used only once that element passed its identity check, and is rebuilt in full otherwise | [`pool/read.rs`](../../../../core/crates/layerfs-storage/src/encoding/pool/read.rs) |
-| Chain memo | off unless the reader's owner asks (`PoolReader::with_chain_memo(bytes)`): a Save does (`SAVE_CHAIN_MEMO_BYTES`, at most 1 MiB; what it holds is taken off the 4 MiB of resolved objects, #1409) and the collector's mark does. The reader then keeps each chain element it rebuilt and checked against its identity (a program page's canonical bytes, a pooled leaf's body) with the depth, canonical bytes, record bytes and highest pack of the chain below it, and a later chain stops at the first element held. Only the Store's own representations are kept: a copy the Save has yet to publish may lose to another writer's, with another depth and other ordinals. The depth cap, the chain budgets and the visibility ceiling are applied to the kept figures, so every answer and refusal is that of a full walk. Two generations of half the byte limit each; the old one is dropped when the young one fills | [`pool/memo.rs`](../../../../core/crates/layerfs-storage/src/encoding/pool/memo.rs), [`pool/program_page.rs`](../../../../core/crates/layerfs-storage/src/encoding/pool/program_page.rs), [`pool/read.rs`](../../../../core/crates/layerfs-storage/src/encoding/pool/read.rs) |
+| Chain memo | off unless the reader's owner asks (`PoolReader::with_chain_memo(bytes)`): a Save does (`SAVE_CHAIN_MEMO_BYTES`, at most 1 MiB; what it holds is taken off the 4 MiB of resolved objects, #1409) and the collector's mark does. The reader then keeps each chain element it rebuilt and checked against its identity (a program page's canonical bytes, a pooled leaf's body) with the depth, canonical bytes, record bytes and highest pack of the chain below it, and a later chain stops at the first element held. Only the Store's own representations are kept: a copy the Save has yet to publish may lose to another writer's, with another depth and other ordinals. For the same reason the memo is not asked for an object while the Save has such a copy of it (`Source::unpublished`, #1439): the chain is measured on the copy it is read from. The depth cap, the chain budgets and the visibility ceiling are applied to the kept figures, so every answer and refusal is that of a full walk. Two generations of half the byte limit each; the old one is dropped when the young one fills | [`pool/memo.rs`](../../../../core/crates/layerfs-storage/src/encoding/pool/memo.rs), [`pool/program_page.rs`](../../../../core/crates/layerfs-storage/src/encoding/pool/program_page.rs), [`pool/read.rs`](../../../../core/crates/layerfs-storage/src/encoding/pool/read.rs) |
 
 The locator's role decides how tags 0 and 1 are read, so a Store written
 before program pages reads unchanged. Ordinary packs that may hold a

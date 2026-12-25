@@ -12,7 +12,7 @@
 //! enabled by its launcher (the docker machine's entry script).
 //!
 //! A Sandbox's own group holds no process ([`create`]): its init stages,
-//! daemon, command helpers and the commands with no exec id run in its leaf
+//! daemons and the commands with no exec id run in its leaf
 //! group `init` ([`leaf`]), and the commands with an exec id in their
 //! Workspace's `ws-<workspace>/exec-<exec>` group. So cgroup v2's
 //! no-internal-process rule lets it give the leaf and its Workspace groups
@@ -49,9 +49,9 @@ static TOLD_WORKSPACES: AtomicBool = AtomicBool::new(false);
 const LEAF: &str = "init";
 
 /// The leaf group below Sandbox group `sandbox` that holds every process of
-/// the Sandbox outside a command group: its two init stages and daemon
-/// (the helper spec's `cgroup`), each command's helper, and the commands
-/// with no exec id. One `cgroup.kill` on `sandbox` still ends them all.
+/// the Sandbox outside a command group: its two init stages and daemons
+/// (the helper spec's `cgroup`) and the commands with no exec id. One
+/// `cgroup.kill` on `sandbox` still ends them all.
 pub fn leaf(sandbox: &Path) -> PathBuf {
     sandbox.join(LEAF)
 }
@@ -200,14 +200,19 @@ fn remove_tree(directory: &Path) -> io::Result<()> {
     }
 }
 
+/// The group of the commands of Workspace `workspace`, below its Sandbox's
+/// group `sandbox`: made with its first command ([`create_exec`]), removed
+/// when the Workspace goes ([`remove_workspace`]).
+fn workspace_path(sandbox: &Path, workspace: &str) -> PathBuf {
+    sandbox.join(format!("ws-{workspace}"))
+}
+
 /// The group of one command (compute-plane 2.0 §5.3), below its Sandbox's
 /// group `sandbox`: `ws-<workspace>/exec-<exec>`, mirroring the home's
 /// `workspace/<id>/exec/<id>.json`. One `cgroup.kill` on `ws-<workspace>`
 /// ends a Workspace's commands.
 pub(crate) fn exec_path(sandbox: &Path, workspace: &str, exec: &str) -> PathBuf {
-    sandbox
-        .join(format!("ws-{workspace}"))
-        .join(format!("exec-{exec}"))
+    workspace_path(sandbox, workspace).join(format!("exec-{exec}"))
 }
 
 /// Makes command group `directory` (its Workspace's group with it), new: a
@@ -232,8 +237,9 @@ pub(crate) fn create_exec(directory: &Path) -> io::Result<()> {
     }
 }
 
-/// Removes command group `directory` if nothing of it runs, then its
-/// Workspace's group when that is empty too; one look, no wait. A group's
+/// Removes command group `directory` if nothing of it runs; one look, no
+/// wait. Its Workspace's group stays for the next command: another command of
+/// the Workspace may be between the two `mkdir`s of [`create_exec`]. A group's
 /// `populated` drops when its last process has exited, not when it is
 /// reaped, but not in order with its parent being told: since Linux 6.19
 /// (d245698d727a) an exiting task leaves its cgroup after `exit_notify`, at
@@ -246,23 +252,21 @@ pub(crate) fn create_exec(directory: &Path) -> io::Result<()> {
 /// with its Sandbox.
 ///
 /// KNOWN GAP (owner decision): on Linux 6.19 or later an uncancelled
-/// command's one look here can leave its group, empty, until the Sandbox
-/// ends; a bounded wait on `cgroup.events` in the exec return path would
-/// close it at a cost in exec latency. KNOWN GAP (owner decision): removing
-/// the Workspace's group can race another command of the same Workspace
-/// between the two `mkdir`s of [`create_exec`] (its `ws-<id>` found, then
-/// removed here, then its `exec-<id>` refused `ENOENT`): that command fails,
-/// reported, never retried. Fixes: stop removing `ws-<id>` per command (the
-/// Sandbox's end removes it), or a cross-process lock around a Workspace
-/// group's create and remove.
+/// command's one look here can leave its group, empty, until its Workspace
+/// goes; a bounded wait on `cgroup.events` in the exec return path would
+/// close it at a cost in exec latency.
 pub(crate) fn remove_exec(directory: &Path) {
-    if populated(directory).ok() != Some(0) || fs::remove_dir(directory).is_err() {
-        return;
+    if populated(directory).ok() == Some(0) {
+        let _ = fs::remove_dir(directory);
     }
-    if let Some(workspace) = directory.parent() {
-        // another command of the Workspace may still have its group
-        let _ = fs::remove_dir(workspace);
-    }
+}
+
+/// Removes the group of Workspace `workspace`'s commands below Sandbox group
+/// `sandbox`, with the empty command groups left in it, once the Workspace
+/// is gone: no command of it starts any more. A group something still runs
+/// in stays, and ends with its Sandbox.
+pub(crate) fn remove_workspace(sandbox: &Path, workspace: &str) {
+    let _ = remove_tree(&workspace_path(sandbox, workspace));
 }
 
 /// One command's group as its stop handle names it (`crate::runtime::cancel`).

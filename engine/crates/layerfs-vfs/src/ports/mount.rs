@@ -1,12 +1,13 @@
 //! External engine/Store boundaries; the receive worker running a request
 //! awaits its ports.
 use crate::{
-    BaseView, KernelDirectoryWindow, KernelMutationOutcome, KernelReadFailure, KernelReadOperation,
-    KernelReadOutcome, KernelVisitRequest, KernelWindow, VisitFacts, WorkspaceError, WriteData,
+    requests::Declined, BaseView, KernelDirectoryWindow, KernelMutationOutcome, KernelReadFailure,
+    KernelReadOperation, KernelReadOutcome, KernelVisitRequest, KernelWindow, NameBytes,
+    VisitFacts, WorkspaceError, WriteData,
 };
 use layerfs_overlay::{
     KernelCookieOffer, KernelDirectoryAttribute, KernelDirectoryAttributeCandidate,
-    KernelDirectoryAttributeScope, KernelMount, OverlayError, Publication,
+    KernelDirectoryAttributeScope, KernelDirectoryRead, KernelMount, OverlayError, Publication,
 };
 use std::{
     error::Error,
@@ -153,17 +154,24 @@ impl Error for Fenced {}
 /// an engine token acquires no new lease and does not release its backed owner.
 pub struct ServiceReply<T> {
     value: T,
-    _completion: Box<dyn Send + Sync>,
+    _completion: Arc<dyn Send + Sync>,
 }
 impl<T> ServiceReply<T> {
-    pub fn new(value: T, completion: impl Send + Sync + 'static) -> Self {
+    pub fn new(value: T, completion: Arc<dyn Send + Sync>) -> Self {
         Self {
             value,
-            _completion: Box::new(completion),
+            _completion: completion,
         }
     }
     pub fn get(&self) -> &T {
         &self.value
+    }
+}
+impl<T: Clone> ServiceReply<Arc<T>> {
+    /// The projection as its request's own value; its receipt ends here.
+    /// Copied only while another consumer still shares it.
+    pub fn into_owned(self) -> T {
+        Arc::unwrap_or_clone(self.value)
     }
 }
 
@@ -196,9 +204,7 @@ pub trait RequestServices: Send + Sync {
         mount: KernelMount,
         serial: u64,
         handle: u64,
-        offset: u64,
-        after: Option<Vec<u8>>,
-        attributes: bool,
+        read: KernelDirectoryRead,
     ) -> ServiceFuture<'_, ServiceReply<Arc<KernelDirectoryWindow>>>;
     /// The accepted cold READDIRPLUS prefix's current inode overrides, read
     /// in one owner visit after releasing its Store reader.
@@ -213,7 +219,7 @@ pub trait RequestServices: Send + Sync {
     fn publish_cookies(
         &self,
         offer: KernelCookieOffer,
-        names: Vec<Vec<u8>>,
+        names: Vec<NameBytes>,
     ) -> ServiceFuture<'_, ServiceReply<()>>;
     /// RELEASEDIR as one owner job: the open descriptor is found and closed.
     fn close_directory(
@@ -285,12 +291,13 @@ pub trait RequestServices: Send + Sync {
     ) -> ServiceFuture<'_, ServiceReply<()>>;
     /// One unused inode serial for a creating mutation. Local while the bound
     /// Workspace's reserved range lasts; a refill is one bounded allocator
-    /// write that never waits, and one call makes at most one. `None` is that
-    /// allocator's exact contended refusal with no local range: nothing was
-    /// reserved and no mutation was attempted. An implementation may also
-    /// refill early while a range lasts; an error from that attempt other
-    /// than contention is returned after its serial was taken.
-    fn reserve_serial(&self) -> Result<Option<u64>, ServiceError>;
+    /// write that never waits, and one call makes at most one. The inner error
+    /// is that allocator's definite refusal with no local range, `Contended`
+    /// or `NoSpace`: nothing was reserved and no mutation was attempted. An
+    /// implementation may also refill early while a range lasts; an error from
+    /// that attempt other than such a refusal is returned after its serial was
+    /// taken.
+    fn reserve_serial(&self) -> Result<Result<u64, Declined>, ServiceError>;
     /// Releases one publication ticket after its single reply attempt.
     fn reply_attempted(&self, publication: Publication) -> ServiceFuture<'_, ServiceReply<()>>;
 }

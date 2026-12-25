@@ -87,13 +87,13 @@ impl OwnerClient {
             db.read_captured(reader, serial, offset, length)
         })
     }
-    pub fn captured_run(
+    pub fn captured_runs(
         &self,
         route: Route,
         cursor: Box<layerfs_overlay::CapturedRunCursor>,
-    ) -> Result<layerfs_overlay::CapturedRunReply, OwnerError> {
+    ) -> Result<Vec<layerfs_overlay::CapturedRunReply>, OwnerError> {
         self.call(route, ServiceClass::General, None, move |db| {
-            db.captured_run_step(*cursor)
+            db.captured_runs(*cursor)
         })
     }
     pub fn reader_inode(

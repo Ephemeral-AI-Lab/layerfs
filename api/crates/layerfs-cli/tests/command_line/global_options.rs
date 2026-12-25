@@ -113,8 +113,8 @@ fn out(home: &std::path::Path, line: &[&str]) -> (Option<i32>, String, String) {
 
 #[test]
 fn home_get_prints_the_form_asked_and_a_refusal_is_one_line_on_stderr() {
-    let home = tempdir("forms");
-    std::fs::remove_dir_all(&home).unwrap();
+    let fresh = tempdir("forms");
+    let home = fresh.join("home");
     // no home yet: the short form says what is wrong and the fix
     let (code, stdout, stderr) = out(&home, &["home", "get"]);
     assert_eq!((code, stderr.as_str()), (Some(0), ""));
@@ -184,5 +184,5 @@ fn home_get_prints_the_form_asked_and_a_refusal_is_one_line_on_stderr() {
         "{}",
         text(&piped.stdout)
     );
-    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(fresh).unwrap();
 }

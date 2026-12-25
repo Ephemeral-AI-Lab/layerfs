@@ -11,7 +11,8 @@ use layerfs_store_service::{Owner, OwnerClient, OwnerConfig};
 use layerfs_telemetry::timer::Timing;
 use layerfs_vfs::{
     BaseView, CanonicalClient, CapturedFileAttempt, CapturedFileCustody, CapturedFileEdits,
-    InodeSerials, Operation, Outcome, Position, Time, Workspace, WorkspaceResult,
+    InodeSerials, Operation, Outcome, OverlayOperationRecords, Position, Time, Workspace,
+    WorkspaceResult,
 };
 use std::{
     cell::Cell,
@@ -29,6 +30,29 @@ pub const TIME: Time = Time {
 };
 pub const CONTEXT: u32 = 0x4346_0000;
 pub const EDITS: u32 = 0x4346_0001;
+/// The sealed edit plan, read from its records: 64 edits to a record, which has
+/// the number of its first edit as its key.
+pub fn plan(client: &OwnerClient, scope: IndexedOperationRecordScope) -> Vec<Edit> {
+    let (mut edits, mut after) = (Vec::new(), None);
+    loop {
+        let (rows, _) = client
+            .operation_record_entries_after(scope, EDITS, after)
+            .unwrap()
+            .value;
+        let Some((last, _)) = rows.last() else {
+            return edits;
+        };
+        after = Some(*last);
+        for (key, value) in rows {
+            assert_eq!(key[..8], (edits.len() as u64).to_be_bytes());
+            assert_eq!((edits.len() % 64, value[0]), (0, 2));
+            for edit in value[1..].chunks(24) {
+                let number = |at: usize| u64::from_be_bytes(edit[at..at + 8].try_into().unwrap());
+                edits.push(Edit::new(number(0), number(8), number(16)));
+            }
+        }
+    }
+}
 pub struct Objects {
     pub store: Store,
     pub calls: Mutex<BTreeMap<ObjectId, u64>>,

@@ -1,7 +1,7 @@
 //! What `commit list` and `commit diff --with patch` say when they show
 //! nothing (shop runs, 2026-12-11): a fresh fork's empty list names the node
 //! it was forked at, and a modified file with no patch says why.
-use crate::common::{bare_layerfs, run, run_with_stdin, tempdir, text};
+use crate::common::{bare_layerfs, remove_home, run, run_with_stdin, tempdir, text};
 use layerfs_home::json;
 use layerfs_protocol::sdk::SdkValue;
 use std::path::Path;
@@ -167,6 +167,8 @@ fn an_empty_list_and_a_missing_patch_say_why() {
         alone.contains("\n-      \"version\": \"1.0.9\",\n+      \"version\": \"2.0.9\",\n"),
         "{alone}"
     );
+    std::fs::remove_dir_all(source).unwrap();
+    remove_home(&home);
 }
 
 /// A message `commit list` cuts short (Quarry v4, 2026-12-12) ends in `…`
@@ -208,6 +210,8 @@ fn a_cut_message_ends_in_an_ellipsis_and_takes_no_column() {
     };
     let flag = items[1].get("message_truncated");
     assert_eq!(flag, Some(&SdkValue::Bool(true)), "{rows:?}");
+    std::fs::remove_dir_all(source).unwrap();
+    remove_home(&home);
 }
 
 /// A fork of a task Branch lists none of that Branch's Commits (Quarry v4,
@@ -243,4 +247,6 @@ fn a_fork_of_a_task_branch_lists_only_its_own_commits() {
     assert_eq!(items.len(), 1, "{rows:?}");
     let dev = json::parse(&ok(call(&home, &["branch", "get", "s/p", "dev", "--json"]))).unwrap();
     assert_eq!(rows.get("forked_from"), dev.get("commit"), "{rows:?}");
+    std::fs::remove_dir_all(source).unwrap();
+    remove_home(&home);
 }

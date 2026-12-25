@@ -22,7 +22,9 @@ pub struct Storage {
     pub(crate) work: crate::save::Work,
     policy: StoragePolicy,
     capacities: StorageCapacities,
-    pub(crate) candidates: RefCell<Candidates>,
+    /// The signature ring, made at this handle's first Save: one that only
+    /// reads has none.
+    pub(crate) candidates: RefCell<Option<Candidates>>,
     pub(crate) reservations: crate::ReservationBlocks,
     /// The unused pack ids and ordinals of the last Save that finished on
     /// this handle, which the next Save uses before it reserves (#768).
@@ -80,7 +82,7 @@ impl Storage {
             work: crate::save::Work::default(),
             policy,
             capacities,
-            candidates: RefCell::new(Candidates::new()?),
+            candidates: RefCell::new(None),
             reservations,
             kept: Cell::new(None),
             keeps_ordinals: false,
@@ -220,6 +222,18 @@ impl Storage {
     /// level-by-level read, so a broken hint invariant fails a check (#758).
     pub fn set_strict_hints(&self, strict: bool) {
         self.source.strict_hints.set(strict);
+    }
+    /// For tests only: whether a Save stores a base of its own before it
+    /// chooses a delta on it (the default). Off, only the check at
+    /// publication keeps such a delta out of the Store (#1439).
+    pub fn set_save_settles(&self, settles: bool) {
+        self.source.save_settles.set(settles);
+    }
+    /// For tests only: before every `nth` check of a delta's base all the Save
+    /// made is stored, as where a choice is kept across a landing (#1439); 0
+    /// never.
+    pub fn set_lands_late(&self, nth: u32) {
+        self.source.lands_late.set((nth, 0));
     }
     /// Cumulative operation counts, labelled diagnostics; no timing claims.
     pub fn diagnostics(&self) -> Diagnostics {

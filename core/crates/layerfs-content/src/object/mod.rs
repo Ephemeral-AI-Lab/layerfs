@@ -11,6 +11,7 @@ mod id;
 mod lru;
 mod output;
 mod predecessor;
+mod recency;
 mod verified;
 
 pub use super::verify::decode::decode_references;
@@ -23,7 +24,7 @@ pub use codec::{
     canonical_len, decode_bytes_object, encode_bytes_object, encode_bytes_object_to, BYTES_KIND,
     HEADER_LEN, MAX_PAYLOAD_BYTES, OBJECT_MAGIC, VALUE_LEN_BYTES,
 };
-pub use id::{IdentityStream, ObjectId, DIGEST_BYTES, OBJECT_DOMAIN};
+pub use id::{IdentityHasher, IdentityMap, IdentityStream, ObjectId, DIGEST_BYTES, OBJECT_DOMAIN};
 pub use inode_leaf::{
     decode_inode_value, decode_pooled_body, decode_pooled_value, encode_inode_value,
     encode_pooled_value, pooled_body, pooled_physical_length, rebuild_leaf, InodeKind, InodeLeaf,
@@ -35,4 +36,5 @@ pub use output::{DiscardingConsumer, FinalizedConsumer, FinalizedObject, ObjectP
 pub use predecessor::{
     AdvisoryPredecessor, AdvisoryPredecessors, PredecessorProvenance, MAXIMUM_ADVISORY_PREDECESSORS,
 };
+pub use recency::Recency;
 pub use verified::VerifiedObject;

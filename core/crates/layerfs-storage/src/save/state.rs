@@ -4,8 +4,9 @@ use crate::{
     encoding::{
         delta::{
             candidates::Candidates,
+            losing::LosingBases,
             read::ChainCounters,
-            select::{DeltaCounters, DepthCache, LosingBases},
+            select::{DeltaCounters, DepthCache},
         },
         pool::PoolReader,
         regions::RegionPool,
@@ -140,6 +141,8 @@ pub(super) struct State<'a> {
     pub(super) stored_full: Resolved,
     /// Whole-file objects waiting for this Save to publish their delta base.
     pub(super) deferred: super::prepare::deferred::Deferred,
+    /// Unsent records whose delta base is in a wave in flight.
+    pub(super) unsettled: super::publish::unsettled::Unsettled,
     /// Values this Save assigned and has not published yet, by ordinal.
     pub(super) values: BTreeMap<u32, [u8; INODE_VALUE_BYTES]>,
     /// Fingerprint of each value this Save assigned and the ordinal it got.
@@ -192,10 +195,15 @@ impl<'a> State<'a> {
     pub(super) fn new(storage: &'a Storage) -> StorageResult<Self> {
         // The candidate ring loads at its first use, not here (#352 record
         // 034, S1-b; `Candidates::ensure_loaded`).
-        let mut candidates = storage
+        let mut held = storage
             .candidates
             .try_borrow_mut()
             .map_err(|_| crate::StorageError::Integrity("one save per storage handle"))?;
+        let ring = match held.take() {
+            Some(ring) => ring,
+            None => Candidates::new()?,
+        };
+        let mut candidates = RefMut::map(held, |held| held.insert(ring));
         candidates.begin_save();
         let Carried {
             pages: resolved,
@@ -215,6 +223,7 @@ impl<'a> State<'a> {
             resolved,
             stored_full: Resolved::new(SAVE_PENDING_BASE_BYTES),
             deferred: Default::default(),
+            unsettled: Default::default(),
             values: BTreeMap::new(),
             value_memo: BTreeMap::new(),
             pool_stats: crate::save::PoolCounters::default(),

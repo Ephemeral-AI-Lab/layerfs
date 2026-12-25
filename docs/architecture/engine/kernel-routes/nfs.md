@@ -39,7 +39,7 @@ The daemon starts it and has the host's own NFS client mount it.
 | `Server::stop` | Stop accepting, shut down and join every connection, then `Kernel::release`: descriptors first, then lookup references. The engine mount stays with the caller | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | `Kernel` | What a FUSE kernel would hold for a stateless client: one lookup reference per handed-out serial, implicit file and directory descriptors with the facts last published through them, a parent index for `..` | [`references.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/references.rs) |
 | Verifier | One WRITE/COMMIT verifier per export, from the clock and process id under a random key | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
-| Futures | Run to completion on the connection thread; not ready parks the thread until woken | [`wait.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/wait.rs) |
+| Futures | Run to completion on the connection thread; not ready parks the thread until woken | [`wait.rs`](../../../../engine/crates/layerfs-vfs/src/ports/wait.rs) |
 
 Every NFSv3 procedure is served; MKNOD answers `NFS3ERR_NOTSUPP`, and a
 read-only export answers each changing procedure `NFS3ERR_ROFS`
@@ -97,7 +97,7 @@ The same serial always encodes to the same bytes for one mount. The tag key is
 drawn once per export; it makes guessing costly and does not authenticate.
 `fileid` in every `fattr3`, READDIR entry, `.` and `..` is the inode number
 the FUSE route shows for the same serial: 1 for the mount's root, the serial
-plus one for any other ([`inode.rs`](../../../../engine/crates/layerfs-vfs/src/operations/kernel/inode.rs),
+plus one for any other ([`number.rs`](../../../../core/crates/layerfs-content/src/filesystem/name/number.rs),
 [`attributes.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/attributes.rs)).
 A git index written through a host mount therefore matches a Sandbox's FUSE
 mount (#1254). Handles still carry the serial.
@@ -235,14 +235,15 @@ A `._` name the view holds (a file committed under that name, or made in the
 view by another route) is an ordinary Workspace file, never hidden: READDIR
 lists it, and LOOKUP, GETATTR, READ, WRITE, SETATTR, REMOVE and RENAME reach
 the engine as for any other name, so the two agree. To decide, LOOKUP, CREATE,
-REMOVE and RENAME of a `._` name ask the view first (one engine LOOKUP, also
-for a name that turns out to be a companion's or absent); only a name the view
-does not hold uses the companions.
+REMOVE, RENAME and a companion's LINK of a `._` name ask the view first (one
+engine LOOKUP, also for a name that turns out to be a companion's or absent);
+only a name the view does not hold uses the companions.
 
 | Case | Answer |
 | --- | --- |
 | CREATE of a `._` name the view holds | The ordinary CREATE of that file: UNCHECKED opens it (applying a requested size), GUARDED and EXCLUSIVE answer `NFS3ERR_EXIST`. No companion is made, so nothing shadows it; the attributes a macOS client then stores there go into the Workspace file and a Commit captures them, as on any NFSv3 server |
 | RENAME onto a `._` name the view holds | An ordinary RENAME that replaces it; onto a `._` name the view lacks it stays `NFS3ERR_ACCES` |
+| LINK of a companion onto a `._` name the view holds | `NFS3ERR_ACCES`; no companion name is added, so nothing shadows it |
 | EXCLUSIVE CREATE of a `._` name the view lacks | A new companion remembers its verifier in `Table::verifiers` under `(directory, name)` as for an ordinary CREATE (bounded by `VERIFIERS_HELD`); a retransmission with the same verifier returns that companion unchanged, while GUARDED or a different verifier answers `NFS3ERR_EXIST` |
 | A companion whose name the view gains later (an install, another route) | The real file answers that name; the companion is unreachable by it and goes with the export or orphan reclamation |
 

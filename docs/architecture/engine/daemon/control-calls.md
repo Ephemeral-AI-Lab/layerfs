@@ -17,7 +17,7 @@ once on its connection's worker thread; a refusal is
 
 | `Request` | Daemon action | Source |
 | --- | --- | --- |
-| `Mount`, `MountNamed` | Bind: overlay file, Store reader, registry entry. `MountNamed` finds the Branch by project and Branch name on the new Workspace's own reader; a miss withdraws the admission | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs), [`run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/run.rs) |
+| `Mount`, `MountNamed` | Bind: overlay file, pool mount closing token (readers borrowed per demand from the daemon pool, none opened at mount), registry entry. `MountNamed` finds the Branch by project and Branch name on the Store's writer (PostgreSQL) or a pooled reader borrowed for the lookup (SQLite); a miss withdraws the admission | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs), [`run.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/bind/run.rs) |
 | `Attach`, `AttachNamed`, `AttachWith` | Kernel mount over FUSE or NFS; `AttachNamed`, and `AttachWith` when it carries a name, use the Workspace's name as the mount home folder. `AttachWith { target: Some(path) }` (host mode `--path`; record kind 23, while a target-less `AttachWith` keeps kind 22; with `allow_other: true` they are kinds 25 and 24, so a default attach's bytes are unchanged) mounts on an explicit directory instead: `checked_mount_target` (absolute, no `.`/`..`, not `/`, at most `MOUNT_DIRECTORY_LIMIT` bytes) before send; the daemon refuses `Invalid` at `attach:target`, before any effect, a target that is missing, a symbolic link, not a directory, already a mount point (its device differs from its parent's), on 9p (Linux; WSL2 serves the Windows drives under `/mnt` with it, and fusermount3 mounts on none), not empty, or held by another Workspace of this daemon, adopts it under its canonical path (Ready's `directory`) and holds it (`Targets::reserve`: every filesystem check runs outside the daemon's target lock, which is held only to read or insert into the held set, so a target under a hung mount stalls only its own attach and a release never waits on I/O; two attaches that pass the checks meet at the insert, the second refused), until that Workspace's kernel is known detached or its binding goes (a retained or uncertain attach keeps it held); a binding that cannot take the hold refuses the attach before any kernel effect, and a poisoned registry answers `Poisoned`. Known gap, a documented follow-up: the mount-point check compares `st_dev` with the parent only, so a bind mount of the same filesystem is not detected; never creates it and never removes it at unmount or on a failed attach; a name it also carries plays no part in the path. `AttachWith { writeback: true }` negotiates the FUSE writeback cache; the NFS route, a daemon without FUSE serving and a kernel that does not offer it refuse `SdkRefused` `Unsupported` (detail `phase: attach:writeback`, `released`), after an unmount released the bind, since the caller sends none: with discard when no kernel connection or export ever served the binding (its overlay holds only its bind's marker-frontier whiteouts), so `released: false` then means only a failed close; without discard for one served before, kept with `released: false` when it has changes. `AttachWith { allow_other: true }` (a host mount's `--allow-other`, #1207) adds `allow_other` to the `fuse-user` route's `fusermount3` options; it is refused the same way at `attach:allow-other`, before any kernel effect, when the daemon's mounts are not `Mounting::User` or `/etc/fuse.conf` does not hold `user_allow_other` (read by `layerfs_os::share`; the message names the line and `share::ADD_USER_ALLOW_OTHER`, the commands that add it safely, #1227). Only a binding a plain Attach could still admit is released; any other (attached, busy or in custody) is refused as a second Attach is, with no effect | [`attach.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/fuse/attach.rs), [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs), [`kernel.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/kernel.rs), [`writeback.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/writeback.rs) |
 | `Drain` | A writeback Workspace: write out the kernel's dirty pages of every file open for writing, each opened by a name the kernel gave it ([FUSE](../kernel-routes/fuse.md#writeback-mounts)), answered `Drained(token)`; a refusal is at `drain`: `Busy` for a file it cannot reach, `Failed` for a failed `fsync` ([FUSE](../kernel-routes/fuse.md#writeback-mounts)). Nothing for any other bound Workspace. The control route sends it before `Status`; the reserved recovery slot serves it as it serves `Status` and `Unmount`. It lasts as long as the kernel's write-out of the dirty bytes | [`writeback.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/writeback.rs) |
 | `Commit` | A writeback Workspace drains first ([Commit](../commit/README.md)); capture, construct, merge or publish, install; after the answer, what the released reader left is handed to the [reclaim thread](../overlay/lifetimes.md#maintenance) | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
@@ -60,7 +60,7 @@ Mount                                  Attach (FUSE, Linux)
    insert Entry::Binding                root serial of the bound base
  Store::bind(owner, workspace, branch)  prepare_serials (before any
    copy template -> <n>.sqlite,           kernel request can create)
-   open Store reader                    job: kernel_mount(root)
+   pool mount token (no open)           job: kernel_mount(root)
  Entry::Bound { Idle, Unattached,       serving.register(mount)
    epoch 1 }                            KernelSession::attach: mount,
  reply Bound { token, binding }           handshake, every loop entered
@@ -90,6 +90,18 @@ path. A parent still linked elsewhere is named by its live path. A binding
 for the same inode on another page
 suppresses its inode row only if that binding is in scope. Exhausting the subtree
 proves absence. A directory-walk limit leaves the report partial.
+
+A change report, with or without a path filter and on every page, lists the
+active generation's rows. The changes a Commit captured are not among them
+until it publishes them or, refused, folds them back, though they are still
+uncommitted. A Commit whose merge conflicted does neither: it leaves the
+merge as the local base, in no row, until a later Commit publishes it. So the
+report is `partial` when its first state read finds a capture in flight
+(`captured`) or folding back (`consolidating`), when the local base is not the
+root the Workspace is bound to, or when the active generation at its end is
+not the one it began with: a Commit captured in between. Each page checks its
+own reads
+([`changed.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/changed.rs)).
 
 | Call | Reads | Settles |
 | --- | --- | --- |
@@ -161,17 +173,22 @@ else stream active entries and inodes (64-row windows):
   changed name -> parent path + name;  changed file -> its path
   base directory whose mode moved -> its path
   base paths: bounded base walk (WALK 4096, DEPTH 256)
+state job again after the windows: active moved -> never clean, truncated
 reply Dirty(DirtyReport { paths <= 256, inodes, entries,
                           pending_merge, truncated })
 ```
 
 The check is an observation before admission; a write after it is closed
 with the Workspace. No-op rows (an unbound local inode, a base directory
-with an unchanged mode) neither refuse nor truncate. A failed Commit's
-capture still folding back (`consolidating`) is a change: it refuses and sets
-`truncated`, since its paths are not in the active windows. The whole Unmount
-runs under a maintenance hold, and a refused one hands the queue back to the
-reclaim thread as the hold ends
+with an unchanged mode) neither refuse nor truncate. An in-flight capture
+(`captured`) or a failed Commit's capture folding back (`consolidating`)
+refuses unmount and sets `truncated`. The active windows still list later
+changes but cannot enumerate the captured paths. A Commit that captures while
+the check reads does the same: the check compares the active generation at its
+end with the one it began with, since a refused Commit gives its changes back.
+If that Commit published, nothing it captured is left, and an Unmount with no
+later change closes. The whole Unmount runs under a maintenance hold, and a
+refused one hands the queue back to the reclaim thread as the hold ends
 (#679, [`normal.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/normal.rs)).
 Force skips it. Source:
 [`dirty.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/dirty.rs).

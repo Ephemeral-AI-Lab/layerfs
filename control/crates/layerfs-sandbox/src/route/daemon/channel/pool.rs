@@ -14,7 +14,10 @@
 //! the limit is [`CONNECTIONS`] again, so a long-lived process is not held
 //! to a spike's limit, and a refused open lowers it once more. Opening a
 //! connection is not an attempt of any operation: nothing is sent before
-//! the connection is ready.
+//! the connection is ready. The daemon's reserved slot, which it gives a
+//! connection when every ordinary one is taken and closes after one request,
+//! is no connection of a pool: its Hello says so ([`DaemonPhase::Recovery`]),
+//! it is given back at once and the open counts as refused.
 use crate::internal::Control;
 use crate::route::daemon::channel::fence::Fence;
 use layerfs_home::reply::outcome::{failed, refused};
@@ -224,6 +227,30 @@ fn notice_refusal(notice: AdmissionNotice) -> SdkRefusal {
     }
 }
 
+/// The refusal of an open the daemon answered on its reserved slot: every
+/// ordinary one is taken. Only Hello was sent, so nothing was attempted. An
+/// admission notice's refusal names the resource and its counts, which
+/// `sandbox.get` reads as a daemon that does not answer; this one answered,
+/// so neither is named.
+fn reserved_refusal() -> SdkRefusal {
+    SdkRefusal {
+        code: "Capacity".to_owned(),
+        message: "the Sandbox's daemon has no vacant control slot: other calls hold every ordinary one. The call was not admitted; retrying is safe"
+            .to_owned(),
+        detail: SdkValue::map([
+            ("retryable", SdkValue::Bool(true)),
+            (
+                "retry_after",
+                SdkValue::Int(i64::from(crate::lifecycle::serve::IDLE_TTL_MS)),
+            ),
+            (
+                "admission",
+                SdkValue::text(AdmissionReason::NoPoolSlot.as_str()),
+            ),
+        ]),
+    }
+}
+
 /// Whether this refusal says nothing was attempted and a later open may
 /// succeed. Only these exact refusals are retried.
 fn retryable(refusal: &SdkRefusal) -> bool {
@@ -252,7 +279,8 @@ impl Dial {
     /// at `deadline` rather than kept waiting. The connection keeps those I/O
     /// waits for the one bounded call made on it. Nothing is retried and no
     /// admission wait applies: a daemon that refuses or does not answer is
-    /// reported as it came.
+    /// reported as it came. The daemon's reserved slot will do for that one
+    /// call when it is of the recovery set, as the capacity read is.
     pub fn open_within(&self, within: Duration) -> Result<(Control, Fence), SdkRefusal> {
         let deadline = Instant::now() + within;
         let remaining = || {
@@ -291,7 +319,12 @@ impl Dial {
             }))
             .map_err(failed)?;
         match hello {
-            Reply::Hello(status) if status.phase == DaemonPhase::ControlReady => {
+            Reply::Hello(status)
+                if matches!(
+                    status.phase,
+                    DaemonPhase::ControlReady | DaemonPhase::Recovery
+                ) =>
+            {
                 Ok((control, fence))
             }
             _ => Err(refused("StaleSandbox", "saved daemon is not ControlReady")),
@@ -314,7 +347,9 @@ impl Dial {
 
     /// [`Dial::hello_once`], with the connection kept when the daemon
     /// answered Hello ready (`ControlReady`): its I/O waits cleared, it is a
-    /// pool's first connection, so a reopen takes no second control slot.
+    /// pool's first connection, so a reopen takes no second control slot. One
+    /// on the reserved slot (`Recovery`) is ended: the daemon answers, and a
+    /// connection for the calls that follow is still to be waited for.
     pub fn hello_kept(&self, within: Duration) -> (Heard, Option<Control>) {
         let deadline = Instant::now() + within;
         let remaining = || {
@@ -445,6 +480,10 @@ impl Dial {
             .map_err(failed)?
         {
             Reply::Hello(status) if status.phase == DaemonPhase::ControlReady => Ok(control),
+            Reply::Hello(status) if status.phase == DaemonPhase::Recovery => {
+                end_session(control);
+                Err(reserved_refusal())
+            }
             _ => Err(refused("StaleSandbox", "saved daemon is not ControlReady")),
         }
     }

@@ -343,7 +343,9 @@ The workflow's §5 keeps the cache-credit failure these rules came from.
 
 - **One attempted operation.** No automatic retry, busy handler,
   refresh/reprepare or failed-operation replay; readiness waits are not
-  retries. Preserve exact failure, uncertainty and custody: no guessed resend,
+  retries. The one exception is a SQLite write's `BEGIN IMMEDIATE`, which
+  waits up to 1 second in all when SQLite is busy, with the writer lane held.
+  Preserve exact failure, uncertainty and custody: no guessed resend,
   deletion or success.
 - **No test command runs longer than 2 minutes.** Build first (`--no-run`) so
   compilation is not mistaken for a slow test, then run each selection under

@@ -5,7 +5,7 @@ use super::{
     Fetch,
 };
 use crate::{
-    encoding::{codec::DecompressionWorkspace, delta::read::stored_base, GroupCache},
+    encoding::{codec::DecompressionWorkspace, delta::read::stored_base, limits, GroupCache},
     error::{StorageError, StorageResult},
     location::{ObjectLocation, Source},
 };
@@ -46,7 +46,8 @@ pub(crate) fn chains_each(
         }
         source.prefetch_groups(&frontier, packs)?;
         frontier.sort_unstable_by_key(|row| (row.pack_id, row.group_number, row.record_number));
-        let mut next = BTreeSet::new();
+        // Each base to walk next, and a record that names it.
+        let mut next = BTreeMap::new();
         let mut edges = Vec::new();
         let mut from = 0;
         let mut decodes = 0;
@@ -100,7 +101,7 @@ pub(crate) fn chains_each(
                     source.note(|c| c.chain_unhinted_roots += 1);
                 }
                 edges.extend(base.map(|base| (*location, base)));
-                next.extend(base);
+                next.extend(base.map(|base| (base, *location)));
                 if let Some(base) = base {
                     bases.insert(location.object_id, base);
                 }
@@ -115,7 +116,7 @@ pub(crate) fn chains_each(
             from = end;
         }
         source.note(|c| c.prefetch_group_decodes += decodes);
-        let ids: Vec<ObjectId> = next.into_iter().collect();
+        let ids: Vec<ObjectId> = next.keys().copied().collect();
         let ahead = source.chain_ahead(&ids, &edges, packs, groups, workspace);
         source.locate(&[ids.as_slice(), ahead.as_slice()].concat())?;
         frontier = Vec::new();
@@ -127,7 +128,7 @@ pub(crate) fn chains_each(
                 failed.insert(id, error);
                 continue;
             }
-            match source.base_location(id, i64::MAX)? {
+            match source.chain_base(&next[&id], id, i64::MAX)? {
                 Some(location) => frontier.push(location),
                 None => {
                     visited.insert(id);
@@ -140,7 +141,7 @@ pub(crate) fn chains_each(
         if visited.insert(location.object_id) {
             failed.insert(
                 location.object_id,
-                StorageError::Integrity("prefetch dependency depth"),
+                StorageError::Integrity(limits::FETCH_DEPTH),
             );
         }
     }
@@ -181,7 +182,8 @@ pub(crate) fn chains(
         // Consume each byte-bounded physical cohort before acquiring another.
         // Discovery and reconstruction share the owning operation's group cache.
         frontier.sort_unstable_by_key(|row| (row.pack_id, row.group_number, row.record_number));
-        let mut next = BTreeSet::new();
+        // Each base to walk next, and a record that names it.
+        let mut next = BTreeMap::new();
         let mut edges = Vec::new();
         let mut from = 0;
         let mut decodes = 0;
@@ -210,7 +212,7 @@ pub(crate) fn chains(
                     source.note(|c| c.chain_unhinted_roots += 1);
                 }
                 edges.extend(base.map(|base| (*location, base)));
-                next.extend(base);
+                next.extend(base.map(|base| (base, *location)));
                 if location.role == layerfs_content::ObjectRole::InodeLeaf && decodes > before {
                     pooled.physical_group_decodes += decodes - before;
                     pooled.physical_group_decoded_bytes += groups
@@ -222,7 +224,7 @@ pub(crate) fn chains(
             from = end;
         }
         source.note(|c| c.prefetch_group_decodes += decodes);
-        let ids: Vec<ObjectId> = next.into_iter().collect();
+        let ids: Vec<ObjectId> = next.keys().copied().collect();
         // One locate for this level's bases and the deeper bases its chains
         // let the cached records name (#758): authoritative rows only.
         let ahead = source.chain_ahead(&ids, &edges, packs, groups, workspace);
@@ -232,7 +234,7 @@ pub(crate) fn chains(
             .filter(|id| !visited.contains(id))
             .map(|id| {
                 source
-                    .base_location(id, i64::MAX)?
+                    .chain_base(&next[&id], id, i64::MAX)?
                     .ok_or(StorageError::ObjectMissing(id))
             })
             .collect::<StorageResult<Vec<_>>>()?;
@@ -240,6 +242,6 @@ pub(crate) fn chains(
     if frontier.is_empty() {
         Ok(pooled)
     } else {
-        Err(StorageError::Integrity("prefetch dependency depth"))
+        Err(StorageError::Integrity(limits::FETCH_DEPTH))
     }
 }

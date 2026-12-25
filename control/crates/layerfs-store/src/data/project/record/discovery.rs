@@ -127,7 +127,18 @@ impl Drop for Guard {
 /// is waited for until the bounded wait ends; then the call is refused Busy,
 /// which is not retried.
 pub fn guard(directory: &Path) -> Result<Guard> {
-    let deadline = std::time::Instant::now() + IN_PROCESS_WAIT;
+    guard_within(directory, IN_PROCESS_WAIT)
+}
+/// [`guard`] of a directory whose turn comes within `wait`; `None` when it
+/// does not.
+pub fn guard_soon(directory: &Path, wait: Duration) -> Result<Option<Guard>> {
+    match guard_within(directory, wait) {
+        Err(refusal) if refusal.code == "Busy" => Ok(None),
+        taken => taken.map(Some),
+    }
+}
+fn guard_within(directory: &Path, wait: Duration) -> Result<Guard> {
+    let deadline = std::time::Instant::now() + wait;
     // a set changed in one step: taken back from a panicked holder, as
     // the guard's drop takes it (layerfs-project#177)
     let mut held = HELD.lock().unwrap_or_else(|error| error.into_inner());

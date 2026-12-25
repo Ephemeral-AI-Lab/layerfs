@@ -251,16 +251,26 @@ pub fn unmounted_reclaimed(
     }
 }
 
+/// What a `Dirty` refusal says of the `listed` changes: "or more" when the
+/// list is `cut`, and no number when a cut list holds none.
+pub fn uncommitted(listed: usize, cut: bool) -> String {
+    let changes = match (listed, cut) {
+        (0, true) => {
+            "uncommitted change(s) that could not be listed (a Commit may be running, or a merge is pending)".to_owned()
+        }
+        (_, true) => format!("{listed} or more uncommitted change(s)"),
+        (_, false) => format!("{listed} uncommitted change(s)"),
+    };
+    format!("{changes}; unmount with discard to drop them")
+}
+
 /// `sandbox.unmount`: Unmounted, or the `Dirty` refusal naming the paths.
 pub fn unmounted(answer: &Unmounted) -> Result<SdkValue, SdkRefusal> {
     match answer {
         Unmounted::Closed => Ok(SdkValue::map([("kind", SdkValue::text("Unmounted"))])),
         Unmounted::Dirty(report) => Err(SdkRefusal {
             code: "Dirty".to_owned(),
-            message: format!(
-                "{} uncommitted change(s); unmount with discard to drop them",
-                report.paths.len()
-            ),
+            message: uncommitted(report.paths.len(), report.truncated),
             detail: SdkValue::map([
                 (
                     "changed",

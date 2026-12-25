@@ -49,5 +49,5 @@ fn a_removes_restore_sweep_waits_for_the_home_lock() {
     );
     assert_eq!(ended.status.code(), Some(0), "{ended:?}");
     assert!(!paths::store_dir(&home, "s").exists(), "{ended:?}");
-    let _ = std::fs::remove_dir_all(&home);
+    crate::common::remove_home(&home);
 }

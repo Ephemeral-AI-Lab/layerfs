@@ -2,9 +2,9 @@
 //! running Sandbox. The helper checks that the inner init stage `--inner`
 //! names (`<pid>:<start time>`) is still that process, opens its mount, PID
 //! and IPC namespaces and the Sandbox's cgroup leaf (the spec's `cgroup`),
-//! then forks itself into that leaf (`OneThread::fork_into`, as the exec
-//! stage does): the parent, outside it, only waits and ends as the child
-//! did. The child enters the Sandbox's PID namespace, which only its own
+//! then forks itself into that leaf (`OneThread::fork_into`, as the init
+//! stage forks a command into its group): the parent, outside it, only
+//! waits and ends as the child did. The child enters the Sandbox's PID namespace, which only its own
 //! children join, and forks once more: an orphan goes to the reaper of its
 //! last parent's PID namespace, so the daemon's parent must be inside the
 //! Sandbox's for the inner stage to adopt it, not the machine's PID 1. That

@@ -2,8 +2,8 @@
 //! streams that are closed, full or whose reader is gone.
 #![allow(dead_code)]
 use std::fs::OpenOptions;
-use std::io::Read;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread::JoinHandle;
@@ -20,16 +20,68 @@ const O_NONBLOCK: i32 = 0x4;
 /// A run that outlasts this is a hang, not a slow machine.
 const DEADLINE: Duration = Duration::from_secs(60);
 
-/// A fresh private folder, to be used as a home or a scratch directory.
+/// A fresh private folder, to be used as a home or a scratch directory. One
+/// that is there already is left alone, and the next name taken: two runs in
+/// containers that share this folder can have the same process id.
 pub fn tempdir(tag: &str) -> PathBuf {
     let base = std::env::var_os("LAYERFS_TEST_TMPDIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join(format!("lfs-cli-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::create_dir_all(&base).unwrap();
+    let name = format!("lfs-cli-{tag}-{}", std::process::id());
+    let mut dir = base.join(&name);
+    let mut next = 1;
+    while let Err(error) = std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists, "{}", dir.display());
+        dir = base.join(format!("{name}-{next}"));
+        next += 1;
+    }
     dir
+}
+
+/// Removes `home`, a home that calls of this test used, once the host worker
+/// they may have started has ended: that worker runs on after them, and what
+/// it writes last would make the folder again. When the test has already
+/// failed, only the folder is removed, since a second panic would abort the
+/// process; a worker may then still make it again.
+pub fn remove_home(home: &Path) {
+    if std::thread::panicking() {
+        let _ = std::fs::remove_dir_all(home);
+        return;
+    }
+    #[cfg(feature = "machine")]
+    end_host_worker(home);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// Ends the host worker of `home`, if one runs or is starting, and returns
+/// once it is gone.
+#[cfg(feature = "machine")]
+fn end_host_worker(home: &Path) {
+    use layerfs_home::disk::paths;
+    let held = |lock: &Path| match std::fs::File::open(lock) {
+        Ok(file) => !layerfs_home::lock::flock::try_lock(&file, true).unwrap(),
+        Err(error) if error.kind() == ErrorKind::NotFound => false,
+        Err(error) => panic!("{}: {error}", lock.display()),
+    };
+    let until = Instant::now() + DEADLINE;
+    let freed = |lock: &Path| {
+        while held(lock) {
+            assert!(Instant::now() < until, "{} stays held", lock.display());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    // a worker holds the first lock while it starts, the second for its life
+    freed(&paths::host_worker_startup_lock(home));
+    let life = paths::host_worker_lock(home);
+    if held(&life) {
+        // The stop tells the worker to end before it looks for what else
+        // holds the machine, so a refusal (`InUse` after a host mount) is
+        // no failure here: the lock says when the worker is gone.
+        let host = layerfs_home::names::HOST_MACHINE;
+        run(&mut layerfs(home, &["machine", "stop", host, "--force"]));
+        freed(&life);
+    }
 }
 
 /// Most command tests assert the machine-readable answer; opt into it explicitly.

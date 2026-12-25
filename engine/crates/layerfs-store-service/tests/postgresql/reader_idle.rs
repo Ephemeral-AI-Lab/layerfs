@@ -1,16 +1,15 @@
-//! #768: the idle Workspace reader a mount takes is checked locally, and
-//! with one empty query once its connection has been silent (no reply from
+//! #768 / #394: the idle pool reader a demand borrows is checked locally,
+//! and with one empty query once its connection has been silent (no reply from
 //! the server) for `reader_idle_check_ms` (30 s by default,
 //! `READER_IDLE_CHECK_MS`), so a network path that ended the idle
-//! connection without telling the client costs the mount a fresh reader,
+//! connection without telling the client costs that borrow a fresh reader,
 //! not a failed or stalled first read.
 //!
-//! * A reader idle under the threshold is handed over with nothing sent.
+//! * A reader idle under the threshold is handed over with no check sent.
 //! * An aged reader whose path resets at the next packet (the proxy drops
 //!   the connection at the check's reply) is replaced by a fresh reader.
-//! * A reader that went silent past the threshold while a Workspace held
-//!   it is checked at its next checkout, though it spent almost no time in
-//!   the pool: silence counts from the server's last reply.
+//! * A reader that went silent past the threshold between demands is checked
+//!   at its next checkout, because silence counts from the server's last reply.
 //! * An aged reader whose backend was terminated while the path hid it (the
 //!   proxy holds every later byte, as a silent drop does) is replaced within
 //!   the check's 5 s bound (`READER_CHECK_TIMEOUT`).
@@ -21,6 +20,7 @@ use crate::fault_proxy;
 
 use adversary::TestStore;
 use fault_proxy::{Fault, FaultProxy};
+use layerfs_content::ObjectId;
 use layerfs_history::WorkspaceId;
 use layerfs_persistence::{StoreSelection, READER_CHECK_TIMEOUT, READER_IDLE_CHECK_MS};
 use layerfs_storage::ReservationBlocks;
@@ -32,6 +32,15 @@ const SHORT_MS: u32 = 200;
 
 fn ws(n: u8) -> WorkspaceId {
     WorkspaceId::from_authority([n; 32]).unwrap()
+}
+
+/// Triggers one pool checkout and one SQL demand on `ws(n)`.
+fn checkout(opened: &OpenedStore, n: u8) {
+    let scope = ObjectId::for_bytes(b"reader-idle-scope");
+    let ports = opened.store.ports_for(scope, ws(n));
+    ports
+        .canonical_lengths(&[ObjectId::for_bytes(b"reader-idle-object")])
+        .unwrap();
 }
 
 /// A Store service dialing through `proxy`, with readers checked by query
@@ -70,11 +79,27 @@ fn a_reader_idle_under_the_threshold_is_handed_over_with_nothing_sent() {
     };
     let (url, _) = store.postgres.clone().unwrap();
     let (proxy, _) = FaultProxy::start(&url);
-    let (opened, _) = opened(&store, &proxy, READER_IDLE_CHECK_MS);
+    let (opened, reader) = opened(&store, &proxy, READER_IDLE_CHECK_MS);
     proxy.arm(None);
     opened.store.mount_reader(ws(1)).unwrap();
+    checkout(&opened, 1);
     let window = proxy.disarm();
-    assert_eq!(window.seen, 0, "nothing sent: {:?}", window.log);
+    assert!(window.fired.is_none(), "{:?}", window.log);
+    // Only the demand itself ran on the idle reader: no `EmptyQueryResponse`
+    // check and exactly one `ReadyForQuery`, and no new connection opened.
+    let kinds: Vec<char> = window
+        .log
+        .iter()
+        .filter(|(connection, _)| *connection == reader)
+        .map(|(_, kind)| *kind)
+        .collect();
+    assert!(!kinds.contains(&'I'), "an idle check ran: {kinds:?}");
+    assert_eq!(
+        kinds.iter().filter(|&&kind| kind == 'Z').count(),
+        1,
+        "only the demand's own round trip: {kinds:?}"
+    );
+    assert_eq!(proxy.pids().len(), reader + 1, "no new connection opened");
     let reuse = opened.store.reuse_work();
     assert_eq!((reuse.readers_opened, reuse.readers_reused), (0, 1));
     opened.store.close_reader(ws(1)).unwrap();
@@ -91,6 +116,7 @@ fn an_aged_reader_whose_path_reset_is_replaced() {
     std::thread::sleep(Duration::from_millis(u64::from(SHORT_MS) + 100));
     proxy.arm(Some((0, Fault::Drop)));
     opened.store.mount_reader(ws(1)).unwrap();
+    checkout(&opened, 1);
     let window = proxy.disarm();
     let fired = window.fired.expect("the check's reply was dropped");
     assert_eq!(fired.connection, reader, "the check ran on the idle reader");
@@ -98,16 +124,16 @@ fn an_aged_reader_whose_path_reset_is_replaced() {
     assert_eq!(
         (reuse.readers_opened, reuse.readers_reused),
         (1, 0),
-        "a fresh reader serves the mount"
+        "a fresh reader serves the demand"
     );
-    // The fresh reader reads.
     opened.store.close_reader(ws(1)).unwrap();
     opened.store.mount_reader(ws(2)).unwrap();
+    checkout(&opened, 2);
     opened.store.close_reader(ws(2)).unwrap();
 }
 
 #[test]
-fn a_reader_silent_while_checked_out_is_checked_at_its_next_checkout() {
+fn a_reader_silent_past_the_threshold_is_checked_at_its_next_checkout() {
     let Some(store) = TestStore::postgres("reader_held", &[("/seed", b"seed\n")]) else {
         return;
     };
@@ -115,22 +141,27 @@ fn a_reader_silent_while_checked_out_is_checked_at_its_next_checkout() {
     let (proxy, _) = FaultProxy::start(&url);
     let (opened, reader) = opened(&store, &proxy, SHORT_MS);
     opened.store.mount_reader(ws(1)).unwrap();
+    checkout(&opened, 1);
     let reuse = opened.store.reuse_work();
     assert_eq!((reuse.readers_opened, reuse.readers_reused), (0, 1));
-    // The Workspace holds the reader past the threshold without reading,
-    // then hands it back; the next mount takes it at once.
+    // Silence past the threshold from the server's last reply (the first
+    // checkout's query); the next checkout must run the check query.
     std::thread::sleep(Duration::from_millis(u64::from(SHORT_MS) + 100));
     opened.store.close_reader(ws(1)).unwrap();
     proxy.arm(Some((0, Fault::Drop)));
     opened.store.mount_reader(ws(2)).unwrap();
+    checkout(&opened, 2);
     let window = proxy.disarm();
     let fired = window.fired.expect("the check's reply was dropped");
-    assert_eq!(fired.connection, reader, "the check ran on the held reader");
+    assert_eq!(
+        fired.connection, reader,
+        "the check ran on the silent reader"
+    );
     let reuse = opened.store.reuse_work();
     assert_eq!(
         (reuse.readers_opened, reuse.readers_reused),
         (1, 1),
-        "a fresh reader serves the second mount"
+        "a fresh reader serves the second demand"
     );
     opened.store.close_reader(ws(2)).unwrap();
 }
@@ -164,6 +195,7 @@ fn an_aged_reader_whose_backend_died_silently_is_replaced_within_the_bound() {
     std::thread::sleep(Duration::from_millis(u64::from(SHORT_MS) + 100));
     let start = Instant::now();
     opened.store.mount_reader(ws(1)).unwrap();
+    checkout(&opened, 1);
     let took = start.elapsed();
     proxy.release();
     let window = proxy.disarm();

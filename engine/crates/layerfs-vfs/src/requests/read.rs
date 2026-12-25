@@ -1,7 +1,10 @@
 //! READ and READLINK: one owner visit, at most one base read, then the reply.
 use super::lookup::Custody;
 use super::ReadFailure;
-use crate::ports::mount::{RequestServices, ServiceError, ServiceReply};
+use crate::ports::{
+    mount::{RequestServices, ServiceError, ServiceReply},
+    wait::wait,
+};
 use crate::{KernelReadOperation, KernelWindow, Refusal};
 use layerfs_content::SharedSlice;
 use layerfs_overlay::{KernelMount, OverlayError, CELL_BYTES, READ_WINDOW};
@@ -50,7 +53,7 @@ impl KernelData {
     ///
     /// The answer is the inode as it stood at the visit. A failure owns
     /// nothing in the engine either.
-    pub async fn read(
+    pub fn read(
         services: Arc<dyn RequestServices>,
         mount: KernelMount,
         request: u64,
@@ -58,13 +61,13 @@ impl KernelData {
         handle: Option<u64>,
         input: ReadDataInput,
     ) -> Result<Result<Self, Refusal>, ReadFailure> {
-        Self::read_guarded(services, mount, request, serial, handle, input, ()).await
+        Self::read_guarded(services, mount, request, serial, handle, input, ())
     }
 
     /// Keeps the caller's descriptor claim through the owner visit. Once
     /// the visit decides the window, fetching inherited bytes needs only
     /// the immutable root and the local bytes the job already supplied.
-    pub async fn read_guarded(
+    pub fn read_guarded(
         services: Arc<dyn RequestServices>,
         mount: KernelMount,
         request: u64,
@@ -76,14 +79,14 @@ impl KernelData {
         let operation = KernelReadOperation::Data { serial };
         let mut custody = Custody::unowned(services, mount, request, serial, handle, operation);
         custody.data_input = Some(input);
-        match custody.window(input, guard).await {
+        match custody.window(input, guard) {
             Ok(answer) => Ok(answer),
             Err(reason) => Err(ReadFailure::new(reason, custody)),
         }
     }
 }
 impl Custody {
-    async fn window(
+    fn window(
         &self,
         input: ReadDataInput,
         guard: impl Send,
@@ -96,10 +99,10 @@ impl Custody {
             return Err(Box::new(OverlayError::Invalid("kernel read window")));
         }
         let (mount, serial, handle) = self.target();
-        let visit = self
-            .services
-            .read_visit(mount, serial, handle, offset, length)
-            .await;
+        let visit = wait(
+            self.services
+                .read_visit(mount, serial, handle, offset, length),
+        );
         drop(guard);
         let visit = visit?;
         if visit.get().whole(link).is_some() {
@@ -114,13 +117,12 @@ impl Custody {
                 logical_len,
             }));
         }
-        // The request's own copy: the job and its receipt are gone before any
-        // provider wait.
-        let window = KernelWindow::clone(visit.get());
-        drop(visit);
+        // The request's own value: the job and its receipt are gone before
+        // any provider wait.
+        let window = visit.into_owned();
         let base = if window.inherits(offset, link) {
             // One Store reader, admitted outside the owner job.
-            Some(self.services.base().await?)
+            Some(wait(self.services.base())?)
         } else {
             None
         };

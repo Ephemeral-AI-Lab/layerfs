@@ -80,6 +80,7 @@ impl Save<'_> {
             });
         }
         state.storage.source.begin_demand(false);
+        state.check_noted(ids)?;
         // This Save's own pending and sealed objects are read from it; only
         // the rest are located in the Store.
         let (places, stored): (Vec<usize>, Vec<ObjectId>) = ids

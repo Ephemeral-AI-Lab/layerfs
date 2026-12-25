@@ -18,7 +18,6 @@
 use layerfs_api::home;
 use layerfs_protocol::sdk::SdkValue;
 use std::io::{BufRead, BufReader};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -27,11 +26,7 @@ use std::time::{Duration, Instant};
 const LAYERFS: &str = env!("CARGO_BIN_EXE_layerfs");
 
 fn tempdir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("lfs-cli-cancel-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    dir
+    crate::common::tempdir(&format!("cancel-{tag}"))
 }
 
 fn t(s: &str) -> SdkValue {

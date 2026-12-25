@@ -2,7 +2,7 @@
 //!
 //! A Workspace is dirty when its active generation holds a change a Commit
 //! would keep, a capture is still in flight or folding back after a failed
-//! Commit, or its local base differs from
+//! Commit or was taken while the check read, or its local base differs from
 //! the history binding (an unpublished conflicted merge). The changed paths
 //! are named from the same indexed windows a capture reads: a changed name is
 //! joined to its parent's path, a changed file to its own, and a base
@@ -75,9 +75,9 @@ impl Service {
         let state = self.job(route, |client, route| client.state(route))?;
         let pending = workspace.pending_conflicts().map_err(Failure::Workspace)?;
         let moved = state.base_root != *binding.effective_root.as_bytes();
-        // A failed Commit's capture being folded back (`consolidating`) holds
-        // changes the active counts no longer show, as Commit's own up-to-date
-        // check knows (#679 review).
+        // An in-flight capture (`captured`) or a failed Commit's capture being
+        // folded back (`consolidating`) holds changes the active counts no
+        // longer show, as Commit's own up-to-date check knows (#679 review).
         if state.dirty_inodes == 0
             && state.dirty_directory_entries == 0
             && state.captured.is_none()
@@ -153,12 +153,17 @@ impl Service {
             }
             truncated = files.len() + modes.len() > PATHS;
         }
+        // Each read above is a job of its own. A Commit that captured between
+        // two of them left its changes out of the later one, and gives them
+        // back if it fails: the reads then prove no Workspace clean.
+        let end = self.job(route, |client, route| client.observe_state(route))?;
+        let unlisted =
+            state.captured.is_some() || state.consolidating.is_some() || end.active != state.active;
         if names.is_empty()
             && files.is_empty()
             && modes.is_empty()
             && !truncated
-            && state.captured.is_none()
-            && state.consolidating.is_none()
+            && !unlisted
             && !moved
             && pending.is_none()
         {
@@ -208,8 +213,8 @@ impl Service {
             }
         }
         paths.extend(pending.iter().flatten().cloned());
-        // Paths still in a folding capture are not named from active windows.
-        truncated |= paths.len() > PATHS || state.consolidating.is_some();
+        // Active windows omit both in-flight and folding captures.
+        truncated |= paths.len() > PATHS || unlisted;
         Ok(Some(DirtyReport {
             token,
             paths: paths.into_iter().take(PATHS).collect(),

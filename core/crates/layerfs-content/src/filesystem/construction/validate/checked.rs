@@ -235,10 +235,13 @@ pub(crate) fn check_operation(
     serial: &SerialState<'_>,
     work: &mut ValidationWork,
 ) -> ContentResult<FilesystemTopology> {
-    check_operation_input(input)?;
-    // A backed operation holds no container sized by these totals, so it
-    // declares no ceiling on them.
+    // A backed operation checked its sealed input before it wrote any state. It
+    // holds no container sized by these totals, so it declares no ceiling on
+    // them.
     let resident = !serial.backed();
+    if resident {
+        check_operation_input(input)?;
+    }
     let declared = declared_limit(input);
     let rows = input
         .directory_rows()

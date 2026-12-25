@@ -59,3 +59,9 @@ path = "tests/standalone/machine_unreadable_record.rs"
 [[test]]
 name = "worker"
 path = "tests/standalone/worker.rs"
+
+# Its own binary: no other test of this crate shares its process, or its load
+# under `cargo test`.
+[[test]]
+name = "worker_memory"
+path = "tests/standalone/worker_memory.rs"

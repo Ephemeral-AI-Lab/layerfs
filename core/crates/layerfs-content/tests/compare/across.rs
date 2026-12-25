@@ -11,7 +11,9 @@ use layerfs_content::compare::{
     AcrossWork, DirectoryMemo, EntryFacts, PathAcross, PathAnswer, TreeTable,
 };
 use layerfs_content::filesystem::tree::directory::read::{lookup_counted, DirectoryReadWork};
-use layerfs_content::filesystem::tree::inode::read::{lookup_many, lookup_tables, InodeReadWork};
+use layerfs_content::filesystem::tree::inode::read::{
+    lookup_many, lookup_tables, visit_many, InodeReadWork,
+};
 use layerfs_content::filesystem::{DirectoryRoot, FilesystemResources, FilesystemRootId, PathName};
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_content::{AuthenticatedObjects, ContentResult, ObjectId};
@@ -518,6 +520,34 @@ fn tables_of_several_versions_answer_as_each_table_alone() {
         lookup_tables(&reader, &[(tables[0], 0)], 128, &mut work),
         Err(layerfs_content::ContentError::InvalidRecord("inode serial"))
     );
+}
+
+#[test]
+fn a_visit_reads_at_most_its_limit_of_pages_a_demand() {
+    let mut shape = Shape::new();
+    let wide = shape.dir(ROOT, "wide");
+    for index in 0..3_000 {
+        shape.file(wide, &format!("f{index:05}"));
+    }
+    let tree = shape.build();
+    let table = TreeTable::open(&tree.store, tree.root).unwrap().table;
+    // All of them, some twice, and serials the table does not hold.
+    let serials: Vec<u64> = (1..3_100).rev().chain(500..600).collect();
+    let all = lookup_many(&tree.store, table, &serials, &mut Default::default()).unwrap();
+    assert!(all.iter().flatten().count() > 3_100 && all.contains(&None));
+    let reader = Counting::new(&tree.store);
+    let mut work = InodeReadWork::default();
+    let mut found = vec![None; serials.len()];
+    visit_many(&reader, table, &serials, 4, &mut work, |index, value| {
+        found[index] = Some(*value);
+    })
+    .unwrap();
+    assert!(found == all);
+    // The root page, and the leaves below it four at a time.
+    assert!(work.pages_read > 16, "{} pages", work.pages_read);
+    assert_eq!(reader.largest.get(), 4);
+    assert_eq!(reader.demands.get(), 1 + (work.pages_read - 1).div_ceil(4));
+    assert_eq!(reader.demands.get(), work.read_waves);
 }
 
 #[test]

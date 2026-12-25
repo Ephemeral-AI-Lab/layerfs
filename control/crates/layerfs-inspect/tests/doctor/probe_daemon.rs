@@ -189,6 +189,8 @@ pub(crate) mod fake {
     pub enum List {
         /// One page of `(n, activity, mounted)` rows.
         Rows(Vec<(i64, &'static str, bool)>),
+        /// One idle, mounted Workspace whose mount a failed request stopped.
+        Stopped(i64),
         /// 33 idle, mounted Workspaces `1..=33` over two pages.
         Pages,
         /// `Busy`: the registry is held.
@@ -348,6 +350,13 @@ pub(crate) mod fake {
                     None,
                     rows.iter().map(|(n, a, m)| row(*n, a, *m)).collect(),
                 ),
+                List::Stopped(n) => {
+                    let SdkValue::Map(mut stopped) = row(*n, "idle", true) else {
+                        unreachable!()
+                    };
+                    stopped.push(("stopped".into(), t("disk I/O error")));
+                    page(1, None, vec![SdkValue::Map(stopped)])
+                }
                 List::Pages | List::LostPage | List::Changed => {
                     if offset > 0 {
                         assert_eq!(sdk.args.get_text("generation"), Some("0000000000000001"));

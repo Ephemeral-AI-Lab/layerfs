@@ -3,7 +3,7 @@ use super::super::state::State;
 use crate::{
     error::{StorageError, StorageResult},
     location::{ObjectLocation, Source},
-    port::{PackPersistence, PersistenceError, Publication, Published, PublishedPack},
+    port::{BasePlace, PackPersistence, PersistenceError, Publication, Published, PublishedPack},
     save::select::counters::LocateSite,
 };
 use layerfs_content::ObjectId;
@@ -45,6 +45,8 @@ impl State<'_> {
         // it never repeats an engine operation. A pass leaves none of the ids
         // it names pending, so the next looks only at the packs it sealed.
         let mut walked = 0;
+        // A record stored again on the way out (`settle_bases`) sealed one
+        // more pack: its members' references are looked at too.
         loop {
             let needed: Vec<_> = self.packer.ready()[walked..]
                 .iter()
@@ -64,20 +66,21 @@ impl State<'_> {
             self.storage
                 .source
                 .note(|c| c.forced_seals += forced as u64);
-            if self.packer.ready().len() == before {
+            if self.packer.ready().len() == before && !self.settle_bases()? {
                 break;
             }
         }
+        self.read_back()?;
         let members: Members = self
             .packer
             .ready()
             .iter()
             .flat_map(|p| &p.members)
-            .map(|(l, m)| (l.object_id, (*l, m.references.clone(), m.base.is_some())))
+            .map(|(l, m)| (l.object_id, (*l, m.references.clone(), m.measured, m.depth)))
             .collect();
         let external: Vec<_> = members
             .values()
-            .flat_map(|(_, refs, _)| refs.iter().copied())
+            .flat_map(|(_, refs, ..)| refs.iter().copied())
             .filter(|id| !members.contains_key(id))
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -91,7 +94,7 @@ impl State<'_> {
                 if self.storage.source.location(id, i64::MAX)?.is_none() {
                     let parent = members
                         .iter()
-                        .find(|(_, (_, refs, _))| refs.contains(&id))
+                        .find(|(_, (_, refs, ..))| refs.contains(&id))
                         .map(|(id, _)| *id)
                         .ok_or(StorageError::Integrity("closure parent"))?;
                     return Err(StorageError::MissingDependency {
@@ -105,7 +108,7 @@ impl State<'_> {
         let mut counts = BTreeMap::new();
         let mut dependents = BTreeMap::<ObjectId, Vec<ObjectId>>::new();
         let mut frontier = BTreeSet::new();
-        for (id, (_, refs, _)) in &members {
+        for (id, (_, refs, ..)) in &members {
             let unresolved: Vec<_> = refs
                 .iter()
                 .filter(|id| !available.contains(id))
@@ -155,7 +158,7 @@ impl State<'_> {
                 .push(crate::location::InodeValueRow { ordinal, value });
         }
         for id in order {
-            let (location, _, _) = &members[&id];
+            let (location, _, measured, depth) = &members[&id];
             let sealed = self
                 .packer
                 .sealed(location.pack_id)
@@ -196,6 +199,8 @@ impl State<'_> {
             canonical_bytes += canonical_cost;
             physical_bytes += body_bytes;
             batch.objects.push(*location);
+            batch.bases.push(*measured);
+            batch.depths.push(*depth);
         }
         // A ring row a wave in flight carries commits with that wave (or the
         // Save fails with it): it is not sent again.
@@ -286,8 +291,12 @@ impl State<'_> {
                     .iter()
                     .map(|ready| (ready.pack.info().pack_id, ready.pack.info()))
                     .collect();
-                self.storage.source.hold(&batch, &sealed)?;
-                held = Some(Held { batch, members });
+                let key = self.storage.source.hold(&batch, &sealed)?;
+                held = Some(Held {
+                    batch,
+                    members,
+                    key,
+                });
             } else {
                 self.acknowledge(&mut batch, &members)?;
             }
@@ -303,13 +312,14 @@ impl State<'_> {
         batch: &mut Publication,
         members: &Members,
     ) -> StorageResult<()> {
-        self.acknowledge_with(batch, members, false)
+        self.acknowledge_with(batch, members, false, None)
     }
     pub(crate) fn acknowledge_with(
         &mut self,
         batch: &mut Publication,
         members: &Members,
         captured_tail: bool,
+        held: Option<u64>,
     ) -> StorageResult<()> {
         self.storage.source.note(|c| c.publish += 1);
         // A captured wave publishes on a publication peer while the Save
@@ -358,7 +368,7 @@ impl State<'_> {
         if batch.release_ordinals.is_some() {
             self.unapplied_release = None;
         }
-        self.settle(batch, members, &result.lost)
+        self.settle(batch, members, &result.lost, held)
     }
     /// Sends `batch` on `peer` and returns at once. Until it lands, the
     /// batch is held (`read/held.rs`), so this handle's reads find its
@@ -417,7 +427,7 @@ impl State<'_> {
     }
     /// Waits for the oldest wave in flight and settles it as an
     /// acknowledged publication.
-    fn land_oldest(&mut self) -> StorageResult<()> {
+    pub(super) fn land_oldest(&mut self) -> StorageResult<()> {
         let Some(mut flight) = self.in_flight.pop_front() else {
             return Ok(());
         };
@@ -425,8 +435,8 @@ impl State<'_> {
             let _work = self.storage.work.span(super::super::Stage::Metadata);
             flight.wait()
         };
-        self.storage.source.release_held_one(flight.key);
-        // A failed or uncertain flight is never counted as published.
+        // A failed or uncertain flight is never counted as published. One that
+        // landed is held until its own records were read (`settle`).
         let result = match result {
             Ok((row, wall_ns)) => {
                 let row = self.written(Ok(row))?;
@@ -436,21 +446,34 @@ impl State<'_> {
                     self.profile.off_thread.published.saturating_add(1);
                 row
             }
-            Err(error) => self.written(Err(error))?,
+            Err(error) => {
+                self.storage.source.release_held_one(flight.key);
+                self.written(Err(error))?
+            }
         };
         let batch = std::mem::take(&mut flight.batch);
         let members = std::mem::take(&mut flight.members);
-        self.settle(&batch, &members, &result.lost)
+        self.settle(&batch, &members, &result.lost, Some(flight.key))
     }
     /// What an acknowledged publication of `batch` leaves: `lost` (ids a
     /// location of which was already stored) compared with the winners, the
-    /// rest kept as this Save's, and the outcome counted.
+    /// rest kept as this Save's, and the outcome counted. `held` is the key
+    /// `batch` is still held under: let go once this Save's own records of
+    /// the lost ids were read from it. Read later, one could be a winner on a
+    /// base of this Save's, whose body may have other ordinals (#1439).
     pub(crate) fn settle(
         &mut self,
         batch: &Publication,
         members: &Members,
         lost_ids: &[ObjectId],
+        held: Option<u64>,
     ) -> StorageResult<()> {
+        // What was decided on a loser may still be packed (`backstop.rs`), or
+        // be packed and not sent (`unsettled.rs`).
+        if !lost_ids.is_empty() {
+            self.storage.source.own_met.set(true);
+            self.unsettled.losses += 1;
+        }
         self.storage.source.note(|c| {
             c.pack_write_bytes += batch
                 .packs
@@ -462,6 +485,9 @@ impl State<'_> {
         let mut lost = BTreeSet::new();
         for id in lost_ids {
             if !batch.objects.iter().any(|row| row.object_id == *id) || !lost.insert(*id) {
+                if let Some(key) = held {
+                    self.storage.source.release_held_one(key);
+                }
                 return Err(StorageError::Integrity("registration lost identities"));
             }
         }
@@ -470,14 +496,17 @@ impl State<'_> {
             let _site = storage.source.locate_site(LocateSite::Lost);
             self.depths = crate::encoding::delta::select::DepthCache::new();
             let ids: Vec<_> = lost.iter().copied().collect();
-            // This Save's own copies, which may no longer be held but are still
-            // located: the chain memo keeps the winners' representations only (#1409).
+            // This Save's own copies, while the wave that carried them is held,
+            // read from their own records and not from the chain memo.
             let memo = self.pool.take_memo();
             let expected: StorageResult<Vec<_>> = ids.iter().map(|id| self.resolve(*id)).collect();
             self.pool.restore_memo(memo);
             self.resolved.trim(self.pool.memo_bytes());
             // A leaf prepared ahead may stand on one of them.
             self.pool.forget_prepared();
+            if let Some(key) = held {
+                self.storage.source.release_held_one(key);
+            }
             self.storage.source.invalidate(&ids);
             let expected = expected?;
             // The winners are read as this Save reads (#758): no chain member
@@ -496,6 +525,9 @@ impl State<'_> {
                     return Err(StorageError::Collision(*id));
                 }
             }
+        }
+        if let Some(key) = held {
+            self.storage.source.release_held_one(key);
         }
         // The FULL files this Save admitted to the ring, and their packs:
         // those its ring rows name and, as a wave split over several
@@ -516,7 +548,7 @@ impl State<'_> {
                 if carried.contains(&id) {
                     ringed.insert(id);
                 }
-                if let Some((location, _, _)) = members.get(&id) {
+                if let Some((location, ..)) = members.get(&id) {
                     if location.base.is_none() && !lost.contains(&id) {
                         ring_packs.insert(location.pack_id);
                     }
@@ -543,9 +575,10 @@ impl State<'_> {
     }
 }
 
-/// Each registered member's location, references and whether it is a
-/// prefix record.
-pub(super) type Members = BTreeMap<ObjectId, (ObjectLocation, Vec<ObjectId>, bool)>;
+/// Each registered member's location, references, the place of its base and
+/// its depth, 0 for a FULL record.
+pub(super) type Members =
+    BTreeMap<ObjectId, (ObjectLocation, Vec<ObjectId>, Option<BasePlace>, u8)>;
 
 /// A captured wave sent on the publication peer, not yet acknowledged.
 pub(crate) struct InFlight {
@@ -576,6 +609,7 @@ impl Drop for InFlight {
 pub(crate) struct Held {
     pub(crate) batch: Publication,
     pub(crate) members: Members,
+    pub(crate) key: u64,
 }
 
 /// Adds one acknowledged publication of `batch`, `lost` reused, to `outcome`.
@@ -591,7 +625,10 @@ pub(crate) fn counted(
         } else {
             outcome.inserted += 1;
             outcome.canonical_bytes += row.canonical_length as u64;
-            if members.get(&row.object_id).is_some_and(|member| member.2) {
+            if members
+                .get(&row.object_id)
+                .is_some_and(|member| member.3 > 0)
+            {
                 outcome.prefix_records += 1;
             } else {
                 outcome.full_records += 1;

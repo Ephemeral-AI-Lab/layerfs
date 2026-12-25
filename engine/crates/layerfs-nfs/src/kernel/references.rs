@@ -56,10 +56,8 @@ impl Kernel {
     }
     fn recover_leaf(&self, serial: u64, pending: Arc<AtomicBool>) -> Result<(), Status> {
         let result = self.request().and_then(|(services, request)| {
-            wait(KernelRead::reacquire_leaf(
-                services, self.mount, request, serial,
-            ))
-            .map_err(super::read::read_failure)
+            KernelRead::reacquire_leaf(services, self.mount, request, serial)
+                .map_err(super::read::read_failure)
         });
         let (retained, removed, collected) = {
             let mut table = self.table();

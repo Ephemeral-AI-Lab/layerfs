@@ -85,6 +85,7 @@ fn add(fixture: &fixture::Fixture, name: &str, n: u8) -> BranchId {
         branch: BranchId::from_authority([0x60 + n; 16]),
         branch_name: HistoryName::new(LANE).unwrap(),
         scope_seed: [0x80 + n; 32],
+        commands: layerfs_project::CommandUser::default(),
         deadline: Instant::now() + Duration::from_secs(20),
     };
     Timing::disabled("store.add_project", |timer| {

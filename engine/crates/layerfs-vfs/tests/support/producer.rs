@@ -862,9 +862,9 @@ impl OverlayCapturedRuns for Recording<'_> {
             .push((serial, answer.clone()));
         Ok(answer)
     }
-    fn captured_run_step(&self, cursor: CapturedRunCursor) -> WorkspaceResult<CapturedRunReply> {
+    fn captured_runs(&self, cursor: CapturedRunCursor) -> WorkspaceResult<Vec<CapturedRunReply>> {
         self.enter(Call::RunStep)?;
-        OverlayCapturedRuns::captured_run_step(self.overlay, cursor)
+        OverlayCapturedRuns::captured_runs(self.overlay, cursor)
     }
 }
 impl OverlayCapturedNamespace for Recording<'_> {
@@ -1114,8 +1114,8 @@ impl OverlayCapturedRuns for Perturbed<'_> {
     ) -> WorkspaceResult<Option<Inode>> {
         self.inner.captured_inode(reader, serial)
     }
-    fn captured_run_step(&self, cursor: CapturedRunCursor) -> WorkspaceResult<CapturedRunReply> {
-        self.inner.captured_run_step(cursor)
+    fn captured_runs(&self, cursor: CapturedRunCursor) -> WorkspaceResult<Vec<CapturedRunReply>> {
+        self.inner.captured_runs(cursor)
     }
 }
 impl OverlayCapturedNamespace for Perturbed<'_> {

@@ -1,5 +1,6 @@
 //! Per-mount callback state, run by the mount's own receive workers.
 use super::accounting::{Accounting, Disposal, Opcode};
+use super::directory::DirectoryRoom;
 use super::failure::{failed, KernelInput};
 use super::reply::ReadReply;
 use crate::{
@@ -9,18 +10,44 @@ use crate::{
     DispatchError, MountRequests, RequestFuture, RequestOwner,
 };
 use fuser::{Errno, INodeNo};
-use layerfs_vfs::ports::mount::{Fence, MountServices};
+use layerfs_overlay::KernelMount;
+use layerfs_vfs::ports::mount::{Fence, MountServices, RequestServices, ServiceError};
 use layerfs_vfs::KernelReadOperation;
 use std::{
-    sync::{Arc, OnceLock},
+    io::Write,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
+    },
     time::Instant,
 };
 
+/// What the requests of one mount share. Each holds it by one count, from
+/// its receive worker to its completion or retention.
+pub(super) struct Shared {
+    pub mount: KernelMount,
+    pub identity: Identity,
+    services: Arc<dyn MountServices>,
+    /// The mount's terminal stop, handed to every request's services.
+    pub fence: Fence,
+    pub accounting: Arc<Accounting>,
+    /// What this mount's READDIR replies hold.
+    pub room: DirectoryRoom,
+}
+impl Shared {
+    /// One request's own services.
+    pub fn request(&self) -> Result<Arc<dyn RequestServices>, ServiceError> {
+        self.services.request(&self.fence)
+    }
+}
 pub struct KernelFilesystem {
     pub(super) queue: MountRequests,
-    /// The mount's terminal stop, handed to every request's services.
-    pub(super) fence: Fence,
-    pub(super) services: Arc<dyn MountServices>,
+    /// The mount directory, which names the mount in the daemon's log.
+    directory: PathBuf,
+    /// The line for the failure that stopped this mount had its attempt.
+    logged: AtomicBool,
+    pub(super) shared: Arc<Shared>,
     pub(super) identity: Identity,
     pub(super) negotiation: Arc<OnceLock<Negotiation>>,
     pub(super) accounting: Arc<Accounting>,
@@ -35,6 +62,7 @@ pub struct KernelFilesystem {
 impl KernelFilesystem {
     pub fn new(
         queue: MountRequests,
+        directory: PathBuf,
         services: Arc<dyn MountServices>,
         identity: Identity,
         writeback: bool,
@@ -42,13 +70,22 @@ impl KernelFilesystem {
         if identity.root != queue.identity().root_serial() {
             return Err(DispatchError::Stale);
         }
+        let accounting = Arc::new(Accounting::default());
         Ok(Self {
-            fence: queue.fence(),
+            shared: Arc::new(Shared {
+                mount: queue.identity(),
+                identity,
+                services,
+                fence: queue.fence(),
+                accounting: accounting.clone(),
+                room: DirectoryRoom::default(),
+            }),
             queue,
-            services,
+            directory,
+            logged: AtomicBool::new(false),
             identity,
             negotiation: Arc::new(OnceLock::new()),
-            accounting: Arc::new(Accounting::default()),
+            accounting,
             deferred: Deferred::default(),
             writeback,
             writeouts: Writeouts::default(),
@@ -65,6 +102,24 @@ impl KernelFilesystem {
     }
     pub fn accounting(&self) -> Arc<Accounting> {
         self.accounting.clone()
+    }
+    /// Writes the failure that stopped this mount to stderr (`daemon.log`), in
+    /// one attempt, for the first request refused after it. Called once that
+    /// request has its reply: a failing disk can hold the log too, and its
+    /// write must not keep the caller waiting.
+    pub(super) fn log_stopped(&self) {
+        if self.logged.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(cause) = self.queue.stopped_by() else {
+            return;
+        };
+        if !self.logged.swap(true, Ordering::Relaxed) {
+            let directory = self.directory.display();
+            let line = format!("LAYERFS_MOUNT_STOPPED {directory}: {cause}");
+            let line = line.replace(char::is_control, " ") + "\n";
+            let _ = std::io::stderr().lock().write_all(line.as_bytes());
+        }
     }
     pub(super) fn receive_request(
         &self,
@@ -89,6 +144,7 @@ impl KernelFilesystem {
             Err(_) => {
                 error(reply, Errno::EIO);
                 self.accounting.disposed(Disposal::Terminal);
+                self.log_stopped();
                 return None;
             }
         };
@@ -150,6 +206,7 @@ impl KernelFilesystem {
             Err(_) => {
                 error(reply, Errno::EIO);
                 self.accounting.disposed(Disposal::Terminal);
+                self.log_stopped();
             }
         }
     }
@@ -164,6 +221,7 @@ impl KernelFilesystem {
             Err(_) => {
                 error(reply, Errno::EIO);
                 self.accounting.disposed(Disposal::Terminal);
+                self.log_stopped();
             }
         }
     }
@@ -176,22 +234,18 @@ impl KernelFilesystem {
         operation: KernelReadOperation,
         reply: ReadReply,
     ) {
-        let services = self.services.clone();
-        let fence = self.fence.clone();
-        let mount = self.queue.identity();
-        let identity = self.identity;
-        let accounting = self.accounting.clone();
+        let shared = self.shared.clone();
         self.serve(
             permit,
             Box::pin(async move {
-                let services = match services.request(&fence) {
+                let services = match shared.request() {
                     Ok(services) => services,
                     Err(error) => {
                         let data = reply.data_input();
                         reply.error(Errno::EIO);
                         return failed(
                             request,
-                            mount,
+                            shared.mount,
                             KernelInput::Read {
                                 protected,
                                 handle,
@@ -202,12 +256,7 @@ impl KernelFilesystem {
                         );
                     }
                 };
-                reply
-                    .serve(
-                        services, fence, mount, request, protected, handle, operation, identity,
-                        accounting,
-                    )
-                    .await
+                reply.serve(services, &shared, request, protected, handle, operation)
             }),
         );
     }

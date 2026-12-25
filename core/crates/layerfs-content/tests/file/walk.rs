@@ -5,7 +5,7 @@ use crate::support::{disabled_scope, MemoryStore};
 
 use layerfs_content::file::mapping::{
     decode_file_state, decode_node, emit_file_state, ChildDescriptor, ExtentBuilder, ExtentNode,
-    FileState, PageCache, RangeCursor, ReadCounters, MAX_ENTRIES,
+    FileState, PageCache, RangeCursor, ReadCounters, ReadStream, MAX_ENTRIES,
 };
 use layerfs_content::object::ObjectId;
 use layerfs_content::{read_range, ConstructionPolicy, ContentError};
@@ -166,6 +166,48 @@ fn a_page_named_by_many_entries_is_read_once() {
     .unwrap();
     assert_eq!(out, expected);
     assert_eq!(reads(&counters), (2, 2, 1), "{counters:?}");
+}
+
+/// A read stream kept between reads acquires each mapping page once (#413).
+///
+/// 40 full leaves under one root, read in windows of 100 extents. Read one
+/// range at a time, every window walks from the root again: at least two
+/// pages a window. Through one `ReadStream` the whole pass reads the root and
+/// each leaf once. Every window's bytes are the file's either way, and a
+/// window before the stream's position is refused.
+#[test]
+fn a_read_stream_reads_each_page_once_across_its_reads() {
+    let leaves = 40;
+    let (store, root, expected) =
+        one_byte_extents(leaves * MAX_ENTRIES, |index| (index % 251) as u8);
+    let state = state_of(&store, root);
+    assert_eq!(state.tree_level, 1);
+    let step = 100_u64;
+    let windows: Vec<_> = (0..state.logical_len)
+        .step_by(step as usize)
+        .map(|start| start..(start + step).min(state.logical_len))
+        .collect();
+    let (mut apart, mut streamed) = (0_u64, 0_u64);
+    let mut stream = ReadStream::new(state);
+    for window in &windows {
+        let wanted = &expected[window.start as usize..window.end as usize];
+        let mut one = Vec::new();
+        let counters = disabled_scope(|scope| {
+            read_range(&store, root, window.clone(), &mut one, scope.child("read"))
+        })
+        .unwrap();
+        apart += counters.nodes_read;
+        let mut kept = Vec::new();
+        let counters =
+            disabled_scope(|scope| stream.read(&store, window.clone(), &mut kept, scope)).unwrap();
+        streamed += counters.nodes_read;
+        assert_eq!((one.as_slice(), kept.as_slice()), (wanted, wanted));
+    }
+    assert_eq!(streamed as usize, leaves + 1);
+    assert!(apart as usize >= 2 * windows.len(), "{apart}");
+    assert_eq!(stream.next(), state.logical_len);
+    let refused = disabled_scope(|scope| stream.read(&store, 0..1, &mut Vec::new(), scope));
+    assert!(matches!(refused, Err(ContentError::InvalidRange { .. })));
 }
 
 /// A cursor's ranges resume one walk, and a cursor told to read ahead fetches

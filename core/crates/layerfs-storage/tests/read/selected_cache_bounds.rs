@@ -103,6 +103,18 @@ impl Source for Input {
         };
         Ok(PackAcquisition::Units(PackUnit::from_ranges(row)?))
     }
+    fn acquire_groups_lending(
+        &self,
+        id: i64,
+        groups: &[usize],
+        whole_for_reuse: bool,
+        lend: &mut dyn FnMut(usize) -> Option<Vec<u8>>,
+    ) -> StorageResult<PackAcquisition> {
+        if whole_for_reuse || self.whole.get() {
+            lend(self.body.len());
+        }
+        self.acquire_groups(id, groups, whole_for_reuse)
+    }
     fn validate_cached_pack(&self, info: PackInfo) -> StorageResult<()> {
         self.validations.set(self.validations.get() + 1);
         if info != self.info(info.pack_id) {
@@ -174,6 +186,21 @@ fn whole_promotion_replaces_units_within_same_byte_allowance() {
         );
     }
     assert_eq!(source.calls.get(), 2);
+}
+
+#[test]
+fn room_for_a_whole_pack_does_not_count_the_units_it_replaces() {
+    let source = Input::new(32_000);
+    let mut cache = PackCache::new();
+    cache.acquire_groups(&source, 1, &[0, 1, 2]).unwrap();
+    source.whole.set(true);
+    for id in 2..=8 {
+        cache.acquire_groups(&source, id, &[0]).unwrap();
+    }
+    assert!(cache.retained_bytes() + source.body.len() > policy::DEPENDENCY_PACK_CACHE_BYTES);
+    cache.acquire_groups(&source, 1, &[7]).unwrap();
+    assert!((1..=8).all(|id| cache.contains_key(&id)));
+    assert_eq!(cache.work().evictions, 0);
 }
 
 #[test]

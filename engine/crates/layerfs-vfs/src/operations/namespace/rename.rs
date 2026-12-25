@@ -121,12 +121,12 @@ pub(crate) fn rename(
         return Ok(None);
     };
     if let Some(old) = &replaced {
-        // Two names of one inode: POSIX leaves both and reports success.
-        if old.serial == moved.serial {
-            return Ok(Some(None));
-        }
+        // NOREPLACE tests the destination name, even if it aliases the source.
         if !action.replace {
             return refuse(Refusal::Exists);
+        }
+        if old.serial == moved.serial {
+            return Ok(Some(None));
         }
         match (
             moved.kind == InodeKind::Directory,

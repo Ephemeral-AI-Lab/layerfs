@@ -74,11 +74,21 @@ impl AcquiredPackRead {
         match plan.select(info, &prefix)? {
             PackReadChoice::Whole => {
                 let start = prefix.len();
-                prefix.resize(info.length, 0);
+                let mut body = match plan.memory(info.length) {
+                    Some(mut used) => {
+                        // Zeroes only what the memory did not hold.
+                        used.resize(info.length, 0);
+                        used
+                    }
+                    None => vec![0; info.length],
+                };
+                body.get_mut(..start)
+                    .ok_or(PersistenceError::Malformed)?
+                    .copy_from_slice(&prefix);
                 if start < info.length {
-                    read_at(start, &mut prefix[start..])?;
+                    read_at(start, &mut body[start..])?;
                 }
-                Ok(Self::Whole(PersistedPack::authenticate(info, prefix)?))
+                Ok(Self::Whole(PersistedPack::authenticate(info, body)?))
             }
             PackReadChoice::Ranges(ranges) => {
                 super::selection::check_ranges(info, prefix.len(), &ranges)?;

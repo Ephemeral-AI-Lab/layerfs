@@ -1,10 +1,15 @@
-//! Readers opened at mount, with no shared admission queue or request quota.
+//! Daemon-wide reader pool lent per demand, independent of mounted Workspace count.
 use layerfs_history::WorkspaceId;
 use layerfs_storage::{StorageError, StoragePolicy, StorageResult};
 use std::{
     collections::BTreeMap,
     fmt,
-    sync::{atomic::Ordering, Arc, Mutex},
+    ops::Deref,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Condvar, Mutex,
+    },
+    time::{Duration, Instant},
 };
 use {
     super::reader::ReadSession,
@@ -12,18 +17,16 @@ use {
 };
 
 pub type ReaderFactory = Arc<dyn Fn(usize) -> StorageResult<StoreReader> + Send + Sync>;
-/// Readers of closed SDK private Workspaces kept for the next one (#352
-/// F-025 fix 4): an SDK file call binds a private Workspace per call, and
-/// opening its reader (a read-only SQLite connection and Storage) was a fixed
-/// cost. On SQLite a mounted Workspace's reader still opens at mount and
-/// closes at unmount; a Store opened with shared readers (PostgreSQL, #64)
-/// keeps every Workspace's healthy reader here, so a mount after an unmount
-/// opens no connection, and one idle reader opens after the daemon reported
-/// ready ([`ReadSet::prefill`]), so its first mount opens none either. At
-/// most this many stay idle: with the writer, its lane connection, the
-/// control reader and one per mounted Workspace, they bound a daemon's
-/// PostgreSQL connections.
-pub const IDLE_READERS: usize = 4;
+/// Warm pooled readers kept idle once opened when all Workspaces have closed.
+pub const POOL_MIN: usize = 2;
+/// Maximum pooled Workspace readers (idle + lent + checking + opening + closing + unknown openings).
+/// A quarantined session keeps its failure record but closes its connection and
+/// gives its slot back.
+pub const POOL_CAP: usize = 8;
+/// Quarantined causes kept for reporting. Older causes retire into the
+/// cumulative reader counters instead of growing the list without bound.
+const QUARANTINE_CAUSES: usize = POOL_CAP;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReadAdmissionError {
     Capacity,
@@ -37,265 +40,653 @@ impl fmt::Display for ReadAdmissionError {
     }
 }
 impl std::error::Error for ReadAdmissionError {}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ReadServiceWork {
     pub stopping: bool,
     pub poisoned: bool,
     pub readers: usize,
+    pub lent: usize,
     pub quarantined: usize,
     pub opening_failures: usize,
     pub requests: u64,
     pub lock_wait_ns: u64,
 }
+
 struct State {
-    sessions: BTreeMap<Option<WorkspaceId>, Option<Arc<ReadSession>>>,
+    control: Option<Arc<ReadSession>>,
+    /// Set when a Workspace is closing; a demand sees it and refuses.
+    mounted: BTreeMap<WorkspaceId, Arc<AtomicBool>>,
+    idle: Vec<Arc<ReadSession>>,
+    lent: BTreeMap<usize, Arc<ReadSession>>,
+    /// Each lent session's mount closing token, so a Workspace close stops
+    /// the demands it borrowed without touching another Workspace's reader.
+    lent_owner: BTreeMap<usize, Arc<AtomicBool>>,
+    checking: BTreeMap<usize, Arc<ReadSession>>,
+    opening: usize,
+    closing: usize,
+    quarantined: Vec<Arc<ReadSession>>,
+    opening_failures: Vec<(usize, Arc<PortError>)>,
     next: usize,
     stopping: bool,
     retired_requests: u64,
     retired_wait_ns: u64,
-    opening_failures: BTreeMap<WorkspaceId, (usize, Arc<PortError>)>,
-    /// Readers that served a closed Workspace without failure, with the
-    /// identity each was opened under; reads take a fresh transaction each
-    /// call, so a kept reader carries no Workspace state.
-    idle: Vec<(usize, StoreReader)>,
-    /// Workspaces whose reader goes back to `idle` at close.
-    pooled: std::collections::BTreeSet<WorkspaceId>,
 }
+impl State {
+    fn used_slots(&self) -> usize {
+        self.idle.len()
+            + self.lent.len()
+            + self.checking.len()
+            + self.opening
+            + self.closing
+            + self.opening_failures.len()
+    }
+    fn pool_exhausted(&self, pool_cap: usize) -> bool {
+        self.idle.is_empty()
+            && self.lent.is_empty()
+            && self.checking.is_empty()
+            && self.opening == 0
+            && self.closing == 0
+            && self.used_slots() >= pool_cap
+    }
+    fn sessions(&self) -> Vec<Arc<ReadSession>> {
+        let mut all = Vec::with_capacity(
+            self.control.iter().count()
+                + self.idle.len()
+                + self.lent.len()
+                + self.checking.len()
+                + self.quarantined.len(),
+        );
+        all.extend(self.control.iter().cloned());
+        all.extend(self.idle.iter().cloned());
+        all.extend(self.lent.values().cloned());
+        all.extend(self.checking.values().cloned());
+        all.extend(self.quarantined.iter().cloned());
+        all
+    }
+    fn remember_quarantined(&mut self, session: Arc<ReadSession>) {
+        if self.quarantined.len() >= QUARANTINE_CAUSES {
+            let old = self.quarantined.remove(0);
+            self.retire(&old);
+        }
+        self.quarantined.push(session);
+    }
+    fn retire(&mut self, session: &ReadSession) {
+        self.retired_requests = self
+            .retired_requests
+            .saturating_add(session.requests.load(Ordering::Relaxed));
+        self.retired_wait_ns = self
+            .retired_wait_ns
+            .saturating_add(session.wait_ns.load(Ordering::Relaxed));
+    }
+}
+
 pub(crate) struct ReadSet {
     state: Mutex<State>,
+    ready: Condvar,
+    pool_wait_ns: AtomicU64,
     factory: ReaderFactory,
     counts: Arc<Counts>,
     capacity: usize,
+    pool_cap: usize,
     policy: StoragePolicy,
-    /// Every Workspace takes and returns idle readers, not only pooled ones.
     shared: bool,
-    /// Serializes the one open of a control reader not opened at start.
     opening_control: Mutex<()>,
-    /// The one idle reader opened after readiness was claimed (#64).
-    prefill_claimed: std::sync::atomic::AtomicBool,
+    prefill_claimed: AtomicBool,
+    /// The control reader's close flag, shared with read-ahead fetches that
+    /// its client starts before the control reader itself is opened.
+    control_closing: Arc<AtomicBool>,
 }
+
+struct OpeningGuard<'a> {
+    state: &'a Mutex<State>,
+    ready: &'a Condvar,
+    active: bool,
+}
+impl Drop for OpeningGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.opening -= 1;
+            self.ready.notify_all();
+        }
+    }
+}
+
+struct CheckingGuard<'a> {
+    set: &'a ReadSet,
+    index: usize,
+    active: bool,
+}
+impl Drop for CheckingGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let to_close = {
+            let mut state = self.set.state.lock().unwrap_or_else(|p| p.into_inner());
+            match state.checking.remove(&self.index) {
+                Some(session) => {
+                    state.closing += 1;
+                    Some(session)
+                }
+                None => None,
+            }
+        };
+        if let Some(session) = to_close {
+            close_sessions_outside_lock(self.set, vec![session]);
+        }
+        self.set.ready.notify_all();
+    }
+}
+
+struct ClosingGuard<'a> {
+    state: &'a Mutex<State>,
+    ready: &'a Condvar,
+    count: usize,
+}
+impl Drop for ClosingGuard<'_> {
+    fn drop(&mut self) {
+        if self.count > 0 {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.closing -= self.count;
+            self.ready.notify_all();
+        }
+    }
+}
+
+/// The caller removed `sessions` from the pool and added their count to
+/// `state.closing` under the lock. Slots are released only after every
+/// connection has closed.
+fn close_sessions_outside_lock(set: &ReadSet, sessions: Vec<Arc<ReadSession>>) {
+    let mut guard = ClosingGuard {
+        state: &set.state,
+        ready: &set.ready,
+        count: sessions.len(),
+    };
+    if guard.count == 0 {
+        return;
+    }
+    for session in &sessions {
+        if session.failure().is_none() {
+            let _ = session.close();
+        }
+    }
+    // A failed session's connection is closed here too: its cause is kept for
+    // reporting, but its connection and pool slot are not held for the
+    // daemon's life. `discard_connection` is idempotent, and a session that
+    // failed while its close waited for a demand is caught here.
+    for session in &sessions {
+        if session.failure().is_some() {
+            session.discard_connection();
+        }
+    }
+    let mut state = set.state.lock().unwrap_or_else(|p| p.into_inner());
+    for session in sessions {
+        if session.failure().is_some() {
+            if session.index == 0 && state.control.is_none() {
+                state.control = Some(session);
+            } else if session.index != 0 {
+                state.remember_quarantined(session);
+            }
+        } else {
+            state.retire(&session);
+        }
+    }
+    state.closing -= guard.count;
+    guard.count = 0;
+    set.ready.notify_all();
+}
+
+/// Ends the running demands a closing mount borrowed: a reader that can stop
+/// its connection is waited for up to the reader close grace and then stopped
+/// (PostgreSQL); one that cannot is waited for until its demand returns
+/// (SQLite). The caller marked every session closing while it held the pool
+/// lock, so a demand that returns meanwhile cannot give it to another mount.
+fn stop_demands(sessions: Vec<Arc<ReadSession>>) {
+    for session in sessions {
+        let _ = session.close();
+    }
+}
+
+/// One pool reader lent to a single demand; returning it happens in `Drop`.
+pub(crate) struct ReaderLease {
+    set: Arc<ReadSet>,
+    session: Option<Arc<ReadSession>>,
+}
+impl Deref for ReaderLease {
+    type Target = ReadSession;
+    fn deref(&self) -> &ReadSession {
+        self.session.as_ref().expect("a live lease holds a session")
+    }
+}
+impl Drop for ReaderLease {
+    fn drop(&mut self) {
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        let mut state = self
+            .set
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.lent.remove(&session.index);
+        state.lent_owner.remove(&session.index);
+        if session.quarantined()
+            || session.is_closing()
+            || state.stopping
+            || (state.mounted.is_empty() && state.idle.len() >= POOL_MIN)
+        {
+            state.closing += 1;
+            drop(state);
+            close_sessions_outside_lock(&self.set, vec![session]);
+        } else {
+            state.idle.push(session);
+            self.set.ready.notify_one();
+        }
+    }
+}
+
 impl ReadSet {
     /// `control`, when given, is the control reader opened at start; without
-    /// one, it opens at its first use ([`Self::control`]). `shared` makes
-    /// every Workspace's reader come from and return to the idle readers.
+    /// one, it opens at its first use ([`Self::control`]). Pool readers open
+    /// lazily under demand (or once ahead of readiness via [`Self::prefill`]).
     pub fn new(
         control: Option<StoreReader>,
         factory: ReaderFactory,
         counts: Arc<Counts>,
         (capacity, policy, shared): (usize, StoragePolicy, bool),
     ) -> Arc<Self> {
-        let control = control.map(|control| Arc::new(ReadSession::new(0, control, counts.clone())));
+        let control_closing: Arc<AtomicBool> = Arc::default();
+        let control = control.map(|control| {
+            Arc::new(ReadSession::with_closing(
+                0,
+                control,
+                counts.clone(),
+                control_closing.clone(),
+            ))
+        });
         Arc::new(Self {
             state: Mutex::new(State {
-                sessions: BTreeMap::from_iter(control.map(|control| (None, Some(control)))),
+                control,
+                mounted: BTreeMap::new(),
+                idle: Vec::new(),
+                lent: BTreeMap::new(),
+                lent_owner: BTreeMap::new(),
+                checking: BTreeMap::new(),
+                opening: 0,
+                closing: 0,
+                quarantined: Vec::new(),
+                opening_failures: Vec::new(),
                 next: 1,
                 stopping: false,
                 retired_requests: 0,
                 retired_wait_ns: 0,
-                opening_failures: BTreeMap::new(),
-                idle: Vec::new(),
-                pooled: Default::default(),
             }),
+            ready: Condvar::new(),
+            pool_wait_ns: AtomicU64::new(0),
             factory,
             counts,
             capacity,
+            pool_cap: POOL_CAP,
             policy,
             shared,
             opening_control: Mutex::new(()),
-            prefill_claimed: std::sync::atomic::AtomicBool::new(false),
+            prefill_claimed: AtomicBool::new(false),
+            control_closing,
         })
     }
-    /// Opens one idle reader ahead of the first mount (#64, owner decision
-    /// 2026-11-06: one eager reader, opened after the daemon reported
-    /// ready, never before). Only shared readers (PostgreSQL) are kept
-    /// idle; `None` without them, on any call after the first, and when an
-    /// idle reader is already there. It is one attempt: a failure is
-    /// counted and returned to the caller to record, nothing is kept and
-    /// nothing opens it again; the first mount then opens its own reader.
-    /// The reader joins the idle readers under their cap
-    /// ([`IDLE_READERS`]); a mount that comes first opens its own.
-    pub fn prefill(&self) -> Option<StorageResult<()>> {
+
+    /// Whether this Store's readers open without its publication lane: the
+    /// shared ones (PostgreSQL) do; a SQLite one takes the lane to open, and
+    /// its control reader was given to [`Self::new`] open.
+    pub fn open_without_lane(&self) -> bool {
+        self.shared
+    }
+
+    /// Opens one idle reader after readiness on shared readers (PostgreSQL,
+    /// #64). Once per Store, only when the pool is still empty and has room;
+    /// an unknown-outcome failure consumes one pool slot for the daemon's life.
+    pub fn prefill(&self) -> Option<Result<(), Arc<PortError>>> {
         if !self.shared || self.prefill_claimed.swap(true, Ordering::SeqCst) {
             return None;
         }
+        let poisoned = Arc::new(PortError::Storage(StorageError::Integrity(
+            "reader set poisoned",
+        )));
         let index = {
             let mut state = match self.state.lock() {
                 Ok(state) => state,
-                Err(_) => return Some(Err(StorageError::Integrity("reader set poisoned"))),
+                Err(_) => return Some(Err(poisoned)),
             };
-            if state.stopping || !state.idle.is_empty() {
+            if state.stopping || !state.idle.is_empty() || state.used_slots() >= self.pool_cap {
                 return None;
             }
             let index = state.next;
-            match index.checked_add(1) {
-                Some(next) => state.next = next,
-                None => return Some(Err(StorageError::Integrity("reader identity exhausted"))),
-            }
+            let Some(next) = index.checked_add(1) else {
+                return Some(Err(Arc::new(PortError::Storage(StorageError::Integrity(
+                    "reader identity exhausted",
+                )))));
+            };
+            state.next = next;
+            state.opening += 1;
             index
+        };
+        let mut opening_guard = OpeningGuard {
+            state: &self.state,
+            ready: &self.ready,
+            active: true,
         };
         let opened =
             (self.factory)(index).and_then(|reader| match reader.storage.policy() == self.policy {
                 true => Ok(reader),
                 false => Err(StorageError::Integrity("idle reader policy")),
             });
-        let reader = match opened {
-            Ok(reader) => reader,
-            Err(error) => {
-                self.counts.prefill_failures.fetch_add(1, Ordering::Relaxed);
-                return Some(Err(error));
-            }
-        };
         let mut state = match self.state.lock() {
             Ok(state) => state,
-            Err(_) => return Some(Err(StorageError::Integrity("reader set poisoned"))),
-        };
-        // a reader the set cannot keep closes with its drop
-        if !state.stopping && state.idle.len() < IDLE_READERS {
-            state.idle.push((index, reader));
-            self.counts
-                .readers_prefilled
-                .fetch_add(1, Ordering::Relaxed);
-        }
-        Some(Ok(()))
-    }
-    /// Opens `workspace`'s reader; a `pooled` (SDK private) Workspace takes
-    /// an idle one first and gives it back at close.
-    pub fn mount(&self, workspace: WorkspaceId, pooled: bool) -> Result<(), Arc<PortError>> {
-        let candidate = {
-            let mut state = self
-                .state
-                .lock()
-                .map_err(|_| Arc::new(PortError::Poisoned))?;
-            // An identity whose reader opening had an unknown outcome never
-            // opens again; its failed mount gave its slot back (#1250).
-            if state.stopping
-                || state.sessions.contains_key(&Some(workspace))
-                || state.opening_failures.contains_key(&workspace)
-            {
-                return Err(Arc::new(PortError::ReadAdmission(
-                    ReadAdmissionError::Stopped,
-                )));
-            }
-            if state.sessions.keys().flatten().count() >= self.capacity {
-                return Err(Arc::new(PortError::ReadAdmission(
-                    ReadAdmissionError::Capacity,
-                )));
-            }
-            state.sessions.insert(Some(workspace), None);
-            match pooled || self.shared {
-                true => {
-                    state.pooled.insert(workspace);
-                    state.idle.pop()
-                }
-                false => None,
+            Err(poison) => {
+                let mut state = poison.into_inner();
+                state.opening -= 1;
+                opening_guard.active = false;
+                self.ready.notify_all();
+                drop(state);
+                drop(opened);
+                return Some(Err(poisoned));
             }
         };
-        // An idle reader is checked outside the lock (a PostgreSQL one
-        // locally, and with one round trip once its connection has been
-        // silent 30 s, #64/#768); one that cannot serve is dropped, never
-        // handed to this Workspace, and a new reader opens instead.
-        let (index, result) = match candidate.filter(|(_, reader)| reader.usable()) {
-            Some((index, reader)) => {
-                self.counts.readers_reused.fetch_add(1, Ordering::Relaxed);
-                let session = ReadSession::new(index, reader, self.counts.clone());
-                (index, Ok(Arc::new(session)))
-            }
-            None => {
-                let index = {
+        state.opening -= 1;
+        opening_guard.active = false;
+        match opened {
+            Ok(reader) => {
+                if state.stopping
+                    || state.used_slots() >= self.pool_cap
+                    || (state.mounted.is_empty() && state.idle.len() >= POOL_MIN)
+                {
+                    state.closing += 1;
+                    drop(state);
+                    let mut closing_guard = ClosingGuard {
+                        state: &self.state,
+                        ready: &self.ready,
+                        count: 1,
+                    };
+                    drop(reader);
                     let mut state = self
                         .state
                         .lock()
-                        .map_err(|_| Arc::new(PortError::Poisoned))?;
-                    let index = state.next;
-                    match index.checked_add(1) {
-                        Some(next) => state.next = next,
-                        None => {
-                            state.sessions.remove(&Some(workspace));
-                            return Err(Arc::new(PortError::Storage(StorageError::Integrity(
-                                "reader identity exhausted",
-                            ))));
-                        }
-                    }
-                    index
-                };
-                self.counts.readers_opened.fetch_add(1, Ordering::Relaxed);
-                let result = (self.factory)(index).and_then(|reader| {
-                    if reader.storage.policy() != self.policy {
-                        return Err(StorageError::Integrity("Workspace reader policy"));
-                    }
-                    Ok(Arc::new(ReadSession::new(
-                        index,
-                        reader,
-                        self.counts.clone(),
-                    )))
-                });
-                (index, result)
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    state.closing -= 1;
+                    closing_guard.count = 0;
+                    self.ready.notify_all();
+                    return Some(Ok(()));
+                }
+                let session = Arc::new(ReadSession::new(index, reader, self.counts.clone()));
+                state.idle.push(session);
+                self.counts
+                    .readers_prefilled
+                    .fetch_add(1, Ordering::Relaxed);
+                self.ready.notify_one();
+                Some(Ok(()))
             }
-        };
+            Err(error) => {
+                self.counts.prefill_failures.fetch_add(1, Ordering::Relaxed);
+                let unknown = error.is_unknown_outcome();
+                let error = Arc::new(PortError::Storage(error));
+                if unknown {
+                    state.opening_failures.push((index, error.clone()));
+                    self.ready.notify_all();
+                } else {
+                    self.ready.notify_one();
+                }
+                Some(Err(error))
+            }
+        }
+    }
+
+    /// Registers a mounted Workspace's closing token; pool connections open
+    /// per demand, never at mount.
+    pub fn mount(&self, workspace: WorkspaceId, _pooled: bool) -> Result<(), Arc<PortError>> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| Arc::new(PortError::Poisoned))?;
-        match result {
-            Ok(reader) => {
-                if state.stopping {
-                    reader.close()?;
-                    state.sessions.remove(&Some(workspace));
-                    return Err(Arc::new(PortError::ReadAdmission(
-                        ReadAdmissionError::Stopped,
-                    )));
-                }
-                state.sessions.insert(Some(workspace), Some(reader));
-                Ok(())
-            }
-            Err(error) => {
-                // Unknown opening never authorizes a new open for this
-                // identity: it stays recorded, reported by `failures` and
-                // refused above. The slot goes back either way: a refused
-                // bind never closes its reader, so keeping the slot took one
-                // mount away for the daemon's life (#1250).
-                let unknown = error.is_unknown_outcome();
-                let error = Arc::new(PortError::Storage(error));
-                if unknown {
-                    state
-                        .opening_failures
-                        .insert(workspace, (index, error.clone()));
-                }
-                state.sessions.remove(&Some(workspace));
-                state.pooled.remove(&workspace);
-                Err(error)
-            }
+        if state.stopping || state.mounted.contains_key(&workspace) {
+            return Err(Arc::new(PortError::ReadAdmission(
+                ReadAdmissionError::Stopped,
+            )));
         }
+        if state.mounted.len() >= self.capacity {
+            return Err(Arc::new(PortError::ReadAdmission(
+                ReadAdmissionError::Capacity,
+            )));
+        }
+        if state.pool_exhausted(self.pool_cap) {
+            return Err(Arc::new(PortError::ReadAdmission(
+                ReadAdmissionError::NoReaders,
+            )));
+        }
+        state
+            .mounted
+            .insert(workspace, Arc::new(AtomicBool::new(false)));
+        Ok(())
     }
-    pub fn admit(&self) -> Result<(), ReadAdmissionError> {
+
+    /// The mount's closing token: false while live, true once the mount is
+    /// closing. Read-ahead fetches watch the same token.
+    pub fn closing_token(
+        &self,
+        workspace: WorkspaceId,
+    ) -> Result<Arc<AtomicBool>, ReadAdmissionError> {
         let state = self
             .state
             .lock()
             .map_err(|_| ReadAdmissionError::Poisoned)?;
         if state.stopping {
-            Err(ReadAdmissionError::Stopped)
-        } else {
-            Ok(())
+            return Err(ReadAdmissionError::Stopped);
+        }
+        state
+            .mounted
+            .get(&workspace)
+            .cloned()
+            .ok_or(ReadAdmissionError::NoReaders)
+    }
+
+    pub fn borrow(
+        self: &Arc<Self>,
+        closing: &Arc<AtomicBool>,
+    ) -> Result<ReaderLease, Arc<PortError>> {
+        loop {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| Arc::new(PortError::Poisoned))?;
+            if state.stopping {
+                return Err(Arc::new(PortError::ReadAdmission(
+                    ReadAdmissionError::Stopped,
+                )));
+            }
+            if closing.load(Ordering::Acquire) {
+                return Err(Arc::new(PortError::ReadAdmission(
+                    ReadAdmissionError::NoReaders,
+                )));
+            }
+            if let Some(candidate) = state.idle.pop() {
+                state.checking.insert(candidate.index, candidate.clone());
+                drop(state);
+                let mut checking_guard = CheckingGuard {
+                    set: self,
+                    index: candidate.index,
+                    active: true,
+                };
+                let ok = candidate.usable();
+                let mut state = self
+                    .state
+                    .lock()
+                    .map_err(|_| Arc::new(PortError::Poisoned))?;
+                state.checking.remove(&candidate.index);
+                checking_guard.active = false;
+                if !ok {
+                    state.closing += 1;
+                    drop(state);
+                    close_sessions_outside_lock(self, vec![candidate]);
+                    continue;
+                }
+                if state.stopping {
+                    state.closing += 1;
+                    drop(state);
+                    close_sessions_outside_lock(self, vec![candidate]);
+                    return Err(Arc::new(PortError::ReadAdmission(
+                        ReadAdmissionError::Stopped,
+                    )));
+                }
+                if closing.load(Ordering::Acquire) {
+                    if state.mounted.is_empty() && state.idle.len() >= POOL_MIN {
+                        state.closing += 1;
+                        drop(state);
+                        close_sessions_outside_lock(self, vec![candidate]);
+                    } else {
+                        state.idle.push(candidate);
+                        self.ready.notify_one();
+                    }
+                    return Err(Arc::new(PortError::ReadAdmission(
+                        ReadAdmissionError::NoReaders,
+                    )));
+                }
+                state.lent.insert(candidate.index, candidate.clone());
+                state.lent_owner.insert(candidate.index, closing.clone());
+                self.counts.readers_reused.fetch_add(1, Ordering::Relaxed);
+                return Ok(ReaderLease {
+                    set: self.clone(),
+                    session: Some(candidate),
+                });
+            } else if state.used_slots() < self.pool_cap {
+                let index = state.next;
+                let Some(next) = index.checked_add(1) else {
+                    return Err(Arc::new(PortError::Storage(StorageError::Integrity(
+                        "reader identity exhausted",
+                    ))));
+                };
+                state.next = next;
+                state.opening += 1;
+                drop(state);
+                let mut opening_guard = OpeningGuard {
+                    state: &self.state,
+                    ready: &self.ready,
+                    active: true,
+                };
+                self.counts.readers_opened.fetch_add(1, Ordering::Relaxed);
+                let opened = (self.factory)(index).and_then(|reader| {
+                    if reader.storage.policy() != self.policy {
+                        return Err(StorageError::Integrity("Workspace reader policy"));
+                    }
+                    Ok(reader)
+                });
+                let mut state = self
+                    .state
+                    .lock()
+                    .map_err(|_| Arc::new(PortError::Poisoned))?;
+                state.opening -= 1;
+                opening_guard.active = false;
+                match opened {
+                    Ok(reader) => {
+                        let session =
+                            Arc::new(ReadSession::new(index, reader, self.counts.clone()));
+                        if state.stopping {
+                            state.closing += 1;
+                            drop(state);
+                            close_sessions_outside_lock(self, vec![session]);
+                            return Err(Arc::new(PortError::ReadAdmission(
+                                ReadAdmissionError::Stopped,
+                            )));
+                        }
+                        if closing.load(Ordering::Acquire) {
+                            if state.mounted.is_empty() && state.idle.len() >= POOL_MIN {
+                                state.closing += 1;
+                                drop(state);
+                                close_sessions_outside_lock(self, vec![session]);
+                            } else {
+                                state.idle.push(session);
+                                self.ready.notify_one();
+                            }
+                            return Err(Arc::new(PortError::ReadAdmission(
+                                ReadAdmissionError::NoReaders,
+                            )));
+                        }
+                        state.lent.insert(index, session.clone());
+                        state.lent_owner.insert(index, closing.clone());
+                        return Ok(ReaderLease {
+                            set: self.clone(),
+                            session: Some(session),
+                        });
+                    }
+                    Err(error) => {
+                        let unknown = error.is_unknown_outcome();
+                        let error = Arc::new(PortError::Storage(error));
+                        if unknown {
+                            state.opening_failures.push((index, error.clone()));
+                            self.ready.notify_all();
+                        } else {
+                            self.ready.notify_one();
+                        }
+                        return Err(error);
+                    }
+                }
+            } else {
+                if state.pool_exhausted(self.pool_cap) {
+                    return Err(Arc::new(PortError::ReadAdmission(
+                        ReadAdmissionError::NoReaders,
+                    )));
+                }
+                let wait_start = Instant::now();
+                let (next_state, _) = self
+                    .ready
+                    .wait_timeout(state, Duration::from_secs(1))
+                    .map_err(|_| Arc::new(PortError::Poisoned))?;
+                state = next_state;
+                drop(state);
+                let elapsed = wait_start.elapsed();
+                layerfs_telemetry::timer::waits::add(
+                    layerfs_telemetry::timer::waits::Wait::ReadSession,
+                    elapsed,
+                );
+                self.pool_wait_ns.fetch_add(
+                    elapsed.as_nanos().min(u64::MAX as u128) as u64,
+                    Ordering::Relaxed,
+                );
+            }
         }
     }
-    /// The control reader (session 0), opened here at its first use when
-    /// the Store did not open it at start (#64). That open is the calling
-    /// operation's one attempt: its failure is that operation's, nothing is
-    /// kept, and a later operation opens it again. A read-only open changes
-    /// nothing on the server, so an unknown outcome leaves no custody.
+
+    /// The control reader (session 0), opened here at its first use when the
+    /// Store did not open it at start (#64). Never part of the pool's slots.
     pub fn control(&self) -> Result<Arc<ReadSession>, Arc<PortError>> {
         let admission = |error| Arc::new(PortError::ReadAdmission(error));
-        match self.session(None) {
-            Err(ReadAdmissionError::NoReaders) => {}
-            other => return other.map_err(admission),
+        {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| Arc::new(PortError::Poisoned))?;
+            if state.stopping {
+                return Err(admission(ReadAdmissionError::Stopped));
+            }
+            if let Some(control) = &state.control {
+                return Ok(control.clone());
+            }
         }
         let _opening = self
             .opening_control
             .lock()
             .map_err(|_| Arc::new(PortError::Poisoned))?;
-        match self.session(None) {
-            Err(ReadAdmissionError::NoReaders) => {}
-            other => return other.map_err(admission),
+        {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| Arc::new(PortError::Poisoned))?;
+            if state.stopping {
+                return Err(admission(ReadAdmissionError::Stopped));
+            }
+            if let Some(control) = &state.control {
+                return Ok(control.clone());
+            }
         }
         let reader = (self.factory)(0).map_err(|error| Arc::new(PortError::Storage(error)))?;
         if reader.storage.policy() != self.policy {
@@ -303,7 +694,12 @@ impl ReadSet {
                 "control reader policy",
             ))));
         }
-        let session = Arc::new(ReadSession::new(0, reader, self.counts.clone()));
+        let session = Arc::new(ReadSession::with_closing(
+            0,
+            reader,
+            self.counts.clone(),
+            self.control_closing.clone(),
+        ));
         let mut state = self
             .state
             .lock()
@@ -313,64 +709,72 @@ impl ReadSet {
             session.close()?;
             return Err(admission(ReadAdmissionError::Stopped));
         }
-        state.sessions.insert(None, Some(session.clone()));
+        state.control = Some(session.clone());
         Ok(session)
     }
-    pub fn session(
-        &self,
-        workspace: Option<WorkspaceId>,
-    ) -> Result<Arc<ReadSession>, ReadAdmissionError> {
+
+    /// The control reader's closing flag; read-ahead fetches behind Store-level
+    /// operations watch it, even before the control reader opens.
+    pub fn control_closing(&self) -> Arc<AtomicBool> {
+        self.control_closing.clone()
+    }
+
+    /// Sets the Workspace's closing token while its owner is being closed.
+    /// The close still removes the token and trims idle readers.
+    pub fn start_close(&self, workspace: WorkspaceId) {
         let state = self
             .state
             .lock()
-            .map_err(|_| ReadAdmissionError::Poisoned)?;
-        if state.stopping {
-            return Err(ReadAdmissionError::Stopped);
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(closing) = state.mounted.get(&workspace) {
+            closing.store(true, Ordering::Release);
         }
-        state
-            .sessions
-            .get(&workspace)
-            .and_then(Clone::clone)
-            .ok_or(ReadAdmissionError::NoReaders)
     }
-    pub fn close(&self, workspace: WorkspaceId) -> Result<(), Arc<PortError>> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| Arc::new(PortError::Poisoned))?;
-        let pooled = state.pooled.remove(&workspace);
-        if let Some(session) = state.sessions.get(&Some(workspace)).and_then(Clone::clone) {
-            let reader = session.release()?;
-            state.retired_requests = state
-                .retired_requests
-                .saturating_add(session.requests.load(Ordering::Relaxed));
-            state.retired_wait_ns = state
-                .retired_wait_ns
-                .saturating_add(session.wait_ns.load(Ordering::Relaxed));
-            if let Some(reader) = reader.filter(|_| pooled) {
-                if !state.stopping && state.idle.len() < IDLE_READERS {
-                    state.idle.push((session.index, reader));
+
+    /// Sets the Workspace's closing token and ends the demands it borrowed: a
+    /// reader with a stop (PostgreSQL) is waited for up to its close grace and
+    /// then stopped, while one without a stop (SQLite) is waited for until its
+    /// demand returns. No other Workspace's reader is stopped. Idle readers are
+    /// trimmed to `POOL_MIN` when this was the last mount.
+    pub fn close(self: &Arc<Self>, workspace: WorkspaceId) -> Result<(), Arc<PortError>> {
+        let (to_close, to_stop) = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| Arc::new(PortError::Poisoned))?;
+            let token = state.mounted.remove(&workspace);
+            let mut to_stop = Vec::new();
+            if let Some(closing) = &token {
+                closing.store(true, Ordering::Release);
+                for (index, owner) in &state.lent_owner {
+                    if Arc::ptr_eq(owner, closing) {
+                        if let Some(session) = state.lent.get(index) {
+                            session.start_close();
+                            to_stop.push(session.clone());
+                        }
+                    }
                 }
             }
+            let to_close = if state.mounted.is_empty() && state.idle.len() > POOL_MIN {
+                let excess = state.idle.len() - POOL_MIN;
+                let removed: Vec<_> = state.idle.drain(..excess).collect();
+                state.closing += removed.len();
+                removed
+            } else {
+                Vec::new()
+            };
+            (to_close, to_stop)
+        };
+        if !to_close.is_empty() {
+            close_sessions_outside_lock(self, to_close);
         }
-        if let Some((_, cause)) = state.opening_failures.get(&workspace) {
-            return Err(cause.clone());
-        }
-        state.sessions.remove(&Some(workspace));
+        stop_demands(to_stop);
+        self.ready.notify_all();
         Ok(())
     }
-    fn sessions(&self) -> Vec<Arc<ReadSession>> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .sessions
-            .values()
-            .flatten()
-            .cloned()
-            .collect()
-    }
+
     pub fn work(&self) -> ReadServiceWork {
-        let (mut work, sessions) = {
+        let (mut work, sessions, pool_wait_ns) = {
             let (state, poisoned) = match self.state.lock() {
                 Ok(state) => (state, false),
                 Err(poison) => (poison.into_inner(), true),
@@ -379,21 +783,24 @@ impl ReadSet {
                 ReadServiceWork {
                     stopping: state.stopping || poisoned,
                     poisoned,
+                    readers: state.control.iter().count()
+                        + state.idle.len()
+                        + state.lent.len()
+                        + state.checking.len()
+                        + state.opening
+                        + state.closing,
+                    lent: state.lent.len(),
                     opening_failures: state.opening_failures.len(),
                     requests: state.retired_requests,
                     lock_wait_ns: state.retired_wait_ns,
                     ..ReadServiceWork::default()
                 },
-                state
-                    .sessions
-                    .values()
-                    .flatten()
-                    .cloned()
-                    .collect::<Vec<_>>(),
+                state.sessions(),
+                self.pool_wait_ns.load(Ordering::Relaxed),
             )
         };
+        work.lock_wait_ns = work.lock_wait_ns.saturating_add(pool_wait_ns);
         for session in sessions {
-            work.readers += 1;
             work.quarantined += usize::from(session.quarantined());
             work.requests = work
                 .requests
@@ -404,30 +811,44 @@ impl ReadSet {
         }
         work
     }
+
     pub fn storage_diagnostics(&self, index: usize) -> Option<layerfs_storage::Diagnostics> {
-        self.sessions()
-            .iter()
-            .find(|session| session.index == index)?
-            .diagnostics()
-    }
-    pub fn failures(&self) -> Vec<(usize, Arc<PortError>)> {
-        let mut failures = self
-            .sessions()
-            .iter()
-            .filter_map(|session| session.failure().map(|error| (session.index, error)))
-            .collect::<Vec<_>>();
-        failures.extend(
-            self.state
+        let found = {
+            let state = self
+                .state
                 .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .opening_failures
-                .values()
-                .cloned(),
+                .unwrap_or_else(|poison| poison.into_inner());
+            state
+                .sessions()
+                .into_iter()
+                .find(|session| session.index == index)
+        };
+        found?.diagnostics()
+    }
+
+    pub fn failures(&self) -> Vec<(usize, Arc<PortError>)> {
+        let (sessions, mut failures) = {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            (state.sessions(), state.opening_failures.clone())
+        };
+        failures.extend(
+            sessions
+                .into_iter()
+                .filter_map(|session| session.failure().map(|error| (session.index, error))),
         );
+        failures.sort_by_key(|(index, _)| *index);
         failures
     }
-    pub fn stop(&self) {
-        {
+
+    /// Stops the pool: no later demand borrows, idle and control readers
+    /// close, and every lent reader is marked closing and closed the same way:
+    /// a reader with a stop ends after the close grace, while one without a
+    /// stop is waited for until its demand returns.
+    pub fn stop(self: &Arc<Self>) {
+        let (to_close, control_to_close, to_stop) = {
             let mut state = self
                 .state
                 .lock()
@@ -436,30 +857,37 @@ impl ReadSet {
                 return;
             }
             state.stopping = true;
-            state.idle.clear();
-        }
-        let sessions = self.sessions();
-        for session in &sessions {
-            let _ = session.close();
-        }
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        for session in sessions {
-            if session.failure().is_none() {
-                state.retired_requests = state
-                    .retired_requests
-                    .saturating_add(session.requests.load(Ordering::Relaxed));
-                state.retired_wait_ns = state
-                    .retired_wait_ns
-                    .saturating_add(session.wait_ns.load(Ordering::Relaxed));
+            self.control_closing.store(true, Ordering::Release);
+            for (_, closing) in std::mem::take(&mut state.mounted) {
+                closing.store(true, Ordering::Release);
             }
+            for session in state.lent.values() {
+                session.start_close();
+            }
+            let to_stop: Vec<_> = state.lent.values().cloned().collect();
+            let to_close: Vec<_> = state.idle.drain(..).collect();
+            state.closing += to_close.len();
+            let control_to_close = state.control.take();
+            self.ready.notify_all();
+            (to_close, control_to_close, to_stop)
+        };
+        close_sessions_outside_lock(self, to_close);
+        if let Some(control) = control_to_close {
+            let _ = control.close();
+            if control.failure().is_some() {
+                control.discard_connection();
+            }
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if control.failure().is_some() {
+                state.remember_quarantined(control);
+            } else {
+                state.retire(&control);
+            }
+            self.ready.notify_all();
         }
-        state.sessions.retain(|_, session| {
-            session
-                .as_ref()
-                .is_none_or(|session| session.failure().is_some())
-        });
+        stop_demands(to_stop);
     }
 }

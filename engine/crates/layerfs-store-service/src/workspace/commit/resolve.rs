@@ -375,7 +375,7 @@ impl BoundWorkspace {
             .base()
             .map_err(|error| failed(format!("base: {error}")))?;
         let mut prepared = self
-            .validate_candidate(&target, candidate, kept.capture, &base, None)
+            .validate_candidate(&target, candidate, kept.capture, &base, None, false)
             .map_err(|error| failed(format!("validate: {error:?}")))?;
         let held = match &kept.merged_over {
             Some((ours, changed)) => {

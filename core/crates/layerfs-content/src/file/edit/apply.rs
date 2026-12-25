@@ -8,15 +8,22 @@
 //! replacements are all byte-identical to their base ranges returns the base root
 //! itself.
 
+use std::cell::RefCell;
+
 use layerfs_telemetry::timer::{Active, TimingScope};
 
+use super::ahead::LeavesAhead;
+use super::pages::{Pages, Tree};
+use super::replacement::Replacement;
 use super::runs::{PlanRuns, ReplacementRuns};
 use super::source::Source;
+use super::tree::{concat_optional, leaf, split};
 use crate::error::{ContentError, ContentResult};
 use crate::file::content::{begin_whole_file_object, ConstructedFile, WHOLE_VALUE_HEADER};
 use crate::file::edit::finish::{emit_empty_representation, emit_file_state};
 use crate::file::edit::input::{EditSequence, EditSource, IndexedEditSource, Plan, Segment};
 use crate::file::edit::noop::{compare_source, NoOpVerdict};
+use crate::file::mapping::{Aligner, FileState, NodeSummary, PageCache};
 use crate::file::view::FileView;
 use crate::file::{FileRun, FileRuns};
 use crate::object::{
@@ -63,46 +70,34 @@ pub fn apply_edits(
     consumer: &mut dyn FinalizedConsumer,
     scope: TimingScope<'_>,
 ) -> ContentResult<ConstructedFile> {
-    apply_inner(policy, capacities, reader, request, consumer, None, scope)
+    policy.validated()?;
+    scope.run(|edit| {
+        let view = FileView::open(reader, request.root, edit.child("edit.base"))?;
+        apply_view(
+            policy,
+            capacities,
+            reader,
+            &view,
+            Input {
+                edits: request.edits,
+                source: Source::Legacy(request.source),
+            },
+            consumer,
+            edit,
+        )
+    })
 }
 
-/// Applies the same canonical edit algorithm with caller-owned indexed mutable
-/// state. The provider owns its explicit operation/file scope and first original
-/// failure custody; construction never opens backing or releases that scope.
-#[allow(clippy::too_many_arguments)]
-pub fn apply_edits_backed(
-    policy: ConstructionPolicy,
-    capacities: &ConstructionCapacities,
-    reader: &dyn AuthenticatedObjects,
-    request: EditRequest<'_>,
-    consumer: &mut dyn FinalizedConsumer,
-    backing: &mut dyn super::backing::IndexedEditBacking,
-    scope: TimingScope<'_>,
-) -> ContentResult<ConstructedFile> {
-    apply_inner(
-        policy,
-        capacities,
-        reader,
-        request,
-        consumer,
-        Some(backing),
-        scope,
-    )
-}
-
-/// Applies the existing canonical driver to a retained view and fallible indexed
+/// Applies the same canonical driver to a retained view and fallible indexed
 /// source. Policy-derived capacities and declared base length are checked before
-/// source demands, consumer acceptance or mutable backing work. An immutable
-/// no-op returns before the backed editor's scope guard. The caller retains all
-/// providers and original failed/accepted-operation custody and fences them.
-#[allow(clippy::too_many_arguments)]
-pub fn apply_indexed_edits_view_backed(
+/// source demands or consumer acceptance. The caller retains all providers and
+/// original failed/accepted-operation custody and fences them.
+pub fn apply_indexed_edits_view(
     policy: ConstructionPolicy,
     capacities: &ConstructionCapacities,
     reader: &dyn AuthenticatedObjects,
     request: IndexedEditRequest<'_>,
     consumer: &mut dyn FinalizedConsumer,
-    backing: &mut dyn super::backing::IndexedEditBacking,
     scope: TimingScope<'_>,
 ) -> ContentResult<ConstructedFile> {
     let policy = policy.validated()?;
@@ -120,42 +115,11 @@ pub fn apply_indexed_edits_view_backed(
                 source: Source::Indexed(request.source),
             },
             consumer,
-            Some(backing),
             edit,
         )
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_inner(
-    policy: ConstructionPolicy,
-    capacities: &ConstructionCapacities,
-    reader: &dyn AuthenticatedObjects,
-    request: EditRequest<'_>,
-    consumer: &mut dyn FinalizedConsumer,
-    backing: Option<&mut dyn super::backing::IndexedEditBacking>,
-    scope: TimingScope<'_>,
-) -> ContentResult<ConstructedFile> {
-    policy.validated()?;
-    scope.run(|edit| {
-        let view = FileView::open(reader, request.root, edit.child("edit.base"))?;
-        apply_view(
-            policy,
-            capacities,
-            reader,
-            &view,
-            Input {
-                edits: request.edits,
-                source: Source::Legacy(request.source),
-            },
-            consumer,
-            backing,
-            edit,
-        )
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
 fn apply_view(
     policy: ConstructionPolicy,
     capacities: &ConstructionCapacities,
@@ -163,7 +127,6 @@ fn apply_view(
     view: &FileView,
     request: Input<'_>,
     consumer: &mut dyn FinalizedConsumer,
-    backing: Option<&mut dyn super::backing::IndexedEditBacking>,
     edit: &TimingScope<'_, Active>,
 ) -> ContentResult<ConstructedFile> {
     if view.logical_len() != request.edits.base_len() {
@@ -184,7 +147,7 @@ fn apply_view(
     // One mapping-page memo for the whole operation. The comparison pass fills
     // it as it navigates, and the construction pass reads the pages it names
     // from it instead of demanding them a second time.
-    let mut pages = crate::file::mapping::PageCache::new();
+    let mut pages = PageCache::new();
     if let NoOpVerdict::Equal = compare_source(
         view,
         reader,
@@ -254,7 +217,7 @@ fn apply_view(
             // chunked route is handed that decoded state instead of reading
             // and decoding the same object a second time.
             Some(state) => replace_chunked(
-                capacities, state, reader, &request, consumer, &mut pages, backing, edit,
+                capacities, state, reader, &request, consumer, &mut pages, edit,
             ),
             None => stream_combined(capacities, view, &request, consumer, edit),
         },
@@ -274,7 +237,7 @@ fn assemble_into(
     reader: &dyn AuthenticatedObjects,
     stream: &dyn EditSequence,
     source: Source<'_>,
-    pages: &mut crate::file::mapping::PageCache,
+    pages: &mut PageCache,
     out: &mut Vec<u8>,
     scope: TimingScope<'_, layerfs_telemetry::timer::Pending>,
 ) -> ContentResult<u64> {
@@ -287,7 +250,7 @@ fn assemble_inner(
     reader: &dyn AuthenticatedObjects,
     stream: &dyn EditSequence,
     source: Source<'_>,
-    pages: &mut crate::file::mapping::PageCache,
+    pages: &mut PageCache,
     out: &mut Vec<u8>,
     scope: &TimingScope<'_, layerfs_telemetry::timer::Active>,
 ) -> ContentResult<u64> {
@@ -354,64 +317,63 @@ fn append_replacement(
 
 /// Applies one ordered edit stream to a chunked base with stored-node splits.
 ///
-/// Each edit is four operations over summaries: split the running mapping at the
+/// Each edit is four operations over subtrees: split the running mapping at the
 /// replacement start, split the remainder at the end of the deleted range, scan the
-/// replacement into its own subtree, and concatenate the three parts. A subtree the
-/// edit does not touch keeps its stored identity and is never read again, and only
-/// the nodes the final mapping reaches are published.
-#[allow(clippy::too_many_arguments)]
+/// replacement into its own subtree, and join the three parts. A subtree the edit
+/// does not touch keeps its stored identity and is never read again, and only the
+/// pages the final mapping reaches are published.
 fn replace_chunked(
     capacities: &ConstructionCapacities,
-    state: crate::file::mapping::FileState,
+    state: FileState,
     reader: &dyn AuthenticatedObjects,
     request: &Input<'_>,
     consumer: &mut dyn FinalizedConsumer,
-    pages: &mut crate::file::mapping::PageCache,
-    backing: Option<&mut dyn super::backing::IndexedEditBacking>,
+    memo: &mut PageCache,
     edit: &TimingScope<'_, Active>,
 ) -> ContentResult<ConstructedFile> {
     // One read of the base root per edit, not two: the state the view decoded is
     // the state this route starts from, and the summary is derived from it.
-    let mut summary = crate::file::draft::node::Summary {
-        id: crate::file::draft::node::EditRef::Stored(state.mapping_root),
+    let mut mapping = Tree::Stored(NodeSummary {
+        id: state.mapping_root,
         bytes: state.logical_len,
         extents: state.extent_count,
         level: state.tree_level,
-    };
-    // The only fact the loop carries forward about the result is its length: the
-    // mapping root lives in `summary` and every other field of the file state is
-    // derived once, at emission.
-    let mut result_len = state.logical_len;
-    let base = state;
-    let state = match backing {
-        Some(backing) => crate::file::draft::state::State::Backed(backing),
-        None => {
-            crate::file::draft::state::State::Memory(crate::file::draft::state::Memory::default())
-        }
-    };
-    let mut objects = crate::file::edit::tree::EditObjects::new(reader, consumer, pages, state);
-    // Every page the result publishes is offered the base's page at its level
-    // and logical start (#92); the edit has already read the paths it changed.
-    objects.set_page_hints(base);
-    let mut aligner = crate::file::mapping::Aligner::new(base);
+    });
+    let mut pages = Pages::new(reader, consumer, memo, state);
+    let mut aligner = Aligner::new(state);
+    let mut ahead = LeavesAhead::new(state);
     // Result position minus base position after the edits applied so far.
     let mut shift = 0_i128;
+    // The order every split and join relies on: an edit starts at or after the
+    // end of the result of the edit before it (edits are in current-result
+    // coordinates). `Plan` checks the same rule; this loop, which reads the
+    // stream itself, must not trust a sequence it did not check.
+    let mut result_end = 0_u64;
     for index in 0..request.edits.len() {
         let declared = request.edits.edit_at(index)?;
+        let start = declared.start();
         let replacement_len = declared.replacement_len();
-        let base_start = u64::try_from(i128::from(declared.start()) - shift).unwrap_or(0);
-        // Resolve fallible metadata before boundary mutation or base demands.
+        if start < result_end || declared.end() < start {
+            return Err(ContentError::InvalidEdit {
+                what: "coordinate before current result",
+            });
+        }
+        let base_start = u64::try_from(i128::from(start) - shift).unwrap_or(0);
+        // Resolve fallible metadata before boundary work or base demands: an
+        // original metadata refusal must stop the edit before any page is read
+        // (the read-ahead opens pages of the base), split or output.
         request
             .source
             .check_indexed_length(index, replacement_len)?;
+        ahead.reach(index, request.edits, &mut pages)?;
         let mut source = ReplacementRuns::from_length(request.source, index, replacement_len);
-        let (left, tail) = edit.child("edit.split").run(|_| {
-            crate::file::edit::tree::split(&mut objects, summary, declared.start(), true)
-        })?;
-        let (removed, right) = edit.child("edit.split").run(|_| match tail {
-            Some(tail) => {
-                crate::file::edit::tree::split(&mut objects, tail, declared.removed_len(), true)
-            }
+        let (left, tail) = edit
+            .child("edit.split")
+            .run(|_| split(&mut pages, mapping, start, true))?;
+        // The replaced range is not part of the result: what the split built
+        // for it is freed here and never encoded.
+        let (_, right) = edit.child("edit.split").run(|_| match tail {
+            Some(tail) => split(&mut pages, tail, declared.removed_len(), true),
             None if declared.removed_len() == 0 => Ok((None, None)),
             None => Err(ContentError::InvalidRange {
                 start: declared.removed_len(),
@@ -419,9 +381,6 @@ fn replace_chunked(
                 length: 0,
             }),
         })?;
-        // The replaced range is dropped from the result, so the unfinished node
-        // the split built for it is released here and never encoded.
-        crate::file::edit::tree::discard(&mut objects, removed)?;
         // Keep the legacy source's original check and failure ordering. The
         // indexed source already resolved its fallible metadata before splits.
         request.source.check_legacy_length(index, replacement_len)?;
@@ -432,50 +391,43 @@ fn replace_chunked(
             // canonical builder complete construction uses. Each new payload is
             // offered the base payload its byte range corresponds to (#352 F-005);
             // the hint is physical only, and a pure deletion never pays for it.
-            let start = declared.start();
-            aligner.anchor(start, base_start, &mut |id, _| objects.read_page(id))?;
+            aligner.anchor(start, base_start, replacement_len, &mut pages)?;
             edit.child("content.chunk").run(|_| {
-                let objects = std::cell::RefCell::new(&mut objects);
-                let mut sink = crate::file::edit::tree::SharedSink(&objects);
-                request.source.check_legacy_length(index, replacement_len)?;
+                let pages = RefCell::new(&mut pages);
+                let mut sink = Replacement::new(&pages, start);
                 let mut hint = |offset: u64, len: u64, id: ObjectId| {
-                    let read = &mut |page, _| objects.borrow_mut().read_page(page);
-                    aligner.offer(start.saturating_add(offset), len, id, read)
+                    let at = start.saturating_add(offset);
+                    aligner.offer(at, len, id, &mut **pages.borrow_mut())
                 };
                 let build =
                     crate::file::chunk_runs::build(capacities, &mut source, &mut hint, &mut sink)?;
-                Ok(build
-                    .root
-                    .map(|root| crate::file::draft::node::Summary::from_canonical(root, true)))
+                build.root.map(|root| sink.into_tree(root)).transpose()
             })?
         };
         shift = shift + i128::from(replacement_len) - i128::from(declared.removed_len());
-        let prefix = crate::file::edit::tree::concat_optional(&mut objects, left, middle)?;
-        let joined = crate::file::edit::tree::concat_optional(&mut objects, prefix, right)?;
-        let mapping = match joined {
+        result_end = start.saturating_add(replacement_len);
+        let prefix = concat_optional(&mut pages, left, middle)?;
+        mapping = match concat_optional(&mut pages, prefix, right)? {
             Some(mapping) => mapping,
-            None => crate::file::edit::tree::emit_leaf(&mut objects, Vec::new())?,
+            None => leaf(&mut pages, Vec::new())?,
         };
-        summary = mapping;
-        result_len = mapping.bytes;
-        // The result of this edit is known: drafts the boundary work
-        // disconnected are released here, so the retained frontier is the tree
-        // the operation ends up with rather than the edits that produced it.
-        objects.settle(mapping)?;
+        // The next edit starts after this replacement.
+        pages.seal(&mut mapping, start.saturating_add(replacement_len))?;
     }
-    if result_len != request.edits.final_len() {
+    let logical_len = mapping.bytes();
+    if logical_len != request.edits.final_len() {
         return Err(ContentError::LengthMismatch {
             expected: request.edits.final_len(),
-            actual: result_len,
+            actual: logical_len,
         });
     }
-    // The unfinished nodes the final mapping reaches are published children first,
-    // then the file state that opens it. Nothing the edit discarded is emitted.
-    let root = edit.child("edit.finish").run(|_| objects.finish(summary))?;
+    // The held pages the final mapping reaches are published children first, then
+    // the file state that opens it. Nothing the edit discarded is emitted.
+    let root = edit.child("edit.finish").run(|_| pages.finish(&mapping))?;
     Ok(ConstructedFile {
         root,
-        logical_len: result_len,
-        counters: objects.counters,
+        logical_len,
+        counters: pages.counters,
     })
 }
 

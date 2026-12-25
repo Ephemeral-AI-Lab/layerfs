@@ -47,9 +47,10 @@ only fills the client's caches.
 | Rule | Source |
 | --- | --- |
 | A removed inode keeps a row with `nlink` 0, so serial-addressed access does not fall through to the base | [`remove.rs`](../../../../engine/crates/layerfs-vfs/src/operations/namespace/remove.rs) |
+| A removed inode the kernel still refers to (an open file, a working directory) takes mode, time and size changes, as on a local file system | [`attributes.rs`](../../../../engine/crates/layerfs-vfs/src/operations/attributes.rs) |
 | Moving a directory to another parent needs ancestry evidence: a path caller passes `destination_path`, walked from the root and verified; a kernel caller uses the connection's retained parent index | [`rename.rs`](../../../../engine/crates/layerfs-vfs/src/operations/namespace/rename.rs), [`outcomes.rs`](../../../../engine/crates/layerfs-vfs/src/operations/outcomes.rs) |
 | The retained parent index keeps, per kernel-known directory, its parent and its name there, written by LOOKUP, MKDIR, a READDIRPLUS handle and a rename (to another parent or in place). An install rewrites none of it, and a merged install can move a directory the kernel holds as a cwd or descriptor with no LOOKUP to follow. So a kernel rename of a directory checks every link from the destination up to the root against the current view (the parent must still bind that name to that directory) before its cycle check; a link that no longer holds is `AncestryMismatch` (EINVAL), and the next LOOKUP of that directory records its current place | [`rename.rs`](../../../../engine/crates/layerfs-vfs/src/operations/namespace/rename.rs), [`mutation.rs`](../../../../engine/crates/layerfs-overlay/src/kernel/mutation.rs), [`directory.rs`](../../../../engine/crates/layerfs-overlay/src/kernel/directory.rs) |
-| Renaming one name of an inode onto another name of the same inode succeeds and changes nothing | [`rename.rs`](../../../../engine/crates/layerfs-vfs/src/operations/namespace/rename.rs) |
+| Ordinary rename onto the same inode succeeds without changes. No-replace returns `Exists` for an occupied destination, including the source name itself or another hard link to it. | [`rename.rs`](../../../../engine/crates/layerfs-vfs/src/operations/namespace/rename.rs) |
 | A file renamed over a file records a `predecessor`, offered to Commit as a delta base | same |
 | Parent `entries` and `subdirs` move in the same row as the binding; leaving range is an error, never clamped | [`eval.rs`](../../../../engine/crates/layerfs-vfs/src/job/eval.rs) |
 | Aliases of a `Link` share one serial, target bytes and link count; removing one name keeps the others; removing the last drops the inode from the committed namespace | [`create.rs`](../../../../engine/crates/layerfs-vfs/src/operations/namespace/create.rs), [`remove.rs`](../../../../engine/crates/layerfs-vfs/src/operations/namespace/remove.rs) |
@@ -115,6 +116,7 @@ Access checks belong to the mount's default-permissions identity
 | `Position::End` | Resolves against the size current in the publishing job, so concurrent appends never overlap | same |
 | `StoreOpen` | A shared-mapping store, clipped to the current size; never extends the file | [`outcomes.rs`](../../../../engine/crates/layerfs-vfs/src/operations/outcomes.rs) |
 | Read, no local row | The whole window is one base read | [`file/read.rs`](../../../../engine/crates/layerfs-vfs/src/operations/file/read.rs) |
+| Read, a local row but no local byte in the window (a mode change, an append behind it) | The same base read; its bytes are the reply as they are, without a copy | same |
 | Reference byte past its source's end | An error, not zero | same |
 
 Before its first owner visit a kernel write may pass recognition:
@@ -137,7 +139,8 @@ leaves the write unchanged
     v
  visit = one owner job over current rows
     |  needs a base fact?
-    |   +-- resident in the canonical cache --> supply, re-decide
+    |   +-- resident in the canonical cache --> a read takes it where its
+    |   |   decision asks; a mutation is supplied and decides again
     |   |   (at most ROUNDS = 4 per visit)
     |   +-- not resident --> return Needs; nothing written
     v                           |

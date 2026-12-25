@@ -1,9 +1,10 @@
 //! One atomic bounded namespace job: several inode/name finals, one ticket.
-use crate::namespace::job_rows::JobRows;
+use crate::custody::orphan::Left;
+use crate::payload::stream::Meets;
 use crate::{
     db::integer,
     inode::{check, check_name},
-    sql, BaseSource, Binding, Changes, Generation, Inode, NameLayers, Overlay, OverlayError,
+    BaseSource, Binding, Changes, Generation, Inode, NameLayers, Overlay, OverlayError,
     OverlayResult, Publication, StatementKind, WorkspaceState, COMPOUND_DIRECTORY_ENTRIES,
     COMPOUND_INODES,
 };
@@ -17,9 +18,6 @@ pub struct SourceRows<'a> {
     db: &'a Overlay,
     source: BaseSource,
     state: WorkspaceState,
-    /// The running atomic job's own reads, when its rows are also the rows
-    /// it publishes over.
-    seen: Option<&'a JobRows>,
 }
 /// Validated name keys of one compound job, computed before its transaction.
 pub(crate) struct CheckedChanges {
@@ -30,23 +28,19 @@ impl Overlay {
     /// Checks source custody once for the bounded point reads of one job.
     pub fn source_rows(&self, source: BaseSource) -> OverlayResult<SourceRows<'_>> {
         let state = self.source_state(source)?;
-        Ok(self.source_rows_at(source, state, None))
+        Ok(self.source_rows_at(source, state))
     }
     /// Rows of a source whose custody this transaction has already checked
-    /// against `state`. `seen` belongs to the one atomic job that is
-    /// running: it reads each inode row once, however many evaluation
-    /// rounds ask for it.
-    pub(crate) fn source_rows_at<'a>(
-        &'a self,
+    /// against `state`.
+    pub(crate) fn source_rows_at(
+        &self,
         source: BaseSource,
         state: WorkspaceState,
-        seen: Option<&'a JobRows>,
-    ) -> SourceRows<'a> {
+    ) -> SourceRows<'_> {
         SourceRows {
             db: self,
             source,
             state,
-            seen,
         }
     }
     /// Publishes every final value of one namespace operation or none of them.
@@ -57,7 +51,7 @@ impl Overlay {
         let checked = self.check_changes(changes)?;
         self.atomic(|| {
             let state = self.source_state(source)?;
-            self.apply_checked(source, state, None, None, changes, &checked)
+            self.apply_checked(source, state, None, changes, &checked)
         })
     }
     /// Window and grammar checks of one compound job, before any transaction.
@@ -161,14 +155,13 @@ impl Overlay {
     /// The transaction body of one checked compound job. The caller owns the
     /// transaction, so kernel kernel custody can commit with the publication.
     /// `state` is the Workspace row this job read when it checked the
-    /// source's custody, `held` the descriptor its fence read and `seen` the
-    /// inode rows its evaluation read: none of them is read again here.
+    /// source's custody and `held` the descriptor its fence read: neither is
+    /// read again here.
     pub(crate) fn apply_checked(
         &self,
         source: BaseSource,
         state: WorkspaceState,
         held: Option<crate::OpenFile>,
-        seen: Option<&JobRows>,
         changes: &Changes,
         checked: &CheckedChanges,
     ) -> OverlayResult<Publication> {
@@ -193,38 +186,17 @@ impl Overlay {
                 return Err(OverlayError::Invalid("read-only descriptor"));
             }
         }
-        self.resume_digest(changes)?;
-        let carried = self.carried_digests(changes)?;
-        // Whether the job's write starts at or after the length its file had
-        // before the job; a window that does meets no payload row of a layer
-        // that was never shrunk, so it needs no shape read (`write_cells`).
-        let appended = match &changes.write {
-            None => false,
-            Some(write) => {
-                let serial = integer(write.serial)?;
-                let inherited = changes
-                    .inodes
-                    .iter()
-                    .find(|inode| inode.serial == write.serial)
-                    .map_or(0, |inode| inode.inherited_cutoff);
-                match seen.and_then(|seen| seen.seen(serial)) {
-                    Some(Some(inode)) => write.offset >= inode.size,
-                    Some(None) => write.offset >= inherited,
-                    // An inode this job creates starts from its inherited length.
-                    None => changes.created == Some(write.serial) && write.offset >= inherited,
-                }
-            }
-        };
+        self.resume_digest(&state, changes)?;
+        let carried = self.carried_digests(&state, changes)?;
+        let appended = self.appends(&state, changes)?;
         let mut inodes = 0_i64;
         let mut layers = Vec::with_capacity(changes.inodes.len());
         for inode in &changes.inodes {
-            let (added, layer) = self.put_inode_domain(
-                &state,
-                inode,
-                changes.open.is_some(),
-                changes.created == Some(inode.serial),
-                seen,
-            )?;
+            // A removed file or folder that something still holds is read from
+            // its orphan's row, so a change of it is written there, named by
+            // a descriptor or not.
+            let (added, layer) =
+                self.put_inode_domain(&state, inode, true, changes.created == Some(inode.serial))?;
             inodes += i64::from(added);
             layers.push((inode.serial, layer));
         }
@@ -266,8 +238,7 @@ impl Overlay {
                 Binding::Bound { inherited, .. } | Binding::Removed { inherited } => inherited,
             };
             // Computed once: it decides the row and is the value the row records.
-            let (added, lower) =
-                self.name_inheritance(&state, *parent, &change.name, inherited, seen)?;
+            let (added, lower) = self.name_inheritance(&state, *parent, &change.name, inherited)?;
             // A writeback mount's recorded file names follow the binding.
             self.rebind_kernel_name(
                 *parent as u64,
@@ -283,11 +254,11 @@ impl Overlay {
                 directory_entries += i64::from(added);
             } else {
                 // Nothing below binds this name: no row is the final state.
-                directory_entries -= self.execute(
+                directory_entries -= self.unbind_name(
                     StatementKind::DirectoryEntry,
-                    sql::DIRECTORY_ENTRY_DROP,
-                    &[parent, &change.name, &state.active.0],
-                    24 + change.name.len() as u64,
+                    *parent,
+                    &change.name,
+                    state.active.0,
                 )? as i64;
             }
         }
@@ -325,34 +296,52 @@ impl Overlay {
         }
         if let Some(write) = &changes.write {
             let (serial, layer) = (integer(write.serial)?, layer(write.serial)?);
+            let meets = match appended {
+                // `cell` above may have put a row anywhere.
+                _ if changes.cell.is_some() => Meets::Any,
+                _ if layer.sequence < 0 => Meets::Nothing,
+                true => Meets::End,
+                false => Meets::Any,
+            };
             match &changes.claims {
-                None => self.write_cells(serial, layer, write.offset, &write.data, appended)?,
-                Some(claims) => self.write_claimed(serial, layer, write, claims, appended)?,
+                None => self.write_cells(serial, layer, write.offset, &write.data, meets)?,
+                Some(claims) => self.write_claimed(serial, layer, write, claims, meets)?,
             }
         }
         for inode in &changes.inodes {
             if inode.kind == crate::InodeKind::File || changes.detached == Some(inode.serial) {
-                let fresh_active = layers
-                    .iter()
-                    .find(|(owner, _)| *owner == inode.serial)
-                    .is_some_and(|(_, l)| {
-                        l.gen == state.active.0 && l.sequence < 0 && l.height == 0
-                    });
-                let clean_active_only = fresh_active
-                    && state.active.0 == state.installed + 1
-                    && changes
-                        .cell
-                        .as_ref()
-                        .is_none_or(|(s, _)| *s != inode.serial)
-                    && changes
-                        .write
-                        .as_ref()
-                        .is_none_or(|w| w.serial != inode.serial);
-                self.detach_orphan(&state, inode, clean_active_only)?;
+                let cell = changes.cell.as_ref().map(|(serial, _)| *serial);
+                let write = changes.write.as_ref().map(|write| write.serial);
+                let written = [cell, write].contains(&Some(inode.serial));
+                let left = Left::of(layer(inode.serial)?, &state, written);
+                self.detach_orphan(&state, inode, left)?;
             }
         }
         self.follow_digests(&state, changes, &carried)?;
         self.settle(&state, inodes, directory_entries)
+    }
+    /// Whether the job's write starts at or after the length its file had
+    /// before the job: such a window meets few rows (`write_cells`). The bytes
+    /// of an orphan are not those of the view: nothing is said of them.
+    fn appends(&self, state: &WorkspaceState, changes: &Changes) -> OverlayResult<bool> {
+        let (target, offset) = match &changes.write {
+            Some(write) => (write.serial, write.offset),
+            None => return Ok(false),
+        };
+        let serial = integer(target)?;
+        if self.orphan(serial)?.is_some() {
+            return Ok(false);
+        }
+        let length = match self.local_row(serial, state.active, state.installed)? {
+            Some(row) => row.inode.size,
+            // The first local row of a file starts from its inherited length.
+            None => changes
+                .inodes
+                .iter()
+                .find(|inode| inode.serial == target)
+                .map_or(0, |inode| inode.inherited_cutoff),
+        };
+        Ok(offset >= length)
     }
 }
 impl SourceRows<'_> {
@@ -364,28 +353,13 @@ impl SourceRows<'_> {
         self.state.active
     }
     /// Latest local inode row of the current view; None delegates to the base.
-    /// Inside a job that keeps its reads, a serial is read once.
     pub fn inode(&self, serial: u64) -> OverlayResult<Option<Inode>> {
         let state = &self.state;
-        let Some(seen) = self.seen else {
-            return self.db.inode_at(serial, state.active, state.installed);
-        };
-        let key = integer(serial)?;
-        if let Some(inode) = seen.seen(key) {
-            return Ok(inode);
-        }
-        // An orphan-domain row is not a row of the view: it is not kept.
-        if let Some(orphan) = self.db.orphan_inode(key)? {
-            return Ok(Some(orphan));
-        }
-        let row = self.db.local_row(key, state.active, state.installed)?;
-        seen.record(key, &row);
-        Ok(row.map(|row| row.inode))
+        self.db.inode_at(serial, state.active, state.installed)
     }
     /// The active row and the latest lower row of one name, in one seek.
-    /// Inside a job that keeps its reads, a name is read once.
     pub fn name(&self, parent: u64, name: &[u8]) -> OverlayResult<NameLayers> {
         let key = check_name(parent, name)?;
-        self.db.name_layers_seen(&self.state, key, name, self.seen)
+        self.db.name_layers(&self.state, key, name)
     }
 }

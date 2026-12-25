@@ -2,7 +2,7 @@ use crate::support::fixture as payload_support;
 use layerfs_overlay::*;
 use payload_support::*;
 use std::sync::Arc;
-fn maintain(db: &Overlay) {
+pub(crate) fn maintain(db: &Overlay) {
     let mut cursor = MaintenanceCursor::default();
     for _ in 0..2000 {
         let Some(step) = db.maintain(cursor).unwrap() else {
@@ -443,8 +443,10 @@ fn inode_reads_probe_the_orphan_domain_only_while_an_orphan_exists() {
     let db = temp.db();
     db.open_workspace([142; 32]).unwrap();
     let source = db.acquire_base_source(1).unwrap();
-    // One inode observation and the Inode-family statements it attempted.
+    // One inode observation and the Inode-family statements it attempted,
+    // when no copy of the row is kept from the job before it.
     let read = |source: BaseSource, serial: u64| {
+        forget_rows(&db);
         let before = db.diagnostics();
         let inode = db.source_inode(source, serial).unwrap();
         let work = db.diagnostics().since(&before);
@@ -472,9 +474,10 @@ fn inode_reads_probe_the_orphan_domain_only_while_an_orphan_exists() {
     let mut unowned = File::new(&db, source, 8, Vec::new());
     unowned.write(0, b"gone");
 
-    // No orphan has been created by this engine: one seek per inode.
+    // No orphan has been created by this engine: one seek per inode, and none
+    // for one this Workspace never changed.
     assert_eq!(read(source, 7).1, 1);
-    assert_eq!(read(source, 9), (None, 1));
+    assert_eq!(read(source, 9), (None, 0));
     // An unlink with no owner creates none either: its row is a tombstone.
     unlink(&unowned);
     let (tombstone, attempts) = read(source, 8);
@@ -490,7 +493,7 @@ fn inode_reads_probe_the_orphan_domain_only_while_an_orphan_exists() {
     assert_eq!((orphan.nlink, orphan.size, attempts), (0, 4, 1));
     // While it exists, a read of any other serial asks the orphan map in
     // memory and costs the seek alone (#359 F-B2).
-    assert_eq!(read(source, 9), (None, 1));
+    assert_eq!(read(source, 9), (None, 0));
     assert_eq!(read(source, 8).1, 1);
 
     // A descriptor write lands in the orphan domain and is read back from it.
@@ -526,14 +529,14 @@ fn inode_reads_probe_the_orphan_domain_only_while_an_orphan_exists() {
     maintain(&db);
     assert_eq!(db.resources().unwrap().open.orphan_files, 1);
     assert_eq!(read(source, 10).1, 1);
-    assert_eq!(read(source, 9), (None, 1));
+    assert_eq!(read(source, 9), (None, 0));
     // The engine's last orphan is reclaimed: the probe stops in every
     // namespace, one seek per inode.
     db.close_file(held).unwrap();
     maintain(&db);
     assert_eq!(db.resources().unwrap().open.orphan_files, 0);
     assert_eq!(read(source, 7).1, 1);
-    assert_eq!(read(source, 9), (None, 1));
+    assert_eq!(read(source, 9), (None, 0));
 }
 
 #[test]
@@ -574,7 +577,7 @@ fn a_closed_workspace_keeps_its_last_orphan_for_file_disposal() {
     db.close_database().unwrap();
 }
 
-fn full(result: OverlayResult<()>) -> bool {
+pub(crate) fn full(result: OverlayResult<()>) -> bool {
     match result {
         Ok(()) => false,
         Err(OverlayError::Sql(rusqlite::Error::SqliteFailure(code, _)))
@@ -585,7 +588,7 @@ fn full(result: OverlayResult<()>) -> bool {
         Err(error) => panic!("original database failure: {error:?}"),
     }
 }
-fn plain(serial: u64, size: u64, nlink: u64) -> Inode {
+pub(crate) fn plain(serial: u64, size: u64, nlink: u64) -> Inode {
     Inode {
         serial,
         kind: InodeKind::File,
@@ -601,7 +604,7 @@ fn plain(serial: u64, size: u64, nlink: u64) -> Inode {
     }
 }
 /// One compound job of one inode row and at most one write, its reply attempted.
-fn put(
+pub(crate) fn put(
     db: &Overlay,
     source: BaseSource,
     inode: Inode,
@@ -688,11 +691,11 @@ fn a_failed_release_keeps_exact_custody_until_terminal_file_disposal() {
         .find(|serial| full(put(&db, source, plain(*serial, 0, 0), None)))
         .expect("the page quota is reached by a queue row");
 
-    // Inode-family statements of one read of a serial that has no row: the
-    // seek alone, also while an orphan exists (#359 F-B2).
+    // Inode-family statements of one read of a serial that is no orphan: the
+    // seek of its row alone, also while an orphan exists (#359 F-B2).
     let probes = |db: &Overlay| {
         let before = db.diagnostics();
-        assert_eq!(db.source_inode(source, 9).unwrap(), None);
+        assert_eq!(db.source_inode(source, 1000).unwrap().unwrap().nlink, 0);
         db.diagnostics().since(&before).statements[StatementKind::Inode as usize].attempts
     };
     let view = |db: &Overlay| {
@@ -757,7 +760,7 @@ fn a_failed_release_keeps_exact_custody_until_terminal_file_disposal() {
     db.close_database().unwrap();
 }
 
-fn kernel_lookup_file(db: &Overlay, mount: KernelMount, serial: u64, size: u64) {
+pub(crate) fn kernel_lookup_file(db: &Overlay, mount: KernelMount, serial: u64, size: u64) {
     let obs = db.observe_kernel_visit(mount, 1, None, Some(b"f"), |_, _| {
         Ok(KernelDecision::Finished {
             inode: Some(plain(serial, size, 1)),
@@ -767,7 +770,7 @@ fn kernel_lookup_file(db: &Overlay, mount: KernelMount, serial: u64, size: u64) 
     assert!(obs.result.is_ok());
 }
 
-fn unlink_with_lookup(db: &Overlay, source: BaseSource, serial: u64, size: u64) {
+pub(crate) fn unlink_with_lookup(db: &Overlay, source: BaseSource, serial: u64, size: u64) {
     let p = db
         .apply(
             source,
@@ -817,7 +820,8 @@ fn forget_after_first_publish_shrinks(compound: bool) {
     .unwrap();
     db.reply_attempted(published).unwrap();
     assert_eq!(db.deferred_orphan_counts(), (1, 1));
-    assert_eq!(db.resources().unwrap().counts.shrink_rows, 1);
+    // The new row's layer holds nothing the shrink could hide: no step.
+    assert_eq!(db.resources().unwrap().counts.shrink_rows, 0);
 
     db.kernel_forget(mount, serial, 1).unwrap();
     maintain(&db);
@@ -1281,6 +1285,12 @@ fn deferred_orphan_getattr_from_memory_and_setattr_materializes_first() {
         db.resources().unwrap().counts.inode_rows,
         before_inodes + 1,
         "SETATTR must materialize the generation=-1 row first"
+    );
+    let changed = db.source_inode(source, 40).unwrap().unwrap();
+    assert_eq!(
+        (changed.mode, changed.nlink, changed.size),
+        (0o600, 0, 256),
+        "the change is not in the row the removed file is read from"
     );
 
     db.kernel_forget(mount, 40, 1).unwrap();

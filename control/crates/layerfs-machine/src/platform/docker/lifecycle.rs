@@ -32,7 +32,8 @@ const RESOLVED: &str = "/run/systemd/resolve";
 /// limit) and the worker's log as every launcher does
 /// ([`worker::log_start`]), writes its pid (the worker's, once it becomes
 /// it) where the readiness look reads it, waits (bounded) for its secret,
-/// then becomes the worker, whose output is appended to that log: on the
+/// then becomes the worker under its heap's limits
+/// ([`worker::heap_limits`]), whose output is appended to that log: on the
 /// data volume, it stays when the next start replaces the container.
 /// Before anything else is exec'd into the container's cgroup namespace,
 /// its processes move to a leaf and its root gives Sandboxes the memory and
@@ -58,9 +59,11 @@ chmod 755 /layerfs/data /layerfs/data/store /layerfs/data/sandbox
 echo $$ > /layerfs/state/worker.pid
 i=0
 while [ ! -s /layerfs/state/secret ]; do i=$((i+1)); [ $i -le 600 ] || exit 1; sleep 0.1; done
+{}
 exec /layerfs/bundle/layerfs worker >> "$LAYERFS_WORKER_LOG" 2>&1"#,
         worker::log_start(),
-        worker::CGROUP_LEAF
+        worker::CGROUP_LEAF,
+        worker::heap_limits()
     )
 }
 

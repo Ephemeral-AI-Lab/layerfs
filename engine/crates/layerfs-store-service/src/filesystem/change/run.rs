@@ -218,9 +218,7 @@ pub fn commit(
                     crate::store::CommitError::History(
                         layerfs_history::HistoryError::HeadMoved(_),
                     ) => "HeadMoved",
-                    crate::store::CommitError::History(layerfs_history::HistoryError::Busy) => {
-                        "Busy"
-                    }
+                    error if error.is_busy() => "Busy",
                     // Spec 5: the project epoch moved (a removal raced this
                     // write) or is gone after compaction; the Commit is
                     // refused with the spec's `Conflict`, nothing written.

@@ -48,6 +48,8 @@ impl State<'_> {
         advisory.extend(base);
         self.packer
             .flush_if_contains(&advisory, &mut self.next_pack, self.pack_end)?;
+        // From here on a sealed record may be this one's base.
+        self.check_noted(&[])?;
         let mut physical_candidates = advisory.clone();
         let mut full = self.take_ahead(object.id())?;
         let mut ring_lost = false;
@@ -135,45 +137,47 @@ impl State<'_> {
         } else {
             None
         };
-        // A pending base must have an acknowledged first-wins representation
-        // before selection charges its chain cost. A concurrent winner may carry
-        // a deeper PREFIX chain than this producer's private FULL copy. A
-        // captured wave is only sent here, so the waves in flight land first.
+        // A pending base is sent before selection charges its chain cost.
+        // A captured wave is only sent here: a concurrent winner may carry a
+        // deeper PREFIX chain than this producer's private copy, which is
+        // checked before the record chosen now is sent (`note_base`). An inode
+        // leaf's program copies from the stored body itself, which differs
+        // from winner to winner, so it waits where a program would win
+        // (`select_pooled`).
         if physical_candidates
             .iter()
             .any(|id| self.packer.location(*id).is_some())
         {
             self.flush_signatures()?;
             self.register_ready(false)?;
-            self.land()?;
         }
-        let view = WaveSource {
-            fetch: &self.storage.source,
-            packer: &self.packer,
-            signatures: &self.signatures,
-            values: &self.values,
-        };
         let capacities = self.storage.capacities();
         let site = storage.source.locate_site(LocateSite::Selection);
-        let mut input = SelectInput {
-            connection: &view,
-            capacities: &capacities,
-            candidates: &mut self.candidates,
-            depths: &mut self.depths,
-            losing: &mut self.losing,
-            packs: &mut self.packs,
-            pool: &mut self.pool,
-            decode: &mut self.decode,
-            chain: &mut self.chain,
-            chain_total: &mut self.chain_total,
-            signature: sig,
-            full,
-            counters: &mut self.delta,
-            profile: &mut self.profile,
-        };
         let record = if object.role() == ObjectRole::InodeLeaf {
             self.select_pooled(object, &advisory)?
         } else {
+            let view = WaveSource {
+                fetch: &self.storage.source,
+                packer: &self.packer,
+                signatures: &self.signatures,
+                values: &self.values,
+            };
+            let mut input = SelectInput {
+                connection: &view,
+                capacities: &capacities,
+                candidates: &mut self.candidates,
+                depths: &mut self.depths,
+                losing: &mut self.losing,
+                packs: &mut self.packs,
+                pool: &mut self.pool,
+                decode: &mut self.decode,
+                chain: &mut self.chain,
+                chain_total: &mut self.chain_total,
+                signature: sig,
+                full,
+                counters: &mut self.delta,
+                profile: &mut self.profile,
+            };
             select_after_trial(
                 &mut input,
                 object.id(),
@@ -185,16 +189,43 @@ impl State<'_> {
             )?
         };
         drop(site);
+        // Every record with a base passes here (`save/publish/backstop.rs`). A base
+        // of this Save's own that is not stored yet is noted, and the record
+        // checked before it is sent; a leaf waited for its base above.
+        let mut measured = None;
+        match record.base {
+            Some(base) if object.role() != ObjectRole::InodeLeaf && self.unstored(base) => {
+                self.note_base(object.id(), base);
+                if self.packer.holds(base) {
+                    self.packer.seal_pending(
+                        &[base],
+                        &mut self.compression,
+                        &mut self.next_pack,
+                        self.pack_end,
+                    )?;
+                    // The index rows wait for a later publication: this object
+                    // may have one by now, and it is not placed yet.
+                    self.register_ready(false)?;
+                }
+                if record.depth == 0 {
+                    return Err(StorageError::Integrity("delta chain not counted"));
+                }
+            }
+            Some(base) => {
+                self.check_base(base)?;
+                measured = self.base_place(base)?;
+                if record.depth == 0 {
+                    return Err(StorageError::Integrity("delta chain not counted"));
+                }
+            }
+            None => {}
+        }
         let lane = record.lane;
         // Carried to the Commit's next reader without a read-back only when it
         // stands on the Store's own representations: the chain memo holds
         // them all, and this Save has no unpublished copy of the base
         // (`Storage::carrying_pages`).
-        let stored = |base: ObjectId| {
-            self.pool.remembers(&base)
-                && self.packer.location(base).is_none()
-                && self.storage.source.settled(base)
-        };
+        let stored = |base: ObjectId| self.pool.remembers(&base) && !self.unstored(base);
         if record.base.is_none_or(stored) {
             self.resolved.settle(object.id());
         }
@@ -205,6 +236,27 @@ impl State<'_> {
             self.stored_full
                 .keep(object.id(), object.canonical(), 0, false);
         }
+        let mut references = object.references().to_vec();
+        references.extend(record.base);
+        references.sort_unstable();
+        references.dedup();
+        let member = Member {
+            id: object.id(),
+            role: object.role(),
+            length: object.canonical_len(),
+            references,
+            base: record.base,
+            measured,
+            depth: record.depth,
+        };
+        self.append(record, member)
+    }
+
+    /// Appends one selected record to its lane's open group, sealing the
+    /// group first when the record would pass its limits.
+    pub(crate) fn append(&mut self, record: EncodedRecord, member: Member) -> StorageResult<()> {
+        let capacities = self.storage.capacities();
+        let lane = record.lane;
         let body = assemble::framed_length(std::slice::from_ref(&record.record))?;
         let body_limit = crate::encoding::lane_body_limit(lane, &capacities);
         if body > body_limit && lane != PackLane::Singleton {
@@ -222,7 +274,7 @@ impl State<'_> {
                     group.records.len() + 1,
                     group.payload + record.record.len(),
                 )? > GROUP_TARGET
-                || group.canonical.saturating_add(object.canonical_len())
+                || group.canonical.saturating_add(member.length)
                     > GROUP_CANONICAL_BYTES_LIMIT as usize)
         {
             self.packer.seal(
@@ -232,21 +284,7 @@ impl State<'_> {
                 self.pack_end,
             )?;
         }
-        let mut references = object.references().to_vec();
-        references.extend(record.base);
-        references.sort_unstable();
-        references.dedup();
-        self.packer.push(
-            lane,
-            record.record,
-            Member {
-                id: object.id(),
-                role: object.role(),
-                length: object.canonical_len(),
-                references,
-                base: record.base,
-            },
-        )?;
+        self.packer.push(lane, record.record, member)?;
         if lane == PackLane::Singleton {
             self.packer.seal(
                 lane,

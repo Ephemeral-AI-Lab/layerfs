@@ -5,16 +5,13 @@
 //! one build); elsewhere `home get` shows none.
 use layerfs_protocol::sdk::SdkValue;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const LAYERFS: &str = env!("CARGO_BIN_EXE_layerfs");
 
 fn folder(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("lfs-cli-daemon-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    crate::common::tempdir(&format!("daemon-{tag}"))
 }
 
 #[test]
@@ -24,7 +21,7 @@ fn the_host_daemon_defaults_to_the_one_beside_the_command() {
     let bin = runtime.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let command = bin.join("layerfs");
-    std::fs::copy(LAYERFS, &command).unwrap();
+    crate::script::copy(Path::new(LAYERFS), &command);
     let daemon = bin.join("layerfs-daemon");
     std::fs::write(&daemon, "a daemon of no build").unwrap();
     std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755)).unwrap();

@@ -128,7 +128,6 @@ impl<'a> FilesystemRead<'a> {
                 &name,
                 &mut self.work.directory,
             )?
-            .map(|(_, serial)| serial)
             .ok_or(ContentError::PathNotFound)?;
             value = self.inode(table, serial)?;
         }
@@ -148,7 +147,6 @@ impl<'a> FilesystemRead<'a> {
             name,
             &mut self.work.directory,
         )?
-        .map(|(_, serial)| serial)
         .ok_or(ContentError::PathNotFound)?;
         Ok(Resolved {
             serial,

@@ -308,6 +308,17 @@ pub fn terminalize_missing(state: &SandboxState, path: &str) -> Result<bool, Sdk
             )?;
         }
         remove_workspace_json(&json)?;
+        // A Workspace terminalized here had no unmount clean-up: its commands'
+        // output files and its command group go here too, best effort, so one
+        // empty group is not left until the Sandbox ends (N4). The id is the
+        // record file's name.
+        if let (Some(wsid), Ok(runtime)) = (
+            json.file_stem().and_then(|name| name.to_str()),
+            state.runtime(),
+        ) {
+            let _ = crate::exec::output::remove(&crate::backend::select::scratch(runtime), wsid);
+            runtime.forget_workspace(wsid);
+        }
         return Ok(true);
     }
     Ok(false)

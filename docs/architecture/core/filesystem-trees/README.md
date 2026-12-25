@@ -51,11 +51,12 @@ value carries the caller's provider and consumer.
 | Behaviour | Detail | Source |
 | --- | --- | --- |
 | Names bind serials | A name never points at an object; it points at a serial, and the serial's row says what the inode is. Serials belong to the scope stored in the root; two scopes are not comparable | [`identity.rs`](../../../../core/crates/layerfs-content/src/filesystem/name/identity.rs) |
+| Shown numbers | Every mount shows its root as inode 1 and any other serial as the number one above it; Project Init writes these numbers into the git indexes it imports | [`number.rs`](../../../../core/crates/layerfs-content/src/filesystem/name/number.rs) |
 | Inode value | 73 bytes: kind, `namespace_ref_count`, `content_root`, metadata ([Objects: Inode leaves](../objects/README.md#inode-leaves)) | [`inode_leaf.rs`](../../../../core/crates/layerfs-content/src/object/inode_leaf.rs) |
 | Inode kinds | `RegularFile`, `Directory`, `Symlink`; any other kind code is refused | same |
 | No filter | Every supplied binding is stored, including `.git`, ignored files and dependencies; no ignore rule is read | [`resident.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/input/resident.rs) |
 | Byte order | Names compare as raw bytes (`PathName::cmp`), so uppercase sorts first; serials as `u64`; attributes by domain then key | [`path.rs`](../../../../core/crates/layerfs-content/src/filesystem/name/path.rs) |
-| Resolution | `FilesystemRead` loads the checked root once and resolves one component at a time; never the whole inode table. An unbound name is `PathNotFound`. Lookups of several names share ancestor reads; a provider may keep decoded pages in a bounded LRU | [`read.rs`](../../../../core/crates/layerfs-content/src/filesystem/read.rs), [`decoded.rs`](../../../../core/crates/layerfs-content/src/filesystem/tree/pages/decoded.rs) |
+| Resolution | `FilesystemRead` loads the checked root once and resolves one component at a time; never the whole inode table. An unbound name is `PathNotFound`. Lookups of several names share ancestor reads; a provider may keep decoded pages in a bounded LRU, where a lookup searches the decoded rows | [`read.rs`](../../../../core/crates/layerfs-content/src/filesystem/read.rs), [`decoded.rs`](../../../../core/crates/layerfs-content/src/filesystem/tree/pages/decoded.rs) |
 | Listing | Paged by entry count and bytes; resumes after the last delivered name | [`directory/read.rs`](../../../../core/crates/layerfs-content/src/filesystem/tree/directory/read.rs) |
 
 ### Pages and the root
@@ -153,7 +154,7 @@ same page partition is not established from source.
 
 | Limit or failure | Value or error | Source |
 | --- | --- | --- |
-| Name component | 1–255 bytes, UTF-8, no NUL, `/` or `\`, not `.` or `..`; `InvalidPath`, `InvalidUtf8`, `PathLimitExceeded` | [`path.rs`](../../../../core/crates/layerfs-content/src/filesystem/name/path.rs) |
+| Name component | 1–255 bytes, UTF-8, no NUL, `/` or `\`, not `.` or `..`; `InvalidPath`, `InvalidUtf8`, `PathLimitExceeded`; at most 22 bytes are held in place, without an allocation | [`path.rs`](../../../../core/crates/layerfs-content/src/filesystem/name/path.rs), [`bytes.rs`](../../../../core/crates/layerfs-content/src/filesystem/name/bytes.rs) |
 | Path | 4,096 bytes, 256 components | [`limits.rs`](../../../../core/crates/layerfs-content/src/filesystem/limits.rs) |
 | Tree page, level | 8,192 bytes, 31 | same |
 | Entries per directory, inodes per tree | no cap: they grow as pages | [Validation](validation.md) |

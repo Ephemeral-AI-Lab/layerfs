@@ -8,6 +8,7 @@
 //! boundaries without rescanning or skipping.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::name::path::PathName;
@@ -30,6 +31,9 @@ pub struct DirectoryReadWork {
     pub names_resolved: u64,
 }
 
+/// The names one listing has room for before it grows.
+const LISTED_NAMES: usize = 256;
+
 /// One bounded listing page.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ListingPage {
@@ -46,16 +50,16 @@ pub fn lookup(
     name: &PathName,
 ) -> ContentResult<Option<u64>> {
     let mut work = DirectoryReadWork::default();
-    Ok(lookup_counted(reader, root, name, &mut work)?.map(|entry| entry.1))
+    lookup_counted(reader, root, name, &mut work)
 }
 
-/// Resolves one name and reports the work it cost.
+/// Resolves one name to its inode serial and reports the work it cost.
 pub fn lookup_counted(
     reader: &dyn AuthenticatedObjects,
     root: DirectoryRoot,
     name: &PathName,
     work: &mut DirectoryReadWork,
-) -> ContentResult<Option<(PathName, u64)>> {
+) -> ContentResult<Option<u64>> {
     let mut id = root.0;
     let mut expected = None;
     let mut minimum: Option<PathName> = None;
@@ -64,16 +68,10 @@ pub fn lookup_counted(
         let wire = decoded.directory_wire()?;
         match wire.level {
             0 => {
-                return Ok(wire
-                    .entries
-                    .iter()
-                    .find(|entry| entry.key == *name)
-                    .map(|entry| {
-                        (
-                            entry.key.clone(),
-                            entry.value.expect("directory leaf value"),
-                        )
-                    }))
+                let found = wire.entries.binary_search_by(|entry| entry.key.cmp(name));
+                return Ok(found
+                    .ok()
+                    .map(|at| wire.entries[at].value.expect("directory leaf value")));
             }
             level => {
                 let index = wire.entries.partition_point(|entry| entry.key < *name);
@@ -286,7 +284,7 @@ pub fn list_after_bytes(
         return Err(ContentError::InvalidRecord("listing limit"));
     }
     let mut page = ListingPage {
-        entries: Vec::new(),
+        entries: Vec::with_capacity(max_entries.min(LISTED_NAMES)),
         continuation: None,
     };
     let mut bytes = 0_usize;
@@ -321,37 +319,89 @@ pub(crate) fn visit_after(
     work: &mut DirectoryReadWork,
     mut each: impl FnMut(&PathName, u64) -> ContentResult<bool>,
 ) -> ContentResult<()> {
-    let mut stack: Vec<(ObjectId, bool, Option<PathName>)> = vec![(root.0, true, None)];
-    while let Some((id, root_page, maximum)) = stack.pop() {
-        if after
-            .zip(maximum.as_ref())
-            .is_some_and(|(cursor, maximum)| maximum.as_bytes() <= cursor)
-        {
-            continue;
-        }
+    // The branch pages above the next page, each at the row that names it.
+    let mut above: Vec<(Arc<Decoded>, usize)> = Vec::new();
+    let mut id = root.0;
+    loop {
         let decoded = decoded::page(reader, id, Role::Directory)?;
         work.pages_read = work.pages_read.saturating_add(1);
         work.read_waves = work.read_waves.saturating_add(1);
-        let wire = checked(&decoded, root_page, None, maximum.as_ref())?;
+        let maximum = match above.last() {
+            Some((page, at)) => Some(&page.directory_wire()?.entries[*at].key),
+            None => None,
+        };
+        let wire = checked(&decoded, above.is_empty(), None, maximum)?;
+        // A row at or before the cursor is passed, and so is the page it names.
+        let from = after.map_or(0, |cursor| {
+            wire.entries
+                .partition_point(|entry| entry.key.as_bytes() <= cursor)
+        });
         if wire.level == 0 {
-            for entry in &wire.entries {
-                if after.is_some_and(|cursor| entry.key.as_bytes() <= cursor) {
-                    continue;
-                }
+            for entry in &wire.entries[from..] {
                 if !each(&entry.key, entry.value.expect("directory leaf value"))? {
                     return Ok(());
                 }
             }
-            continue;
+            if let Some((_, at)) = above.last_mut() {
+                *at += 1;
+            }
+        } else {
+            above.push((decoded, from));
         }
-        for entry in wire.entries.iter().rev() {
-            stack.push((
-                entry
+        id = loop {
+            let Some((page, at)) = above.last() else {
+                return Ok(());
+            };
+            if let Some(entry) = page.directory_wire()?.entries.get(*at) {
+                break entry
                     .child
-                    .ok_or(ContentError::InvalidRecord("directory child"))?,
-                false,
-                Some(entry.key.clone()),
-            ));
+                    .ok_or(ContentError::InvalidRecord("directory child"))?;
+            }
+            above.pop();
+            if let Some((_, at)) = above.last_mut() {
+                *at += 1;
+            }
+        };
+    }
+}
+
+/// Leaf pages one demand of [`visit_serials`] reads: at most 256 KiB of
+/// canonical bytes.
+const LEAVES_AHEAD: usize = 32;
+
+/// Visits the serial of every binding in name order, for a caller that needs
+/// them all: neighbouring leaf pages are read [`LEAVES_AHEAD`] at a time. No
+/// more pages wait than the branches above one leaf name.
+pub fn visit_serials(
+    reader: &dyn AuthenticatedObjects,
+    root: DirectoryRoot,
+    mut each: impl FnMut(u64) -> ContentResult<()>,
+) -> ContentResult<()> {
+    type Page = (ObjectId, Option<(u8, PathName)>);
+    let leaf = |page: &Page| matches!(page, (_, Some((0, _))));
+    // The next page is the last one, each with what its parent recorded.
+    let mut waiting: Vec<Page> = vec![(root.0, None)];
+    while let Some(next) = waiting.pop() {
+        let mut group = vec![next];
+        while leaf(&group[0]) && group.len() < LEAVES_AHEAD && waiting.last().is_some_and(leaf) {
+            group.extend(waiting.pop());
+        }
+        let ids: Vec<ObjectId> = group.iter().map(|(id, _)| *id).collect();
+        let pages = decoded::pages(reader, &ids, Role::Directory)?;
+        for ((_, expected), decoded) in group.iter().zip(pages) {
+            let wire = checked_binding(&decoded, expected.as_ref(), None)?;
+            if wire.level == 0 {
+                for entry in &wire.entries {
+                    each(entry.value.expect("directory leaf value"))?;
+                }
+                continue;
+            }
+            for entry in wire.entries.iter().rev() {
+                let child = entry
+                    .child
+                    .ok_or(ContentError::InvalidRecord("directory child"))?;
+                waiting.push((child, Some((wire.level - 1, entry.key.clone()))));
+            }
         }
     }
     Ok(())
@@ -409,7 +459,7 @@ fn load(
     expected: Option<&(u8, PathName)>,
     minimum: Option<&PathName>,
     work: &mut DirectoryReadWork,
-) -> ContentResult<std::sync::Arc<Decoded>> {
+) -> ContentResult<Arc<Decoded>> {
     work.pages_read = work.pages_read.saturating_add(1);
     work.read_waves = work.read_waves.saturating_add(1);
     let decoded = decoded::page(reader, id, Role::Directory)?;

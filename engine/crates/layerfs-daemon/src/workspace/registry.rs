@@ -272,7 +272,9 @@ impl Service {
     /// A daemon that ends normally gives every bound Workspace back before
     /// its process goes: the unmount path releases the Store-side mount
     /// intent, so a stopped daemon cannot leave a permanent `MountsActive`,
-    /// and the Store's producer handle returns its kept ordinals.
+    /// and the Store's producer handle returns its kept ordinals. One that
+    /// waits for a silent Store connection holds no other's
+    /// ([`Store::close_workspaces`]).
     pub(crate) fn close_bound(&self) {
         let workspaces: Vec<Arc<BoundWorkspace>> = match self.entries.lock() {
             Ok(mut entries) => std::mem::take(&mut *entries)
@@ -285,11 +287,8 @@ impl Service {
             Err(_) => Vec::new(),
         };
         self.changes.bump();
-        for workspace in workspaces {
-            let _ = workspace.close();
-        }
         // Their last producer handle returns its kept ordinals (#768).
-        self.store.release_producer();
+        self.store.close_workspaces(workspaces);
     }
     #[cfg(target_os = "linux")]
     pub(crate) fn retain_panicked_kernel(

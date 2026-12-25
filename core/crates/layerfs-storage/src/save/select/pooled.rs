@@ -9,6 +9,7 @@
 use super::super::{prepare::source::WaveSource, state::State};
 use crate::{
     encoding::{
+        limits,
         pool::{delta, leaf},
         EncodedRecord,
     },
@@ -27,8 +28,10 @@ use std::collections::{BTreeMap, BTreeSet};
 struct Base {
     id: ObjectId,
     body: Vec<u8>,
-    /// Chain depth and canonical work of reading it, as the depth walk charged.
+    /// Chain depth as the depth walk counted it.
     depth: u8,
+    /// Chain depth, canonical and encoded work as the read of `body` found them.
+    read_depth: u8,
     chain_canonical: u64,
     chain_encoded: u64,
 }
@@ -57,7 +60,7 @@ impl State<'_> {
     ) -> StorageResult<EncodedRecord> {
         let input = PoolingLeaf::decode(object.canonical())?;
         let mut known = BTreeMap::<[u8; INODE_VALUE_BYTES], u32>::new();
-        let bases = self.pooled_bases(advisory, &mut known)?;
+        let mut bases = self.pooled_bases(advisory, &mut known)?;
         // Values no base holds may still be ones this Save already assigned,
         // which is the common case while a whole tree is first saved.
         let mut candidates = BTreeSet::new();
@@ -127,11 +130,63 @@ impl State<'_> {
         super::super::SaveProfile::charge(&mut self.profile.full_ns, started);
         let full = full?;
         self.pool_stats.leaves += 1;
+        // A program that would win on a base this Save has not stored yet
+        // waits for it, and the bases are read and tried again: another
+        // writer's body of it may hold other ordinals (#1439). The values of
+        // this leaf keep theirs.
+        loop {
+            let counted = self.pool_stats;
+            let Some(record) = self.pooled_program(object, &bases, &body, &full)? else {
+                break;
+            };
+            match record.base.filter(|base| self.unsettled(*base)) {
+                None => return Ok(record),
+                Some(base) => {
+                    self.pool_stats = counted;
+                    self.store_first(base)?;
+                    bases = self.pooled_bases(advisory, &mut BTreeMap::new())?;
+                }
+            }
+        }
+        self.pool_stats.full_leaves += 1;
+        crate::encoding::delta::select::note_depth(&mut self.pool_stats.depths, 0);
+        Ok(EncodedRecord {
+            lane: PackLane::Ordinary,
+            record: full,
+            canonical_length: object.canonical_len(),
+            raw_length: body.len(),
+            base: None,
+            depth: 0,
+        })
+    }
+    /// The program that stores `object` on the first of `bases` it may use,
+    /// if it is shorter than `full`.
+    fn pooled_program(
+        &mut self,
+        object: &FinalizedObject,
+        bases: &[Base],
+        body: &[u8],
+        full: &[u8],
+    ) -> StorageResult<Option<EncodedRecord>> {
         let capacities = self.storage.capacities();
         let cap = capacities.metadata_delta_max_depth;
-        for base in &bases {
+        for base in bases {
+            // Another writer built the base on this very leaf (`select.rs`, #1439).
+            if base.depth > 0 && self.storage.source.located_here(&object.id()) {
+                continue;
+            }
             if base.depth >= cap {
                 self.pool_stats.depth_capped += 1;
+                continue;
+            }
+            // Counted below the cap, but its read found it there or past it:
+            // nobody could read a record on it (#1477). One this Save has not
+            // stored yet is read again before it is used.
+            if base.read_depth >= cap
+                && self.storage.source.save_settles()
+                && !self.unsettled(base.id)
+            {
+                self.pool_stats.counted_short += 1;
                 continue;
             }
             if base
@@ -147,33 +202,26 @@ impl State<'_> {
             self.pool_stats.trials += 1;
             let mut budget = crate::policy::METADATA_MATCH_BUDGET_BYTES;
             let started = std::time::Instant::now();
-            let program = delta::build(base.id, &base.body, &body, &mut budget);
+            let program = delta::build(base.id, &base.body, body, &mut budget);
             super::super::SaveProfile::charge(&mut self.profile.delta_ns, started);
             if let Some(program) = program? {
                 if program.len() < full.len() {
                     self.pool_stats.delta_leaves += 1;
                     let depth = base.depth.saturating_add(1);
                     crate::encoding::delta::select::note_depth(&mut self.pool_stats.depths, depth);
-                    return Ok(EncodedRecord {
+                    return Ok(Some(EncodedRecord {
                         lane: PackLane::Ordinary,
                         record: program,
                         canonical_length: object.canonical_len(),
                         raw_length: body.len(),
                         base: Some(base.id),
-                    });
+                        depth,
+                    }));
                 }
             }
             break;
         }
-        self.pool_stats.full_leaves += 1;
-        crate::encoding::delta::select::note_depth(&mut self.pool_stats.depths, 0);
-        Ok(EncodedRecord {
-            lane: PackLane::Ordinary,
-            record: full,
-            canonical_length: object.canonical_len(),
-            raw_length: body.len(),
-            base: None,
-        })
+        Ok(None)
     }
     /// Reads every stored inode leaf the caller named, authenticated, and adds
     /// the ordinal of each of its values to `known`. A base too deep to carry
@@ -201,7 +249,7 @@ impl State<'_> {
             let reader = &mut self.pool;
             let groups = &mut self.groups;
             let packs = &mut self.packs;
-            let Some(cost) = self.depths.cost_of(
+            let cost = self.depths.cost_of(
                 &source,
                 &mut self.decode,
                 *id,
@@ -220,11 +268,16 @@ impl State<'_> {
                         )
                         .map(|base| crate::encoding::delta::read::ChainEdge { base, width: 0 })
                 },
-            )?
-            else {
+            );
+            // An earlier build can have left one past a limit: nobody can read
+            // it, so it is no base (#1439).
+            let Some(cost) = limits::within(cost)?.flatten() else {
                 continue;
             };
-            let (body, canonical) = self.pool.leaf_parts_with_caches(
+            if cost.depth > capacities.metadata_delta_max_depth {
+                continue;
+            }
+            let parts = self.pool.leaf_parts_with_caches(
                 &source,
                 &capacities,
                 i64::MAX,
@@ -234,7 +287,15 @@ impl State<'_> {
                     encoded: &mut self.packs,
                     decoded: &mut self.groups,
                 }),
-            )?;
+            );
+            let past =
+                |error: &StorageError| matches!(error, StorageError::Integrity(limits::LEAF_DEPTH));
+            if parts.as_ref().err().is_some_and(past) && source.recounts() {
+                self.pool_stats.counted_short += 1;
+            }
+            let Some((body, canonical)) = limits::within(parts)? else {
+                continue;
+            };
             if self.storage.carries_pages() {
                 // A merge in this Commit compares the same page.
                 let lent = self.pool.memo_bytes();
@@ -245,11 +306,13 @@ impl State<'_> {
             for (row, pooled) in stored.rows().iter().zip(leaf::rows(&body)?) {
                 known.entry(row.value).or_insert(pooled.ordinal);
             }
+            let (read_depth, chain_canonical) = self.pool.chain_read();
             bases.push(Base {
                 id: *id,
                 body,
                 depth: cost.depth,
-                chain_canonical: cost.canonical,
+                read_depth,
+                chain_canonical,
                 chain_encoded: self.pool.chain_encoded_bytes(),
             });
         }

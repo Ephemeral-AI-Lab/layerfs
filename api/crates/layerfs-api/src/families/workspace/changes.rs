@@ -46,7 +46,7 @@ pub(crate) const CALL: Call = call(
 /// on. Under `path` the daemon reads on past pages that hold nothing, up to
 /// 16 of them, so an empty page with a cursor is rare (#1146); a page is
 /// never larger than one control record (#1145). `partial` says a row's
-/// path was not found.
+/// path was not found or a Commit holds changes the page cannot list.
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let ws = args.get_text("workspace").unwrap_or("").to_owned();
     let rows = limit(NAME, args.get_int("limit"), DEFAULT_LIMIT)?;

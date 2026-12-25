@@ -225,6 +225,75 @@ fn a_dirty_refusal_message_counts_what_it_lists() {
     );
 }
 
+/// While a Commit runs the overlay read finds nothing and says `partial`: the
+/// status says so too, and gives no number, never "0".
+#[test]
+fn a_status_during_a_commit_never_counts_zero() {
+    let status = answers::status(
+        &SdkValue::map([
+            ("activity", SdkValue::text("Committing")),
+            ("changes", SdkValue::List(Vec::new())),
+            ("partial", SdkValue::Bool(true)),
+        ]),
+        "box:agent",
+    );
+    assert_eq!(status.get("changes"), Some(&SdkValue::List(Vec::new())));
+    assert_eq!(status.get("partial"), Some(&SdkValue::Bool(true)));
+    assert_eq!(status.get("changes_count"), Some(&SdkValue::Null));
+}
+
+/// While a Commit runs, the daemon's check omits what it captured and says
+/// `truncated`, and the overlay read finds nothing and says `partial`, or
+/// not when the Commit gave its changes back between the two. The refusal gives no number then, never "0", and "or more" beside the
+/// changes made since.
+#[test]
+fn a_dirty_refusal_during_a_commit_never_counts_zero() {
+    use layerfs_protocol::daemon::{DirtyReport, WorkspaceToken};
+    use layerfs_workspace::machine::{serve::dirty_fields, values::unmounted};
+    let report = |paths: &[&str]| {
+        unmounted(&layerfs_sandbox::Unmounted::Dirty(Box::new(DirtyReport {
+            token: WorkspaceToken {
+                workspace: layerfs_history::WorkspaceId::from_authority([0xab; 32]).unwrap(),
+                namespace: 4,
+            },
+            paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+            inodes: paths.len() as u64,
+            entries: paths.len() as u64,
+            pending_merge: false,
+            truncated: true,
+        })))
+        .unwrap_err()
+    };
+    let read = |entries: Vec<SdkValue>, partial: bool| {
+        SdkValue::map([
+            ("entries", SdkValue::List(entries)),
+            ("partial", SdkValue::Bool(partial)),
+        ])
+    };
+    let unlisted = "uncommitted change(s) that could not be listed";
+    let none = |partial| Some(read(Vec::new(), partial));
+    for read in [none(true), none(false), None] {
+        let refusal = dirty_fields(report(&[]), read.as_ref());
+        assert!(refusal.message.starts_with(unlisted), "{}", refusal.message);
+        let next = refusal.detail.get("next").unwrap();
+        assert_eq!(next.get("changes"), Some(&SdkValue::List(Vec::new())));
+        assert_eq!(next.get("changes_count"), None, "{next:?}");
+    }
+    let later = |partial| Some(read(vec![change("/later.txt", "file")], partial));
+    for read in [later(true), later(false), None] {
+        let refusal = dirty_fields(report(&["/later.txt"]), read.as_ref());
+        assert!(
+            refusal
+                .message
+                .starts_with("1 or more uncommitted change(s)"),
+            "{}",
+            refusal.message
+        );
+        let next = refusal.detail.get("next").unwrap();
+        assert_eq!(next.get_int("changes_count"), Some(1));
+    }
+}
+
 /// A Dirty refusal lists its changes as `workspace status`'s short form
 /// does (RC-A F3 and NOTE): `type` left out for a file, and
 /// `changes_count` only beside a list cut at its first 20.

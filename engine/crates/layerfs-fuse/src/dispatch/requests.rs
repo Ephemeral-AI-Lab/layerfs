@@ -1,16 +1,17 @@
 //! Per-mount request drain and failure custody. Receive workers run requests directly.
 use super::{DispatchError, FailureView, MountWork, RequestDisposition, RequestFuture};
 use layerfs_overlay::KernelMount;
-use layerfs_vfs::ports::mount::Fence;
+use layerfs_vfs::ports::{mount::Fence, wait::wait};
 use std::{
     any::Any,
     fmt,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{Arc, Condvar, Mutex},
-    task::{Context, Poll, Wake, Waker},
     thread,
     time::Instant,
 };
+/// The most characters [`MountRequests::stopped_by`] answers.
+const CAUSE_CHARS: usize = 512;
 enum Failure {
     Request(Box<dyn std::error::Error + Send + Sync>),
     Panic {
@@ -44,6 +45,8 @@ pub struct MountRequests {
 }
 pub struct Received {
     mount: MountRequests,
+    /// The receiving thread, named in the mount's state while it is active.
+    thread: thread::ThreadId,
     active: bool,
 }
 pub struct RequestOwner {
@@ -57,20 +60,6 @@ impl fmt::Debug for InputFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.reason.fmt(f)
     }
-}
-struct Current(thread::Thread);
-impl Wake for Current {
-    fn wake(self: Arc<Self>) {
-        self.0.unpark();
-    }
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.unpark();
-    }
-}
-// A stale thread-local waker can only cause an extra poll: it unparks the same
-// thread that main's per-request waker would, and the park loop re-polls.
-thread_local! {
-    static THREAD_WAKER: Waker = Waker::from(Arc::new(Current(thread::current())));
 }
 impl MountRequests {
     pub fn new(mount: KernelMount) -> Self {
@@ -104,11 +93,14 @@ impl MountRequests {
         if state.work.terminal {
             return Err(DispatchError::Stopped);
         }
-        state.threads.push(thread::current());
+        let current = thread::current();
+        let thread = current.id();
+        state.threads.push(current);
         state.work.active += 1;
         state.work.requests = state.work.requests.saturating_add(1);
         Ok(Received {
             mount: self.clone(),
+            thread,
             active: true,
         })
     }
@@ -184,6 +176,23 @@ impl MountRequests {
         state.finished = true;
         Ok(())
     }
+    /// Why the mount stopped, as one bounded line: the cause of its first
+    /// retained failure, None while it retains none. The innermost cause: the
+    /// outer errors print the whole request.
+    pub fn stopped_by(&self) -> Option<String> {
+        self.inspect_failure(0, |failure| match failure {
+            FailureView::Request(error) => {
+                let mut cause: &dyn std::error::Error = error;
+                while let Some(inner) = cause.source() {
+                    cause = inner;
+                }
+                let line = cause.to_string().replace(char::is_control, " ");
+                line.chars().take(CAUSE_CHARS).collect()
+            }
+            FailureView::Panic(_) => "a request panicked".to_owned(),
+        })
+        .ok()
+    }
     pub fn inspect_failure<T>(
         &self,
         slot: usize,
@@ -201,13 +210,12 @@ impl MountRequests {
     }
 }
 impl Received {
-    fn finish_locked(active: &mut bool, state: &mut State) -> bool {
+    fn finish_locked(active: &mut bool, current: thread::ThreadId, state: &mut State) -> bool {
         if !*active {
             return false;
         }
         *active = false;
         state.work.active -= 1;
-        let current = thread::current().id();
         if let Some(index) = state
             .threads
             .iter()
@@ -238,7 +246,7 @@ impl Drop for Received {
                     .state
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                Self::finish_locked(&mut self.active, &mut state)
+                Self::finish_locked(&mut self.active, self.thread, &mut state)
             };
             if notify {
                 self.mount.shared.changed.notify_all();
@@ -248,15 +256,7 @@ impl Drop for Received {
 }
 impl RequestOwner {
     pub fn serve(mut self, mut future: RequestFuture) -> Result<(), DispatchError> {
-        let result = THREAD_WAKER.with(|waker| {
-            let mut context = Context::from_waker(waker);
-            catch_unwind(AssertUnwindSafe(|| loop {
-                match future.as_mut().poll(&mut context) {
-                    Poll::Ready(result) => break result,
-                    Poll::Pending => thread::park(),
-                }
-            }))
-        });
+        let result = catch_unwind(AssertUnwindSafe(|| wait(future.as_mut())));
         let failure = match result {
             Ok(RequestDisposition::Complete) => {
                 drop(future);
@@ -294,7 +294,7 @@ impl RequestOwner {
             } else {
                 state.work.completed = state.work.completed.saturating_add(1);
             }
-            Received::finish_locked(&mut self.received.active, &mut state)
+            Received::finish_locked(&mut self.received.active, self.received.thread, &mut state)
         };
         if notify {
             self.received.mount.shared.changed.notify_all();
