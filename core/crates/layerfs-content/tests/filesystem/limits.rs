@@ -58,6 +58,30 @@ fn a_component_name_is_accepted_at_255_bytes_and_refused_at_256() {
 }
 
 #[test]
+fn joining_a_name_respects_the_path_limits() {
+    let name = PathName::new("x").unwrap();
+    for base in [
+        String::new(),
+        vec!["a"; MAXIMUM_PATH_COMPONENTS - 1].join("/"),
+        vec!["a"; MAXIMUM_PATH_COMPONENTS].join("/"),
+        path_of(16, MAXIMUM_PATH_BYTES - 2),
+        path_of(16, MAXIMUM_PATH_BYTES - 1),
+    ] {
+        let parent = LogicalPath::new(&base).unwrap();
+        let joined = parent.join(&name);
+        let expected = if base.is_empty() {
+            String::from("x")
+        } else {
+            format!("{base}/x")
+        };
+        assert_eq!(joined, LogicalPath::new(&expected));
+        if let Ok(path) = joined {
+            assert_eq!(path.split_last(), Some((parent, name.clone())));
+        }
+    }
+}
+
+#[test]
 fn a_path_is_accepted_at_4096_bytes_and_refused_at_4097() {
     assert_eq!(MAXIMUM_PATH_BYTES, 4_096);
     // 256 components of 16 bytes each separate to 4,095 bytes; one more byte makes
