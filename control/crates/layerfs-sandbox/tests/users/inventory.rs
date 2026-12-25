@@ -6,8 +6,10 @@
 use layerfs_home::disk::{paths, write_record};
 use layerfs_home::json::parse;
 use layerfs_home::names::HOST_MACHINE;
+use layerfs_machine::MachineUsers;
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_sandbox::status::inventory;
+use layerfs_sandbox::users::MACHINE;
 use layerfs_store::admin::record::store::StoreRecord;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -420,6 +422,9 @@ fn the_host_environment_holds_only_while_a_daemon_runs_and_is_never_removed_by_a
         format!("Sandbox b runs on machine {HOST_MACHINE}: remove it before changing it")
     );
     assert_eq!(inventory::sandboxes_of_store(&home, "docs").unwrap(), ["b"]);
+    // nor does it hold a stop of the machine
+    let holders = || MACHINE.host_holders(&home, HOST_MACHINE).unwrap();
+    assert_eq!(holders(), ["Sandbox b"]);
     // a start holds its turn: it runs, and holds both
     let turn = home.join("sandbox/host/serve.lock");
     let file = std::fs::File::create(&turn).unwrap();
@@ -428,7 +433,9 @@ fn the_host_environment_holds_only_while_a_daemon_runs_and_is_never_removed_by_a
         inventory::can_change_machine(&home, HOST_MACHINE).unwrap_err(),
         inventory::store_idle(&home, "docs").unwrap_err(),
     ];
+    let held = holders();
     layerfs_home::lock::flock::unlock(&file);
+    assert_eq!(held, ["Sandbox b", "Sandbox host"]);
     for refusal in checks {
         assert!(
             refusal.message.contains("host")
