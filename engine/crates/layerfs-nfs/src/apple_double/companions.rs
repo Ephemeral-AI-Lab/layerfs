@@ -257,7 +257,9 @@ impl Default for Companions {
 }
 /// How a CREATE that found the companion already held is traced: an UNCHECKED
 /// create with an explicit size truncates the body every name of the inode
-/// shares, and a GUARDED or EXCLUSIVE one is answered `NFS3ERR_EXIST`.
+/// shares, a GUARDED one is answered `NFS3ERR_EXIST`, and an EXCLUSIVE one
+/// with a matching verifier returns the companion unchanged (otherwise
+/// `NFS3ERR_EXIST`).
 fn opening(how: &How) -> &'static str {
     match how {
         How::Unchecked(sattr) if sattr.size.is_some() => "existing-truncate",
@@ -371,10 +373,13 @@ impl Kernel {
         }
     }
     /// CREATE of an already-held companion name: UNCHECKED applies its size,
-    /// as an open with truncation would; GUARDED and EXCLUSIVE find it taken.
+    /// as an open with truncation would; GUARDED finds it taken, and EXCLUSIVE
+    /// returns it unchanged when its verifier matches the one remembered for
+    /// this name, else `NFS3ERR_EXIST`.
     fn companion_open(
         &self,
         serial: u64,
+        named: &(u64, Vec<u8>),
         how: How,
         directory: Wcc,
         mut companions: std::sync::MutexGuard<'_, Companions>,
@@ -383,20 +388,52 @@ impl Kernel {
         let stat = Companions::stat(serial, &companions.files[&serial]);
         companions.use_serial(serial);
         drop(companions);
-        let How::Unchecked(sattr) = how else {
-            return Err(Status::Exist);
-        };
-        match sattr.size {
-            Some(size) => {
-                let sized = Sattr {
-                    size: Some(size),
-                    ..Sattr::default()
-                };
-                let (stat, _) = self.companion_setattr(stat.serial, sized, None, tickets)?;
-                Ok((stat, directory))
+        match how {
+            How::Exclusive(verifier) => {
+                // RFC 1813: a retransmission with the same verifier returns the
+                // existing companion unchanged; another verifier finds it taken.
+                if self
+                    .table()
+                    .verifiers
+                    .get(named)
+                    .is_some_and(|(stored, recorded, _)| *stored == verifier && *recorded == serial)
+                {
+                    Ok((stat, directory))
+                } else {
+                    Err(Status::Exist)
+                }
             }
-            None => Ok((stat, directory)),
+            How::Unchecked(sattr) => match sattr.size {
+                Some(size) => {
+                    let sized = Sattr {
+                        size: Some(size),
+                        ..Sattr::default()
+                    };
+                    let (stat, _) = self.companion_setattr(stat.serial, sized, None, tickets)?;
+                    Ok((stat, directory))
+                }
+                None => Ok((stat, directory)),
+            },
+            How::Guarded(_) => Err(Status::Exist),
         }
+    }
+    /// Remember an EXCLUSIVE CREATE verifier for a companion under the same
+    /// bounded LRU as ordinary CREATE (`Table::verifiers`), so a retransmission
+    /// returns the companion it created.
+    fn remember_companion_verifier(&self, named: (u64, Vec<u8>), verifier: [u8; 8], serial: u64) {
+        let mut table = self.table();
+        let tick = table.tick();
+        if table.verifiers.len() >= crate::kernel::VERIFIERS_HELD {
+            let oldest = table
+                .verifiers
+                .iter()
+                .min_by_key(|(_, entry)| entry.2)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                table.verifiers.remove(&oldest);
+            }
+        }
+        table.verifiers.insert(named, (verifier, serial, tick));
     }
     /// CREATE of an AppleDouble name.
     pub(crate) fn companion_create(
@@ -416,7 +453,7 @@ impl Kernel {
         let (held, route) = companions.resolve_route(&named, main);
         if let Some(serial) = held {
             trace::companion("CREATE", parent, name, main, route, held, opening(&how));
-            return self.companion_open(serial, how, directory, companions, tickets);
+            return self.companion_open(serial, &named, how, directory, companions, tickets);
         }
         // At the index bound, reclaim the companions no name reaches any more
         // first, outside this lock.
@@ -432,7 +469,7 @@ impl Kernel {
             let (held, route) = companions.resolve_route(&named, main);
             if let Some(serial) = held {
                 trace::companion("CREATE", parent, name, main, route, held, opening(&how));
-                return self.companion_open(serial, how, directory, companions, tickets);
+                return self.companion_open(serial, &named, how, directory, companions, tickets);
             }
         }
         if !companions.admits(None, true) {
@@ -490,6 +527,9 @@ impl Kernel {
         companions.attach(serial, file);
         drop(companions);
         self.names_detached.fetch_add(1, Ordering::Relaxed);
+        if let How::Exclusive(verifier) = how {
+            self.remember_companion_verifier((parent, name.to_vec()), verifier, serial);
+        }
         Ok((stat, directory))
     }
     /// REMOVE of a companion name, with the directory's `wcc_data`; `None`

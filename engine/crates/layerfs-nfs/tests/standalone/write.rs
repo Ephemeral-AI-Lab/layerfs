@@ -541,6 +541,38 @@ fn apple_double_files_stay_out_of_the_workspace() {
 }
 
 #[test]
+fn apple_double_exclusive_create_honors_its_verifier() {
+    let base = temp("appledouble-exclusive");
+    let tree = base.join("tree");
+    source(&tree);
+    let rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(30));
+    let server = rig.export(TcpListener::bind("127.0.0.1:0").unwrap(), UID, GID, false);
+    let mut c = Client::connect(server.local_addr(), UID, GID);
+    let root = c.mnt("/");
+    // An EXCLUSIVE CREATE of a `._` companion and its retransmission.
+    let first = c
+        .create(&root, b"._xattr", How::Exclusive(*b"verifier"))
+        .unwrap();
+    c.write(&first.handle, 0, b"AppleDouble header").unwrap();
+    let replay = c
+        .create(&root, b"._xattr", How::Exclusive(*b"verifier"))
+        .unwrap();
+    assert_eq!(first.attr.fileid, replay.attr.fileid);
+    assert_eq!(c.read_all(&replay.handle, 4096), b"AppleDouble header");
+    // A different verifier, and GUARDED, find the companion name taken.
+    let other = c.create(&root, b"._xattr", How::Exclusive(*b"another!"));
+    assert_eq!(other.map(|_| ()), Err(EXIST));
+    let guarded = c.create(&root, b"._xattr", How::Guarded(Set::default()));
+    assert_eq!(guarded.map(|_| ()), Err(EXIST));
+    assert_eq!(server.held().companions, 1);
+    drop(c);
+    let released = server.stop();
+    let (_, outstanding) = rig.stop(released);
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn apple_double_companions_spill_preserve_all_bytes_reclaim_orphans_and_clean_up() {
     use layerfs_nfs::apple_double::companions::{FILE_BYTES, HELD};
     let base = temp("appledouble-spill");
