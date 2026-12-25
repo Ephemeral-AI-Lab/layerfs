@@ -279,6 +279,22 @@ impl fmt::Display for CommitFailure {
 impl std::error::Error for CommitFailure {}
 
 impl CommitError {
+    /// A definite refusal for a lane or lock wait: a lock timeout, a busy lane
+    /// or another live operation.
+    pub(crate) fn is_busy(&self) -> bool {
+        match self {
+            Self::History(error) => {
+                matches!(error.cause(), HistoryError::Busy | HistoryError::BusyOp(_))
+            }
+            Self::Storage(StorageError::Busy)
+            | Self::Construction {
+                storage: StorageError::Busy,
+                ..
+            } => true,
+            _ => false,
+        }
+    }
+
     pub fn uncertain(&self) -> bool {
         match self {
             Self::Storage(error) => error.is_unknown_outcome(),

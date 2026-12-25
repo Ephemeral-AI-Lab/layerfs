@@ -69,10 +69,10 @@ pub fn failure(e: WorkspaceError) -> SdkRefusal {
         WorkspaceError::Content(layerfs_content::ContentError::PathNotFound) => {
             ("NoSuchPath", "no such file or folder")
         }
-        WorkspaceError::Service(inner) if capacity(inner.as_ref()) => {
-            ("Capacity", "the Store has no space for this change")
-        }
-        _ => return args::refuse("Unknown", e.to_string(), SdkValue::Null),
+        _ => match store_refusal(&e) {
+            Some(refusal) => refusal,
+            None => return args::refuse("Unknown", e.to_string(), SdkValue::Null),
+        },
     };
     args::refuse(code, message, SdkValue::Null)
 }
@@ -103,18 +103,26 @@ pub fn read_failure(e: WorkspaceError) -> SdkRefusal {
     }
     refusal
 }
-/// A Store port's definite refusal for lack of space (#379): the write had no
-/// effect, so it is `Capacity`, not `Unknown`.
-fn capacity(inner: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
-    match inner
-        .downcast_ref::<std::sync::Arc<crate::store::PortError>>()
-        .map(std::sync::Arc::as_ref)
-    {
-        Some(crate::store::PortError::History(error)) => {
-            matches!(error.cause(), layerfs_history::HistoryError::Capacity(_))
-        }
-        Some(crate::store::PortError::Storage(error)) => error.is_capacity_refusal(),
-        _ => false,
+/// Only a definite port refusal lets the call close its private Workspace.
+fn store_refusal(error: &WorkspaceError) -> Option<(&'static str, &'static str)> {
+    use crate::store::PortError;
+    use layerfs_history::HistoryError;
+    let WorkspaceError::Service(inner) = error else {
+        return None;
+    };
+    let busy = ("Busy", "the Store is busy");
+    let capacity = ("Capacity", "the Store has no space for this change");
+    match inner.downcast_ref::<std::sync::Arc<PortError>>()?.as_ref() {
+        PortError::History(error) => match error.cause() {
+            HistoryError::Busy | HistoryError::BusyOp(_) | HistoryError::BusyWorkingRows(_) => {
+                Some(busy)
+            }
+            HistoryError::Capacity(_) => Some(capacity),
+            _ => None,
+        },
+        PortError::Storage(layerfs_storage::StorageError::Busy) => Some(busy),
+        PortError::Storage(error) if error.is_capacity_refusal() => Some(capacity),
+        _ => None,
     }
 }
 impl<'a> Mutation<'a> {
