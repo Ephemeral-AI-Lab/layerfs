@@ -188,6 +188,30 @@ fn an_unmount_never_forgets_another_store_s_workspace() {
 }
 
 #[test]
+fn an_unmount_closes_the_workspace_it_names_of_two_stores_in_one_folder() {
+    let home = home("reused");
+    let directory = paths::sandbox_dir(&home, SANDBOX);
+    let folder = recorded(&home, 3, "shop", "old");
+    let id = layerfs_protocol::sdk::hex(&[4; 32]);
+    let (of, on) = (("api", "other"), ("main", folder.to_str().unwrap()));
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    WorkspaceRecord::mounted(id.clone(), Some("new"), of, on, 8)
+        .write(&directory.join("workspace").join(format!("{id}.json")))
+        .unwrap();
+    // both daemons are gone: records that name nothing to dial
+    for store in ["shop", "other"] {
+        let records = discovery::daemon_dir(&directory, store);
+        private(records.parent().unwrap());
+        private(&records);
+        std::fs::write(records.join("record.json"), b"no record").unwrap();
+    }
+    let answer = unmount(&home, "old").unwrap();
+    assert_eq!(answer.get_text("kind"), Some("Unmounted"), "{answer:?}");
+    // Store `shop`'s went, all of its gone daemon; Store `other`'s stay
+    assert_eq!(left(&home), ["new", "peer"]);
+}
+
+#[test]
 fn a_running_command_refuses_the_forgetting_and_force_cancels_it() {
     let home = home("busy");
     let folder = home.join("agent");

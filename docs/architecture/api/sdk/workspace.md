@@ -216,9 +216,9 @@ on Linux FUSE as this user through the setuid `fusermount3` (the daemon's
 `fuse-user` route; `--writeback` allowed), the daemon in a session of its
 own (`--new-session`) with the namespaces daemon's allocator limits
 (`GLIBC_TUNABLES`) on its process alone, and a dead daemon's mounts taken
-off with `fusermount3 -uz`. A host mount always runs in the caller's process
-(`Executor::Local`) on this host's machine, whose `--workspaces` (`machine
-update <host machine> --workspaces K`) sets the daemons' K. It mounts at
+off with `fusermount3 -uz` once their FUSE connections are ended. A host
+mount always runs in the caller's process (`Executor::Local`) on this host's
+machine, whose `--workspaces` (`machine update <host machine> --workspaces K`) sets the daemons' K. It mounts at
 `<home>/sandbox/host/workspaces/<name>`, or at `--path P`, which must be an
 existing empty directory the caller owns: checked (and resolved to its real
 path) before any effect and sent as `Request::AttachWith`'s `target`; the
@@ -703,12 +703,14 @@ table still holds it (matched by its path, or its folder's real path and
 its name; the point itself is never resolved), refuses it `Busy`, naming
 the point (`mounted`), with the `fix` `layerfs workspace unmount
 <sandbox>:<name> --force`, and with `--force` is taken off as the next
-placement would take it off (`umount -f` on macOS, `fusermount3 -uz` on
-Linux); on a namespaces Sandbox, whose mounts this process cannot see, the
-point is detached inside the environment, as that placement does. Then,
-under the Sandbox lock, its commands' output files, its overlay, the unmount record and lease beside its record
-(`workspace/<id>.unmount`, `.unmount-lock`), its folder `workspace/<id>/`
-with any command record, and last its record go, and it answers
+placement would take it off (`umount -f` on macOS; on Linux its FUSE
+connection is ended, then `fusermount3 -uz`). A `--path` folder that a newer
+Workspace record names too is left alone: what is mounted there is that
+one's. On a namespaces Sandbox, whose mounts this process cannot see, the
+point is forced off inside the environment, as that placement does. Then,
+under the Sandbox lock, its commands' output files, its overlay, the unmount
+record and lease beside its record (`workspace/<id>.unmount`,
+`.unmount-lock`), its folder `workspace/<id>/` with any command record, and last its record go, and it answers
 `unmounted`. The mount folder itself stays (a host `--path` folder is the
 caller's), and so does the gone daemon's own record: the next placement of
 its Store closes it with its other Workspaces, and in the host environment
