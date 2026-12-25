@@ -319,6 +319,8 @@ call finishes. The stopping process's own idle Store copies close first; an
 SDK app's call still running holds the host. If holders remain, stop reports
 `InUse` with the Sandbox names and Store process IDs (or the Store and why
 it could not be closed or read), and the host stays stopped. A later stop checks again.
+The built-in host environment is a holder only while a daemon of it runs: unmount
+its Workspaces, and its daemons end by themselves once idle.
 A forced stop performs the host Sandbox teardown and records its outcomes.
 A later explicit forced stop can reconcile an uncertain previous stop after
 its owner exits. Direct PostgreSQL calls continue while the host is stopped.
