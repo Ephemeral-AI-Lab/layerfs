@@ -517,7 +517,10 @@ fn host_op(
             // on no Store. A sqlite Store of an older format, which this
             // build does not open, does not stop an unmount ([`opened_for`]):
             // the lease alone covers it then. A close here keeps the
-            // refusal, with its forced fix (a worker's close goes on).
+            // refusal, with its forced fix (a worker's close goes on). A
+            // mount keeps a use of the lease until its daemon is recorded:
+            // the open Store counts no running call for it, so a machine
+            // stop in this process may close that and its lease meanwhile.
             let (_lease, opened) = match &target {
                 None => (None, None),
                 Some(target) => {
@@ -525,6 +528,7 @@ fn host_op(
                     match target.store_ref.kind() == StoreKind::Postgresql {
                         true => (Some(lease), None),
                         false => {
+                            let kept = (op == Op::Mount).then(|| lease.share());
                             let held = layerfs_store::admin::open::cache::hold(
                                 &host.open_args(),
                                 Some(lease),
@@ -534,7 +538,7 @@ fn host_op(
                                 _ => Some(held?),
                             };
                             match opened {
-                                Some(path) => (None, Some(path)),
+                                Some(path) => (kept, Some(path)),
                                 None => (
                                     Some(layerfs_store::admin::open::lease::hold(
                                         &home,
