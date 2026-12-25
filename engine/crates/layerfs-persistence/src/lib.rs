@@ -56,6 +56,7 @@ pub use gc::compact::{
     CompactResidue, CompactStatus, CompactZeroReason, OwnerLiveness, DELTA_BASE_REFERENCES_CAP,
     POSTGRES_COMPACT_PHASES, SQLITE_COMPACT_PHASES,
 };
+pub use gc::spill::sort::unnamed_file;
 pub use history::{
     Committer, Fused, HistoryProvider, KeptHistory, KeptNode, KeptNodeId, KeptObjects, KeptWaste,
     MarkResult, Sequence, Spans, FIXED_ROWS as FUSED_FIXED_ROWS, HINT_BATCH_ROWS,

@@ -20,6 +20,7 @@ use layerfs_content::inode_leaf::{
 use layerfs_content::{ObjectId, ObjectRole, VerifiedObject};
 
 use crate::encoding::codec::DecompressionWorkspace;
+use crate::encoding::limits;
 use crate::encoding::pool::memo::{ChainMemo, Element, Known};
 use crate::encoding::pool::{delta, leaf, PoolReadCounters};
 use crate::encoding::GroupCache;
@@ -43,6 +44,7 @@ pub struct PoolReader {
     values: HashMap<u32, [u8; INODE_VALUE_BYTES]>,
     chain_encoded: u64,
     chain_canonical: u64,
+    chain_depth: u8,
     /// Chains rebuilt ahead by [`Self::prepare_leaves`], by root, whose
     /// ordinals all have their values in `values`; taken by the leaf's own
     /// reconstruction. At most one window ([`PREPARED_LEAVES`]).
@@ -51,9 +53,6 @@ pub struct PoolReader {
     /// asked for them to be kept ([`Self::with_chain_memo`]).
     pub(super) memo: Option<ChainMemo>,
     pub(super) counters: PoolReadCounters,
-    /// The last program-page reconstruction failed at an element a chain
-    /// hint located (#758, [`Self::hint_blamed`]).
-    pub(super) hint_blamed: bool,
 }
 
 /// One pooled chain rebuilt to physical bodies, root last, with the work it
@@ -207,6 +206,13 @@ impl PoolReader {
         self.chain_encoded
     }
 
+    /// Depth and canonical work of the chain the last reconstruction read: its
+    /// records counted, and below an element the reader rebuilt before, what was
+    /// counted then.
+    pub(crate) fn chain_read(&self) -> (u8, u64) {
+        (self.chain_depth, self.chain_canonical)
+    }
+
     /// The stored value of every one of these distinct ordinals, in the order
     /// asked: retained values first, then one lookup for all the rest. The
     /// retained set is bounded; when new values would cross the bound it is
@@ -290,7 +296,9 @@ impl PoolReader {
             if chain.iter().any(|row| row.object_id == current.object_id) {
                 return Err(StorageError::Integrity("pooled dependency cycle"));
             }
-            if !chain.is_empty() {
+            // The memo and the window hold the Store's representations: a copy
+            // of this writer's own is read (`Source::unpublished`).
+            if !chain.is_empty() && !connection.unpublished(current.object_id) {
                 let held = self
                     .memo
                     .as_mut()
@@ -306,7 +314,7 @@ impl PoolReader {
                     // The depth a full walk would have reached, under the
                     // same cap.
                     if chain.len() + usize::from(held.depth) > cap {
-                        return Err(StorageError::Integrity("pooled chain depth"));
+                        return Err(StorageError::Integrity(limits::LEAF_DEPTH));
                     }
                     known = Some(held);
                     break;
@@ -318,11 +326,11 @@ impl PoolReader {
                 break;
             };
             if chain.len() > usize::from(capacities.metadata_delta_max_depth) {
-                return Err(StorageError::Integrity("pooled chain depth"));
+                return Err(StorageError::Integrity(limits::LEAF_DEPTH));
             }
             self.locate_ahead(connection, workspace, &current, base, caches.as_ref())?;
             let location = connection
-                .base_location(base, ceiling)?
+                .chain_base(&current, base, ceiling)?
                 .ok_or(StorageError::ObjectMissing(base))?;
             if location.role != root.role {
                 return Err(StorageError::Integrity("pooled chain role"));
@@ -370,7 +378,7 @@ impl PoolReader {
             if canonical_work > capacities.metadata_chain_canonical_limit
                 || encoded_work > capacities.metadata_chain_encoded_limit
             {
-                return Err(StorageError::Integrity("pooled chain work"));
+                return Err(StorageError::Integrity(limits::LEAF_WORK));
             }
             let body = match leaf::parse(&record)? {
                 leaf::PooledRecord::Full(stored) => stored.to_vec(),
@@ -439,6 +447,9 @@ impl PoolReader {
     /// demand reads, so a failure here is that demand's failure, returned
     /// once and never attempted again. Nothing here is authenticated: each
     /// leaf's reconstruction still checks its canonical identity.
+    /// `choosing` says that the leaves are bases a selection may use: one
+    /// whose chain is too long or too heavy is left out, not a failure.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_leaves(
         &mut self,
         connection: &dyn Source,
@@ -446,6 +457,7 @@ impl PoolReader {
         ceiling: i64,
         workspace: &mut DecompressionWorkspace,
         roots: &[ObjectLocation],
+        choosing: bool,
         mut caches: Option<PooledCaches<'_>>,
     ) -> StorageResult<()> {
         self.prepared.clear();
@@ -467,7 +479,14 @@ impl PoolReader {
             });
             let rebuilt = self.rebuild(
                 connection, capacities, ceiling, workspace, *root, &shared, caches,
-            )?;
+            );
+            let rebuilt = match choosing {
+                true => limits::within(rebuilt)?,
+                false => Some(rebuilt?),
+            };
+            let Some(rebuilt) = rebuilt else {
+                continue;
+            };
             let ordinals = body_ordinals(rebuilt.read_bodies())?;
             let more: Vec<u32> = ordinals
                 .iter()
@@ -669,6 +688,7 @@ impl PoolReader {
         };
         self.chain_canonical = rebuilt.canonical_work;
         self.chain_encoded = rebuilt.encoded_work;
+        self.chain_depth = rebuilt.facts.last().map_or(0, |facts| facts.depth);
         // One lookup resolves the ordinals of every body this rebuild read.
         // Each of those elements is then rebuilt to canonical bytes and
         // checked against its own identity, the root last: a valid dependent

@@ -143,6 +143,83 @@ fn a_lookup_supplies_its_siblings_lengths_in_one_demand() {
     );
 }
 
+fn stat(base: &BaseView, serial: u64) -> WorkspaceResult<()> {
+    VisitFacts::default().supply(base, &[Need::Inode(serial)], None)
+}
+
+/// A walk repeated by inode number looks nothing up: the lengths that gave
+/// way to file bodies since come many at a time as well.
+#[test]
+fn a_stat_supplies_the_lengths_of_the_files_after_it_in_one_demand() {
+    let (store, base, cache, lengths) = base();
+    let resident = base.with_client(Arc::new(CanonicalClient::resident(cache.clone())));
+    // f000 and those after it, as far as its page of the inode table goes.
+    stat(&base, 3).unwrap();
+    let first = lengths.demands.lock().unwrap()[0] as u64;
+    assert!(first > 1 && first <= WINDOW, "{first}");
+    for n in 0..first {
+        let expected = format!("file {n} of the sibling window").len() as u64;
+        assert_eq!(resident.stat(3 + n).unwrap().logical_len, expected);
+    }
+    assert!(resident.stat(3 + first).is_err());
+    // A walk over all of them asks each length once.
+    for n in 0..FILES {
+        stat(&base, 3 + n).unwrap();
+    }
+    let demands = std::mem::take(&mut *lengths.demands.lock().unwrap());
+    assert_eq!(demands.iter().sum::<usize>(), FILES as usize);
+    assert!(demands.len() < 10, "{demands:?}");
+    assert!(cache.diagnostics().unwrap().charged_cache_bytes <= 8 * 1024 * 1024);
+    // A cache without room for lengths nobody asked for asks for the one.
+    let small = base.with_client(Arc::new(CanonicalClient::with_cache(
+        Arc::new(store.clone()),
+        Some(lengths.clone()),
+        Arc::new(CanonicalCache::new(1024 * 1024)),
+    )));
+    stat(&small, 3).unwrap();
+    assert_eq!(*lengths.demands.lock().unwrap(), vec![1]);
+}
+
+#[test]
+fn a_length_that_fails_fails_its_own_stat_and_no_other() {
+    let (store, base, _, lengths) = base();
+    let root = base.inode(4).unwrap().value.content_root;
+    store.lengths.lock().unwrap().remove(&root);
+    stat(&base, 3).unwrap();
+    // The common demand, then the file's own.
+    let demands = lengths.demands.lock().unwrap().clone();
+    assert!(demands.len() == 2 && demands[1] == 1, "{demands:?}");
+    assert!(stat(&base, 4).is_err());
+    stat(&base, 5).unwrap();
+}
+
+/// The memo of inode values keeps a file's length apart from the cache.
+#[test]
+fn a_lookup_asks_no_length_that_the_inode_memo_still_knows() {
+    let (store, base, cache, lengths) = base();
+    let last = format!("f{:03}", FILES - 1);
+    let look_up = || {
+        VisitFacts::default()
+            .supply(&base, &[Need::Name(2, name(&last))], None)
+            .unwrap();
+    };
+    look_up();
+    assert_eq!(*lengths.demands.lock().unwrap(), vec![1]);
+    // Bodies of more than the allowance take the place of the length.
+    let reader = CanonicalClient::with_cache(Arc::new(store.clone()), None, cache.clone());
+    for body in 1..=3 {
+        let object =
+            layerfs_content::object::encode_bytes_object(&vec![body; 3 * 1024 * 1024]).unwrap();
+        let id = ObjectId::for_bytes(&object);
+        store.objects.lock().unwrap().insert(id, object);
+        reader.read_canonical(id).unwrap();
+    }
+    let resident = base.with_client(Arc::new(CanonicalClient::resident(cache.clone())));
+    assert!(resident.stat(2 + FILES).is_err());
+    look_up();
+    assert_eq!(*lengths.demands.lock().unwrap(), vec![1]);
+}
+
 #[test]
 fn sibling_small_file_prefetch_ramps_1_8_32_128_and_resets_on_non_sequential_read() {
     let (_store, base, cache, _lengths) = base();

@@ -35,7 +35,7 @@ struct Home(PathBuf);
 
 impl Drop for Home {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        crate::common::remove_home(&self.0);
     }
 }
 

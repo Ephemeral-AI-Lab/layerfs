@@ -1,23 +1,30 @@
 //! READDIR's reading visit: one read-only owner job that records nothing.
 use crate::{
     db::{integer, unsigned},
-    sql, DirectoryEntry, DirectoryEntryWindow, Inode, InodeKind, KernelDirectory,
-    KernelDirectoryAttributeScope, KernelDirectoryCursor, KernelDirectoryPage, KernelMount,
-    Overlay, OverlayError, OverlayResult, StatementKind,
+    inode::optional_serial,
+    sql, DirectoryEntry, DirectoryEntryWindow, Generation, Inode, InodeKind, KernelDirectory,
+    KernelDirectoryAttributeScope, KernelDirectoryCursor, KernelDirectoryPage, KernelDirectoryRead,
+    KernelMount, Overlay, OverlayError, OverlayResult, StatementKind, WorkspaceState, PAGE_ROWS,
 };
 /// The names of one published reply: one length byte and the bytes of each.
-pub(crate) fn decode_names(blob: &[u8]) -> Option<Vec<Vec<u8>>> {
-    let mut names = Vec::new();
-    let mut rest = blob;
-    while let Some((length, tail)) = rest.split_first() {
+struct Names<'b>(&'b [u8]);
+impl<'b> Iterator for Names<'b> {
+    /// None for what is no name; nothing follows it.
+    type Item = Option<&'b [u8]>;
+    fn next(&mut self) -> Option<Self::Item> {
+        let (length, tail) = self.0.split_first()?;
         let length = usize::from(*length);
         if length == 0 || tail.len() < length {
-            return None;
+            self.0 = &[];
+            return Some(None);
         }
-        names.push(tail[..length].to_vec());
-        rest = &tail[length..];
+        let (name, rest) = tail.split_at(length);
+        self.0 = rest;
+        Some(Some(name))
     }
-    Some(names)
+}
+pub(crate) fn decode_names(blob: &[u8]) -> Option<Vec<Vec<u8>>> {
+    Names(blob).map(|name| name.map(<[u8]>::to_vec)).collect()
 }
 impl Overlay {
     /// The reply that holds `cookie`, and the cookie's name in it. A number
@@ -35,33 +42,29 @@ impl Overlay {
             _ if offset < floor => return Ok(KernelDirectoryCursor::Rewound),
             _ => {}
         }
-        let (first, names) = {
-            let state = self.open.borrow();
-            let store = state
-                .cookies
-                .get(&directory.owner)
-                .ok_or(OverlayError::Stale)?;
-            let (first, page) = store
-                .offsets
-                .range(floor..=offset)
-                .next_back()
-                .ok_or(OverlayError::Stale)?;
-            (*first, page.names.clone())
-        };
+        let state = self.open.borrow();
+        let store = state
+            .cookies
+            .get(&directory.owner)
+            .ok_or(OverlayError::Stale)?;
+        let (first, page) = store
+            .offsets
+            .range(floor..=offset)
+            .next_back()
+            .ok_or(OverlayError::Stale)?;
         // Only an accepted entry's number is an offset: one past the reply's
         // last name was never handed out.
-        let mut names = decode_names(&names).ok_or(OverlayError::Invalid("cookie names"))?;
         let index = usize::try_from(offset - first).map_err(|_| OverlayError::Stale)?;
-        if index >= names.len() {
-            return Err(OverlayError::Stale);
-        }
-        Ok(KernelDirectoryCursor::Names(Some(names.swap_remove(index))))
+        let name = Names(&page.names).nth(index).ok_or(OverlayError::Stale)?;
+        let name = name.ok_or(OverlayError::Invalid("cookie names"))?;
+        Ok(KernelDirectoryCursor::Names(Some(name.to_vec())))
     }
     /// READDIR's reading visit. The fence on the open directory descriptor
     /// (the Workspace row, the mount, the handle), the position the kernel
     /// offset denotes, the parent for a reply that starts before `..`, the
     /// directory's local row, and one window of current local names with
-    /// the kinds of their local inodes. `after` continues an earlier window
+    /// the kinds of their local inodes, and for a reply that shows facts with
+    /// the whole rows. `after` continues an earlier window
     /// of the same request and is never before the offset's own name.
     ///
     /// Nothing is written and nothing is recorded: the page's source is the
@@ -71,12 +74,14 @@ impl Overlay {
         mount: KernelMount,
         serial: u64,
         handle: u64,
-        offset: u64,
-        after: Option<&[u8]>,
-        attributes: bool,
+        read: &KernelDirectoryRead,
     ) -> OverlayResult<KernelDirectoryPage> {
+        let (offset, after, rows) = (read.offset, read.after.as_deref(), read.names);
         if after.is_some_and(|name| name.is_empty() || name.len() > 255) {
             return Err(OverlayError::Invalid("kernel directory continuation"));
+        }
+        if rows == 0 || rows > PAGE_ROWS {
+            return Err(OverlayError::Invalid("kernel directory window"));
         }
         let (state, floor) = self.directory_fence(mount, serial, handle, true)?;
         let directory = KernelDirectory {
@@ -97,10 +102,12 @@ impl Overlay {
                     source,
                     parent: serial,
                     parent_inode: None,
+                    rows,
                     active: Vec::new(),
                     captured: Vec::new(),
                 },
                 local_inodes: Vec::new(),
+                local_kinds: Vec::new(),
                 attributes: None,
             });
         }
@@ -116,55 +123,29 @@ impl Overlay {
         let parent_inode = self.inode_at(serial, state.active, state.installed)?;
         let after = after.or(cursor.after_name()).map(<[u8]>::to_vec);
         let start = after.as_deref().unwrap_or(&[]);
-        let serial_key = integer(serial)?;
-        let (active, captured, local_inodes) = if !self.overlay_write_seen() {
-            (Vec::new(), Vec::new(), Vec::new())
+        let mut local_inodes = Vec::new();
+        let mut local_kinds = Vec::new();
+        let (active, captured) = if !self.touched.borrow().parent(integer(serial)?) {
+            (Vec::new(), Vec::new())
+        } else if read.attributes {
+            let facts = sql::LISTED_FACTS;
+            self.listed_names(&state, (serial, start, rows), facts, |row, serial, kind| {
+                local_inodes.push((serial, listed_inode(row, serial, kind)?));
+                Ok(())
+            })?
         } else {
-            let window = |generation: i64| {
-                self.query(
-                    StatementKind::DirectoryEntry,
-                    sql::SOURCE_NAMES_KINDS,
-                    &[
-                        &generation,
-                        &serial_key,
-                        &start,
-                        &state.active.0,
-                        &state.installed,
-                    ],
-                    40 + start.len() as u64,
-                    |row| {
-                        let serial = crate::inode::optional_serial(row.get(2)?, 2)?;
-                        let inode = local_inode(row, 4)?;
-                        let entry = DirectoryEntry {
-                            inherited: row.get(3)?,
-                            parent: unsigned(row, 0)?,
-                            name: row.get(1)?,
-                            serial,
-                        };
-                        Ok((entry, serial.zip(inode)))
-                    },
-                )
-                .map(|rows| {
-                    let (entries, inodes): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
-                    let inodes: Vec<(u64, Inode)> = inodes.into_iter().flatten().collect();
-                    (entries, inodes)
-                })
-            };
-            let (active, active_inodes) = window(state.active.0)?;
-            let (captured, captured_inodes) = match state.captured.or(state.consolidating) {
-                Some(generation) => window(generation.0)?,
-                None => (Vec::new(), Vec::new()),
-            };
-            // One row per serial, ascending by serial: the active window's row is
-            // the view's latest, so a captured row answers only a serial the
-            // active window does not list.
-            let mut local_inodes: std::collections::BTreeMap<u64, Inode> =
-                active_inodes.into_iter().collect();
-            for (serial, inode) in captured_inodes {
-                local_inodes.entry(serial).or_insert(inode);
-            }
-            (active, captured, local_inodes.into_iter().collect())
+            let kinds = sql::LISTED_KINDS;
+            self.listed_names(&state, (serial, start, rows), kinds, |_, serial, kind| {
+                local_kinds.push((serial, kind));
+                Ok(())
+            })?
         };
+        // One row per serial, ascending by serial: a captured window reads the
+        // same latest row of a serial as the active one.
+        local_inodes.sort_unstable_by_key(|row| row.0);
+        local_inodes.dedup_by_key(|row| row.0);
+        local_kinds.sort_unstable_by_key(|row| row.0);
+        local_kinds.dedup_by_key(|row| row.0);
         Ok(KernelDirectoryPage {
             directory,
             cursor,
@@ -175,13 +156,15 @@ impl Overlay {
                 source,
                 parent: serial,
                 parent_inode,
+                rows,
                 active,
                 captured,
             },
             local_inodes,
+            local_kinds,
             // A capture resets dirty_inodes while its lower rows remain
             // visible.
-            attributes: (attributes
+            attributes: (read.attributes
                 && (state.dirty_inodes != 0
                     || state.captured.is_some()
                     || state.consolidating.is_some()))
@@ -194,32 +177,86 @@ impl Overlay {
             }),
         })
     }
-}
-/// The eleven columns [`crate::sql::SOURCE_NAMES_KINDS`] reads after the
-/// name's four, in the column order of [`crate::sql::INODE_CAPTURE`]: the
-/// latest local row of the name's serial at the view, or None when it has
-/// none and the name is inherited from the base alone.
-fn local_inode(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Option<Inode>> {
-    if row.get::<_, Option<i64>>(at)?.is_none() {
-        return Ok(None);
+    /// One window of the names each visible generation binds under a
+    /// directory: the active one's and a captured one's. `listed` is given
+    /// each bound serial that has a local row, with that row's kind.
+    fn listed_names(
+        &self,
+        state: &WorkspaceState,
+        (parent, after, rows): (u64, &[u8], usize),
+        [own, latest]: [&'static str; 2],
+        mut listed: impl FnMut(&rusqlite::Row<'_>, u64, InodeKind) -> rusqlite::Result<()>,
+    ) -> OverlayResult<(Vec<DirectoryEntry>, Vec<DirectoryEntry>)> {
+        let key = integer(parent)?;
+        // While no capture is open every visible row is of one generation, and
+        // no other is left once maintenance has retired those a Commit saved.
+        let alone = state.active.0 == state.installed + 1
+            && !self.maintenance_ready.get()
+            && self.open.borrow().captured_generations.rows.is_empty();
+        let mut window = |generation: Generation| {
+            let bound: [&dyn rusqlite::ToSql; 5] = [
+                &generation.0,
+                &key,
+                &after,
+                &state.active.0,
+                &state.installed,
+            ];
+            let (sql, bound) = if alone {
+                (own, &bound[..3])
+            } else {
+                (latest, &bound[..])
+            };
+            self.query_rows(
+                (StatementKind::DirectoryEntry, sql),
+                bound,
+                8 * bound.len() as u64 + after.len() as u64,
+                rows,
+                |row| {
+                    let serial = optional_serial(row.get(1)?, 1)?;
+                    if let Some((serial, kind)) = serial.zip(listed_kind(row)?) {
+                        listed(row, serial, kind)?;
+                    }
+                    Ok(DirectoryEntry {
+                        inherited: row.get(2)?,
+                        parent,
+                        name: row.get(0)?,
+                        serial,
+                    })
+                },
+            )
+        };
+        let active = window(state.active)?;
+        let captured = match state.captured.or(state.consolidating) {
+            Some(generation) => window(generation)?,
+            None => Vec::new(),
+        };
+        Ok((active, captured))
     }
-    let kind = match row.get::<_, i64>(at + 1)? {
-        1 => InodeKind::File,
-        2 => InodeKind::Directory,
-        3 => InodeKind::Symlink,
-        _ => return Err(rusqlite::Error::InvalidQuery),
-    };
-    Ok(Some(Inode {
-        serial: unsigned(row, at)?,
+}
+/// The kind of the local row of a listed name's inode; None when the name
+/// binds none or its inode is inherited from the base alone.
+fn listed_kind(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<InodeKind>> {
+    Ok(match row.get::<_, Option<i64>>(3)? {
+        None => None,
+        Some(1) => Some(InodeKind::File),
+        Some(2) => Some(InodeKind::Directory),
+        Some(3) => Some(InodeKind::Symlink),
+        Some(_) => return Err(rusqlite::Error::InvalidQuery),
+    })
+}
+/// The rest of that row, which [`crate::sql::LISTED_FACTS`] reads after its kind.
+fn listed_inode(row: &rusqlite::Row<'_>, serial: u64, kind: InodeKind) -> rusqlite::Result<Inode> {
+    Ok(Inode {
+        serial,
         kind,
-        mode: row.get(at + 2)?,
-        mtime_seconds: row.get(at + 3)?,
-        mtime_nanoseconds: row.get(at + 4)?,
-        nlink: unsigned(row, at + 5)?,
-        size: unsigned(row, at + 6)?,
-        inherited_cutoff: unsigned(row, at + 7)?,
-        born: unsigned(row, at + 8)?,
-        entries: unsigned(row, at + 9)?,
-        subdirs: unsigned(row, at + 10)?,
-    }))
+        mode: row.get(4)?,
+        mtime_seconds: row.get(5)?,
+        mtime_nanoseconds: row.get(6)?,
+        nlink: unsigned(row, 7)?,
+        size: unsigned(row, 8)?,
+        inherited_cutoff: unsigned(row, 9)?,
+        born: unsigned(row, 10)?,
+        entries: unsigned(row, 11)?,
+        subdirs: unsigned(row, 12)?,
+    })
 }

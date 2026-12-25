@@ -7,6 +7,7 @@ use crate::{
     backing::Backing,
     error::{acquisition, storage},
     files,
+    import::git_index::{CommandUser, GitIndexes},
     namespace::{self, ImportProgress},
     scan,
 };
@@ -107,15 +108,18 @@ pub fn init_observed(
     timer: &TimingScope<'_, Active>,
     counters: Arc<InitCounters>,
 ) -> ProjectResult<Initialized> {
-    init_observed_stoppable(store, catalog, request, None, timer, counters)
+    let user = CommandUser::default();
+    init_observed_stoppable(store, catalog, request, user, None, timer, counters)
 }
 
-/// [`init_observed`], checking `stop` between phases and per 8 MiB file chunk.
+/// [`init_observed`] for mounts that show every file as `user`'s, checking
+/// `stop` between phases and per 8 MiB file chunk.
 #[cfg(unix)]
 pub fn init_observed_stoppable(
     store: &Storage,
     catalog: &dyn HistoryCatalog,
     request: InitRequest<'_>,
+    user: CommandUser,
     stop: Option<Arc<AtomicBool>>,
     timer: &TimingScope<'_, Active>,
     counters: Arc<InitCounters>,
@@ -164,9 +168,12 @@ pub fn init_observed_stoppable(
     let mut progress = ImportProgress::observed_with_stop(request.deadline, stop, counters);
     progress.tick()?;
     let source = scan::check_root(request.source)?;
-    if let Some(placement) = request.acquisition.placement() {
-        super::source::outside_source(&source, &placement)?;
+    let placement = request.acquisition.placement();
+    if let Some(placement) = &placement {
+        super::source::outside_source(&source, placement)?;
     }
+    let beside = placement.unwrap_or_else(std::env::temp_dir);
+    let indexes = GitIndexes::new(request.source, user, beside);
     let scope = scope_for_seed(request.scope_seed);
     let mut stack = [0; 16];
     stack.copy_from_slice(&request.stack.to_bytes()[1..]);
@@ -184,6 +191,7 @@ pub fn init_observed_stoppable(
         op,
         &source,
         &backing,
+        indexes,
         &mut progress,
         timer,
     );
@@ -256,7 +264,7 @@ pub fn init_observed_stoppable(
 
 /// Scans with attributes, constructs each file once, consumes serials and
 /// builds the tree. The returned tree save is unfinished.
-// Eight arguments: the run's op id is already `init_observed`'s, but the
+// Nine arguments: the run's op id is already `init_observed`'s, but the
 // `reserve_inodes` failure here needs it for the retained Unknown state
 // (F43R6-1), so it is passed beside the acquisition it names.
 #[cfg(unix)]
@@ -268,6 +276,7 @@ fn acquire<'a>(
     op: [u8; 16],
     source: &std::fs::Metadata,
     backing: &Backing<'_>,
+    mut indexes: GitIndexes,
     progress: &mut ImportProgress,
     timer: &TimingScope<'_, Active>,
 ) -> ProjectResult<(ObjectId, u64, u64, u128, Save<'a>)> {
@@ -280,7 +289,14 @@ fn acquire<'a>(
         let built = timer.child("history.import_scan").run(|_| {
             let mut sink = save.sink();
             let mut objects = FilesystemObjects::new(&provider, &mut sink);
-            scan::scan(request.source, source, backing, &mut objects, progress)
+            scan::scan(
+                request.source,
+                source,
+                backing,
+                &mut objects,
+                &mut indexes,
+                progress,
+            )
         });
         let scanned = match save.take_failure() {
             Some(error) => Err(storage(error)),
@@ -295,7 +311,7 @@ fn acquire<'a>(
     let save = store.begin_save().map_err(storage)?.publishing_in_flights();
     let logical = timer
         .child("history.import_files")
-        .run(|_| files::save_files(backing, scanned.aliases, store, &save, progress))?;
+        .run(|_| files::save_files(backing, scanned.aliases, store, &save, &indexes, progress))?;
     progress.tick()?;
     timer
         .child("history.import_finish_save")
@@ -323,6 +339,7 @@ fn acquire<'a>(
             reservation.start,
             &scanned,
             backing,
+            indexes,
             progress,
         )
     })?;

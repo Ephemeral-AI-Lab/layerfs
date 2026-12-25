@@ -114,9 +114,10 @@ fn postgresql_case_attribution() {
 }
 
 /// The first PostgreSQL session open of a process against later ones, after
-/// one plain driver connect: the first open also builds the process's TLS
-/// connector (persistence `session/connection.rs` `tls()`), whatever the
-/// URL's `sslmode`. Run it
+/// one plain driver connect: against a server that accepts TLS the first
+/// open also builds the process's TLS connector (persistence
+/// `session/tls.rs`); against one without TLS it costs what a later one
+/// does. Run it
 /// alone (`--test postgresql -- --exact phase_attribution::postgresql_first_open`)
 /// so nothing opened a session
 /// before it in this process. Each open reads only the server version

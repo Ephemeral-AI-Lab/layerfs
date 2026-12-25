@@ -1,16 +1,15 @@
 //! Pinned fuser consumes replies once; send/delivery outcomes are unavailable.
-use super::{accounting::Accounting, terminal};
+use super::{state::Shared, terminal};
 use crate::{
-    attributes::{refusal, Identity},
+    attributes::{refusal, PAGE_BUFFER_BYTES},
     RequestDisposition,
 };
 use fuser::{
     Errno, FileAttr, FileHandle, FileType, FopenFlags, Generation, INodeNo, ReplyAttr, ReplyData,
     ReplyEntry, ReplyOpen,
 };
-use layerfs_overlay::KernelMount;
 use layerfs_vfs::{
-    ports::mount::{Fence, RequestServices},
+    ports::mount::RequestServices,
     requests::{KernelData, KernelRead, ReadDataInput},
 };
 use layerfs_vfs::{KernelReadOperation, Refusal};
@@ -48,33 +47,24 @@ impl ReadReply {
             Self::Data(reply, ..) | Self::Link(reply) => reply.error(error),
         }
     }
-    #[allow(clippy::too_many_arguments)]
-    pub async fn serve(
+    pub fn serve(
         self,
         services: Arc<dyn RequestServices>,
-        fence: Fence,
-        mount: KernelMount,
+        shared: &Shared,
         request: u64,
         protected: u64,
         handle: Option<u64>,
         operation: KernelReadOperation,
-        identity: Identity,
-        accounting: Arc<Accounting>,
     ) -> RequestDisposition {
         let (reply, input) = match self {
             Self::Data(reply, offset, length) => (reply, ReadDataInput::File { offset, length }),
             Self::Link(reply) => (reply, ReadDataInput::Link),
             reply => {
-                return reply
-                    .attributes(
-                        services, fence, mount, request, protected, handle, operation, identity,
-                        accounting,
-                    )
-                    .await
+                return reply.attributes(services, shared, request, protected, handle, operation)
             }
         };
         // Nothing is held in the engine after the visit: the reply ends it.
-        match KernelData::read(services, mount, request, protected, handle, input).await {
+        match KernelData::read(services, shared.mount, request, protected, handle, input) {
             Ok(Ok(data)) => {
                 reply.data(data.bytes());
                 RequestDisposition::Complete
@@ -85,31 +75,27 @@ impl ReadReply {
             }
             Err(error) => {
                 reply.error(terminal::errno(error.fenced(), error.stale()));
-                terminal::read(&fence, error).await
+                terminal::read(&shared.fence, error)
             }
         }
     }
     /// LOOKUP, GETATTR, OPEN and OPENDIR: one decided inode and its reply.
-    #[allow(clippy::too_many_arguments)]
-    async fn attributes(
+    fn attributes(
         self,
         services: Arc<dyn RequestServices>,
-        fence: Fence,
-        mount: KernelMount,
+        shared: &Shared,
         request: u64,
         protected: u64,
         handle: Option<u64>,
         operation: KernelReadOperation,
-        identity: Identity,
-        accounting: Arc<Accounting>,
     ) -> RequestDisposition {
+        let mount = shared.mount;
         let answer =
-            match KernelRead::prepare(services, mount, request, protected, handle, operation).await
-            {
+            match KernelRead::prepare(services, mount, request, protected, handle, operation) {
                 Ok(answer) => answer,
                 Err(error) => {
                     self.error(terminal::errno(error.fenced(), error.stale()));
-                    return terminal::read(&fence, error).await;
+                    return terminal::read(&shared.fence, error);
                 }
             };
         let value = match answer.value() {
@@ -122,12 +108,12 @@ impl ReadReply {
                     // in the kernel, and a merged install invalidates every
                     // added name (`control/invalidate.rs`).
                     Self::Entry(reply) if reason == Refusal::Missing => {
-                        accounting.lookup_missing();
+                        shared.accounting.lookup_missing();
                         reply.entry_with_ttls(&Duration::ZERO, &TTL, &missing(), Generation(0));
                     }
                     reply => reply.error(refusal(reason)),
                 }
-                return dispose(answer).await;
+                return dispose(answer);
             }
         };
         match self {
@@ -146,7 +132,7 @@ impl ReadReply {
                 reply.opened(FileHandle(handle), open_flags());
             }
             reply => {
-                let attributes = match identity.attributes(&value.stat) {
+                let attributes = match shared.identity.attributes(&value.stat) {
                     Ok(attributes) => attributes,
                     Err(error) => {
                         reply.error(error);
@@ -165,7 +151,7 @@ impl ReadReply {
                 }
             }
         }
-        dispose(answer).await
+        dispose(answer)
     }
 }
 /// The entry of a name that does not exist: node id 0, which the kernel
@@ -185,12 +171,12 @@ fn missing() -> FileAttr {
         uid: 0,
         gid: 0,
         rdev: 0,
-        blksize: 4096,
+        blksize: PAGE_BUFFER_BYTES,
         flags: 0,
     }
 }
-async fn dispose(answer: KernelRead) -> RequestDisposition {
-    match answer.dispose().await {
+fn dispose(answer: KernelRead) -> RequestDisposition {
+    match answer.dispose() {
         Ok(()) => RequestDisposition::Complete,
         Err(error) => RequestDisposition::Retained(Box::new(error)),
     }

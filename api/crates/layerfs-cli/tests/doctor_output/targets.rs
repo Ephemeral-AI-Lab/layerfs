@@ -8,8 +8,14 @@ mod peer;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 const CLI: &str = env!("CARGO_BIN_EXE_layerfs");
+/// A home that is not there yet, alone in a fresh folder.
 fn home(tag: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("layerfs-cli-target-{tag}-{}", std::process::id()))
+    crate::common::tempdir(&format!("target-{tag}")).join("home")
+}
+
+/// Removes the folder [`home`] made.
+fn remove(home: &std::path::Path) {
+    std::fs::remove_dir_all(home.parent().unwrap()).unwrap();
 }
 
 fn setup_bucket(root: &std::path::Path, endpoint: &str) {
@@ -49,7 +55,7 @@ fn bucket_write_test_exits_one_and_reports_the_retained_version() {
     });
     setup_bucket(&root, &bucket.endpoint);
     let out = layerfs(&root, &["backup", "test-write", "mock", "--json"]);
-    std::fs::remove_dir_all(&root).unwrap();
+    remove(&root);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let report = layerfs_home::json::parse(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
     assert!(!report.get_bool("ok"));
@@ -114,7 +120,7 @@ fn a_second_signal_before_the_answer_exits_unknown() {
         }
         std::thread::sleep(Duration::from_millis(2));
     };
-    std::fs::remove_dir_all(&root).unwrap();
+    remove(&root);
     assert!(reading, "the write test never reached the stalled read");
     // the second signal before the answer ends the process at once with
     // exit 3: the outcome is unknown (the #225 stop model)
@@ -181,6 +187,7 @@ fn each_doctor_s_help_is_home_free() {
         assert!(text.starts_with(first), "{args:?}: {text}");
         assert!(!root.exists());
     }
+    remove(&root);
 }
 
 #[test]
@@ -207,6 +214,7 @@ fn wrong_command_lines_are_usage_errors_without_effects() {
         assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
         assert!(!root.exists(), "{args:?} made a home");
     }
+    remove(&root);
 }
 
 #[test]
@@ -243,4 +251,5 @@ fn each_doctor_answers_or_refuses_without_making_a_home() {
         );
         assert!(!root.exists(), "{args:?} made a home");
     }
+    remove(&root);
 }

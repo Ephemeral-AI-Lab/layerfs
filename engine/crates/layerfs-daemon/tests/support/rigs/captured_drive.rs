@@ -183,13 +183,13 @@ fn resolve(operation: &StoreOperation, view: &SourceView, path: &str) -> ViewSta
 /// Mutations applied to the live Workspace and the model with one clock. Each
 /// step is one attempted Workspace operation and its reply release.
 pub struct Session<'a> {
-    pub workspace: &'a BoundWorkspace,
+    pub workspace: &'a Arc<BoundWorkspace>,
     pub model: Model,
     clock: i64,
     pub steps: usize,
 }
 impl<'a> Session<'a> {
-    pub fn new(workspace: &'a BoundWorkspace, model: Model) -> Self {
+    pub fn new(workspace: &'a Arc<BoundWorkspace>, model: Model) -> Self {
         Self {
             workspace,
             model,
@@ -368,7 +368,7 @@ impl<'a> Session<'a> {
 /// WRITE has them.
 #[allow(dead_code)]
 pub fn recognized(
-    workspace: &BoundWorkspace,
+    workspace: &Arc<BoundWorkspace>,
     serial: u64,
     offset: u64,
     data: &[u8],

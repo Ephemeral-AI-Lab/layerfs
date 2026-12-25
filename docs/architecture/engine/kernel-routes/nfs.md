@@ -39,7 +39,7 @@ The daemon starts it and has the host's own NFS client mount it.
 | `Server::stop` | Stop accepting, shut down and join every connection, then `Kernel::release`: descriptors first, then lookup references. The engine mount stays with the caller | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | `Kernel` | What a FUSE kernel would hold for a stateless client: one lookup reference per handed-out serial, implicit file and directory descriptors with the facts last published through them, a parent index for `..` | [`references.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/references.rs) |
 | Verifier | One WRITE/COMMIT verifier per export, from the clock and process id under a random key | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
-| Futures | Run to completion on the connection thread; not ready parks the thread until woken | [`wait.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/wait.rs) |
+| Futures | Run to completion on the connection thread; not ready parks the thread until woken | [`wait.rs`](../../../../engine/crates/layerfs-vfs/src/ports/wait.rs) |
 
 Every NFSv3 procedure is served; MKNOD answers `NFS3ERR_NOTSUPP`, and a
 read-only export answers each changing procedure `NFS3ERR_ROFS`
@@ -97,7 +97,7 @@ The same serial always encodes to the same bytes for one mount. The tag key is
 drawn once per export; it makes guessing costly and does not authenticate.
 `fileid` in every `fattr3`, READDIR entry, `.` and `..` is the inode number
 the FUSE route shows for the same serial: 1 for the mount's root, the serial
-plus one for any other ([`inode.rs`](../../../../engine/crates/layerfs-vfs/src/operations/kernel/inode.rs),
+plus one for any other ([`number.rs`](../../../../core/crates/layerfs-content/src/filesystem/name/number.rs),
 [`attributes.rs`](../../../../engine/crates/layerfs-nfs/src/protocol/attributes.rs)).
 A git index written through a host mount therefore matches a Sandbox's FUSE
 mount (#1254). Handles still carry the serial.

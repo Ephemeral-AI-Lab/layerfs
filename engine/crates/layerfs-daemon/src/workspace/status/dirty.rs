@@ -75,9 +75,9 @@ impl Service {
         let state = self.job(route, |client, route| client.state(route))?;
         let pending = workspace.pending_conflicts().map_err(Failure::Workspace)?;
         let moved = state.base_root != *binding.effective_root.as_bytes();
-        // A failed Commit's capture being folded back (`consolidating`) holds
-        // changes the active counts no longer show, as Commit's own up-to-date
-        // check knows (#679 review).
+        // An in-flight capture (`captured`) or a failed Commit's capture being
+        // folded back (`consolidating`) holds changes the active counts no
+        // longer show, as Commit's own up-to-date check knows (#679 review).
         if state.dirty_inodes == 0
             && state.dirty_directory_entries == 0
             && state.captured.is_none()
@@ -208,8 +208,9 @@ impl Service {
             }
         }
         paths.extend(pending.iter().flatten().cloned());
-        // Paths still in a folding capture are not named from active windows.
-        truncated |= paths.len() > PATHS || state.consolidating.is_some();
+        // Active windows omit both in-flight and folding captures.
+        truncated |=
+            paths.len() > PATHS || state.captured.is_some() || state.consolidating.is_some();
         Ok(Some(DirtyReport {
             token,
             paths: paths.into_iter().take(PATHS).collect(),

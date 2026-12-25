@@ -82,6 +82,11 @@ fn written_of(fixture: &Fixture, id: u8, writes: usize) -> WorkspaceToken {
     let Reply::Bound { token, .. } = bound.reply else {
         panic!("binding: {:?}", bound.reply);
     };
+    write_file(fixture, token, id, writes);
+    token
+}
+
+fn write_file(fixture: &Fixture, token: WorkspaceToken, id: u8, writes: usize) {
     {
         let operation = fixture.service.operation(token).unwrap();
         let route = operation.workspace().route();
@@ -125,7 +130,6 @@ fn written_of(fixture: &Fixture, id: u8, writes: usize) -> WorkspaceToken {
             .release_base_source(route, source)
             .unwrap();
     }
-    token
 }
 
 /// `written`, then committed through control.
@@ -241,6 +245,33 @@ fn unmount(fixture: &Fixture, token: WorkspaceToken, discard: bool) -> Reply {
         .execute_control(&Request::Unmount(UnmountControl { token, discard }))
         .unwrap()
         .reply
+}
+
+#[test]
+fn unmount_marks_captured_paths_missing_even_when_later_paths_are_visible() {
+    let fixture = fixture("unmount-captured");
+    let token = written_of(&fixture, 85, 1);
+    let operation = fixture.service.operation(token).unwrap();
+    let route = operation.workspace().route();
+    let capture = operation.overlay().capture(route).unwrap();
+
+    let Reply::Dirty(report) = unmount(&fixture, token, false) else {
+        panic!("an in-flight capture was closed as clean");
+    };
+    assert!(report.paths.is_empty(), "{report:?}");
+    assert!(report.truncated, "{report:?}");
+
+    write_file(&fixture, token, 86, 1);
+    let Reply::Dirty(report) = unmount(&fixture, token, false) else {
+        panic!("changes after capture were closed as clean");
+    };
+    assert_eq!(report.paths, vec!["/new86.bin".to_owned()]);
+    assert!(report.truncated, "{report:?}");
+
+    operation.overlay().resolve_failed(route, capture).unwrap();
+    drop(operation);
+    assert_eq!(unmount(&fixture, token, true), Reply::Unmounted(token));
+    fixture.cleanup();
 }
 
 /// A Commit that failed while an unmount held the Workspace leaves its capture

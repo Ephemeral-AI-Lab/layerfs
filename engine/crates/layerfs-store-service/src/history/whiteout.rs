@@ -462,7 +462,7 @@ impl BoundWorkspace {
     /// next Commit records a real deletion. A path already re-created in the
     /// overlay is absent from the base view lookup and is left alone. The
     /// bound node's serial and the markers are one statement, and the tree
-    /// lookups are demands, all on this Workspace's own reader (#768).
+    /// lookups are demands, each borrowing a pooled reader (#394).
     ///
     /// With a registered mount admission the answer is kept for this
     /// Workspace's Commits ([`KnownRemovals`]).
@@ -472,7 +472,7 @@ impl BoundWorkspace {
     /// [`Self::materialize_removals`] with the bound node's removals when
     /// the mount's registration read them after the intent committed
     /// (`HistoryCatalog::gc_register_mount`, #768 step B); `None` reads them
-    /// here, on the Workspace reader, as before.
+    /// here on a pooled reader borrowed for the lookup.
     pub(crate) fn materialize_removals_with(
         &self,
         known: Option<NodeRemovals>,

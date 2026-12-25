@@ -291,6 +291,32 @@ fn a_symlinked_source_is_refused_by_name_before_anything_begins() {
     assert_eq!(acquisition.issued(), 0);
 }
 
+/// A git index is read with the scan, every other file after it. One that was
+/// replaced in between is refused as any other file is.
+#[test]
+fn an_index_replaced_after_the_scan_is_refused_by_its_path() {
+    let fixture = Fixture::new(1);
+    let index = fixture.source.join(".git/index");
+    let other = fixture.path.join("other");
+    fs::create_dir(fixture.source.join(".git")).unwrap();
+    for file in [&index, &other] {
+        // Version 2, no entry, and git's mark for no checksum.
+        let head = b"DIRC\0\0\0\x02\0\0\0\0".as_slice();
+        fs::write(file, [head, &[0; 20]].concat()).unwrap();
+    }
+    let history = MemoryHistory::default();
+    let acquisition = MemoryAcquisition::default();
+    let replaced = index.clone();
+    acquisition.before("jobs", 1, move || fs::rename(other, replaced).unwrap());
+    let error = attempt(&fixture, &acquisition, &history).unwrap_err();
+    let ProjectError::InvalidInput { reason, path } = &error else {
+        panic!("expected a named source refusal, found {error:?}");
+    };
+    assert_eq!(*reason, SourceRefusal::Changed);
+    assert_eq!(*path, index);
+    assert!(acquisition.operations().is_empty());
+}
+
 /// The backing's `Changed` names a row of the window it was given: the
 /// refusal names that row's host path and Init cleans up as for any refusal.
 #[test]

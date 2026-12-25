@@ -73,7 +73,7 @@ fn run() -> Result<(), ApplicationError> {
     // A daemon without its trim watcher still serves: it only keeps the
     // memory its Commits freed, as before layerfs-project#352.
     if layerfs_os::process::TRIMS {
-        if let Err(error) = super::trim::watch(application.quiet.clone()) {
+        if let Err(error) = layerfs_os::process::heap::watch(application.quiet.clone()) {
             eprintln!("layerfs-daemon: heap trim watcher not started: {error}");
         }
     }

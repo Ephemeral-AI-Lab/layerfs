@@ -4,7 +4,10 @@
 //! canonical object bytes, so it is not a raw content digest of the payload and
 //! identical canonical bytes always produce the same ID.
 
+use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fmt::{self, Write};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::str::FromStr;
 
 use crate::error::{ContentError, ContentResult};
@@ -15,16 +18,74 @@ pub const DIGEST_BYTES: usize = 32;
 /// Frozen domain separator for v2 object identity.
 pub const OBJECT_DOMAIN: &[u8] = b"layerfs/object/v2\0";
 
+/// Bytes hashed as one run: sixteen BLAKE3 chunks.
+const HEAD_BYTES: usize = 16 * 1024;
+/// Objects this small are hashed after the separator as they are: at most
+/// two chunks gain nothing from a joined head.
+const SPLIT_BELOW: usize = 2 * 1024;
+
 /// Immutable canonical object identity.
-#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
 pub struct ObjectId([u8; DIGEST_BYTES]);
 
+impl Ord for ObjectId {
+    /// The order of the identity's bytes. The first eight nearly always decide
+    /// between two digests: compared in place, as one number, where byte slices
+    /// call `memcmp` for every step through an ordered map.
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.head()
+            .cmp(&other.head())
+            .then_with(|| self.0.cmp(&other.0))
+    }
+}
+
+impl PartialOrd for ObjectId {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 impl ObjectId {
+    /// The first eight bytes as a number, the first one the most significant.
+    #[inline]
+    fn head(&self) -> u64 {
+        let mut head = [0; 8];
+        head.copy_from_slice(&self.0[..8]);
+        u64::from_be_bytes(head)
+    }
+
     /// Identity of `canonical` under the frozen object domain.
     pub fn for_bytes(canonical: &[u8]) -> Self {
+        if canonical.len() > SPLIT_BELOW {
+            return Self::aligned(canonical);
+        }
         let mut hasher = blake3::Hasher::new();
         hasher.update(OBJECT_DOMAIN);
         hasher.update(canonical);
+        Self(*hasher.finalize().as_bytes())
+    }
+
+    /// The same digest with the chunks of the hash laid out for its widest
+    /// path. BLAKE3 hashes up to sixteen 1 KiB chunks at once, but only from
+    /// one contiguous, aligned run: after the short separator alone, every
+    /// chunk of an object straddles that alignment and most are hashed one,
+    /// two or four at a time. So the separator and the object's head are
+    /// joined on the stack, one full run, and the rest follows aligned,
+    /// hashed where it is. Nothing is kept after the call.
+    fn aligned(canonical: &[u8]) -> Self {
+        let (head, rest) =
+            canonical.split_at(canonical.len().min(HEAD_BYTES - OBJECT_DOMAIN.len()));
+        let mut joined = [0_u8; HEAD_BYTES];
+        let joined = &mut joined[..OBJECT_DOMAIN.len() + head.len()];
+        joined[..OBJECT_DOMAIN.len()].copy_from_slice(OBJECT_DOMAIN);
+        joined[OBJECT_DOMAIN.len()..].copy_from_slice(head);
+        if rest.is_empty() {
+            return Self(*blake3::hash(joined).as_bytes());
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(joined);
+        hasher.update(rest);
         Self(*hasher.finalize().as_bytes())
     }
 
@@ -56,6 +117,26 @@ impl ObjectId {
     pub const fn to_bytes(self) -> [u8; DIGEST_BYTES] {
         self.0
     }
+}
+
+/// Entries by object identity.
+pub type IdentityMap<V> = HashMap<ObjectId, V, BuildHasherDefault<IdentityHasher>>;
+
+/// An object identity is a hash of its object: its first bytes place it.
+#[derive(Default)]
+pub struct IdentityHasher(u64);
+
+impl Hasher for IdentityHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        if let Some(head) = bytes.first_chunk() {
+            self.0 = u64::from_le_bytes(*head);
+        }
+    }
+    /// The identity's length, the same for every one.
+    fn write_usize(&mut self, _: usize) {}
 }
 
 /// The identity of canonical bytes supplied in order, part by part: what

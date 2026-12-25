@@ -3,7 +3,6 @@
 //! to release: install, revoke, close and reclamation are owner jobs too and
 //! cannot run inside it. A visit that cannot decide changes nothing; its
 //! request holds nothing until it visits again.
-use crate::namespace::job_rows::{JobRows, LocalRow};
 use crate::{
     db::integer, inode, BaseSource, Changes, InodeKind, KernelApplied, KernelDecision,
     KernelEffect, KernelMount, KernelObservation, LocalRead, OpenFile, Overlay, OverlayError,
@@ -54,27 +53,8 @@ impl Overlay {
         held: Held,
         live: bool,
     ) -> OverlayResult<(WorkspaceState, bool)> {
-        let (state, held, _) = self.fence_row(mount, serial, held, live, false)?;
+        let (state, held) = self.fence(mount, serial, held, live)?;
         Ok((state, held != 0))
-    }
-    /// The same fence for a visit that decides over the inode it names. Its
-    /// statement also read that inode's latest local row of the view, which
-    /// starts the job's row memory: the decision and its publication do not
-    /// read the row again. While the engine holds an orphan, an inode read
-    /// asks the orphan domain first, so nothing is kept then and the row is
-    /// read where it is asked for, as before.
-    fn visit_fence(
-        &self,
-        mount: KernelMount,
-        serial: u64,
-        held: Held,
-    ) -> OverlayResult<(WorkspaceState, bool, JobRows)> {
-        let (state, held, row) = self.fence_row(mount, serial, held, true, true)?;
-        let seen = JobRows::new();
-        if !self.orphan_seen.get() {
-            seen.record(integer(serial)?, &row);
-        }
-        Ok((state, held != 0, seen))
     }
     /// The same fence on an open directory descriptor, and its floor: the
     /// first cookie that is still an offset of the handle.
@@ -85,29 +65,20 @@ impl Overlay {
         handle: u64,
         live: bool,
     ) -> OverlayResult<(WorkspaceState, u64)> {
-        let (state, floor, _) =
-            self.fence_row(mount, serial, Held::Directory(handle), live, false)?;
+        let (state, floor) = self.fence(mount, serial, Held::Directory(handle), live)?;
         let floor = u64::try_from(floor).map_err(|_| OverlayError::Invalid("directory floor"))?;
         Ok((state, floor))
     }
-    /// `row` selects the statement that also returns the named inode's
-    /// latest local row.
-    fn fence_row(
+    fn fence(
         &self,
         mount: KernelMount,
         serial: u64,
         held: Held,
         live: bool,
-        row: bool,
-    ) -> OverlayResult<(WorkspaceState, i64, Option<LocalRow>)> {
+    ) -> OverlayResult<(WorkspaceState, i64)> {
         self.available()?;
-        let key = integer(serial)?;
+        integer(serial)?;
         let state = self.state()?;
-        let local = if row {
-            self.local_row(key, state.active, state.installed)?
-        } else {
-            None
-        };
         if live && state.closed {
             return Err(OverlayError::Closed);
         }
@@ -127,7 +98,7 @@ impl Overlay {
                 .filter(|held| held.directory.mount == mount && held.directory.serial == serial)
         };
         let value = match held {
-            Held::Lookup => open.kernel.rows.get(&(mount.owner, serial)).map(|_| 1),
+            Held::Lookup => open.kernel_reference(mount.owner, serial).map(|_| 1),
             Held::File(handle) => file(handle).map(|(file, _)| i64::from(file.writable)),
             Held::Handle(handle) => {
                 if file(handle).is_some() || directory(handle).is_some() {
@@ -139,7 +110,7 @@ impl Overlay {
             Held::Directory(handle) => directory(handle).map(|held| held.floor as i64),
         }
         .ok_or(OverlayError::Stale)?;
-        Ok((state, value, local))
+        Ok((state, value))
     }
 
     /// Reacquire a leaf's lookup reference under a live mount. The caller
@@ -163,13 +134,7 @@ impl Overlay {
             match live_leaf {
                 None => Ok(None),
                 Some(false) => Err(OverlayError::Stale),
-                Some(true) => {
-                    self.add_kernel_lookup(mount, serial)?;
-                    let (owner, _, _) = self
-                        .kernel_lookup_row(mount, serial)?
-                        .ok_or(OverlayError::Invalid("missing reacquired kernel lookup"))?;
-                    Ok(Some(owner))
-                }
+                Some(true) => self.add_kernel_lookup(mount, serial).map(Some),
             }
         })
     }
@@ -239,11 +204,9 @@ impl Overlay {
         let result = self
             .atomic(|| {
                 let held = handle.map_or(Held::Lookup, Held::Handle);
-                // The job's rounds read each inode row once, and the row
-                // of the inode it names with its fence.
-                let (state, _, seen) = self.visit_fence(mount, serial, held)?;
+                let (state, _) = self.fence(mount, serial, held, true)?;
                 let source = self.visit_source(state)?;
-                let rows = self.source_rows_at(source, state, Some(&seen));
+                let rows = self.source_rows_at(source, state);
                 let inode = match decide(rows, source)? {
                     KernelDecision::Needs(value) => {
                         decision = Some(value);
@@ -348,9 +311,8 @@ impl Overlay {
     ) -> OverlayResult<Option<KernelApplied>> {
         self.atomic(|| {
             let held = handle.map_or(Held::Lookup, Held::File);
-            // The rows the decision reads are the rows it publishes over;
-            // the fence read the row of the inode the request names.
-            let (state, writable, seen) = self.visit_fence(mount, serial, held)?;
+            // The rows the decision reads are the rows it publishes over.
+            let (state, writable) = self.kernel_fence(mount, serial, held, true)?;
             let file = handle.map(|owner| OpenFile {
                 engine: self.identity,
                 owner,
@@ -358,13 +320,12 @@ impl Overlay {
                 writable,
             });
             let source = self.visit_source(state)?;
-            let rows = self.source_rows_at(source, state, Some(&seen));
+            let rows = self.source_rows_at(source, state);
             let Some((changes, effect)) = decide(rows, file)? else {
                 return Ok(None);
             };
             let checked = self.check_changes(&changes)?;
-            let publication =
-                self.apply_checked(source, state, file, Some(&seen), &changes, &checked)?;
+            let publication = self.apply_checked(source, state, file, &changes, &checked)?;
             self.kernel_effect(mount, request.to_be_bytes(), &changes, effect, publication)
                 .map(Some)
         })

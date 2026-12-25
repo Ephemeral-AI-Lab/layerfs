@@ -331,7 +331,14 @@ impl PackCache {
                 && (info.domain == crate::location::PackDomain::Metadata
                     || retained_bytes >= info.length.div_ceil(2))
         });
-        let acquired = source.acquire_groups(id, &missing, whole_for_reuse)?;
+        let before = self.work;
+        let mut lend = |length: usize| self.vacate(id, length);
+        let acquired = source.acquire_groups_lending(id, &missing, whole_for_reuse, &mut lend);
+        source.note_pack_evictions(
+            self.work.evictions - before.evictions,
+            self.work.evicted_bytes - before.evicted_bytes,
+        );
+        let acquired = acquired?;
         if whole_for_reuse && !matches!(&acquired, crate::encoding::PackAcquisition::Whole { .. }) {
             return Err(StorageError::Integrity("whole reuse selection reply"));
         }
@@ -500,6 +507,32 @@ impl PackCache {
         );
         Ok(())
     }
+    /// Makes room for pack `id`'s whole body of `length` bytes before it is
+    /// read, as [`Self::reserve`] else does when it is kept, and returns the
+    /// memory of another pack's body that left for it.
+    fn vacate(&mut self, id: i64, length: usize) -> Option<Vec<u8>> {
+        // One group of the pack may be all that is kept, or an oversized pack
+        // alone: their admission decides who leaves.
+        if self.sparse_whole_files || length > policy::PACK_LIMIT {
+            return None;
+        }
+        // The whole body replaces the pack's own units.
+        let units = self.entries.range((id, Some(0))..=(id, Some(usize::MAX)));
+        let units: usize = units.map(|(_, entry)| entry.body.len()).sum();
+        let own = BTreeSet::from([id]);
+        let mut memory = None;
+        while self.retained - units + length > policy::DEPENDENCY_PACK_CACHE_BYTES {
+            // Only a body's last owner gets its memory: one that somebody still
+            // holds (#393) stays theirs, and no slice out of this cache lives
+            // while it is borrowed mutably. Memory much longer than `length`
+            // would be kept without being counted.
+            let left = Arc::into_inner(self.evict(&own).ok()?);
+            memory = left
+                .filter(|left| (length..=length + length / 4).contains(&left.capacity()))
+                .or(memory);
+        }
+        memory
+    }
     fn check_descriptor(&self, info: crate::location::PackInfo) -> StorageResult<()> {
         if self
             .entries
@@ -512,7 +545,8 @@ impl PackCache {
         }
         Ok(())
     }
-    fn evict(&mut self, protected: &BTreeSet<i64>) -> StorageResult<()> {
+    /// Removes the body read longest ago, outside `protected`, and returns it.
+    fn evict(&mut self, protected: &BTreeSet<i64>) -> StorageResult<Arc<Vec<u8>>> {
         let id = self
             .entries
             .iter()
@@ -525,6 +559,6 @@ impl PackCache {
             .ok_or(StorageError::Integrity("pack cache victim"))?;
         self.work.evictions += 1;
         self.work.evicted_bytes += body.len() as u64;
-        Ok(())
+        Ok(body)
     }
 }

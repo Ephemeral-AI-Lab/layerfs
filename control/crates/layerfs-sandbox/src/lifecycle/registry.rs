@@ -90,6 +90,20 @@ fn known(key: &DaemonKey) -> Result<Option<Arc<SandboxState>>, SdkRefusal> {
     Ok(None)
 }
 
+/// This process's state of the daemon of Store `store` recorded now in Sandbox
+/// folder `directory` ([`known`]), when it runs on this side: one whose
+/// connections a look at that daemon can use.
+pub(crate) fn held(
+    directory: &std::path::Path,
+    store: &str,
+) -> Result<Option<Arc<SandboxState>>, SdkRefusal> {
+    let state = known(&(directory.to_owned(), store.to_owned()))?;
+    Ok(state.filter(|state| {
+        let daemon = state.daemon.as_ref();
+        daemon.is_some_and(|daemon| daemon.endpoint().is_ok())
+    }))
+}
+
 /// Forgets `state` of the daemon `key` names, unless another took its place.
 fn forget_state(key: &DaemonKey, state: &Arc<SandboxState>) -> Result<(), SdkRefusal> {
     let mut known = lock(&SANDBOXES)?;

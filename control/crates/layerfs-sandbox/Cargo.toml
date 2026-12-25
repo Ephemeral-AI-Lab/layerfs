@@ -27,17 +27,26 @@ nix = { version = "=0.31.3", features = [
     "user",
     "sched",
     "process",
+    "resource",
     # readdir on a descriptor, for inspection listings (layerfs-project#178)
     "dir",
+    # when a command's root process was reaped, read by another process
+    "time",
 ] }
 layerfs-os = { path = "../../../engine/crates/layerfs-os" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "=1.1.5", features = ["fs"] }
+# net: the descriptors of a command, received as owned ones (nix gives numbers);
+# process: a command's raw wait status, which names every signal (nix names 1 to 31)
+rustix = { version = "=1.1.5", features = ["fs", "net", "process"] }
 
 [features]
 # The machine calls (2.0, #533): host builds only.
 machine = ["layerfs-machine/machine", "layerfs-store/machine"]
+
+[[test]]
+name = "full_pool"
+path = "tests/standalone/full_pool.rs"
 
 [[test]]
 name = "kernel_application"

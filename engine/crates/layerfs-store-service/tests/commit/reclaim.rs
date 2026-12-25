@@ -11,11 +11,12 @@ use crate::support;
 
 use layerfs_content::filesystem::PathName;
 use layerfs_history::{BranchId, CommitOutcome, HistoryName, LayerStackId, WorkspaceId};
+use layerfs_overlay::OverlayError;
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_store_service::store::{
     BindRequest, BoundWorkspace, CommitError, CommitFailure, CommitOptions, CommitPhase,
 };
-use layerfs_store_service::{OwnerError, OwnerWork, ServiceClass};
+use layerfs_store_service::{MaintenanceHold, OwnerError, OwnerWork, ServiceClass};
 use layerfs_vfs::{Operation, Outcome, Position, Time, ViewStat};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -675,6 +676,9 @@ fn commit_elsewhere(
     let workspace = workspace.clone();
     std::thread::spawn(move || {
         let committed = workspace.commit(|_, _, _| Err(CommitError::Context("constructed")));
+        // The answer lets the test retire the Workspace, and its file goes
+        // with the last holder.
+        drop(workspace);
         let _ = done.send(committed.map(drop));
     });
     answered
@@ -696,40 +700,63 @@ fn answer(
     }
 }
 
-/// A full overlay stops the fold-back of a failed Commit, and no maintenance
-/// step runs after that. A capture waiting for the fold, and every later one,
-/// ends with the retained cause; the fold stays unfinished, the view stays,
-/// and close still ends the Workspace.
-#[test]
-fn a_capture_ends_when_the_fold_it_waits_for_has_failed() {
-    std::env::set_var("TMPDIR", env!("CARGO_TARGET_TMPDIR"));
-    let fixture = support::Fixture::with_quota("commit-fold-full", 600, |source| {
-        std::fs::write(source.join("keep.txt"), b"kept").unwrap();
-        1
-    });
-    fixture.fork("lane");
-    let workspace = Arc::new(bound(&fixture, 89));
+/// A Workspace whose failed Commit still has to fold back in a full overlay.
+struct Folding {
+    workspace: Arc<BoundWorkspace>,
+    /// Keeps the fold from its first step.
+    hold: MaintenanceHold,
+    /// Changed after the capture. Emptying one frees its pages at once.
+    room: Vec<u64>,
+    /// Every file with content that was accepted, whichever side of the
+    /// capture it is on.
+    files: Vec<(String, Vec<u8>)>,
+}
+
+fn folding_in_a_full_overlay(fixture: &support::Fixture, id: u8) -> Folding {
+    let workspace = Arc::new(bound(fixture, id));
     let route = workspace.route();
+    let mut files = Vec::new();
     mutate(&workspace, 9500, |root, apply| {
         for index in 0..200 {
-            create(apply, root, &format!("captured-{index:03}"));
+            let name = format!("captured-{index:03}");
+            let serial = create(apply, root, &name);
+            let data = format!("content of {name}\n").into_bytes();
+            apply(Operation::Write {
+                serial,
+                position: Position::At(0),
+                data: data.clone().into(),
+            });
+            files.push((format!("/{name}"), data));
         }
     });
     let hold = fixture.owner.client().hold_maintenance(route).unwrap();
+    let mut room = Vec::new();
     // A definite failure: the overlay fills while the capture is built, and
     // the capture is left to fold back.
     let failure = workspace
         .commit(|_, _, _| {
+            mutate(&workspace, 9501, |root, apply| {
+                for index in 0..8 {
+                    let serial = create(apply, root, &format!("room-{index}"));
+                    apply(Operation::Write {
+                        serial,
+                        position: Position::At(0),
+                        data: vec![2; 64 << 10].into(),
+                    });
+                    room.push(serial);
+                }
+            });
             // Content until a write is refused, then names until one is.
             let mut made = 0;
             for size in [64 << 10, 4 << 10] {
                 let bytes = vec![1u8; size];
                 let mut refused = Ok(());
                 while refused.is_ok() {
-                    refused = live::try_change(
-                        &workspace,
-                        support::Change::Create(&format!("/filler-{made}"), &bytes),
-                    );
+                    let path = format!("/filler-{made}");
+                    refused = live::try_change(&workspace, support::Change::Create(&path, &bytes));
+                    if refused.is_ok() {
+                        files.push((path, bytes.clone()));
+                    }
                     made += 1;
                     assert!(made < 4_000, "the quota fills the overlay");
                 }
@@ -747,6 +774,57 @@ fn a_capture_ends_when_the_fold_it_waits_for_has_failed() {
         })
         .expect_err("the constructor failed");
     assert!(failure.locally_settled, "{failure:?}");
+    Folding {
+        workspace,
+        hold,
+        room,
+        files,
+    }
+}
+
+/// The retained failure of the owner's maintenance, once there is one.
+fn stopped(fixture: &support::Fixture) -> Arc<OverlayError> {
+    let failure = || fixture.owner.client().maintenance_failure().unwrap();
+    until("the fold step fails", || failure().is_some());
+    failure().unwrap()
+}
+
+/// Asserts that a Commit was refused before it captured anything, because the
+/// fold it waits for met a full overlay.
+fn refused_for_space(refused: &CommitFailure) {
+    assert_eq!(refused.phase, CommitPhase::Capture, "{refused:?}");
+    assert!(refused.capture.is_none(), "{refused:?}");
+    assert!(refused.locally_settled, "{refused:?}");
+    let CommitError::Owner(OwnerError::Unattempted { cause, .. }) = &refused.error else {
+        panic!("{refused:?}");
+    };
+    assert!(
+        matches!(cause.as_ref(), OwnerError::MaintenanceStopped(kept) if kept.is_no_space()),
+        "{cause:?}"
+    );
+}
+
+fn quota_fixture(label: &str) -> support::Fixture {
+    std::env::set_var("TMPDIR", env!("CARGO_TARGET_TMPDIR"));
+    let fixture = support::Fixture::with_quota(label, 600, |source| {
+        std::fs::write(source.join("keep.txt"), b"kept").unwrap();
+        1
+    });
+    fixture.fork("lane");
+    fixture
+}
+
+/// A full overlay stops the fold-back of a failed Commit. A capture waiting
+/// for the fold, and every later one while there is no room, ends with the
+/// retained cause; the fold stays unfinished, the view stays, and close still
+/// ends the Workspace.
+#[test]
+fn a_capture_ends_when_the_fold_it_waits_for_has_failed() {
+    let fixture = quota_fixture("commit-fold-full");
+    let Folding {
+        workspace, hold, ..
+    } = folding_in_a_full_overlay(&fixture, 89);
+    let route = workspace.route();
     // A capture waits while the fold can still run.
     let waiting = commit_elsewhere(&workspace);
     assert!(waiting.recv_timeout(Duration::from_millis(300)).is_err());
@@ -757,39 +835,19 @@ fn a_capture_ends_when_the_fold_it_waits_for_has_failed() {
         .unwrap()
         .is_none());
     drop(hold);
-    until("the fold step fails", || {
-        fixture
-            .owner
-            .client()
-            .maintenance_failure()
-            .unwrap()
-            .is_some()
-    });
-    let stopped = fixture
-        .owner
-        .client()
-        .maintenance_failure()
-        .unwrap()
-        .unwrap();
-    assert!(stopped.is_no_space(), "{stopped:?}");
+    let cause = stopped(&fixture);
+    assert!(cause.is_no_space(), "{cause:?}");
     // The capture that was waiting, then one that arrives afterwards. The
     // later one starts only once the first has answered: started while the
     // first still holds the Workspace's Commit admission (a slow wake under
     // a loaded run), it is refused `InFlight` at admission, not at capture.
-    let first = answer(&workspace, &waiting);
-    let later = answer(&workspace, &commit_elsewhere(&workspace));
-    for refused in [first, later] {
-        assert_eq!(refused.phase, CommitPhase::Capture, "{refused:?}");
-        assert!(refused.capture.is_none(), "{refused:?}");
-        assert!(refused.locally_settled, "{refused:?}");
-        let CommitError::Owner(OwnerError::Unattempted { cause, .. }) = &refused.error else {
-            panic!("{refused:?}");
-        };
-        assert!(
-            matches!(cause.as_ref(), OwnerError::MaintenanceStopped(kept) if kept.is_no_space()),
-            "{cause:?}"
-        );
-    }
+    refused_for_space(&answer(&workspace, &waiting));
+    refused_for_space(&answer(&workspace, &commit_elsewhere(&workspace)));
+    // While an unmount holds the queue no step can run, so a capture is not
+    // left waiting for one.
+    let held = fixture.owner.client().hold_maintenance(route).unwrap();
+    refused_for_space(&answer(&workspace, &commit_elsewhere(&workspace)));
+    drop(held);
     // The fold is still unfinished and the view still holds its changes.
     let operation = workspace.operation().unwrap();
     assert!(operation
@@ -811,4 +869,124 @@ fn a_capture_ends_when_the_fold_it_waits_for_has_failed() {
         .join(format!("{namespace}.sqlite"))
         .exists());
     fixture.cleanup();
+}
+
+/// The same stop, and then there is room again: the next Commit has the
+/// refused step tried once more and goes on, with every byte of both sides of
+/// the failed capture. While there is no room, a Commit costs one step
+/// at most.
+#[test]
+fn a_commit_goes_on_with_a_fold_that_a_full_overlay_stopped() {
+    let fixture = quota_fixture("commit-fold-room");
+    let Folding {
+        workspace,
+        hold,
+        room,
+        files,
+    } = folding_in_a_full_overlay(&fixture, 90);
+    drop(hold);
+    assert!(stopped(&fixture).is_no_space());
+    for _ in 0..3 {
+        let before = maintenance(&fixture).0;
+        refused_for_space(&answer(&workspace, &commit_elsewhere(&workspace)));
+        assert!(stopped(&fixture).is_no_space());
+        // Nothing but a Commit tries the step again: no thread comes back
+        // to it by itself, and no other request does.
+        assert!(live::live(&workspace, "/captured-000").is_ok());
+        std::thread::sleep(Duration::from_millis(20));
+        let steps = maintenance(&fixture).0 - before;
+        assert!(steps <= 1, "{steps} steps for one Commit");
+    }
+    mutate(&workspace, 9502, |_, apply| {
+        for serial in &room {
+            apply(Operation::SetAttributes {
+                serial: *serial,
+                mode: None,
+                mtime: None,
+                size: Some(0),
+            });
+        }
+    });
+    let committed = workspace
+        .commit_captured(&CommitOptions::default())
+        .unwrap_or_else(|failure| panic!("a Commit with room again: {failure:?}"));
+    assert!(matches!(
+        committed.history,
+        Some(CommitOutcome::Committed { .. })
+    ));
+    assert!(fixture
+        .owner
+        .client()
+        .maintenance_failure()
+        .unwrap()
+        .is_none());
+    workspace.reclaim().unwrap();
+    drained(&workspace);
+    // The Workspace over its new base, then one that has only the Store's.
+    let fresh = bound(&fixture, 91);
+    for workspace in [&*workspace, &fresh] {
+        for (path, bytes) in &files {
+            let read = live::live(workspace, path);
+            assert!(
+                read.as_ref() == Ok(bytes),
+                "{path}: {:?}",
+                read.map(|b| b.len())
+            );
+        }
+        for index in 0..room.len() {
+            let read = live::live(workspace, &format!("/room-{index}"));
+            assert_eq!(read, Ok(Vec::new()), "room-{index}");
+        }
+    }
+    fresh.close().unwrap();
+    workspace.close().unwrap();
+    fixture.cleanup();
+}
+
+/// A step refused for lack of space whose rollback cannot be established (the
+/// overlay file is not the one it was) has an outcome nobody knows. It stays
+/// retained, and so does a known refusal once the engine has closed itself:
+/// no Commit has a step tried again.
+#[test]
+fn a_commit_never_tries_a_step_of_a_closed_engine_again() {
+    for known_first in [false, true] {
+        let fixture = quota_fixture(&format!("commit-fold-unknown-{known_first}"));
+        let Folding {
+            workspace, hold, ..
+        } = folding_in_a_full_overlay(&fixture, 92);
+        let route = workspace.route();
+        let file = fixture
+            .host
+            .directory
+            .join(format!("{}.sqlite", route.namespace()));
+        let other = file.with_extension("other-name");
+        if known_first {
+            drop(hold);
+            assert!(stopped(&fixture).is_no_space());
+            std::fs::hard_link(&file, &other).unwrap();
+            fixture
+                .owner
+                .client()
+                .call(route, ServiceClass::General, None, |db| db.allocation())
+                .expect_err("the file has a second name");
+        } else {
+            std::fs::hard_link(&file, &other).unwrap();
+            drop(hold);
+        }
+        let kept = stopped(&fixture);
+        assert_eq!(kept.is_no_space(), known_first, "{kept:?}");
+        std::fs::remove_file(&other).unwrap();
+        let steps = maintenance(&fixture).0;
+        for _ in 0..2 {
+            let refused = answer(&workspace, &commit_elsewhere(&workspace));
+            assert!(refused.capture.is_none(), "{refused:?}");
+            // The Commit is refused before its capture; the capture itself.
+            let client = fixture.owner.client();
+            client.capture(route).expect_err("the engine is closed");
+            assert!(Arc::ptr_eq(&kept, &stopped(&fixture)), "{kept:?}");
+        }
+        assert_eq!(maintenance(&fixture).0, steps, "a step ran");
+        drop(workspace);
+        fixture.cleanup();
+    }
 }

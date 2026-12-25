@@ -41,6 +41,7 @@ fn version_identifies_source_and_features_without_a_home() {
         r#"{"sqlite":5,"postgresql":8}"#
     );
     assert!(!home.exists());
+    std::fs::remove_dir(home.parent().unwrap()).unwrap();
 }
 
 #[test]
@@ -77,6 +78,7 @@ fn capabilities_include_the_table_and_cli_only_commands() {
         );
     }
     assert!(!home.exists());
+    std::fs::remove_dir(home.parent().unwrap()).unwrap();
 }
 
 #[test]
@@ -89,6 +91,7 @@ fn invalid_discovery_options_are_usage_errors() {
         assert!(text(&out.stderr).starts_with("layerfs: "));
     }
     assert!(!home.exists());
+    std::fs::remove_dir(home.parent().unwrap()).unwrap();
 }
 
 #[test]
@@ -122,6 +125,7 @@ fn explicit_force_options_are_discoverable_alongside_existing_integration_calls(
         .any(|call| call.get_text("family") == Some("project")
             && call.get_text("call") == Some("export")));
     assert!(!home.exists());
+    std::fs::remove_dir(home.parent().unwrap()).unwrap();
 }
 
 /// `help --json` never says an option is both optional and required: one
@@ -164,4 +168,5 @@ fn help_json_never_calls_a_required_option_optional() {
     assert_eq!(old.get("required"), Some(&SdkValue::Bool(true)));
     assert!(required > 0);
     assert!(!home.exists());
+    std::fs::remove_dir(home.parent().unwrap()).unwrap();
 }

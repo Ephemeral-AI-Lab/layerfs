@@ -1566,15 +1566,12 @@ impl layerfs_vfs::ports::mount::RequestServices for CountingRequest {
         mount: layerfs_overlay::KernelMount,
         serial: u64,
         handle: u64,
-        offset: u64,
-        after: Option<Vec<u8>>,
-        attributes: bool,
+        read: layerfs_overlay::KernelDirectoryRead,
     ) -> layerfs_vfs::ports::mount::ServiceFuture<
         '_,
         layerfs_vfs::ports::mount::ServiceReply<Arc<layerfs_vfs::KernelDirectoryWindow>>,
     > {
-        self.inner
-            .directory_visit(mount, serial, handle, offset, after, attributes)
+        self.inner.directory_visit(mount, serial, handle, read)
     }
     fn directory_attributes(
         &self,
@@ -1589,7 +1586,7 @@ impl layerfs_vfs::ports::mount::RequestServices for CountingRequest {
     fn publish_cookies(
         &self,
         offer: layerfs_overlay::KernelCookieOffer,
-        names: Vec<Vec<u8>>,
+        names: Vec<layerfs_vfs::NameBytes>,
     ) -> layerfs_vfs::ports::mount::ServiceFuture<'_, layerfs_vfs::ports::mount::ServiceReply<()>>
     {
         self.inner.publish_cookies(offer, names)
@@ -1688,7 +1685,10 @@ impl layerfs_vfs::ports::mount::RequestServices for CountingRequest {
         self.counts.forget.fetch_add(1, Ordering::AcqRel);
         self.inner.forget(mount, serial, count, lookup_owner)
     }
-    fn reserve_serial(&self) -> Result<Option<u64>, layerfs_vfs::ports::mount::ServiceError> {
+    fn reserve_serial(
+        &self,
+    ) -> Result<Result<u64, layerfs_vfs::requests::Declined>, layerfs_vfs::ports::mount::ServiceError>
+    {
         self.inner.reserve_serial()
     }
     fn reply_attempted(

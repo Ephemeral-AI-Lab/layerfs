@@ -198,10 +198,15 @@ fn an_idle_reader_terminated_between_mounts() {
     let started = Instant::now();
     let bound = p.service.try_bind(branch);
     let mount_ms = started.elapsed().as_millis();
+    let first = bound
+        .as_ref()
+        .map(|workspace| read(workspace, 1))
+        .unwrap_or(Err("-".into()));
+    // The pool reader is borrowed and checked at bind or at the first cold read.
     let opened = reader_connects(&p.service) - connects;
-    let (first, second, third) = match &bound {
-        Ok(workspace) => (read(workspace, 1), read(workspace, 2), read(workspace, 3)),
-        Err(_) => (Err("-".into()), Err("-".into()), Err("-".into())),
+    let (second, third) = match &bound {
+        Ok(workspace) => (read(workspace, 2), read(workspace, 3)),
+        Err(_) => (Err("-".into()), Err("-".into())),
     };
     println!(
         "T768_STALE_IDLE {{\"terminated\":{idle:?},\"mount\":\"{}\",\"mount_ms\":{mount_ms},\"reader_connects_at_mount\":{opened},\"read1\":\"{}\",\"read2\":\"{}\",\"read3\":\"{}\"}}",
@@ -259,9 +264,11 @@ fn a_mounted_workspace_reader_terminated() {
     }
     std::thread::sleep(Duration::from_millis(200));
     let reopens = reader_work(&p.service).reopens;
+    let reader_connects_before = reader_connects(&p.service);
     let first = read(&workspace, 1);
     let second = read(&workspace, 2);
     let reopened = reader_work(&p.service).reopens - reopens;
+    let new_pool_connects = reader_connects(&p.service) - reader_connects_before;
     let connects = reader_connects(&p.service);
     let unmounted = p.service.try_unmount(workspace);
     let keys = mount_keys(&store, branch);
@@ -293,9 +300,16 @@ fn a_mounted_workspace_reader_terminated() {
     fresh_mounts_and_reads(&store, branch, 4);
     assert!(
         first.is_ok() && second.is_ok(),
-        "the reads after the reader reopened: {first:?} {second:?}"
+        "the reads after the pooled reader replacement: {first:?} {second:?}"
     );
-    assert_eq!(reopened, 1, "the reader reopened once");
+    // #394: checkout's `usable()` check replaces a dead pooled reader with a
+    // fresh pool connection before lending (0 reopens), or the reader reopens
+    // once in a call if termination arrived after checkout: one replacement.
+    assert_eq!(
+        new_pool_connects + reopened,
+        1,
+        "one reader replacement (new pool connects {new_pool_connects}, reopens {reopened})"
+    );
     assert!(unmounted.is_ok(), "the unmount: {unmounted:?}");
     // The writer released the mount intent.
     assert_eq!(
@@ -454,23 +468,23 @@ fn an_idle_reader_whose_peer_went_silent() {
         .iter()
         .position(|pid| *pid == Some(readers[0]))
         .unwrap();
-    // A clean aged mount: where the idle reader's first reply (the check's)
-    // falls.
+    // A clean aged mount: where the aged reader's first reply (the check's)
+    // falls once a cold read borrows it.
     age();
     p.proxy.arm(None);
     let clean = p.service.bind(branch);
-    let window = p.proxy.disarm();
     read(&clean, 0).unwrap();
+    let window = p.proxy.disarm();
     p.service.unmount(clean);
     let target = window
         .log
         .iter()
         .position(|(c, _)| *c == reader)
-        .expect("the aged reader is checked at the mount") as u64;
+        .expect("the aged reader is checked at the first cold read") as u64;
     age();
     let connects = reader_connects(&p.service);
     p.proxy.arm(Some((target, Fault::Pause)));
-    let (bound, mount_ms, first, read_ms) = std::thread::scope(|scope| {
+    let (bound, mount_ms, checkout_ms, first) = std::thread::scope(|scope| {
         // The peer speaks again after HOLD (the proxy delivers what it held).
         scope.spawn(|| {
             std::thread::sleep(HOLD);
@@ -479,13 +493,12 @@ fn an_idle_reader_whose_peer_went_silent() {
         let started = Instant::now();
         let bound = p.service.try_bind(branch);
         let mount_ms = started.elapsed().as_millis();
-        let started = Instant::now();
         let first = bound
             .as_ref()
             .map(|w| read(w, 1))
             .unwrap_or(Err("-".into()));
-        let read_ms = started.elapsed().as_millis();
-        (bound, mount_ms, first, read_ms)
+        let checkout_ms = started.elapsed().as_millis();
+        (bound, mount_ms, checkout_ms, first)
     });
     let fired = p.proxy.disarm().fired;
     let opened = reader_connects(&p.service) - connects;
@@ -493,8 +506,14 @@ fn an_idle_reader_whose_peer_went_silent() {
         .as_ref()
         .map(|w| read(w, 2))
         .unwrap_or(Err("-".into()));
+    let started = Instant::now();
+    let later_read = bound
+        .as_ref()
+        .map(|w| read(w, 5))
+        .unwrap_or(Err("-".into()));
+    let read_ms = started.elapsed().as_millis();
     println!(
-        "T768_STALE_SILENT {{\"target\":{target},\"fired\":{:?},\"mount\":\"{}\",\"mount_ms\":{mount_ms},\"read1\":\"{}\",\"read1_ms\":{read_ms},\"read2\":\"{}\",\"reader_connects_at_mount\":{opened}}}",
+        "T768_STALE_SILENT {{\"target\":{target},\"fired\":{:?},\"mount\":\"{}\",\"mount_ms\":{mount_ms},\"checkout_ms\":{checkout_ms},\"read1\":\"{}\",\"later_read_ms\":{read_ms},\"read2\":\"{}\",\"reader_connects_at_mount\":{opened}}}",
         fired.as_ref().map(|f| (f.at, f.connection)),
         short(&bound.as_ref().map(|_| ())),
         short(&first),
@@ -511,13 +530,16 @@ fn an_idle_reader_whose_peer_went_silent() {
     );
     let cap = READER_CHECK_TIMEOUT.as_millis();
     assert!(
-        mount_ms >= cap && mount_ms < HOLD.as_millis(),
-        "the mount waited the check's cap, not the silent peer: {mount_ms} ms"
+        checkout_ms >= cap && checkout_ms < HOLD.as_millis(),
+        "try_bind + first cold read waited the check's cap, not the silent peer: {checkout_ms} ms (mount {mount_ms} ms)"
     );
     assert_eq!(opened, 1, "a fresh reader serves the mount");
-    assert!(first.is_ok() && second.is_ok(), "{first:?} {second:?}");
+    assert!(
+        first.is_ok() && second.is_ok() && later_read.is_ok(),
+        "{first:?} {second:?} {later_read:?}"
+    );
     assert!(
         read_ms < 2_000,
-        "the first read does not stall: {read_ms} ms"
+        "the subsequent read does not stall: {read_ms} ms"
     );
 }

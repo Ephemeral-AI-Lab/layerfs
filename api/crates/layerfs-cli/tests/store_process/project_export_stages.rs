@@ -238,7 +238,7 @@ fn assert_next_export_cleans(home: &Path, scratch: &Path, big: &[u8]) {
 }
 
 fn cleanup(home: PathBuf, scratch: PathBuf) {
-    let _ = std::fs::remove_dir_all(home);
+    common::remove_home(&home);
     let _ = std::fs::remove_dir_all(scratch);
 }
 

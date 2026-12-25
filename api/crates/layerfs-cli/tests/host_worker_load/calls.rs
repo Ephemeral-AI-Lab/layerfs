@@ -64,6 +64,8 @@ fn callers_queued_behind_slow_calls_wait_past_the_hello_deadline() {
     let home = proof::create();
     let before = proof::commits(&home);
     let mut worker = home.start();
+    // read only once this worker is up, or the CLI would start its own
+    home.ping();
     proof::assert_reads(proof::spawn_reads(&home, 1, false));
     let gate = proof::lock_store(&home);
     let reads = proof::spawn_reads(&home, 20, false);
@@ -89,6 +91,8 @@ fn a_caller_behind_a_wedged_worker_is_refused_before_sending() {
     // `Unavailable` naming the load, and nothing was sent. Runs about 31 s.
     let home = proof::create();
     let mut worker = home.start();
+    // read only once this worker is up, or the CLI would start its own
+    home.ping();
     proof::assert_reads(proof::spawn_reads(&home, 1, false));
     let signal = |name: &str| {
         let status = std::process::Command::new("kill")

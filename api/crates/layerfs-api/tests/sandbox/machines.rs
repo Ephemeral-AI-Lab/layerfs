@@ -405,7 +405,7 @@ fn a_postgresql_store_s_sandboxes_on_native_and_docker() {
             }
             let attached = attach().unwrap();
             assert_eq!(attached.get_text("outcome"), Some("attached"));
-            // the mount's reach check dials from the worker container
+            // the mount's daemon dials from the worker container
             resolves_as_the_worker(&home, "pg/app", "d");
             work(&home, "pg/app", "d", "on-docker", "docker.txt");
             ok(&home, "sandbox.remove", &[("sandbox", t("d"))]);

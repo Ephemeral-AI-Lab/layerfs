@@ -277,6 +277,19 @@ impl Sandbox {
         }
     }
 
+    /// Forgets the commands of Workspace `workspace`, which is gone: a
+    /// namespaces Sandbox's group of them. A host-process Sandbox keeps none.
+    pub fn forget_workspace(&self, workspace: &str) {
+        match self {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Process(_) => {
+                let _ = workspace;
+            }
+            #[cfg(target_os = "linux")]
+            Self::Namespaces(sandbox) => sandbox.forget_workspace(workspace),
+        }
+    }
+
     /// Names a background process a command started in a session of its own,
     /// so it ends with the Sandbox.
     pub fn track(&self, pid: u32, start_time: u64) -> Result<(), Box<WireFailure>> {

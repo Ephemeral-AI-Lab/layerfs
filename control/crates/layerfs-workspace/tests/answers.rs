@@ -225,6 +225,57 @@ fn a_dirty_refusal_message_counts_what_it_lists() {
     );
 }
 
+/// While a Commit runs, the daemon's check omits what it captured and says
+/// `truncated`, and the overlay read finds nothing and calls itself whole.
+/// The refusal gives no number then, never "0", and "or more" beside the
+/// changes made since.
+#[test]
+fn a_dirty_refusal_during_a_commit_never_counts_zero() {
+    use layerfs_protocol::daemon::{DirtyReport, WorkspaceToken};
+    use layerfs_workspace::machine::{serve::dirty_fields, values::unmounted};
+    let report = |paths: &[&str]| {
+        unmounted(&layerfs_sandbox::Unmounted::Dirty(Box::new(DirtyReport {
+            token: WorkspaceToken {
+                workspace: layerfs_history::WorkspaceId::from_authority([0xab; 32]).unwrap(),
+                namespace: 4,
+            },
+            paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+            inodes: paths.len() as u64,
+            entries: paths.len() as u64,
+            pending_merge: false,
+            truncated: true,
+        })))
+        .unwrap_err()
+    };
+    let read = |entries: Vec<SdkValue>| {
+        SdkValue::map([
+            ("entries", SdkValue::List(entries)),
+            ("partial", SdkValue::Bool(false)),
+        ])
+    };
+    let unlisted = "uncommitted change(s) that could not be listed";
+    for read in [Some(read(Vec::new())), None] {
+        let refusal = dirty_fields(report(&[]), read.as_ref());
+        assert!(refusal.message.starts_with(unlisted), "{}", refusal.message);
+        let next = refusal.detail.get("next").unwrap();
+        assert_eq!(next.get("changes"), Some(&SdkValue::List(Vec::new())));
+        assert_eq!(next.get("changes_count"), None, "{next:?}");
+    }
+    let later = read(vec![change("/later.txt", "file")]);
+    for read in [Some(later), None] {
+        let refusal = dirty_fields(report(&["/later.txt"]), read.as_ref());
+        assert!(
+            refusal
+                .message
+                .starts_with("1 or more uncommitted change(s)"),
+            "{}",
+            refusal.message
+        );
+        let next = refusal.detail.get("next").unwrap();
+        assert_eq!(next.get_int("changes_count"), Some(1));
+    }
+}
+
 /// A Dirty refusal lists its changes as `workspace status`'s short form
 /// does (RC-A F3 and NOTE): `type` left out for a file, and
 /// `changes_count` only beside a list cut at its first 20.

@@ -10,5 +10,7 @@ mod sqlstate;
 mod statement_schema;
 #[path = "../support/mod.rs"]
 mod support;
+#[cfg(target_os = "linux")]
+mod tls_roots;
 mod unit;
 mod wire_tap_accept;

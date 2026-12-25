@@ -52,7 +52,7 @@ layerfs-daemon --config <file> [--new-session]
   4 Application::start  overlay template, instance key, Store, serving
   5 stdout: LAYERFS_DAEMON_LISTEN <addr>
     idle::watch         only with idle_exit (host mode)
-    trim::watch         only where TRIMS (Linux, glibc)
+    heap::watch         only where TRIMS (Linux, glibc)
   6 Application::serve  accept loop; a passing accept failure: log, 50 ms
 ```
 
@@ -111,7 +111,8 @@ processor), so an idle daemon stayed at the peak of its largest Commit
 process gives it back once quiet:
 
 ```text
-Commit answered (or its answer failed), Unmount, ForceUnmount
+Commit answered (or its answer failed), Unmount, ForceUnmount,
+a pause of 1 s in the fetches behind the reads
   -> Quiet::note(): a counter moved, the answer is not delayed
 layerfs-trim (one thread, started by the daemon process where TRIMS)
   -> sleeps on the counter, no timer
@@ -123,9 +124,9 @@ layerfs-trim (one thread, started by the daemon process where TRIMS)
 
 | Behaviour | Detail | Source |
 | --- | --- | --- |
-| What is noted | A `Commit`, `Unmount` or `ForceUnmount` call (also inside `Observed`), after its answer, whether or not the answer was written | [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs) (`frees_memory`) |
-| When it trims | Once per burst: after `QUIET` with no note, or `LONGEST` after the burst's first note. Notes less than `QUIET` apart trim at most once per 10 s; notes further apart trim after each one | [`startup/trim.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/trim.rs) |
-| Where | Only in the daemon process (`cli::run`), and only where `layerfs_os::process::TRIMS` (Linux with glibc); an in-process `Application` notes but never trims. Elsewhere `trim()` does nothing. A watcher thread the OS refuses to start is one stderr line (`layerfs-daemon: heap trim watcher not started: <error>`); the daemon serves on and keeps what it freed | [`startup/cli.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/cli.rs), [`process/trim.rs`](../../../../engine/crates/layerfs-os/src/process/trim.rs) |
+| What is noted | A `Commit`, `Unmount` or `ForceUnmount` call (also inside `Observed`), after its answer, whether or not the answer was written. A pause of the reads (layerfs-project#413): each thread that fetches behind the reads says once that it had nothing to fetch for 1 s (`Store::on_read_pause`, set by the one constructor of every daemon path). Random reads and files the first 2 MiB cover start no such fetch, so they are never noted | [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs) (`frees_memory`), [`startup/serving.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/serving.rs) |
+| When it trims | Once per burst: after `QUIET` with no note, or `LONGEST` after the burst's first note. Notes less than `QUIET` apart trim at most once per 10 s; notes further apart trim after each one | [`process/heap.rs`](../../../../engine/crates/layerfs-os/src/process/heap.rs) |
+| Where | Only in the daemon process (`cli::run`) and a machine's worker ([Workers](../../control/machines/workers-and-reach.md#giving-memory-back)), and only where `layerfs_os::process::TRIMS` (Linux with glibc); an in-process `Application` notes but never trims. Elsewhere `trim()` does nothing. A watcher thread the OS refuses to start is one stderr line (`layerfs-daemon: heap trim watcher not started: <error>`); the daemon serves on and keeps what it freed | [`startup/cli.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/cli.rs), [`process/trim.rs`](../../../../engine/crates/layerfs-os/src/process/trim.rs) |
 | Cost | The trim takes each arena's lock in turn for that arena's walk alone, so a thread allocating meanwhile waits at most for one arena's walk; the whole trim took 11 to 21 ms in ten trims after eight 24 MiB Commits each, as printed by `tests/standalone/idle_memory.rs` on 14 processors with the daemon's allocator settings (#1269). A page given back is a page fault when used again. `malloc_trim` is in every glibc since 2.8; nothing newer is linked | [`process/trim.rs`](../../../../engine/crates/layerfs-os/src/process/trim.rs) |
 
 ### Phases and Hello
@@ -147,6 +148,7 @@ layerfs-trim (one thread, started by the daemon process where TRIMS)
 | `InstallPending`, `Installing` | `Busy` "Store control Service not ready"; a second installer is `Refused(Request, Exists)` | [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs), [`startup/install.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/install.rs) |
 | `Retained` | `Unknown` "original Store startup custody retained" | [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs) |
 | `ControlReady` | `Service::execute_control` | same |
+| `Recovery` | Not a phase of the daemon but `ControlReady` as a `Hello` on the reserved slot answers it: the connection serves one recovery request and is then closed ([Connections](#connections)) | [`startup/lifecycle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/lifecycle.rs) (`hello`) |
 
 `Hello` returns `DaemonStatus`; `expected_instance` refuses another
 incarnation; `wait_for_store` blocks on a condition variable until the phase
@@ -198,7 +200,7 @@ compatibility decision.
 | Behaviour | Detail | Source |
 | --- | --- | --- |
 | Slots | `connections` pool slots plus `RESERVED_SLOTS` = 1; each admitted socket gets thread `layerfs-control-<slot>` | [`startup/lifecycle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/lifecycle.rs), [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs) |
-| Reserved slot | Before `ControlReady`: the one installer. After: a recovery connection, used only when the pool is full; it serves one `Status`, `Unmount`, `backend.daemon.connection_failures` or `backend.daemon.reclaim`, then closes; anything else is `Capacity` | [`startup/lifecycle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/lifecycle.rs) (`recovery_request`) |
+| Reserved slot | Before `ControlReady`: the one installer. After: a recovery connection, used only when the pool is full; it serves one `Status`, `Unmount`, `backend.daemon.connection_failures` or `backend.daemon.reclaim`, then closes; anything else is `Capacity`. Its `Hello` answers `Recovery` instead of `ControlReady`, so a caller knows before it sends a request that this connection ends after one | [`startup/lifecycle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/lifecycle.rs) (`recovery_request`) |
 | Pool full | Reap idle slots, try the reserved slot; still none: write one `AdmissionNotice` (`Starting` before ready, else `NoPoolSlot`) and close | [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs), [Bridge](../bridge/README.md) |
 | Accept failure | `EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`, `ECONNABORTED` and `EINTR` say nothing about the listener: one stderr line `layerfs-daemon: accept failed (<kind>: <error>); still serving`, a 50 ms pause, the next `accept`. At most one line of a kind in 10 s, and the next line of it says how many went unlogged. Nothing was received, so nothing is retried. Any other error (`EBADF`, `EINVAL`, `ENOTSOCK`: the listener is not one) is logged as `layerfs-daemon: accept failed (<error>); the listener is unusable, the daemon stops` and ends `serve`, so the daemon exits | [`connection/accept.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/accept.rs), [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs) |
 | Idle reap | A pool slot parked in `receive()` for `idle_ttl_ms` is freed, its worker detached and its socket fenced, only under admission pressure | [`connection/slots.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/slots.rs) (`reap_idle`), [`startup/lifecycle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/lifecycle.rs) (`State::detach`) |
@@ -223,7 +225,7 @@ the caller's process ([Store calls](../store-calls/README.md)).
 | `backend.daemon.workspace.get_storage` | Overlay row counts from `Overlay::resources()`: `inodes`, `entries`, `payload`, `metadataRows`; no base walk | [`operator/list_changes.rs`](../../../../engine/crates/layerfs-daemon/src/operator/list_changes.rs) |
 | `backend.daemon.workspace.list_changes` | One page of changed paths (`path`, `kind`, `markers`), `hasMore`, `nextPagePos`; walks base and live trees in bounded windows over one diagnostic base source, released once | [`operator/list_changes.rs`](../../../../engine/crates/layerfs-daemon/src/operator/list_changes.rs) |
 | `sandbox.list_workspaces` | History from the Store plus one view per bound Workspace. With `history: false`, the Workspace views alone (`{ kind, version, workspaces }`): the project's stack is read once, outside the registry lock, and only the Workspaces bound to that project are copied and observed; one Branch record per Branch they are mounted on is read, and no Branch page, Layer, Commit or Store statistic | [`status/list.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/list.rs), [`operator/list_workspaces.rs`](../../../../engine/crates/layerfs-store-service/src/families/operator/list_workspaces.rs) `workspaces_for_stack` |
-| `sandbox.doctor_workspaces` | A page of 32 registry facts taken with `try_lock`: no Store, SQL or overlay job; `Busy` while the registry is held | [`status/doctor.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/doctor.rs) |
+| `sandbox.doctor_workspaces` | A page of 32 registry facts taken with `try_lock`: no Store, SQL or overlay job; `Busy` while the registry is held. `stopped` is the cause of the failed request that stopped a FUSE mount, else null | [`status/doctor.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/doctor.rs) |
 
 The `backend.daemon.workspace.*` calls select a Workspace by its mount
 directory (`path`); only a `Ready` entry matches
@@ -234,10 +236,11 @@ directory (`path`); only a `Ready` entry matches
 ```text
 kernel request (FUSE loop or NFS export)
   Mounted(Arc<BoundWorkspace>)::request(fence)
-    -> FilesystemPort(StoreOperation, Fence)      one per request
+    -> FilesystemPort(RequestScope, Fence)        one per request
          fence checked only before an attempt
          call(job): one overlay job under the Workspace lock
-         base_client(): this Workspace's own Store reader
+         base(): a StoreOperation over pooled Store readers lent per demand,
+                 made at the request's first Store read
 ```
 
 | `RequestServices` method | Runs |
@@ -245,7 +248,7 @@ kernel request (FUSE loop or NFS export)
 | `observe_visit`, `mutate_visit` | One kernel visit job: lookup/getattr, or a mutation with its reply custody |
 | `directory_visit`, `publish_cookies`, `close_directory` | READDIR page, cookies, RELEASEDIR |
 | `read_visit`, `close_file` | READ window, RELEASE |
-| `base` | The immutable base view through the Workspace's Store reader |
+| `base` | The immutable base view through pooled Store readers borrowed per demand |
 | `recognize` | Compare written bytes with committed content to form `WriteClaims`; no SQL, outside the owner job |
 | `forget`, `reserve_serial`, `reply_attempted` | `kernel_forget`; one inode serial (one early refill at low water); settle a reply ticket |
 
@@ -320,6 +323,8 @@ Per-call failures (refusal codes, `TeardownStage`, forced facts) are in [Control
 | [`slot_state.rs`](../../../../engine/crates/layerfs-daemon/tests/application/slot_state.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test application slot_state` | macOS, Linux | A retained failure owns no slot, stale finishes change nothing, the ring is bounded and timed, and a panicking holder leaves the state table whole for the next one |
 | [`host_install.rs`](../../../../engine/crates/layerfs-daemon/tests/install/host_install.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test install host_install` | macOS, Linux (loopback TCP) | One-time install of a sealed Init Store, then a full-root read; an existing Store is refused before upload; a partial transfer blocks another installer |
 | [`doctor_registry.rs`](../../../../engine/crates/layerfs-daemon/tests/workspace/doctor_registry.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test workspace doctor_registry` | macOS, Linux | The registry page reads no Store SQL or overlay job |
+| [`owner_jobs.rs`](../../../../engine/crates/layerfs-store-service/tests/commit/owner_jobs.rs) | `cargo +1.85.1 test --locked -p layerfs-store-service --test commit owner_jobs` | any | A capture asleep behind an owed reply is woken by it; each job is counted once and a receipt holds that job alone, a failed one's too; only a job that waits for the lock reports a wait |
+| [`port_call.rs`](../../../../engine/crates/layerfs-daemon/tests/store/port_call.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test store port_call` | macOS, Linux | A kernel request's owner job runs in the port's call; a stopped mount runs none |
 | [`named_mount.rs`](../../../../engine/crates/layerfs-daemon/tests/workspace/named_mount.rs) | `cargo +1.85.1 test --locked -p layerfs-daemon --test workspace named_mount` | macOS, Linux | `MountNamed` binds by names on the Workspace's reader and refuses as the Store lookup does |
 
 ## Pages

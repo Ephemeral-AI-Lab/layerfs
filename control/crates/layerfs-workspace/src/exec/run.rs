@@ -22,6 +22,8 @@ use layerfs_sandbox::{ExecExit, ExecSlot, Stop};
 pub struct Exec<'a> {
     /// The Workspace's path (or name).
     pub path: Option<&'a str>,
+    /// The name its record gives it, for the command's record.
+    pub name: Option<&'a str>,
     /// The directory a caller that keeps the Workspace's record checked
     /// (#535 G4).
     pub directory: Option<&'a str>,
@@ -171,13 +173,12 @@ pub fn exec(host: &Host, exec: &Exec<'_>) -> Outcome {
     let running = match exec.workspace {
         Some(_) => None,
         None => {
-            let named = layerfs_sandbox::record::discovery::workspaces(&state.directory)?
-                .into_iter()
-                .find(|(_, record)| record.path() == Some(directory.as_str()))
-                .and_then(|(_, record)| record.name().map(str::to_owned));
             // its stop handle is recorded once the command runs in it
-            let record = ExecRecord::new(&id, &workspace, (&directory, named.as_deref()))
-                .started_by(exec.tag, exec.caller, command);
+            let record = ExecRecord::new(&id, &workspace, (&directory, exec.name)).started_by(
+                exec.tag,
+                exec.caller,
+                command,
+            );
             let unreached = &mut layerfs_sandbox::exec::settle::unreached;
             Some(Running::start(
                 &state.directory,

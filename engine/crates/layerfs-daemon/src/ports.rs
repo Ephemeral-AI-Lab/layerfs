@@ -5,32 +5,40 @@ use layerfs_overlay::{
     KernelDirectoryAttributeScope, KernelMount, Publication,
 };
 use layerfs_store_service::{
-    store::{BoundWorkspace, PortError, ReadAdmissionError, StoreOperation},
+    store::{BoundWorkspace, PortError, ReadAdmissionError, RequestScope},
     OwnerError,
 };
 use layerfs_vfs::ports::mount::{
     BaseDemandFailed, Fence, Fenced, MountServices, RequestServices, ServiceError, ServiceFuture,
     ServiceReply,
 };
+use layerfs_vfs::requests::Declined;
 use layerfs_vfs::{
-    BaseView, CanonicalClient, JobOutcome, KernelDirectoryRead, KernelDirectoryWindow, KernelInput,
+    BaseView, JobOutcome, KernelDirectoryRead, KernelDirectoryWindow, KernelInput,
     KernelMutationOutcome, KernelReadOperation, KernelReadOutcome, KernelVisitRequest,
     KernelWindow, Position, Recognition, RecognizeWork, VisitFacts, WorkspaceError, WriteData,
     RECOGNIZE_BYTES,
 };
 use std::sync::Arc;
 
-/// One request's operation scope and its mount's fence.
+/// One request's scope and its mount's fence. The scope makes its Store
+/// operation at the request's first Store read.
 ///
-/// The fence is consulted only before an attempt, at three kinds of point: on
-/// entry to and on every poll of the wait for owner admission; on entry to and
-/// on every poll of the wait for a Store reader; and on entry to the one
-/// synchronous acquiring call, `reserve_serial`. A stopped fence there returns
-/// `Fenced` and drops the unattempted wait. A job that was admitted is always
-/// awaited to its original result, and the disposal calls never consult the
+/// Every owner job runs in the call itself, on the calling thread: its future
+/// only carries the answer.
+///
+/// The fence is consulted only before an attempt, at three kinds of point:
+/// before an owner job; on entry to and on every poll of the wait for a Store
+/// reader; and on entry to `reserve_serial`. A stopped fence there returns
+/// `Fenced` and drops the unattempted wait. A job that was admitted always
+/// returns its original result, and the disposal calls never consult the
 /// fence: a stopped mount starts nothing new and still gives back what it
 /// holds.
-struct FilesystemPort(StoreOperation, Fence);
+struct FilesystemPort(RequestScope, Fence);
+/// A future that is the answer already.
+fn ready<'a, T: Send + 'a>(answer: Result<T, ServiceError>) -> ServiceFuture<'a, T> {
+    Box::pin(std::future::ready(answer))
+}
 /// A bound Workspace as one kernel mount's services.
 pub struct Mounted(pub Arc<BoundWorkspace>);
 impl MountServices for Mounted {
@@ -40,11 +48,11 @@ impl MountServices for Mounted {
 }
 /// One kernel request's services over `workspace`, under `fence`.
 pub fn request(
-    workspace: &BoundWorkspace,
+    workspace: &Arc<BoundWorkspace>,
     fence: &Fence,
 ) -> Result<Arc<dyn RequestServices>, ServiceError> {
     Ok(Arc::new(FilesystemPort(
-        workspace.operation()?,
+        RequestScope::new(workspace)?,
         fence.clone(),
     )))
 }
@@ -81,24 +89,27 @@ impl FilesystemPort {
     }
     fn call<T: Send + 'static>(
         &self,
-        command: impl FnOnce(&layerfs_store_service::OwnerClient, layerfs_vfs::Route) -> Result<T, OwnerError>
-            + Send
-            + 'static,
+        command: impl FnOnce(
+            &layerfs_store_service::OwnerClient,
+            layerfs_vfs::Route,
+        ) -> Result<T, OwnerError>,
         gated: bool,
     ) -> ServiceFuture<'_, ServiceReply<T>> {
-        Box::pin(async move {
-            self.fenced(gated)?;
-            let client = self.0.overlay();
-            let value = command(client, self.0.workspace().route())
-                .map_err(|cause| Box::new(cause) as ServiceError)?;
-            // Keep the Workspace backing alive through the reply attempt.
-            Ok(ServiceReply::new(value, client.clone()))
-        })
+        ready(self.run(command, gated))
     }
-    /// Provider calls lock only this Workspace's already opened reader.
-    fn base_client(&self) -> Result<Arc<CanonicalClient>, ServiceError> {
-        self.fenced(true)?;
-        Ok(self.0.client_handle())
+    fn run<T>(
+        &self,
+        command: impl FnOnce(
+            &layerfs_store_service::OwnerClient,
+            layerfs_vfs::Route,
+        ) -> Result<T, OwnerError>,
+        gated: bool,
+    ) -> Result<ServiceReply<T>, ServiceError> {
+        self.fenced(gated)?;
+        let value = command(self.0.overlay(), self.0.workspace().route())
+            .map_err(|cause| Box::new(cause) as ServiceError)?;
+        // Keep the Workspace backing alive through the reply attempt.
+        Ok(ServiceReply::new(value, self.0.bound().clone()))
     }
 }
 impl RequestServices for FilesystemPort {
@@ -107,24 +118,18 @@ impl RequestServices for FilesystemPort {
         mount: KernelMount,
         serial: u64,
         handle: u64,
-        offset: u64,
-        after: Option<Vec<u8>>,
-        attributes: bool,
+        read: KernelDirectoryRead,
     ) -> ServiceFuture<'_, ServiceReply<Arc<KernelDirectoryWindow>>> {
         // A stopped mount refuses before anything about the request is read.
         if let Err(fenced) = self.fenced(true) {
-            return Box::pin(async move { Err(fenced) });
+            return ready(Err(fenced));
         }
         let visit = self.0.workspace().kernel_directory_visit(
             self.0.resident(),
             mount,
             serial,
             handle,
-            KernelDirectoryRead {
-                offset,
-                after,
-                attributes,
-            },
+            read,
         );
         match visit {
             Ok(visit) => self.call(
@@ -133,7 +138,7 @@ impl RequestServices for FilesystemPort {
                 },
                 true,
             ),
-            Err(error) => Box::pin(async move { Err(Box::new(error) as ServiceError) }),
+            Err(error) => ready(Err(Box::new(error))),
         }
     }
     fn directory_attributes(
@@ -151,7 +156,7 @@ impl RequestServices for FilesystemPort {
     fn publish_cookies(
         &self,
         offer: KernelCookieOffer,
-        names: Vec<Vec<u8>>,
+        names: Vec<layerfs_vfs::NameBytes>,
     ) -> ServiceFuture<'_, ServiceReply<()>> {
         self.call(
             move |job_client: &crate::OwnerClient, route| {
@@ -183,7 +188,7 @@ impl RequestServices for FilesystemPort {
     ) -> ServiceFuture<'_, ServiceReply<Arc<KernelWindow>>> {
         // A stopped mount refuses before anything about the request is read.
         if let Err(fenced) = self.fenced(true) {
-            return Box::pin(async move { Err(fenced) });
+            return ready(Err(fenced));
         }
         let visit = self.0.workspace().kernel_data_visit(
             self.0.resident(),
@@ -200,7 +205,7 @@ impl RequestServices for FilesystemPort {
                 },
                 true,
             ),
-            Err(error) => Box::pin(async move { Err(Box::new(error) as ServiceError) }),
+            Err(error) => ready(Err(Box::new(error))),
         }
     }
     fn close_file(
@@ -219,25 +224,20 @@ impl RequestServices for FilesystemPort {
     fn provider_failure(&self) -> Result<Option<ServiceError>, ServiceError> {
         Ok(self
             .0
-            .ports()
             .failure()?
             .map(|error| Box::new(error) as ServiceError))
     }
+    /// Provider calls lock only this Workspace's already opened reader.
     fn base(&self) -> ServiceFuture<'_, BaseView> {
         Box::pin(async move {
-            let client = self.base_client()?;
-            let base = self
-                .0
-                .workspace()
-                .base()
-                .map_err(|cause| -> ServiceError { Box::new(cause) })?;
-            Ok(base.with_client(client))
+            self.fenced(true)?;
+            Ok(self.0.operation()?.workspace().base()?)
         })
     }
     fn failed_base_read(&self, step: ServiceError) -> ServiceError {
         // The canonical read ran in Fuse on the admitted view; whether the
         // provider failed is known only to this request's demand scope.
-        match self.0.ports().failure() {
+        match self.0.failure() {
             Ok(Some(cause)) if Self::scoped(&cause) => self.demand(cause),
             _ => step,
         }
@@ -253,7 +253,7 @@ impl RequestServices for FilesystemPort {
     ) -> ServiceFuture<'_, ServiceReply<Arc<KernelReadOutcome>>> {
         // A stopped mount refuses before anything about the request is read.
         if let Err(fenced) = self.fenced(true) {
-            return Box::pin(async move { Err(fenced) });
+            return ready(Err(fenced));
         }
         let (workspace, resident) = (self.0.workspace(), self.0.resident());
         let visit = match operation {
@@ -274,7 +274,7 @@ impl RequestServices for FilesystemPort {
                 },
                 true,
             ),
-            Err(error) => Box::pin(async move { Err(Box::new(error) as ServiceError) }),
+            Err(error) => ready(Err(Box::new(error))),
         }
     }
     fn mutate_visit(
@@ -282,7 +282,7 @@ impl RequestServices for FilesystemPort {
         request: KernelVisitRequest,
     ) -> ServiceFuture<'_, ServiceReply<Arc<KernelMutationOutcome>>> {
         if let Err(fenced) = self.fenced(true) {
-            return Box::pin(async move { Err(fenced) });
+            return ready(Err(fenced));
         }
         // The bytes of an examined write, for the chunk it may have carried.
         // An appending write was not examined.
@@ -300,27 +300,24 @@ impl RequestServices for FilesystemPort {
             .0
             .workspace()
             .kernel_mutation_visit(self.0.resident(), request);
-        let job = match visit {
-            Ok(visit) => self.call(
-                move |job_client: &crate::OwnerClient, route| {
-                    job_client.kernel_mutate_visit(route, Box::new(visit))
-                },
-                true,
-            ),
-            Err(error) => return Box::pin(async move { Err(Box::new(error) as ServiceError) }),
+        let visit = match visit {
+            Ok(visit) => Box::new(visit),
+            Err(error) => return ready(Err(Box::new(error))),
         };
-        let Some((serial, range)) = written else {
-            return job;
-        };
-        Box::pin(async move {
-            let reply = job.await?;
+        let reply = self.run(
+            move |job_client: &crate::OwnerClient, route| {
+                job_client.kernel_mutate_visit(route, visit)
+            },
+            true,
+        );
+        if let (Some((serial, range)), Ok(reply)) = (written, &reply) {
             if let Ok(JobOutcome::Applied { publication, .. }) = &reply.get().result {
                 let route = self.0.workspace().route();
-                let slots = self.0.ports().recognizer();
+                let slots = self.0.recognizer();
                 slots.published(route, serial, range, publication.revision());
             }
-            Ok(reply)
-        })
+        }
+        ready(reply)
     }
     /// No SQL and no owner turn: the write's bytes, mapping pages of the
     /// file's committed content and one slot of the Store's fixed table.
@@ -333,7 +330,7 @@ impl RequestServices for FilesystemPort {
             let Ok(base) = self.0.workspace().base() else {
                 return Ok(data);
             };
-            let (slots, route) = (self.0.ports().recognizer(), self.0.workspace().route());
+            let (slots, route) = (self.0.recognizer(), self.0.workspace().route());
             let (mut run, mut work) = (slots.take(route, serial), RecognizeWork::default());
             if !run.wants(&base, data.len()) {
                 slots.put(route, serial, run, &work);
@@ -344,14 +341,14 @@ impl RequestServices for FilesystemPort {
             let resident = base.with_client(self.0.resident());
             let mut outcome = run.recognize(&resident, serial, offset, &data, &mut work);
             if outcome == Recognition::NeedsBase {
-                outcome = match self.fenced(true).map(|()| self.0.ports().fresh().client()) {
-                    Ok(client) => {
-                        let admitted = base.with_client(client);
+                outcome = match self.fenced(true).and_then(|()| Ok(self.0.operation()?)) {
+                    Ok(operation) => {
+                        let admitted = base.with_client(operation.ports().fresh().client());
                         run.recognize(&admitted, serial, offset, &data, &mut work)
                     }
-                    Err(fenced) => {
+                    Err(refused) => {
                         slots.put(route, serial, run, &work);
-                        return Err(fenced);
+                        return Err(refused);
                     }
                 };
             }
@@ -376,19 +373,21 @@ impl RequestServices for FilesystemPort {
             false,
         )
     }
-    fn reserve_serial(&self) -> Result<Option<u64>, ServiceError> {
+    fn reserve_serial(&self) -> Result<Result<u64, Declined>, ServiceError> {
         self.fenced(true)?;
-        match self.0.ports().take_serial(self.0.workspace()) {
-            Ok((serial, None)) => Ok(Some(serial)),
+        match self.0.take_serial() {
+            Ok((serial, None)) => Ok(Ok(serial)),
             // A refused early refill reserved nothing and is not asked
             // again: this create keeps the serial it took.
-            Ok((serial, Some(early))) if writer_contended(&early) => Ok(Some(serial)),
+            Ok((serial, Some(early))) if refill_refused(&early).is_some() => Ok(Ok(serial)),
             // Any other early failure is this create's original error; its
             // serial is spent. As on the exhausted path, the request service
             // retains it and the mount then serves nothing further.
             Ok((_, Some(early))) => Err(Box::new(early)),
-            Err(error) if writer_contended(&error) => Ok(None),
-            Err(error) => Err(Box::new(error)),
+            Err(error) => match refill_refused(&error) {
+                Some(declined) => Ok(Err(declined)),
+                None => Err(Box::new(error)),
+            },
         }
     }
     /// The attempt is one short job of this thread with no SQL; the last
@@ -399,23 +398,27 @@ impl RequestServices for FilesystemPort {
         } else {
             Err(OwnerError::Overlay(layerfs_overlay::OverlayError::Stale))
         };
-        Box::pin(std::future::ready(match settled {
-            Ok(()) => Ok(ServiceReply::new((), self.0.overlay().clone())),
-            Err(error) => Err(Box::new(error) as ServiceError),
-        }))
+        ready(match settled {
+            Ok(()) => Ok(ServiceReply::new((), self.0.bound().clone())),
+            Err(error) => Err(Box::new(error)),
+        })
     }
 }
-/// An exact SQLite `Busy` at the refill's one BEGIN: nothing was reserved.
-/// Admission itself queues the refill with no time limit (#352 F-040); only
-/// a writer outside the cooperative lock can still refuse it this way.
-fn writer_contended(error: &WorkspaceError) -> bool {
+/// A refill's definite refusal, after which nothing is reserved; any other
+/// failure is `None`.
+///
+/// `Busy` at the refill's one BEGIN: admission itself queues the refill with
+/// no time limit (#352 F-040); only a writer outside the cooperative lock can
+/// still refuse it this way. `Capacity`: the Store was full, or has no serial
+/// left, and the write was rolled back. A rollback that failed is
+/// `UnknownOutcome` instead.
+fn refill_refused(error: &WorkspaceError) -> Option<Declined> {
     let WorkspaceError::Service(error) = error else {
-        return false;
+        return None;
     };
-    matches!(
-        error
-            .downcast_ref::<Arc<crate::store::PortError>>()
-            .map(Arc::as_ref),
-        Some(crate::store::PortError::History(HistoryError::Busy))
-    )
+    match error.downcast_ref::<Arc<PortError>>()?.as_ref() {
+        PortError::History(HistoryError::Busy) => Some(Declined::Contended),
+        PortError::History(HistoryError::Capacity(_)) => Some(Declined::NoSpace),
+        _ => None,
+    }
 }

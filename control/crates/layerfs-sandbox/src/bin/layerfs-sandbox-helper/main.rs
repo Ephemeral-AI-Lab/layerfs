@@ -6,7 +6,11 @@
 //! - `init --spec <file>`: joins the Sandbox's cgroup, creates its mount, PID
 //!   and IPC namespaces, wires its own network namespace (which it holds)
 //!   and starts the inner stage, which is PID 1 of them, on the machine's
-//!   network.
+//!   network. Then it starts every command of the Sandbox, asked on a socket
+//!   in the Sandbox's folder (`commands`): each is a child of it, so it runs
+//!   in those namespaces, becomes the requested nonroot identity with
+//!   no-new-privs and runs under the filter that refuses it a user namespace
+//!   (the library's audited `backend/namespaces/seccomp.rs`).
 //! - `init-inner --spec <file>`: builds the private root, pivots to it and
 //!   reaps, forever, as an init process does (records layout 4: it starts
 //!   no daemon). It first shares its mounts (so a daemon's later Workspace
@@ -24,19 +28,14 @@
 //!   Workspace mounts a dead daemon left in a running Sandbox, in its inner
 //!   stage's mount namespace (the commands' view follows), and removes
 //!   their folders.
-//! - `exec …`: enters a running Sandbox's namespaces (its network one
-//!   included, else the command never runs), becomes the requested
-//!   nonroot identity with no-new-privs and runs one command under the
-//!   filter that refuses it a user namespace (the library's audited
-//!   `backend/namespaces/seccomp.rs`).
 #![deny(unsafe_code)]
 
 #[cfg(target_os = "linux")]
 mod clear;
 #[cfg(target_os = "linux")]
-mod daemon;
+mod commands;
 #[cfg(target_os = "linux")]
-mod exec;
+mod daemon;
 #[cfg(target_os = "linux")]
 mod init;
 #[cfg(target_os = "linux")]
@@ -74,7 +73,6 @@ fn run() -> Result<i32, String> {
         Some("init-inner") => init::inner(spec(rest)?),
         Some("daemon") => daemon::run(rest),
         Some("clear") => clear::run(rest),
-        Some("exec") => exec::run(rest),
         _ => Err(USAGE.to_owned()),
     }
 }
@@ -91,7 +89,4 @@ fn spec(arguments: &[std::ffi::OsString]) -> Result<&std::path::Path, String> {
 #[cfg(target_os = "linux")]
 const USAGE: &str = "usage: layerfs-sandbox-helper init|init-inner --spec <file> | daemon \
                      --spec <file> --inner <pid>:<start> --config <file> --log <file> | clear \
-                     --inner <pid>:<start> <point>… | exec \
-                     --init <pid> --cgroup <dir> [--command-cgroup <dir>] [--trace <file>] \
-                     [--runtime <dir>] [--image-env <file>] [--stdin inherit] --uid <uid> \
-                     --gid <gid> --cwd <dir> -- <command> …";
+                     --inner <pid>:<start> <point>…";

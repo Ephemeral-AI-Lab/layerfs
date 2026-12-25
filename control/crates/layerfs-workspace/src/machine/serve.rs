@@ -40,13 +40,12 @@ fn no_sandbox(mut refusal: SdkRefusal) -> SdkRefusal {
     refusal
 }
 
-/// The request on the Store and project of the Workspace at `path` (a
-/// path, or a name) in the Sandbox `host` names (records layout 4: each
+/// The request on the Store and project of the Workspace whose record is
+/// `record`, in the Sandbox `host` names (records layout 4: each
 /// Workspace's calls go to its Store's daemon): `host` itself when no
 /// Workspace record there names it, so the call's own refusal answers.
-pub fn on_workspace(host: &Host, path: &str) -> Result<Host, SdkRefusal> {
-    let directory = layerfs_sandbox::record::discovery::sandbox_dir(host)?;
-    match layerfs_sandbox::record::discovery::workspace_at(&directory, path)? {
+pub fn on_workspace(host: &Host, record: Option<&WorkspaceRecord>) -> Result<Host, SdkRefusal> {
+    match record {
         Some(record) => host.select(
             record.store().unwrap_or(&host.store),
             record.project().unwrap_or_default(),
@@ -139,7 +138,7 @@ pub fn mount(
         Some(text) => Some(WorkspaceName::parse(text)?),
         None => None,
     };
-    let _guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
+    let _guard = super::turn::turn(host, &directory)?;
     // under the Sandbox's guard: a close may have removed it, or mounts filled it
     let Some(saved) = layerfs_sandbox::record::discovery::started(&directory)? else {
         return Err(missing());
@@ -287,7 +286,7 @@ fn reclaim_if_gone(
     directory: &std::path::Path,
     matches: impl Fn(&WorkspaceRecord) -> bool,
 ) -> Result<Option<(String, Vec<Bound>)>, SdkRefusal> {
-    use layerfs_sandbox::route::daemon::channel::pool::{Heard, ANSWER_WAIT};
+    use layerfs_sandbox::route::daemon::channel::pool::Heard;
     let records = layerfs_sandbox::record::discovery::workspaces(directory)?;
     let store = (records.iter())
         .find(|(_, record)| matches(record))
@@ -295,7 +294,7 @@ fn reclaim_if_gone(
     let Some(store) = store else {
         return Ok(None);
     };
-    match layerfs_sandbox::record::discovery::answer(directory, &store, ANSWER_WAIT)? {
+    match layerfs_sandbox::route::place::look(directory, &store)?.0 {
         Some(Heard::Gone(_)) => {
             let handed = layerfs_sandbox::lifecycle::serve::reclaim_daemon_handed(host, &store)?;
             Ok(Some((store, handed)))
@@ -329,15 +328,25 @@ fn free(
 /// record in the Sandbox's folder that carries the name or the id. Refused
 /// `NotMounted` when none does.
 pub fn by_name(host: &Host, path: Option<&str>) -> Result<Option<String>, SdkRefusal> {
-    let Some(name) = path.filter(|path| !path.starts_with('/')) else {
-        return Ok(path.map(str::to_owned));
-    };
-    let id = layerfs_home::names::is_workspace_id(name);
-    let name = match id {
-        true => WorkspaceName::listed(name.to_owned()),
-        false => WorkspaceName::parse(name)?,
-    };
+    match path {
+        Some(name) if !name.starts_with('/') => Ok(Some(recorded(host, name)?.0)),
+        _ => Ok(path.map(str::to_owned)),
+    }
+}
+
+/// The path of the Workspace `path` names ([`by_name`]) and its record, read
+/// once for the whole call: none where an absolute `path` has none.
+pub fn recorded(host: &Host, path: &str) -> Result<(String, Option<WorkspaceRecord>), SdkRefusal> {
     let directory = layerfs_sandbox::record::discovery::sandbox_dir(host)?;
+    if path.starts_with('/') {
+        let record = layerfs_sandbox::record::discovery::workspace_at(&directory, path)?;
+        return Ok((path.to_owned(), record));
+    }
+    let id = layerfs_home::names::is_workspace_id(path);
+    let name = match id {
+        true => WorkspaceName::listed(path.to_owned()),
+        false => WorkspaceName::parse(path)?,
+    };
     let records = layerfs_sandbox::record::discovery::workspaces(&directory)?;
     let found = records.into_iter().find(|(_, record)| match id {
         true => record.id() == Some(name.as_str()),
@@ -354,7 +363,7 @@ pub fn by_name(host: &Host, path: Option<&str>) -> Result<Option<String>, SdkRef
     if let Some(id) = record.id() {
         layerfs_home::log::calls::note_workspace_id(id);
     }
-    Ok(Some(path))
+    Ok((path, Some(record)))
 }
 
 /// A record's `platform` (#529), or null for a record from before it, which
@@ -850,6 +859,7 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
         other => other,
     };
     if outcome.is_ok() || terminal {
+        let group = state.runtime().ok();
         let cleanup = (|| {
             let _guard = layerfs_store::data::project::record::discovery::guard(&state.directory)?;
             let _sandbox = layerfs_sandbox::record::lock_in(&state.directory, &state.id)?;
@@ -868,7 +878,7 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
                 _ => {}
             }
             // its commands' output files, beside the daemon's log
-            if let Ok(runtime) = state.runtime() {
+            if let Some(runtime) = &group {
                 layerfs_sandbox::exec::output::remove(
                     &layerfs_sandbox::backend::select::scratch(runtime),
                     &wsid,
@@ -880,6 +890,9 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
         if let Err(error) = cleanup {
             return layerfs_sandbox::record::unmount_guard::cleanup_failure(outcome, error);
         }
+        // Its command group goes after the guards above are dropped: removing a
+        // cgroup waits on the kernel's one cgroup lock (N1); best effort.
+        let _ = group.as_ref().map(|rt| rt.forget_workspace(&wsid));
     }
     outcome
 }
@@ -926,33 +939,32 @@ fn dirty(
 /// type }`, `type` left out for a file), `changes_count` only beside a cut
 /// list (RC-A F3), and `pending_merge`. With no read, the daemon's own
 /// paths stand, each as `{ path }`. The message counts the same changes
-/// the fields list, "or more" when the list is cut: the daemon's own
-/// paths stop at 256, so their number is no count.
+/// the fields list ([`values::uncommitted`]). The list is cut when the read
+/// was, and when the daemon's check omitted paths, as it does while a Commit
+/// runs: the read does not list what that Commit captured either.
 pub fn dirty_fields(mut refusal: SdkRefusal, read: Option<&SdkValue>) -> SdkRefusal {
-    let (entries, partial) = match read.and_then(|found| found.get("entries")) {
+    let omitted = refusal.detail.get_bool("truncated");
+    let (entries, cut): (Vec<SdkValue>, bool) = match read.and_then(|found| found.get("entries")) {
         Some(SdkValue::List(entries)) => (
             entries.iter().map(status_entry).collect(),
-            read.is_some_and(|found| found.get_bool("partial")),
+            omitted || read.is_some_and(|found| found.get_bool("partial")),
         ),
         _ => match refusal.detail.get("changed") {
             Some(SdkValue::List(paths)) => (
                 (paths.iter())
                     .map(|path| SdkValue::map([("path", path.clone())]))
                     .collect(),
-                refusal.detail.get_bool("truncated"),
+                omitted,
             ),
-            _ => (Vec::new(), false),
+            _ => (Vec::new(), omitted),
         },
     };
     let pending = refusal.detail.get_bool("pendingMerge");
-    let more = if partial { " or more" } else { "" };
-    refusal.message = format!(
-        "{}{more} uncommitted change(s); unmount with discard to drop them",
-        entries.len()
-    );
-    let (shown, count) = layerfs_home::reply::values::shown(entries, 0, partial);
+    refusal.message = values::uncommitted(entries.len(), cut);
+    let (shown, count) = layerfs_home::reply::values::shown(entries, 0, cut);
     let mut refusal = with_next(refusal, "changes", shown);
-    if count != SdkValue::Null {
+    // a cut list with nothing in it has no number to give
+    if !matches!(count, SdkValue::Null | SdkValue::Int(0)) {
         refusal = with_next(refusal, "changes_count", count);
     }
     with_next(refusal, "pending_merge", SdkValue::Bool(pending))

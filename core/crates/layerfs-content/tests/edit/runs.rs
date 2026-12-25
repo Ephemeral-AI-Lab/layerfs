@@ -5,12 +5,12 @@ use layerfs_content::file::mapping::{
     ExtentSlice, NodeSummary,
 };
 use layerfs_content::{
-    apply_edits, apply_edits_backed, AuthenticatedObjects, ConstructionPolicy, ContentError,
-    ContentResult, Edit, EditRecordKey, EditRequest, EditSource, FileRun, FinalizedConsumer,
-    FinalizedObject, ObjectId, ObjectRole, PredecessorProvenance,
+    apply_edits, AuthenticatedObjects, ConstructionPolicy, ContentError, ContentResult, Edit,
+    EditRequest, EditSource, FileRun, FinalizedConsumer, FinalizedObject, ObjectId, ObjectRole,
+    PredecessorProvenance,
 };
 use std::cell::Cell;
-use support::edit_runs::{Backing, Counted, Piece, Sparse};
+use support::edit_runs::{Counted, Piece, Sparse};
 use support::{build_file, disabled_scope, edits::Edits, noise, read_back, MemoryStore};
 
 fn run(
@@ -19,34 +19,21 @@ fn run(
     edits: &Edits,
     source: &dyn EditSource,
     consumer: &mut dyn FinalizedConsumer,
-    backing: Option<&mut Backing>,
 ) -> ContentResult<layerfs_content::ConstructedFile> {
     let policy = ConstructionPolicy::frozen_default();
     disabled_scope(|scope| {
-        let request = EditRequest {
-            root,
-            edits,
-            source,
-        };
-        match backing {
-            Some(backing) => apply_edits_backed(
-                policy,
-                &policy.capacities(),
-                reader,
-                request,
-                consumer,
-                backing,
-                scope.child("run-edit"),
-            ),
-            None => apply_edits(
-                policy,
-                &policy.capacities(),
-                reader,
-                request,
-                consumer,
-                scope.child("run-edit"),
-            ),
-        }
+        apply_edits(
+            policy,
+            &policy.capacities(),
+            reader,
+            EditRequest {
+                root,
+                edits,
+                source,
+            },
+            consumer,
+            scope.child("run-edit"),
+        )
     })
 }
 fn zero_file(chunks: u64) -> (MemoryStore, ObjectId, u64) {
@@ -83,29 +70,18 @@ fn mixed_runs_keep_the_byte_route_root_across_localized_and_representation_trans
         let edits = Edits::new(base_len as u64, vec![Edit::new(11, 29, replacement_len)]).unwrap();
         let dense = sparse.materialize();
         let mut bytes = MemoryStore::new();
-        let original = run(&store, built.root, &edits, &dense, &mut bytes, None).unwrap();
-        for backed in [false, true] {
-            let mut output = MemoryStore::new();
-            let mut backing = Backing::default();
-            let result = run(
-                &store,
-                built.root,
-                &edits,
-                &sparse,
-                &mut output,
-                backed.then_some(&mut backing),
-            )
-            .unwrap();
-            assert_eq!(result.root, original.root);
-            let mut merged = store.merged_clone();
-            merged.absorb(&output);
-            let mut expected = base[..11].to_vec();
-            expected.extend_from_slice(&noise(8_193));
-            expected.resize(expected.len() + 211_117, 0);
-            expected.extend_from_slice(&noise(13));
-            expected.extend_from_slice(&base[29..]);
-            assert_eq!(read_back(&merged, result.root).unwrap(), expected);
-        }
+        let original = run(&store, built.root, &edits, &dense, &mut bytes).unwrap();
+        let mut output = MemoryStore::new();
+        let result = run(&store, built.root, &edits, &sparse, &mut output).unwrap();
+        assert_eq!(result.root, original.root);
+        let mut merged = store.merged_clone();
+        merged.absorb(&output);
+        let mut expected = base[..11].to_vec();
+        expected.extend_from_slice(&noise(8_193));
+        expected.resize(expected.len() + 211_117, 0);
+        expected.extend_from_slice(&noise(13));
+        expected.extend_from_slice(&base[29..]);
+        assert_eq!(read_back(&merged, result.root).unwrap(), expected);
     }
     // Chunked -> WholeFile takes only the final bounded allocation and the run
     // port. Zero-only WholeFile no-op also stays on the original base root.
@@ -114,34 +90,15 @@ fn mixed_runs_keep_the_byte_route_root_across_localized_and_representation_trans
     let sparse = Sparse::one(vec![Piece::Zero(31)]);
     let edits = Edits::new(base.len() as u64, vec![Edit::new(0, base.len() as u64, 31)]).unwrap();
     let mut output = MemoryStore::new();
-    let mut backing = Backing {
-        forbidden: true,
-        ..Backing::default()
-    };
-    let result = run(
-        &store,
-        built.root,
-        &edits,
-        &sparse,
-        &mut output,
-        Some(&mut backing),
-    )
-    .unwrap();
+    let result = run(&store, built.root, &edits, &sparse, &mut output).unwrap();
     assert_eq!(output.roles(), vec![ObjectRole::WholeFile]);
     assert_eq!(read_back(&output, result.root).unwrap(), vec![0; 31]);
     let same = Edits::new(31, vec![Edit::overwrite(0, 31)]).unwrap();
     let mut none = MemoryStore::new();
     assert_eq!(
-        run(
-            &output,
-            result.root,
-            &same,
-            &sparse,
-            &mut none,
-            Some(&mut backing)
-        )
-        .unwrap()
-        .root,
+        run(&output, result.root, &same, &sparse, &mut none)
+            .unwrap()
+            .root,
         result.root
     );
     assert!(none.is_empty());
@@ -154,7 +111,6 @@ fn mixed_runs_keep_the_byte_route_root_across_localized_and_representation_trans
         &empty,
         &empty_source,
         &mut empty_output,
-        Some(&mut backing),
     )
     .unwrap();
     assert_eq!(empty_result.logical_len, 0);
@@ -171,81 +127,48 @@ fn a_zero_replacement_above_four_gib_keeps_bounded_calls_and_exact_boundary_byte
     let length = (1u64 << 32) + 17;
     let sparse = Sparse::one(vec![Piece::Zero(length)]);
     let edits = Edits::new(base.len() as u64, vec![Edit::insert(19, length)]).unwrap();
-    let mut roots = Vec::new();
-    for backed in [false, true] {
-        let before = sparse.calls.get();
-        let mut backing = Backing::default();
-        let mut output = MemoryStore::new();
-        let result = run(
-            &store,
-            built.root,
-            &edits,
-            &sparse,
-            &mut output,
-            backed.then_some(&mut backing),
-        )
-        .unwrap();
-        roots.push(result.root);
-        assert_eq!(result.logical_len, base.len() as u64 + length);
-        assert_eq!(
-            sparse.calls.get() - before,
-            1,
-            "one explicit logical zero run"
-        );
-        assert_eq!(sparse.data_bytes.get(), 0);
-        assert!(
-            output.len() <= 64,
-            "real accepted distinct objects, not logical bytes"
-        );
-        assert!(
-            output.order().len() <= 96,
-            "actual acceptance attempts stay bounded for this repeated fixture"
-        );
-        assert!(backing.max_bytes <= 65_536);
-        let mut merged = store.merged_clone();
-        merged.absorb(&output);
-        assert_eq!(
-            range(&merged, result.root, 17, 22),
-            [&base[17..19], &[0; 3]].concat()
-        );
-        assert_eq!(
-            range(&merged, result.root, 19 + length / 2, 24 + length / 2),
-            vec![0; 5]
-        );
-        assert_eq!(
-            range(&merged, result.root, 19 + length - 2, 19 + length + 3),
-            [&[0; 2][..], &base[19..22]].concat()
-        );
-    }
-    assert_eq!(roots[0], roots[1]);
+    let mut output = MemoryStore::new();
+    let result = run(&store, built.root, &edits, &sparse, &mut output).unwrap();
+    assert_eq!(result.logical_len, base.len() as u64 + length);
+    assert_eq!(sparse.calls.get(), 1, "one explicit logical zero run");
+    assert_eq!(sparse.data_bytes.get(), 0);
+    assert!(
+        output.len() <= 64,
+        "real accepted distinct objects, not logical bytes"
+    );
+    assert!(
+        output.order().len() <= 96,
+        "actual acceptance attempts stay bounded for this repeated fixture"
+    );
+    let mut merged = store.merged_clone();
+    merged.absorb(&output);
+    assert_eq!(
+        range(&merged, result.root, 17, 22),
+        [&base[17..19], &[0; 3]].concat()
+    );
+    assert_eq!(
+        range(&merged, result.root, 19 + length / 2, 24 + length / 2),
+        vec![0; 5]
+    );
+    assert_eq!(
+        range(&merged, result.root, 19 + length - 2, 19 + length + 3),
+        [&[0; 2][..], &base[19..22]].concat()
+    );
 }
 
 #[test]
-fn a_large_zero_no_op_proves_real_repeated_pages_without_backing_or_byte_loops() {
+fn a_large_zero_no_op_proves_real_repeated_pages_without_byte_loops() {
     let (store, root, length) = zero_file((1u64 << 32) / 32_768 + 1);
     let provider = Counted::new(&store);
     let source = Sparse::one(vec![Piece::Zero(length)]);
     let edits = Edits::new(length, vec![Edit::overwrite(0, length)]).unwrap();
     let mut output = MemoryStore::new();
-    let mut backing = Backing {
-        forbidden: true,
-        ..Backing::default()
-    };
-    let result = run(
-        &provider,
-        root,
-        &edits,
-        &source,
-        &mut output,
-        Some(&mut backing),
-    )
-    .unwrap();
+    let result = run(&provider, root, &edits, &source, &mut output).unwrap();
     assert_eq!(result.root, root);
     assert_eq!(source.calls.get(), 1);
     assert_eq!(source.zero_bytes.get(), length);
     assert_eq!(source.data_bytes.get(), 0);
     assert!(output.is_empty());
-    assert_eq!(backing.calls, 0);
     let requests = provider.requests.borrow();
     assert!(
         requests.len() <= 16,
@@ -292,7 +215,7 @@ fn a_partial_zero_payload_never_certifies_its_nonzero_repeated_slice() {
     )
     .unwrap();
     let mut output = MemoryStore::new();
-    let result = run(&provider, root, &edits, &source, &mut output, None).unwrap();
+    let result = run(&provider, root, &edits, &source, &mut output).unwrap();
     assert_ne!(result.root, root);
     assert_eq!(
         provider
@@ -382,7 +305,7 @@ fn zero_evidence_eviction_handles_more_than_sixty_four_distinct_payloads() {
     let edits = Edits::new(bytes * 3, vec![Edit::overwrite(0, bytes * 3)]).unwrap();
     let mut output = MemoryStore::new();
     assert_eq!(
-        run(&provider, root, &edits, &source, &mut output, None)
+        run(&provider, root, &edits, &source, &mut output)
             .unwrap()
             .root,
         root
@@ -464,19 +387,7 @@ fn zero_witness_reuse_rejects_changed_summary_and_underfilled_child_context() {
         let source = Sparse::one(vec![Piece::Zero(length)]);
         let edits = Edits::new(length, vec![Edit::overwrite(0, length)]).unwrap();
         let mut output = MemoryStore::new();
-        let mut backing = Backing {
-            forbidden: true,
-            ..Backing::default()
-        };
-        let error = run(
-            &store,
-            root,
-            &edits,
-            &source,
-            &mut output,
-            Some(&mut backing),
-        )
-        .unwrap_err();
+        let error = run(&store, root, &edits, &source, &mut output).unwrap_err();
         assert_eq!(
             error,
             if underfilled {
@@ -486,7 +397,6 @@ fn zero_witness_reuse_rejects_changed_summary_and_underfilled_child_context() {
             }
         );
         assert!(output.is_empty());
-        assert_eq!(backing.calls, 0);
     }
 }
 
@@ -514,20 +424,8 @@ fn original_zero_evidence_refusal_and_absence_end_without_construction_or_fallba
         let source = Sparse::one(vec![Piece::Zero(length)]);
         let edits = Edits::new(length, vec![Edit::overwrite(0, length)]).unwrap();
         let mut output = MemoryStore::new();
-        let mut backing = Backing {
-            forbidden: true,
-            ..Backing::default()
-        };
         assert_eq!(
-            run(
-                &provider,
-                root,
-                &edits,
-                &source,
-                &mut output,
-                Some(&mut backing)
-            )
-            .unwrap_err(),
+            run(&provider, root, &edits, &source, &mut output).unwrap_err(),
             if absent {
                 ContentError::MissingObject
             } else {
@@ -576,7 +474,7 @@ fn malformed_runs_and_original_late_source_failure_preserve_one_attempt() {
         };
         let mut output = MemoryStore::new();
         assert_eq!(
-            run(&store, built.root, &edits, &source, &mut output, None).unwrap_err(),
+            run(&store, built.root, &edits, &source, &mut output).unwrap_err(),
             if kind == 4 {
                 ContentError::Io
             } else {
@@ -614,7 +512,7 @@ fn malformed_runs_and_original_late_source_failure_preserve_one_attempt() {
     };
     let mut output = MemoryStore::new();
     assert_eq!(
-        run(&store, built.root, &edits, &source, &mut output, None).unwrap_err(),
+        run(&store, built.root, &edits, &source, &mut output).unwrap_err(),
         ContentError::ProviderFailure {
             what: "original late run failure"
         }
@@ -625,7 +523,7 @@ fn malformed_runs_and_original_late_source_failure_preserve_one_attempt() {
 }
 
 #[test]
-fn sparse_emission_preserves_predecessor_and_refuses_occupied_scope_before_acceptance() {
+fn sparse_emission_preserves_predecessor_and_ends_at_the_first_refusal() {
     struct Seen {
         store: MemoryStore,
         hints: usize,
@@ -667,7 +565,7 @@ fn sparse_emission_preserves_predecessor_and_refuses_occupied_scope_before_accep
         attempted: 0,
         refused: None,
     };
-    run(&store, built.root, &edits, &source, &mut seen, None).unwrap();
+    run(&store, built.root, &edits, &source, &mut seen).unwrap();
     assert!(
         seen.hints >= 2,
         "head and repeated zero chunks are offered their byte-range base"
@@ -680,40 +578,15 @@ fn sparse_emission_preserves_predecessor_and_refuses_occupied_scope_before_accep
         refused: None,
     };
     assert_eq!(
-        run(&store, built.root, &edits, &source, &mut rejected, None).unwrap_err(),
+        run(&store, built.root, &edits, &source, &mut rejected).unwrap_err(),
         ContentError::OutputRejected
     );
     assert_eq!(rejected.attempted, 1);
     assert_eq!(rejected.refused.as_ref().unwrap().role(), ObjectRole::Chunk);
-    let mut backing = Backing::default();
-    backing.values.insert(
-        EditRecordKey {
-            kind: 10,
-            key: [0; 32],
-        },
-        vec![0],
-    );
-    let mut output = MemoryStore::new();
-    assert_eq!(
-        run(
-            &store,
-            built.root,
-            &edits,
-            &source,
-            &mut output,
-            Some(&mut backing)
-        )
-        .unwrap_err(),
-        ContentError::ProviderFailure {
-            what: "edit backing precondition"
-        }
-    );
-    assert!(output.is_empty());
-    assert_eq!(backing.values.len(), 1, "no preguard backing mutation");
 }
 
 #[test]
-fn equal_length_comparison_end_is_one_invalid_replacement_without_output_or_backing() {
+fn equal_length_comparison_end_is_one_invalid_replacement_without_output() {
     struct End {
         calls: Cell<usize>,
     }
@@ -736,27 +609,14 @@ fn equal_length_comparison_end_is_one_invalid_replacement_without_output_or_back
         calls: Cell::new(0),
     };
     let mut output = MemoryStore::new();
-    let mut backing = Backing {
-        forbidden: true,
-        ..Backing::default()
-    };
     assert_eq!(
-        run(
-            &store,
-            built.root,
-            &edits,
-            &source,
-            &mut output,
-            Some(&mut backing)
-        )
-        .unwrap_err(),
+        run(&store, built.root, &edits, &source, &mut output).unwrap_err(),
         ContentError::InvalidEdit {
             what: "replacement bytes"
         }
     );
     assert_eq!(source.calls.get(), 1);
     assert!(output.is_empty());
-    assert_eq!(backing.calls, 0);
 }
 
 #[test]
@@ -822,10 +682,6 @@ fn zero_payload_identity_role_and_shape_failures_end_on_the_original_demand() {
         let edits = Edits::new(length, vec![Edit::overwrite(0, length)]).unwrap();
         let source = Sparse::one(vec![Piece::Zero(length)]);
         let mut output = MemoryStore::new();
-        let mut backing = Backing {
-            forbidden: true,
-            ..Backing::default()
-        };
         let expected = match mode {
             0 => ContentError::IdentityMismatch,
             1 => ContentError::WrongLogicalRole,
@@ -835,15 +691,7 @@ fn zero_payload_identity_role_and_shape_failures_end_on_the_original_demand() {
             },
         };
         assert_eq!(
-            run(
-                &provider,
-                root,
-                &edits,
-                &source,
-                &mut output,
-                Some(&mut backing)
-            )
-            .unwrap_err(),
+            run(&provider, root, &edits, &source, &mut output).unwrap_err(),
             expected
         );
         let requests = provider.requests.borrow();
@@ -857,6 +705,5 @@ fn zero_payload_identity_role_and_shape_failures_end_on_the_original_demand() {
         assert_eq!(provider.after_error.get(), 0);
         assert_eq!(source.calls.get(), 1);
         assert!(output.is_empty());
-        assert_eq!(backing.calls, 0);
     }
 }

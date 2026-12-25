@@ -27,14 +27,13 @@ pub(crate) mod verify;
 
 pub use error::{ContentError, ContentResult};
 pub use file::{
-    apply_edits, apply_edits_backed, apply_indexed_edits_view_backed, construct_bytes,
+    apply_edits, apply_indexed_edits_view, begin_whole_file_payload, construct_bytes,
     construct_bytes_with_predecessor, construct_runs, construct_runs_with_predecessor,
     construct_stream, encode_whole_file_payload, read_all, read_all_bounded, read_range,
-    whole_file_payload, CachedEditBacking, ConstructedFile, Edit, EditCacheWork, EditRecordApply,
-    EditRecordChange, EditRecordExpected, EditRecordKey, EditRequest, EditSequence, EditSource,
-    Extent, ExtentCursor, FileContent, FileRun, FileRuns, FileView, IndexedEditBacking,
-    IndexedEditRequest, IndexedEditSource, PredecessorBase, RunConstruction,
-    EDIT_RECORD_CACHE_BYTES,
+    whole_file_payload, ConstructedFile, Edit, EditRecordApply, EditRecordChange,
+    EditRecordExpected, EditRecordKey, EditRequest, EditSequence, EditSource, Extent, ExtentCursor,
+    FileContent, FileRun, FileRuns, FileView, IndexedEditBacking, IndexedEditRequest,
+    IndexedEditSource, PredecessorBase, RunConstruction,
 };
 /// Neutral names for the same opaque construction-record protocol. Existing
 /// file-edit names remain public and refer to these identical types/trait.

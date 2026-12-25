@@ -135,5 +135,4 @@ The Store profile changed: every sqlite Store is opened with WAL and `synchronou
 claimed); its record's profile label is `normal`, and a record written
 earlier that says `disposable` reads as `normal` (1.1.0 used
 `synchronous=OFF`). Durable execution is `NOT_RUN — disabled by owner until
-explicit reauthorization`. Every call is one attempt: there is no retry,
-busy handler or replay.
+explicit reauthorization`. Every call is one attempt: there is no retry or replay.

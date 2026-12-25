@@ -5,7 +5,7 @@ use crate::invariants::{
     SettledExpect,
 };
 
-use common::{layerfs, run, tempdir, text, LAYERFS};
+use common::{layerfs, remove_home, run, tempdir, text, LAYERFS};
 use layerfs_home::disk::paths;
 use layerfs_home::json;
 use layerfs_home::names::HOST_MACHINE;
@@ -740,7 +740,7 @@ fn move_push_and_pull_sigkill_before_at_and_after_commit() {
     );
 
     drop(worker);
-    let _ = std::fs::remove_dir_all(&home);
+    remove_home(&home);
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
@@ -907,6 +907,6 @@ fn move_signals_sigint_and_sigterm_stop_cleanly() {
     );
 
     drop(worker);
-    let _ = std::fs::remove_dir_all(&home);
+    remove_home(&home);
     let _ = std::fs::remove_dir_all(&scratch);
 }

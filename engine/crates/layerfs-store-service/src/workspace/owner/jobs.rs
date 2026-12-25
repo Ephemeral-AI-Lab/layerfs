@@ -1,16 +1,19 @@
 //! Calling-thread jobs under one Workspace connection lock.
 use super::{
     reclaim::step,
-    state::{elapsed, HandBack, Shared},
+    state::{elapsed, HandBack, Shared, State},
+    work::Running,
 };
 use crate::{JobWork, OwnerWork, ServiceClass};
-use layerfs_overlay::{DatabaseProfile, Overlay, OverlayError, ProfileConfig, StatementKind};
+use layerfs_overlay::{
+    DatabaseProfile, OpenDisposals, Overlay, OverlayError, ProfileConfig, StatementKind,
+};
 use layerfs_vfs::Route;
 use std::{
     fmt, io,
     panic::{catch_unwind, AssertUnwindSafe},
     path::Path,
-    sync::{atomic::Ordering, Arc, Mutex},
+    sync::{atomic::Ordering, Arc, Mutex, MutexGuard},
     time::Instant,
 };
 #[derive(Clone, Copy, Debug)]
@@ -34,7 +37,7 @@ pub enum OwnerError {
     Stopped,
     Retained(Arc<OwnerError>),
     /// The retained maintenance failure, refusing a capture whose fold-back
-    /// can no longer run.
+    /// has stopped. One for lack of space is tried again by the next capture.
     MaintenanceStopped(Arc<OverlayError>),
     Attempted(Box<WorkspaceCallFailure>),
     AdmissionFull,
@@ -159,6 +162,8 @@ impl Owner {
             let profile = db.profile().clone();
             {
                 let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                // Reported once by `startup`, and with the first job.
+                db.take_work(&mut layerfs_overlay::DatabaseWork::default());
                 state.db = Some(Box::new(db));
                 state.initial = Some(startup.clone());
             }
@@ -230,11 +235,12 @@ impl OwnerClient {
     where
         F: FnOnce(&Overlay) -> layerfs_overlay::OverlayResult<T> + Send + 'static,
     {
-        self.call_observed(Some(route), class, ready, move |db, _| {
+        self.job(Some(route), class, ready, (true, false), move |db, _| {
             action(db).map_err(OwnerError::Overlay)
         })
         .map(|(value, _)| value)
     }
+    /// `call` with the receipt of what the job did.
     pub fn call_observed<T, F>(
         &self,
         route: Option<Route>,
@@ -245,7 +251,8 @@ impl OwnerClient {
     where
         F: FnOnce(&Overlay, Option<Route>) -> Result<T, OwnerError> + Send + 'static,
     {
-        self.job(route, class, ready, true, action)
+        self.job(route, class, ready, (true, true), action)
+            .map(|(value, receipt)| (value, receipt.map_or_else(JobWork::default, |r| *r)))
     }
     /// One short operation, as `call`, that leaves the maintenance it readies
     /// queued without handing it to the reclaim thread; when it wrote, the
@@ -260,7 +267,7 @@ impl OwnerClient {
             Some(route),
             ServiceClass::General,
             None,
-            false,
+            (false, false),
             move |db, _| action(db).map_err(OwnerError::Overlay),
         )
         .map(|(value, _)| value)
@@ -282,14 +289,16 @@ impl OwnerClient {
             }
         }
     }
+    /// Runs one job on this thread under the Workspace lock. `drain` is false
+    /// only for `call_deferred`; `observed` asks for the job's receipt.
     fn job<T, F>(
         &self,
         route: Option<Route>,
         class: ServiceClass,
         ready: Option<Readiness>,
-        drain: bool,
+        (drain, observed): (bool, bool),
         action: F,
-    ) -> Result<(T, JobWork), OwnerError>
+    ) -> Result<(T, Option<Box<JobWork>>), OwnerError>
     where
         F: FnOnce(&Overlay, Option<Route>) -> Result<T, OwnerError> + Send + 'static,
     {
@@ -298,7 +307,7 @@ impl OwnerClient {
                 .ok_or(OwnerError::InvalidAdmission)
                 .and_then(|route| pool.client(route.namespace()));
             return match client {
-                Ok(client) => client.job(route, class, ready, drain, action),
+                Ok(client) => client.job(route, class, ready, (drain, observed), action),
                 Err(cause) => Err(OwnerError::Unattempted {
                     cause: Box::new(cause),
                     input: OriginalInput::new(action),
@@ -316,193 +325,33 @@ impl OwnerClient {
         if route.is_some_and(|route| shared.route.get() != Some(&route)) {
             return Err(refuse(OwnerError::Overlay(OverlayError::Stale), action));
         }
-        let requested = Instant::now();
         let _back = HandBack(shared);
-        let locked = shared.foreground(|| shared.state.lock());
-        let mut state = match locked {
-            Ok(state) => state,
-            Err(_) => return Err(refuse(OwnerError::Stopped, action)),
+        let mut job = match Admitted::enter(shared, class, ready, drain) {
+            Ok(job) => job,
+            Err(cause) => return Err(refuse(cause, action)),
         };
-        let mut wait = elapsed(requested);
-        // Before readiness: it gives the lock up between steps.
-        if drain && class == ServiceClass::Mutation {
-            state = match step::make_room(shared, state) {
-                Ok(state) => state,
-                Err(_) => return Err(refuse(OwnerError::Stopped, action)),
-            };
-        }
-        // A waiting Capture or known install owns a finite frontier: mutations
-        // and source acquisitions that arrive later wait behind it here, before
-        // any effect, so sustained traffic cannot keep extending what it awaits.
-        let mut fronted = false;
-        // Readiness checks already recorded as their own jobs; the receipt of
-        // the call that ran them reports them with its final job.
-        let mut checks = JobWork::default();
-        let (sql, allocation, payload, start) = loop {
-            let refused = state
-                .failure
-                .as_ref()
-                .map(|cause| OwnerError::Retained(cause.clone()))
-                .or_else(|| (state.stopping || state.db.is_none()).then_some(OwnerError::Stopped));
-            if let Some(cause) = refused {
-                // Refused before any effect: nothing ran, so no job is counted.
-                state.front(ready, &mut fronted, false);
-                drop(state);
-                shared.changed.notify_all();
-                return Err(refuse(cause, action));
-            }
-            if state.behind_frontier(class) {
-                shared.hand_back(false);
-                let waiting = Instant::now();
-                state = shared
-                    .changed
-                    .wait(state)
-                    .unwrap_or_else(|e| e.into_inner());
-                wait = wait.saturating_add(elapsed(waiting));
-                continue;
-            }
-            let db = state.db.as_deref().expect("live connection");
-            let start = Instant::now();
-            let sql = db.diagnostics();
-            let allocation = db.allocation_work();
-            let payload = db.payload_work();
-            let observed_ready = match ready {
-                Some(Readiness::Capture) => {
-                    // Composition does not fence later mutations.
-                    db.capture_ready().and_then(|ready| {
-                        Ok(if ready {
-                            Ok(())
-                        } else {
-                            Err(db.state()?.consolidating.is_none())
-                        })
-                    })
-                }
-                Some(Readiness::Install(capture)) => {
-                    db.install_ready(capture)
-                        .map(|ready| if ready { Ok(()) } else { Err(true) })
-                }
-                None => Ok(Ok(())),
-            };
-            if matches!(observed_ready, Ok(Ok(()))) {
-                state.front(ready, &mut fronted, false);
-                break (sql, allocation, payload, start);
-            }
-            let mut work = JobWork {
-                jobs: 1,
-                ..JobWork::default()
-            };
-            work.sql.accumulate(db.diagnostics().since(&sql));
-            work.allocation = db.allocation_work().since(allocation);
-            work.payload = db.payload_work().since(payload);
-            work.lock_wait_ns = wait;
-            work.hold_ns = elapsed(start);
-            state.record(class, &work, false);
-            checks.jobs += 1;
-            checks.sql.accumulate(work.sql);
-            checks.allocation.accumulate(work.allocation);
-            checks.payload.accumulate(work.payload);
-            checks.lock_wait_ns = checks.lock_wait_ns.saturating_add(work.lock_wait_ns);
-            checks.hold_ns = checks.hold_ns.saturating_add(work.hold_ns);
-            let frontier = matches!(observed_ready, Ok(Err(true)));
-            let refused = match observed_ready {
-                // A capture behind a fold-back: only a step ends that wait,
-                // and no step runs after a failed one.
-                Ok(Err(false)) => state
-                    .maintenance_error
-                    .clone()
-                    .map(OwnerError::MaintenanceStopped),
-                Ok(_) => None,
-                Err(cause) => Some(OwnerError::Overlay(cause)),
-            };
-            if let Some(cause) = refused {
-                state.front(ready, &mut fronted, false);
-                drop(state);
-                shared.changed.notify_all();
-                return Err(refuse(cause, action));
-            }
-            if state.front(ready, &mut fronted, frontier) {
-                shared.changed.notify_all();
-            }
-            // What this job waits for may be the queued maintenance itself (a
-            // failed capture folding back): the reclaim thread runs it.
-            if state
-                .db
-                .as_deref()
-                .is_some_and(Overlay::maintenance_pending)
-            {
-                shared.hand_over();
-            }
-            let waiting = Instant::now();
-            state = shared
-                .changed
-                .wait(state)
-                .unwrap_or_else(|e| e.into_inner());
-            wait = elapsed(waiting);
-        };
-        let db = state.db.as_deref().expect("open connection");
+        let db = job.state.db.as_deref().expect("open connection");
         let performed = catch_unwind(AssertUnwindSafe(|| action(db, route)));
-        let mut work = JobWork {
-            jobs: 1,
-            ..JobWork::default()
-        };
-        work.sql.accumulate(db.diagnostics().since(&sql));
-        work.allocation = db.allocation_work().since(allocation);
-        work.payload = db.payload_work().since(payload);
-        work.lock_wait_ns = wait;
-        work.hold_ns = elapsed(start);
-        // A quarantined engine can run no later maintenance step: that stop
-        // is retained here, with no statement and no job.
-        let quarantined = db.quarantined();
-        let needs_maintenance = !quarantined && db.maintenance_pending();
-        let disposals = db.take_open_disposals();
-        if quarantined && state.maintenance_error.is_none() {
-            state.maintenance_error = Some(Arc::new(OverlayError::Quarantined));
-        }
-        if let Some(initial) = state.initial.take() {
-            work.sql.accumulate(initial.sql);
-            work.allocation.accumulate(initial.allocation);
-        }
+        // A failure carries its receipt, and a deferred job is asked whether
+        // it wrote.
+        let ended = job.count(observed || !drain || !matches!(performed, Ok(Ok(_))));
         let result = match performed {
             Ok(result) => result,
             Err(panic) => {
-                let cause = retain_panic(&mut state, panic);
+                let cause = retain_panic(&mut job.state, panic);
                 Err(OwnerError::Retained(cause))
             }
         };
-        state.record(class, &work, false);
-        work.jobs += checks.jobs;
-        work.sql.accumulate(checks.sql);
-        work.allocation.accumulate(checks.allocation);
-        work.payload.accumulate(checks.payload);
-        work.lock_wait_ns = work.lock_wait_ns.saturating_add(checks.lock_wait_ns);
-        work.hold_ns = work.hold_ns.saturating_add(checks.hold_ns);
-        // A deferred job that wrote keeps what it readied off the reclaim
-        // thread too, so a Commit's own reclamation follows its answer; any
-        // other job ends that. Both are stored under the lock, before the
-        // thread can take its next step.
-        if drain {
-            shared.deferred.store(false, Ordering::Release);
-        } else if work.sql.statements[StatementKind::Begin as usize].executions != 0 {
-            shared.deferred.store(true, Ordering::Release);
-        }
-        // A mutation is charged against the queue it leaves behind, and helps
-        // with it only once the reclaim thread has fallen far behind.
-        let behind = drain
-            && class == ServiceClass::Mutation
-            && step::charge(shared, &mut state, work.payload.write_input_bytes);
-        let backing = state.backing.clone();
-        drop(state);
-        shared.changed.notify_all();
-        drop(disposals);
-        shared.hand_back(needs_maintenance && drain);
-        if behind {
-            step::assist(shared);
-        }
+        let backing = match &result {
+            Ok(_) => None,
+            Err(_) => job.state.backing.clone(),
+        };
+        let receipt = job.leave(drain, ended);
         match result {
-            Ok(value) => Ok((value, work)),
+            Ok(value) => Ok((value, receipt)),
             Err(cause) => Err(OwnerError::Attempted(Box::new(WorkspaceCallFailure {
                 cause: Box::new(cause),
-                work,
+                work: receipt.map_or_else(JobWork::default, |receipt| *receipt),
                 _backing: backing,
             }))),
         }
@@ -541,15 +390,8 @@ impl OwnerClient {
                 None => Ok(()),
             }
         };
-        let work = JobWork {
-            jobs: 1,
-            lock_wait_ns: wait,
-            hold_ns: elapsed(start),
-            ..JobWork::default()
-        };
-        state.record(ServiceClass::General, &work, false);
-        drop(state);
-        shared.changed.notify_all();
+        state.work.job(ServiceClass::General, wait, elapsed(start));
+        shared.leave(state);
         result
     }
     pub fn bound_route(&self) -> Result<Route, OwnerError> {
@@ -580,9 +422,7 @@ impl OwnerClient {
     ) -> Result<(), OwnerError> {
         let shared = self.connection()?;
         let _back = HandBack(shared);
-        let mut state = shared
-            .foreground(|| shared.state.lock())
-            .map_err(|_| OwnerError::Stopped)?;
+        let (mut state, _) = shared.enter()?;
         let start = Instant::now();
         if let Some(cause) = &state.failure {
             return Err(OwnerError::Retained(cause.clone()));
@@ -600,9 +440,11 @@ impl OwnerClient {
         shared.deferred.store(false, Ordering::Release);
         state.work.reply_attempts = state.work.reply_attempts.saturating_add(1);
         state.work.reply_hold_ns = state.work.reply_hold_ns.saturating_add(elapsed(start));
-        let backing = state.backing.clone();
-        drop(state);
-        shared.changed.notify_all();
+        let backing = match &result {
+            Ok(()) => None,
+            Err(_) => state.backing.clone(),
+        };
+        shared.leave(state);
         drop(disposals);
         shared.hand_back(needs_maintenance);
         result.map_err(|cause| {
@@ -644,8 +486,207 @@ impl OwnerClient {
     }
 }
 
+/// A job past every check before its effect, holding the lock.
+struct Admitted<'a> {
+    shared: &'a Arc<Shared>,
+    state: MutexGuard<'a, State>,
+    class: ServiceClass,
+    running: Running,
+    wait: u64,
+    /// Readiness checks already recorded as their own jobs; the receipt of
+    /// the call that ran them reports them with its final job.
+    checks: Option<Box<JobWork>>,
+}
+/// What one job's hold left to do once its outcome is known.
+struct Ended {
+    receipt: Option<Box<JobWork>>,
+    written: u64,
+    needs_maintenance: bool,
+    disposals: OpenDisposals,
+}
+impl<'a> Admitted<'a> {
+    /// Takes the lock and waits, giving it up between checks, until the job
+    /// may run. A refusal comes before any effect.
+    fn enter(
+        shared: &'a Arc<Shared>,
+        class: ServiceClass,
+        ready: Option<Readiness>,
+        drain: bool,
+    ) -> Result<Self, OwnerError> {
+        let (mut state, mut wait) = shared.enter()?;
+        // Before readiness: it gives the lock up between steps.
+        if drain && class == ServiceClass::Mutation {
+            state = step::make_room(shared, state).map_err(|_| OwnerError::Stopped)?;
+        }
+        if matches!(ready, Some(Readiness::Capture)) {
+            step::ask_again(shared, &mut state);
+        }
+        // A waiting Capture or known install owns a finite frontier: mutations
+        // and source acquisitions that arrive later wait behind it here, before
+        // any effect, so sustained traffic cannot keep extending what it awaits.
+        let mut fronted = false;
+        let mut checks: Option<Box<JobWork>> = None;
+        loop {
+            let refused = state
+                .failure
+                .as_ref()
+                .map(|cause| OwnerError::Retained(cause.clone()))
+                .or_else(|| (state.stopping || state.db.is_none()).then_some(OwnerError::Stopped));
+            if let Some(cause) = refused {
+                // Refused before any effect: nothing ran, so no job is counted.
+                state.front(ready, &mut fronted, false);
+                shared.leave(state);
+                return Err(cause);
+            }
+            if state.behind_frontier(class) {
+                shared.hand_back(false);
+                let waiting = Instant::now();
+                state = shared.sleep(state);
+                wait = wait.saturating_add(elapsed(waiting));
+                continue;
+            }
+            let db = state.db.as_deref().expect("live connection");
+            let running = Running::begin(db);
+            let observed_ready = match ready {
+                Some(Readiness::Capture) => {
+                    // Composition does not fence later mutations.
+                    db.capture_ready().and_then(|ready| {
+                        Ok(if ready {
+                            Ok(())
+                        } else {
+                            Err(db.state()?.consolidating.is_none())
+                        })
+                    })
+                }
+                Some(Readiness::Install(capture)) => {
+                    db.install_ready(capture)
+                        .map(|ready| if ready { Ok(()) } else { Err(true) })
+                }
+                None => Ok(Ok(())),
+            };
+            if matches!(observed_ready, Ok(Ok(()))) {
+                state.front(ready, &mut fronted, false);
+                return Ok(Self {
+                    shared,
+                    state,
+                    class,
+                    running,
+                    wait,
+                    checks,
+                });
+            }
+            let hold = running.end(db);
+            let mut check = JobWork::one(wait, &hold);
+            let State { db, work, .. } = &mut *state;
+            work.job(class, wait, hold.ns);
+            let db = db.as_deref().expect("live connection");
+            work.foreground(&hold, db, Some(&mut check));
+            checks.get_or_insert_with(Box::default).add(&check);
+            let frontier = matches!(observed_ready, Ok(Err(true)));
+            let refused = match observed_ready {
+                // A capture behind a fold-back: only a step ends that wait,
+                // and none runs after one that failed since the capture came.
+                Ok(Err(false)) => state
+                    .maintenance_error
+                    .clone()
+                    .map(OwnerError::MaintenanceStopped),
+                Ok(_) => None,
+                Err(cause) => Some(OwnerError::Overlay(cause)),
+            };
+            if let Some(cause) = refused {
+                state.front(ready, &mut fronted, false);
+                shared.leave(state);
+                return Err(cause);
+            }
+            if state.front(ready, &mut fronted, frontier) && state.asleep != 0 {
+                shared.changed.notify_all();
+            }
+            // What this job waits for may be the queued maintenance itself (a
+            // failed capture folding back): the reclaim thread runs it.
+            if state
+                .db
+                .as_deref()
+                .is_some_and(Overlay::maintenance_pending)
+            {
+                shared.hand_over();
+            }
+            let waiting = Instant::now();
+            state = shared.sleep(state);
+            wait = elapsed(waiting);
+        }
+    }
+    /// Counts the job that just ran, with a receipt when one is asked for.
+    fn count(&mut self, observed: bool) -> Ended {
+        let state = &mut *self.state;
+        let db = state.db.as_deref().expect("open connection");
+        let hold = self.running.end(db);
+        // A quarantined engine can run no later maintenance step: that stop
+        // is retained here, with no statement and no job.
+        let quarantined = db.quarantined();
+        if quarantined && state.maintenance_error.is_none() {
+            state.maintenance_error = Some(Arc::new(OverlayError::Quarantined));
+        }
+        let mut receipt = observed.then(|| Box::new(JobWork::one(self.wait, &hold)));
+        state.work.job(self.class, self.wait, hold.ns);
+        state.work.foreground(&hold, db, receipt.as_deref_mut());
+        if let Some(initial) = state.initial.take() {
+            state.work.sql_foreground.accumulate(initial.sql);
+            state
+                .work
+                .allocation_foreground
+                .accumulate(initial.allocation);
+            if let Some(receipt) = &mut receipt {
+                receipt.sql.accumulate(initial.sql);
+                receipt.allocation.accumulate(initial.allocation);
+            }
+        }
+        if let (Some(receipt), Some(checks)) = (&mut receipt, self.checks.take()) {
+            receipt.add(&checks);
+        }
+        Ended {
+            receipt,
+            written: hold.payload.write_input_bytes,
+            needs_maintenance: !quarantined && db.maintenance_pending(),
+            disposals: db.take_open_disposals(),
+        }
+    }
+    /// Gives the lock up and hands on what the job left.
+    fn leave(mut self, drain: bool, ended: Ended) -> Option<Box<JobWork>> {
+        let shared = self.shared;
+        let Ended {
+            receipt,
+            written,
+            needs_maintenance,
+            disposals,
+        } = ended;
+        // A deferred job that wrote keeps what it readied off the reclaim
+        // thread too, so a Commit's own reclamation follows its answer; any
+        // other job ends that. Both are stored under the lock, before the
+        // thread can take its next step.
+        if drain {
+            shared.deferred.store(false, Ordering::Release);
+        } else if receipt.as_ref().is_some_and(|receipt| {
+            receipt.sql.statements[StatementKind::Begin as usize].executions != 0
+        }) {
+            shared.deferred.store(true, Ordering::Release);
+        }
+        // A mutation is charged against the queue it leaves behind, and helps
+        // with it only once the reclaim thread has fallen far behind.
+        let behind = drain
+            && self.class == ServiceClass::Mutation
+            && step::charge(shared, &mut self.state, written);
+        shared.leave(self.state);
+        drop(disposals);
+        shared.hand_back(needs_maintenance && drain);
+        if behind {
+            step::assist(shared);
+        }
+        receipt
+    }
+}
+
 pub(super) fn retain_panic(
-    state: &mut super::state::State,
+    state: &mut State,
     payload: Box<dyn std::any::Any + Send>,
 ) -> Arc<OwnerError> {
     let db = state

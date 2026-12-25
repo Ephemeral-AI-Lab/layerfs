@@ -602,11 +602,12 @@ fn reserved_slot_serves_recovery_and_refuses_everything_else() {
                 .unwrap(),
             )
             .unwrap();
+        // its Hello says which slot it is on, before anything else is sent
         assert!(matches!(
             Answer::decode(recovery.receive.receive().unwrap())
                 .unwrap()
                 .reply,
-            Reply::Hello(_)
+            Reply::Hello(status) if status.phase == DaemonPhase::Recovery
         ));
         recovery
             .send

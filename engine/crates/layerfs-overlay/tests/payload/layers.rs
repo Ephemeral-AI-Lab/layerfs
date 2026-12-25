@@ -121,9 +121,12 @@ fn shrink_work_is_independent_of_discarded_data_and_regrow_reads_zero() {
     db.open_workspace([6; 32]).unwrap();
     let source = db.acquire_base_source(1).unwrap();
     let window = pattern(WRITE_WINDOW, 1);
-    let mut small = File::new(&db, source, 30, pattern(9_000, 2));
-    small.write(0, &window[..6_000]);
-    // 2,048 written cells over an inherited 8 MiB file.
+    // Both discard more than one page of cells: 192 written cells, and 2,048
+    // over an inherited 8 MiB file.
+    let mut small = File::new(&db, source, 30, pattern(3 * WRITE_WINDOW, 2));
+    for at in (0..3 * WRITE_WINDOW as u64).step_by(WRITE_WINDOW) {
+        small.write(at, &window);
+    }
     let mut large = File::new(&db, source, 31, pattern(8 << 20, 4));
     for at in (0..8_u64 << 20).step_by(WRITE_WINDOW) {
         large.write(at, &window);
@@ -134,16 +137,16 @@ fn shrink_work_is_independent_of_discarded_data_and_regrow_reads_zero() {
     assert_eq!(
         (shrink_large.0, shrink_large.2),
         (shrink_small.0, shrink_small.2),
-        "no discarded row is visited"
+        "one page of discarded rows is counted, no more"
     );
-    // The boundary row of the large file is 32 KiB and is cut without being
-    // loaded; the small file's one-cell row is returned by its lookup.
+    // The boundary row is 32 KiB in both files and is cut without being
+    // loaded.
     assert!(shrink_large.1 <= shrink_small.1, "{shrink_large:?}");
     // Discarded rows are debt, not foreground work: only the two cut
-    // boundary rows gave anything back, one cell and one row of eight.
+    // boundary rows gave anything back, a row of eight cells each.
     let pages_after = db.pages().unwrap();
     assert_eq!(pages_after.0, pages_before.0);
-    assert!(pages_after.1 - pages_before.1 <= 1 + 8, "{pages_after:?}");
+    assert!(pages_after.1 - pages_before.1 <= 8 + 8, "{pages_after:?}");
     for file in [&mut small, &mut large] {
         file.check();
         // Regrow far past the old data: neither the stale local cells nor the
@@ -161,9 +164,56 @@ fn shrink_work_is_independent_of_discarded_data_and_regrow_reads_zero() {
     large.write(0, b"new content");
     large.check();
     println!(
-        "S5_SHRINK discarded_cells_small=2 discarded_cells_large=2048 statements={} vm={} rows_changed={} identical=true zero_truncate_statements={} fullscan=0 sorts=0",
+        "S5_SHRINK discarded_cells_small=192 discarded_cells_large=2048 statements={} vm={} rows_changed={} identical=true zero_truncate_statements={} fullscan=0 sorts=0",
         shrink_large.0, shrink_large.1, shrink_large.2, truncate.0
     );
+}
+
+/// What a shrink discards goes with it when one page holds it: no step stays
+/// and nothing is queued, whatever an earlier, larger shrink left.
+#[test]
+fn a_shrink_that_discards_one_page_leaves_nothing_to_clean() {
+    let temp = Temp::new();
+    let db = temp.db();
+    db.open_workspace([7; 32]).unwrap();
+    let source = db.acquire_base_source(1).unwrap();
+    let mut file = File::new(&db, source, 33, pattern(100_000, 2));
+    let counts = |cells, steps| {
+        let counts = db.resources().unwrap().counts;
+        assert_eq!((counts.payload_cells, counts.shrink_rows), (cells, steps));
+    };
+    // To nothing, inside a cell and to a cell's end; 56 KiB is one page.
+    for (written, to, kept) in [(1_024, 0, 0), (56 << 10, 5, 1), (9_000, 4_096, 1)] {
+        file.write(0, &pattern(written, 9));
+        file.resize(to);
+        assert!(db.maintenance_idle().unwrap(), "{written} to {to}");
+        counts(kept, 0);
+        file.check();
+        file.resize(100_000);
+        file.check();
+        file.write(50_001, b"after the regrow");
+        file.check();
+        file.resize(0);
+        counts(0, 0);
+    }
+    // More than a page is queued under a step, and the step stays live.
+    file.write(0, &pattern(WRITE_WINDOW, 5));
+    file.resize(3 * CELL_BYTES as u64);
+    assert!(!db.maintenance_idle().unwrap());
+    let mut cursor = MaintenanceCursor::default();
+    while let Some(step) = db.maintain(cursor).unwrap() {
+        cursor = step.cursor;
+    }
+    counts(1, 1);
+    file.resize(200_000);
+    file.write(150_000, b"above the step");
+    file.check();
+    // The next small shrink below it takes both away.
+    file.resize(7);
+    assert!(db.maintenance_idle().unwrap());
+    counts(1, 0);
+    file.resize(200_000);
+    file.check();
 }
 
 #[test]

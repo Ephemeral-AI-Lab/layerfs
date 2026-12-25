@@ -70,10 +70,11 @@ pub struct PostgresSelection {
     /// round trip, in milliseconds ([`READER_IDLE_CHECK_MS`] by default; see
     /// `PostgresStorage::usable`).
     pub reader_idle_check_ms: u32,
-    /// When true, a writable open defers the #813 transaction-pooler second-connection
-    /// check to the dedicated mount admission peer (`open_mount_peer`), avoiding a
-    /// throwaway TCP connection when `prepare_mounts()` runs immediately (#274 WS5C).
-    pub defer_pooler_probe: bool,
+    /// Whether the service opened with this selection mounts (a Sandbox's
+    /// daemon): a writable open then leaves the #813 transaction-pooler check
+    /// to the mount admission peer that `prepare_mounts` opens at once,
+    /// instead of making a throwaway connection for it (#274 WS5C).
+    pub mounts: bool,
     /// How long each ordinary connection may stay open, its dial included; at
     /// that time it closes, and a statement still waiting for the server
     /// fails as one on a closed connection. `None` (the default): no limit.
@@ -103,13 +104,13 @@ impl PostgresSelection {
             lock_timeout_ms: 30_000,
             check: PostgresCheck::Full,
             reader_idle_check_ms: READER_IDLE_CHECK_MS,
-            defer_pooler_probe: false,
+            mounts: false,
             closes_after: None,
         }
     }
-    /// Defers the #813 transaction-pooler probe onto the mount admission peer.
-    pub fn with_deferred_pooler_probe(mut self) -> Self {
-        self.defer_pooler_probe = true;
+    /// Selects a service that mounts ([`Self::mounts`]).
+    pub fn with_mounts(mut self) -> Self {
+        self.mounts = true;
         self
     }
     /// Selects what an open checks.

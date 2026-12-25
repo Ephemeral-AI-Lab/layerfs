@@ -15,7 +15,7 @@ use crate::invariants::{
     SettledExpect,
 };
 
-use common::{layerfs, run, run_with_stdin, tempdir, text, LAYERFS};
+use common::{layerfs, remove_home, run, run_with_stdin, tempdir, text, LAYERFS};
 use layerfs_home::disk::paths;
 use layerfs_home::json;
 use layerfs_home::names::HOST_MACHINE;
@@ -231,6 +231,8 @@ fn a_create_killed_after_its_upload_leaves_a_copy_the_next_create_replaces() {
             }),
         },
     );
+    remove_home(&home);
+    std::fs::remove_dir_all(&source).unwrap();
 }
 
 fn noise(len: usize) -> Vec<u8> {
@@ -470,7 +472,7 @@ fn backup_create_stopped_during_upload_before_commit() {
         },
     );
 
-    let _ = std::fs::remove_dir_all(&home);
+    remove_home(&home);
     let _ = std::fs::remove_dir_all(&source);
 }
 
@@ -749,6 +751,6 @@ fn backup_restore_new_and_overwrite_stopped_before_at_and_after_commit() {
         },
     );
 
-    let _ = std::fs::remove_dir_all(&home);
+    remove_home(&home);
     let _ = std::fs::remove_dir_all(&source);
 }

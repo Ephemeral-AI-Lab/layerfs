@@ -277,9 +277,9 @@ fn automatic_idle_checkpoints_do_not_disturb_concurrent_saves() {
 
 /// Back-to-back writes each probe the log with NOOP. A probe that read a
 /// half-written wal-index header would take SQLite's WAL write lock for the
-/// re-read, and the next `BEGIN IMMEDIATE`, which has no busy handler, would
-/// fail `Busy`; each probe runs under its own writer's turn and lane, where no
-/// laned commit writes that header. An 8 MiB Store sets the routine threshold
+/// re-read, and the next `BEGIN IMMEDIATE` would wait for it; each probe runs
+/// under its own writer's turn and lane, where no laned commit writes that
+/// header. An 8 MiB Store sets the routine threshold
 /// to 4 MiB and an explicit TRUNCATE every 64 writes keeps the log under it,
 /// so no routine PASSIVE runs and only the probes meet the writes.
 #[test]
@@ -365,9 +365,8 @@ fn polling_reads_do_not_postpone_the_quiet_truncate() {
 
 /// Writers that keep this Session's queue occupied still have the log copied
 /// while they write: each write counts the log under its own turn and lane,
-/// so the routine pass never waits for the queue to empty. `Busy` from a
-/// writer meeting that unlaned PASSIVE is the documented known limit and is
-/// not what this test checks.
+/// so the routine pass never waits for the queue to empty. That PASSIVE runs
+/// without the lane and refuses no write.
 #[test]
 fn queued_writers_do_not_starve_routine_checkpoints() {
     let temp = Temp::new("background-checkpoint-queued");
@@ -377,13 +376,11 @@ fn queued_writers_do_not_starve_routine_checkpoints() {
         for _ in 0..4 {
             scope.spawn(|| {
                 for _ in 0..5_000 {
-                    match handles.storage.reserve(Reserve {
+                    let one = Reserve {
                         packs: 1,
                         ordinals: 0,
-                    }) {
-                        Ok(_) | Err(layerfs_storage::port::PersistenceError::Busy) => {}
-                        Err(error) => panic!("reserve: {error:?}"),
-                    }
+                    };
+                    handles.storage.reserve(one).unwrap();
                 }
             });
         }

@@ -33,7 +33,7 @@ struct Home {
 
 impl Drop for Home {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.home);
+        crate::common::remove_home(&self.home);
         let _ = std::fs::remove_dir_all(&self.scratch);
     }
 }

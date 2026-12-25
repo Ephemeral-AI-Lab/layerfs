@@ -119,7 +119,7 @@ the remainder is at least 50 µs.
 | Daemon reply | the daemon's half of a traced reply: Commit storage and construction receipts and kernel opcode counts, beside the Store-call `timing` | [`layerfs-daemon/src/telemetry.rs`](../../../../engine/crates/layerfs-daemon/src/telemetry.rs) |
 | Daemon diagnostics | per-control numeric observations of existing counters; starts `Recording` for a traced control and attaches SQL and delta work | [`observed/records.rs`](../../../../engine/crates/layerfs-daemon/src/application/observed/records.rs), [`observed/`](../../../../engine/crates/layerfs-daemon/src/application/observed) |
 | Kernel callback phases | steps inside a FUSE or NFS callback on its receive worker (owner visit jobs, base supply reads, release), as counters, not timing trees; off Linux charging does nothing | [`src/requests/phase.rs`](../../../../engine/crates/layerfs-vfs/src/requests/phase.rs) |
-| Overlay statements | bounded aggregate observations of real overlay SQLite executions by statement family, startup batch included | [`crates/layerfs-overlay/src/`](../../../../engine/crates/layerfs-overlay/src) |
+| Overlay statements | bounded aggregate observations of real overlay SQLite executions by statement family, startup batch included; attempts, executions, rows and supplied bytes always, elapsed time, VM steps, SQLite's scan, sort, automatic-index and re-prepare counters and the size of returned values only for jobs that run while the daemon serves a traced request (`traced`) | [`crates/layerfs-overlay/src/`](../../../../engine/crates/layerfs-overlay/src) |
 
 ### Formats
 

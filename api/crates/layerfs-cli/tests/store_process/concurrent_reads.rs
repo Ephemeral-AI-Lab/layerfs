@@ -4,7 +4,7 @@
 //! Store open that meets another process's open may still be refused `Busy`
 //! by the engine's cooperative admission; that is not this race.)
 use crate::common;
-use common::{layerfs, run, tempdir, text};
+use common::{layerfs, remove_home, run, tempdir, text};
 
 #[test]
 fn parallel_branch_lists_never_trip_over_a_dropped_lease() {
@@ -41,6 +41,6 @@ fn parallel_branch_lists_never_trip_over_a_dropped_lease() {
             );
         }
     }
-    std::fs::remove_dir_all(&home).unwrap();
+    remove_home(&home);
     std::fs::remove_dir_all(&source).unwrap();
 }

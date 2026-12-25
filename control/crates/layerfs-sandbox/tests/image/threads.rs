@@ -168,9 +168,10 @@ fn thread_limit_refused_docker_measure_fails_listing_instead_of_returning_compre
         eprintln!("NOT_RUN thread_limit: only Linux, through prlimit, denies a copy its threads");
         return;
     };
-    // `image ls` and `image inspect` run sequentially (2 readers + shell + `tr` <= 6);
-    // `measure` spawns 8 worker threads plus readers, hitting the cap inside measure.
-    parent.deny_all_but(6);
+    // `image ls` and `image inspect` take two readers each; `measure` then
+    // wants 8 workers with two readers each and gets 6, so the refusal comes
+    // inside it, at a worker or at a reader.
+    parent.admit_only(4 + 6);
     assert_eq!(
         parent.limited(),
         "ls=true inspect=true available=false reason=error rows=0"

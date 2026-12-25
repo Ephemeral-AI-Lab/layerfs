@@ -1,16 +1,15 @@
 //! One bounded maintenance step under a held Workspace lock: the overlay's
-//! own turn (at most one page of 14 payload cells or 64 rows) in its own
+//! own turn (at most one page of 64 KiB of payload or 64 rows) in its own
 //! transaction, counted only in the maintenance totals.
 use super::super::{
     jobs::retain_panic,
-    state::{elapsed, HandBack, Shared, State},
+    state::{HandBack, Shared, State},
+    work::Running,
 };
-use crate::{JobWork, ServiceClass};
 use layerfs_overlay::{OpenDisposals, Overlay, OverlayError, CELL_BYTES, RUN_BYTES, WRITE_WINDOW};
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{atomic::Ordering, Arc, LockResult, MutexGuard},
-    time::Instant,
 };
 
 /// Mutation bytes that may stay unmatched before a mutation helps. It bounds
@@ -19,40 +18,56 @@ const OWED_LIMIT: u64 = 8 << 20;
 /// The least a mutation is charged and a step is credited, so one step always
 /// matches at least one mutation that wrote no or little payload.
 const OWED_FLOOR: u64 = CELL_BYTES as u64;
-/// The most steps one mutation runs. A step of a dense layer drops one run,
+/// The most steps one mutation runs. A step of a dense layer drops two runs,
 /// so this is twice what matches the largest write.
-const HELP_STEPS: usize = 2 * WRITE_WINDOW / RUN_BYTES;
+const HELP_STEPS: usize = WRITE_WINDOW / RUN_BYTES;
 /// While a queue waits and the file can grow by less than this, a mutation
 /// runs the queue out first (`make_room`).
 const ROOM_FLOOR: u64 = 64 << 20;
 
-/// Whether a step of this Workspace can run: its connection serves, no
-/// unmount holds it, no failure stopped it and work may be ready.
-fn ready(shared: &Shared, state: &State) -> bool {
-    !state.stopping
+/// The connection a step of this Workspace can run on: it serves, no unmount
+/// holds it and no failure stopped it.
+fn serving<'a>(shared: &Shared, state: &'a State) -> Option<&'a Overlay> {
+    let serves = !state.stopping
         && state.failure.is_none()
         && state.maintenance_error.is_none()
-        && shared.held.load(Ordering::Acquire) == 0
-        && state
-            .db
-            .as_deref()
-            .is_some_and(Overlay::maintenance_pending)
+        && shared.held.load(Ordering::Acquire) == 0;
+    state.db.as_deref().filter(|_| serves)
 }
-/// Whether a step may run now: `ready`, and no deferred job left the queue
-/// for later.
+/// Whether a step may run now: work may be ready, and no deferred job left
+/// the queue for later.
 pub fn due(shared: &Shared, state: &State) -> bool {
-    !shared.deferred.load(Ordering::Acquire) && ready(shared, state)
+    !shared.deferred.load(Ordering::Acquire)
+        && serving(shared, state).is_some_and(Overlay::maintenance_pending)
+}
+/// Before a capture: maintenance that stopped because the disk was full may
+/// go on, since there may be room again and a capture can wait for nothing
+/// else than its next step. That step was rolled back as a whole, so the
+/// queue is what it was, and the reclaim thread takes the same item when the
+/// capture hands the queue over. A capture asks once, before it waits: a step
+/// refused again is retained again and ends the capture. Every other failure
+/// stays, and so does this one in an engine that has closed itself since, or
+/// while an unmount holds the queue and no step would run.
+pub fn ask_again(shared: &Shared, state: &mut State) {
+    let full = |cause: &Arc<OverlayError>| cause.is_no_space();
+    let open = |db: &Overlay| !db.quarantined();
+    if state.maintenance_error.as_ref().is_some_and(full)
+        && state.db.as_deref().is_some_and(open)
+        && shared.held.load(Ordering::Acquire) == 0
+    {
+        state.maintenance_error = None;
+    }
 }
 /// Whether a mutation runs the queue before itself: work is ready and the
-/// file has little room to grow. What a deferred job left counts too, since
-/// the space is needed now. A space observation that fails counts as room:
-/// the mutation then reports its own outcome.
+/// file has little room to grow. What a deferred job left counts too, and
+/// what forgotten files still hold, since the space is needed now. A space
+/// observation that fails counts as room: the mutation then reports its own
+/// outcome.
 fn short(shared: &Shared, state: &State) -> bool {
-    ready(shared, state)
-        && state
-            .db
-            .as_deref()
-            .is_some_and(|db| db.space_below(ROOM_FLOOR).unwrap_or(false))
+    serving(shared, state).is_some_and(|db| {
+        (db.maintenance_pending() || db.releases_waiting())
+            && db.space_below(ROOM_FLOOR).unwrap_or(false)
+    })
 }
 /// Before a mutation on a nearly full device: steps, one per hold, while
 /// space is short, so the pages a truncate or unlink left queued are reused
@@ -66,9 +81,8 @@ pub fn make_room<'a>(
     while short(shared, &state) {
         let (progressed, disposals) = step_locked(&mut state);
         state.work.maintenance_caller_jobs = state.work.maintenance_caller_jobs.saturating_add(1);
-        drop(state);
+        shared.leave(state);
         drop(disposals);
-        shared.changed.notify_all();
         state = shared.foreground(|| shared.state.lock())?;
         if !progressed {
             break;
@@ -78,35 +92,28 @@ pub fn make_room<'a>(
 }
 /// Runs one step of a `due` Workspace. Returns whether it progressed, and the
 /// detached reply allocations the caller drops after the lock. A failed step
-/// is retained as the maintenance failure and never repeated.
+/// is retained as the maintenance failure and no step follows it, unless it
+/// was refused for lack of space and a capture asks again (`ask_again`).
 pub fn step(state: &mut State) -> (bool, OpenDisposals) {
-    let Some(db) = state.db.as_deref() else {
+    let State {
+        db: Some(db),
+        work,
+        cursor,
+        ..
+    } = &mut *state
+    else {
         return (false, OpenDisposals::default());
     };
-    let start = Instant::now();
     #[cfg(feature = "daemon-fault")]
     super::fault::hit(super::fault::FaultPoint::StepBeforeMaintain);
-    let sql = db.diagnostics();
-    let allocation = db.allocation_work();
-    let payload = db.payload_work();
-    let step = catch_unwind(AssertUnwindSafe(|| db.maintain(state.cursor)));
+    let running = Running::begin(db);
+    let step = catch_unwind(AssertUnwindSafe(|| db.maintain(*cursor)));
     // False is exact: nothing is left that debt could stand for.
     let empty = !db.maintenance_pending();
-    let sql = db.diagnostics().since(&sql);
-    let allocation = db.allocation_work().since(allocation);
-    let payload = db.payload_work().since(payload);
     #[cfg(feature = "daemon-fault")]
     super::fault::hit(super::fault::FaultPoint::StepAfterMaintain);
     let disposals = db.take_open_disposals();
-    let mut work = JobWork {
-        jobs: 1,
-        hold_ns: elapsed(start),
-        ..JobWork::default()
-    };
-    work.sql.accumulate(sql);
-    work.allocation = allocation;
-    work.payload = payload;
-    state.record(ServiceClass::General, &work, true);
+    work.maintenance(&running.end(db), db);
     let progressed = match step {
         Ok(Ok(Some(step))) => {
             state.cursor = step.cursor;
@@ -181,9 +188,8 @@ fn guarded_step(
             (false, OpenDisposals::default())
         }
     };
-    drop(state);
+    shared.leave(state);
     drop(disposals);
-    shared.changed.notify_all();
     keep_going
 }
 /// The reclaim thread's turn: one step, unless a caller waits for the lock.

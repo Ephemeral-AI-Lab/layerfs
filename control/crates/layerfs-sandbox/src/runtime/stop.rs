@@ -6,10 +6,9 @@
 //!   `<sandbox cgroup>/ws-<workspace id>/exec-<exec id>`. Cancel sends
 //!   `SIGTERM` to its processes, waits up to the grace, then writes
 //!   `cgroup.kill` and checks it is empty; a child that left its process
-//!   group ends too. Once it is empty, the cancel removes the group (and
-//!   its Workspace's, when that is empty too): the run that waited for the
-//!   command removes it only if nothing else of it was left when the
-//!   command ended, and a signalled child may end after that.
+//!   group ends too. Once it is empty, the cancel removes the group: the run
+//!   that waited for the command removes it only if nothing else of it was
+//!   left when the command ended, and a signalled child may end after that.
 //! - `Group { pgid, leader }` (`process`): the command's own process
 //!   group, known by its leader (id, start time, boot) against id reuse.
 //!   Cancel sends `SIGTERM` to the group, waits up to the grace, then

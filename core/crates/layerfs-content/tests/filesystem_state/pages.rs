@@ -333,3 +333,74 @@ fn page_widths_running_total_matches_the_recorded_partition() {
         );
     }
 }
+
+/// Every serial of a directory of `count` names in name order, its leaf pages
+/// 32 a demand: exactly as many demands as that takes, and not one less.
+#[test]
+fn all_serials_are_read_with_neighbouring_leaves_together() {
+    use layerfs_content::filesystem::tree::directory::{list_after, visit_serials};
+    use layerfs_content::filesystem::DirectoryRoot;
+    // One page; one branch over some 50 leaves; and names of 255 bytes, whose
+    // branches name so few leaves that there are several of them.
+    for (count, wide, levels) in [(300_usize, false, 1), (10_000, false, 2), (3_000, true, 3)] {
+        let mut store = TreeStore::new();
+        let root = with_objects(&mut store, |objects| {
+            let base = empty_directory(objects)?;
+            let changes = (0..count).map(|index| {
+                let short = format!("entry-{index:05}");
+                let long = format!("{short}{}", "n".repeat(255 - short.len()));
+                Ok((
+                    name(if wide { &long } else { &short }),
+                    Some(index as u64 + 1),
+                ))
+            });
+            let mut none = |_: Option<u64>, _: Option<u64>| Ok(());
+            let scratch = MAXIMUM_SCRATCH_BYTES;
+            Ok(apply_bindings(objects, Some(base), changes, scratch, &mut none)?.0)
+        })
+        .expect("build");
+        let root = DirectoryRoot(root.0);
+        // `partition` reports a page as two numbers.
+        let pages: Vec<usize> = partition(&store, root.0)
+            .iter()
+            .map(|level| level.len() / 2)
+            .collect();
+        assert_eq!(pages.len(), levels, "{count}");
+
+        let walk = |demands: u64| {
+            let reader = support::filesystem::FailingReader::new(&store, demands);
+            let mut serials = Vec::new();
+            visit_serials(&reader, root, |serial| {
+                serials.push(serial);
+                Ok(())
+            })
+            .map(|()| serials)
+        };
+        // Every branch page alone, and the leaves of all in groups of 32 that
+        // a branch page can cut short.
+        let above: usize = pages[..levels - 1].iter().sum();
+        let least = (above + pages[levels - 1].div_ceil(32)) as u64;
+        let demands = (1..).find(|demands| walk(*demands).is_ok()).unwrap();
+        let cut = levels
+            .checked_sub(2)
+            .map_or(0, |level| pages[level] as u64 - 1);
+        assert!(
+            (least..=least + cut).contains(&demands),
+            "{count}: {demands} demands for {pages:?}"
+        );
+        let limit = usize::MAX;
+        let listed = list_after(&store, root, None, limit, limit, &mut Default::default());
+        let listed: Vec<u64> = listed
+            .expect("list")
+            .entries
+            .iter()
+            .map(|(_, s)| *s)
+            .collect();
+        assert_eq!(listed.len(), count);
+        assert!(walk(demands).unwrap() == listed, "{count}");
+        assert!(matches!(
+            walk(demands - 1),
+            Err(ContentError::MissingObject)
+        ));
+    }
+}

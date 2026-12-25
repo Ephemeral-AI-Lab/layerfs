@@ -111,7 +111,7 @@ entry; a staged copy it cleaned alone leaves its refusal.
 | One attempt per part; after the first failure no new part is sent, parts in flight are waited for, and that failure is the copy's. A certain failure discards the copy with one more request; a lost part answer leaves the copy and names it | [`parts.rs`](../../../../control/crates/layerfs-store/src/data/project/init/parts.rs) |
 | A copy that may remain (a lost part answer during `send`, an `Unavailable` worker after staging, or a lost answer of the Init itself) is named in the home's `log/uncertain.jsonl`: `{ at, call: "project.init", store, project, machine, copy, phase: "send" \| "install", deadline, message }`, `deadline` being when the lost request went out plus the Init's `timeoutMs`. A `send` `Unknown` (or `install` `Unavailable` with a staged copy) records an `init_staged` entry in Store `leftovers` before dropping the home entry, cleaned by `project delete`, `store compact`, `store move` or `store remove`. While an uncertain or dead-owner `project.init` entry remains, write and maintenance calls forward-settle it against Store truth (deleting the home entry if no stack exists, forward-forking `main` from `head_layer` if missing and completing the record, or stripping dead `op`), while read calls (`project.get`/`list`/`export`, `store.get`/`list`, doctors) leave it untouched ([`settle.rs`](../../../../control/crates/layerfs-store/src/data/project/record/settle.rs), [Leftovers](../doctor/checks.md#leftovers)) | [`send.rs`](../../../../control/crates/layerfs-store/src/data/project/init/send.rs) `log_left`, [`parts.rs`](../../../../control/crates/layerfs-store/src/data/project/init/parts.rs), [`run.rs`](../../../../control/crates/layerfs-store/src/data/project/init/run.rs), [`settle.rs`](../../../../control/crates/layerfs-store/src/data/project/record/settle.rs) |
 | The worker writes into `<root>/incoming/init-<id>`, takes no lease and opens no Store; paths stay inside the staging folder and go through no link; the folder is removed on every outcome it knows | [`staged.rs`](../../../../control/crates/layerfs-store/src/data/project/init/staged.rs) |
-| Carried: kind, permission bits, mtime, link target, file bytes. Not carried: owners, access times, extended attributes, hard links | [`tree.rs`](../../../../control/crates/layerfs-store/src/data/project/init/tree.rs) |
+| Carried: kind, permission bits, mtime, link target, file bytes. Not carried: owners, access times, extended attributes, hard links. A file's copy has as its access time a hash of what git compares of the source's file with its index ([project init](../../engine/project-init/README.md)) | [`tree.rs`](../../../../control/crates/layerfs-store/src/data/project/init/tree.rs) |
 
 Each worker frame (`project.stage`, `project.init`, `project.export`,
 `project.delete`, `project.delete.admit`, `project.delete.entry`,
@@ -153,7 +153,9 @@ process, SQLite behind a worker
 
 `project.delete(project)` retires project `project` in its Store, here or in
 the Store's worker, and removes only the caller's home entry; other projects
-stay. The Stack's marker (`mark_stack_deleted`) is the commit point, so a
+stay. A hint-less worker delete removes the entry whose record names that
+Stack. The Store-name fallback applies only when no entry names that Stack
+and the Store-named record has no usable Stack id ([delete/worker.rs](../../../../control/crates/layerfs-store/src/data/project/delete/worker.rs)). The Stack's marker (`mark_stack_deleted`) is the commit point, so a
 lost reply is finished by a same-home retry of the durable intent, whose
 Store side classifies the marker as `Marked`, `Retired` or `Absent`. It is
 refused `Busy` while a Sandbox of the project is recorded

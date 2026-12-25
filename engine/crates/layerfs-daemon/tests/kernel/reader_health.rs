@@ -292,13 +292,14 @@ fn quarantine(provider: &StorageProvider, root: ObjectId) {
     ));
 }
 
-/// FP-27, the marker at the READ step. The READ whose own demand observes
-/// the quarantined reader is answered `EIO` and ends by itself; the same
-/// descriptor is then read exactly; the mount's failed-demand record counts
-/// one with that original cause; nothing is retained and the mount keeps
-/// serving, with no further demand on the quarantined reader.
+/// FP-27 (#394 pool form): the READ whose own demand observes the quarantined
+/// pool reader #1 is answered `EIO` and ends by itself; reader #1 stays
+/// quarantined on the daemon pool with its original cause and never serves
+/// another statement. The same descriptor and its sibling then borrow healthy
+/// pooled readers and read exactly, and both Workspaces unmount cleanly while
+/// the pool keeps reader #1's failure until Store exit.
 #[test]
-fn fp27_a_quarantined_workspace_reader_is_never_reopened_or_borrowed_by_its_sibling() {
+fn fp27_a_quarantined_pool_reader_is_excluded_and_later_reads_borrow_healthy_ones() {
     let fx = Fx::new("fp27-owned-reader");
     let ready = fx.harness.mount(1);
     let mounted = Mounted(ready.directory.clone());
@@ -313,7 +314,14 @@ fn fp27_a_quarantined_workspace_reader_is_never_reopened_or_borrowed_by_its_sibl
         .effective_root;
     let file = Arc::new(direct(&root(&ready).join(COLD[0].0)));
     assert!(quiet(&fx.harness, ready.token));
-    assert_eq!(fx.store.read_work().readers, 3); // control and two mounted readers
+    // Both mounts share one pooled reader (index 1) beside control (index 0).
+    assert_eq!(
+        fx.store.read_work().readers,
+        2,
+        "{:?}",
+        fx.store.read_work()
+    );
+    assert_eq!(fx.readers.lock().unwrap().len(), 2);
     quarantine(&fx.readers.lock().unwrap()[QUARANTINED], base);
     let observed = pread_apart(file.clone()).recv_timeout(WAIT).unwrap();
     assert_eq!(observed, Err(Some(Errno::EIO)));
@@ -326,13 +334,15 @@ fn fp27_a_quarantined_workspace_reader_is_never_reopened_or_borrowed_by_its_sibl
         layerfs_protocol::daemon::StoreSession::Quarantined,
     );
     assert!(matches!(first.as_ref(), PortError::Storage(error) if error.is_unknown_outcome()));
+    assert_eq!(fx.store.read_work().quarantined, 1);
     let stopped_at = fx.readers.lock().unwrap()[QUARANTINED]
         .diagnostics()
         .unwrap()
         .statements;
+    // The same file on the same mount borrows a healthy pooled reader now.
     assert_eq!(
         pread_apart(file.clone()).recv_timeout(WAIT).unwrap(),
-        Err(Some(Errno::EIO))
+        Ok(expected(0))
     );
     for (index, (name, _, _)) in COLD.iter().enumerate() {
         assert_eq!(
@@ -347,22 +357,23 @@ fn fp27_a_quarantined_workspace_reader_is_never_reopened_or_borrowed_by_its_sibl
             .diagnostics()
             .unwrap()
             .statements,
-        stopped_at
+        stopped_at,
+        "quarantined reader #1 ran no further statement"
     );
     assert!(Arc::ptr_eq(&fx.store.reader_failures()[0].1, &first));
+    assert_eq!(
+        fx.harness.service.store_session(),
+        layerfs_protocol::daemon::StoreSession::Quarantined,
+    );
     drop(file);
     assert!(quiet(&fx.harness, ready.token));
     fx.harness.unmount(&sibling);
     drop(sibling_mounted);
-    let failed_close = fx.harness.try_unmount(ready.token);
-    assert!(matches!(
-        failed_close,
-        Err(layerfs_daemon::workspace::Failure::Retained(_))
-    ));
-    assert!(mount_entry(&ready.directory).is_none()); // known detach, unknown reader retained
+    fx.harness.unmount(&ready);
+    assert!(mount_entry(&ready.directory).is_none());
     assert!(Arc::ptr_eq(&fx.store.reader_failures()[0].1, &first));
-    drop((failed_close, first, failures, mounted));
-    fx.finish(false);
+    drop((first, failures, mounted));
+    fx.finish(true);
 }
 
 // ------------------------------------------------------- Capacity retained

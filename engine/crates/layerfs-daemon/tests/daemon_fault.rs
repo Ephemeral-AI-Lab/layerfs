@@ -444,6 +444,60 @@ fn reclaim_step_panic_clears_poison_and_running_deletes_overlay_and_continues() 
     fixture.cleanup();
 }
 
+/// Only a step refused for lack of space is tried again by a later Commit: a
+/// fold stopped by anything else stays stopped, with the cause it had. The
+/// injected panic comes once, so a step tried again would succeed.
+#[test]
+fn a_fold_stopped_by_a_panic_is_not_tried_again_by_a_commit() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Fixture::new("daemon-fault-fold");
+    let token = mount_and_write(&fixture, 8, 1);
+    let operation = fixture.service.operation(token).unwrap();
+    let route = operation.workspace().route();
+    let client = fixture.sdk.owner.client();
+    let hold = client.hold_maintenance(route).unwrap();
+    let capture = operation.overlay().capture(route).unwrap();
+    operation.overlay().resolve_failed(route, capture).unwrap();
+    let kept = {
+        let _guard = arm_reclaim(ReclaimFaultPoint::StepBeforeMaintain);
+        drop(hold);
+        until("the fold step fails", || {
+            client.maintenance_failure().unwrap().is_some()
+        });
+        client.maintenance_failure().unwrap().unwrap()
+    };
+    let steps = fixture.maintenance();
+    for _ in 0..2 {
+        let refused = fixture
+            .service
+            .execute_control(&Request::Commit(CommitControl {
+                caller: None,
+                token,
+                force: false,
+                message: None,
+                expected: None,
+            }))
+            .expect_err("the fold a Commit waits for is stopped");
+        assert!(
+            format!("{refused:?}").contains("MaintenanceStopped"),
+            "{refused:?}"
+        );
+        let now = client.maintenance_failure().unwrap().unwrap();
+        assert!(Arc::ptr_eq(&kept, &now), "{kept:?} became {now:?}");
+    }
+    assert_eq!(fixture.maintenance(), steps, "a step ran");
+    drop(operation);
+    let unmounted = fixture
+        .service
+        .execute_control(&Request::Unmount(UnmountControl {
+            token,
+            discard: true,
+        }))
+        .expect("a stopped Workspace is unmounted with its changes discarded");
+    assert_eq!(unmounted.reply, Reply::Unmounted(token));
+    fixture.cleanup();
+}
+
 #[test]
 fn make_room_panic_preserves_state_lock_and_allows_unmount() {
     let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());

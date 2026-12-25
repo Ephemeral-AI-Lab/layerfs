@@ -1,5 +1,6 @@
 //! Immutable base facts for one owned source, fetched outside the SQL owner.
-use crate::{BaseStat, BaseView, SourceView, WorkspaceError, WorkspaceResult};
+use crate::base::inode_memo::Extent;
+use crate::{BaseView, SourceView, WorkspaceError, WorkspaceResult};
 use layerfs_content::filesystem::{PathName, Resolved};
 use layerfs_content::object::inode_leaf::InodeKind as BaseKind;
 use layerfs_content::ContentError;
@@ -122,44 +123,68 @@ impl BaseView {
     /// The base inode as a complete local value, or None when the base has no
     /// such serial. Directory entry counts come from the directory root page;
     /// child-directory counts are derived, or remembered, per content root.
-    fn base_inode(&self, serial: u64) -> WorkspaceResult<Option<Inode>> {
-        self.base_inode_from_stat(self.stat(serial))
+    pub(crate) fn base_inode(&self, serial: u64) -> WorkspaceResult<Option<Inode>> {
+        match self.known(serial) {
+            Ok((found, extent)) => self.local_inode(found, extent).map(Some),
+            Err(ContentError::PathNotFound) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
-    fn base_inode_from_stat(
+    /// The complete base inode `name` binds in the base directory `parent`,
+    /// or None when the base binds no such name.
+    pub(crate) fn base_binding(
         &self,
-        stat: WorkspaceResult<BaseStat>,
+        parent: u64,
+        name: &PathName,
     ) -> WorkspaceResult<Option<Inode>> {
-        let stat = match stat {
-            Ok(stat) => stat,
-            Err(WorkspaceError::Content(ContentError::PathNotFound)) => return Ok(None),
-            Err(error) => return Err(error),
+        match self.child_serial(parent, name) {
+            Ok(child) => self.base_inode(child),
+            // An absent or non-directory base parent binds no such name.
+            Err(ContentError::PathNotFound | ContentError::WrongLogicalRole) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+    /// One base inode as a complete local value, from its remembered extent
+    /// or a derived one.
+    fn local_inode(&self, found: Resolved, extent: Option<Extent>) -> WorkspaceResult<Inode> {
+        let Resolved { serial, value } = found;
+        let metadata = self.portable(value)?;
+        let extent = match extent {
+            Some(extent) => extent,
+            None => self.extent(found)?,
         };
-        let (kind, entries, subdirs) = match stat.value.kind {
-            BaseKind::RegularFile => (InodeKind::File, 0, 0),
-            BaseKind::Symlink => (InodeKind::Symlink, 0, 0),
-            BaseKind::Directory => {
-                let entries = self.entries(stat.value)?;
-                let subdirs = self.subdirs_among(stat.value, entries)?;
-                (InodeKind::Directory, entries, subdirs)
-            }
+        let (size, entries, subdirs) = match extent {
+            Extent::Length(length) => (length, 0, 0),
+            Extent::Entries { all, directories } => (0, all, directories),
         };
-        Ok(Some(Inode {
-            serial: stat.serial,
-            kind,
-            mode: u16::try_from(stat.metadata.mode)
+        Ok(Inode {
+            serial,
+            kind: match value.kind {
+                BaseKind::RegularFile => InodeKind::File,
+                BaseKind::Symlink => InodeKind::Symlink,
+                BaseKind::Directory => InodeKind::Directory,
+            },
+            mode: u16::try_from(metadata.mode)
                 .map_err(|_| ContentError::InvalidRecord("portable metadata"))?,
-            mtime_seconds: stat.metadata.mtime_seconds,
-            mtime_nanoseconds: stat.metadata.mtime_nanoseconds,
-            nlink: stat.value.namespace_ref_count,
-            size: stat.logical_len,
-            inherited_cutoff: stat.logical_len,
+            mtime_seconds: metadata.mtime_seconds,
+            mtime_nanoseconds: metadata.mtime_nanoseconds,
+            nlink: value.namespace_ref_count,
+            size,
+            inherited_cutoff: size,
             born: 0,
             entries,
             subdirs,
-        }))
+        })
     }
-    fn base_child(&self, parent: u64, name: &PathName) -> WorkspaceResult<Option<Resolved>> {
-        match self.child(parent, name) {
+    /// The base inode `name` binds in `parent`, with what an earlier stat
+    /// derived from it while that is remembered.
+    fn base_child(
+        &self,
+        parent: u64,
+        name: &PathName,
+    ) -> WorkspaceResult<Option<(Resolved, Option<Extent>)>> {
+        let serial = self.child_serial(parent, name);
+        match serial.and_then(|serial| self.known(serial)) {
             Ok(child) => Ok(Some(child)),
             // An absent or non-directory base parent binds no such name.
             Err(ContentError::PathNotFound | ContentError::WrongLogicalRole) => Ok(None),
@@ -199,29 +224,35 @@ impl BaseView {
                     facts.directory_entries.push((
                         parent,
                         name.clone(),
-                        child.map(|found| found.serial),
+                        child.map(|(found, _)| found.serial),
                     ));
-                    let Some(child) = child else {
+                    let Some((child, extent)) = child else {
                         continue;
                     };
                     let mut current = child.serial;
                     if facts.inode(current).is_none() {
-                        if child.value.kind == BaseKind::RegularFile
-                            && !self.client().remembers_length(child.value.content_root)
-                        {
-                            self.provide_sibling_lengths(parent, &name, child)?;
+                        let root = child.value.content_root;
+                        match child.value.kind {
+                            BaseKind::RegularFile
+                                if extent.is_none() && !self.client().remembers_length(root) =>
+                            {
+                                self.provide_sibling_lengths(parent, &name, child)?;
+                            }
+                            BaseKind::Directory if !self.client().lists_nothing(root) => {
+                                self.walk_to(parent, &name, current);
+                            }
+                            _ => {}
                         }
-                        let stat = self.stat_resolved_with_lengths(child, self.client().as_ref());
-                        facts
-                            .inodes
-                            .push((current, self.base_inode_from_stat(stat)?));
+                        let inode = self.local_inode(child, extent)?;
+                        facts.inodes.push((current, Some(inode)));
                     }
                     for step in rest.unwrap_or(&[]) {
                         if facts.name(current, step).is_some() {
                             break;
                         }
                         facts.make_room();
-                        let next = self.base_child(current, step)?.map(|found| found.serial);
+                        let next = self.base_child(current, step)?;
+                        let next = next.map(|(found, _)| found.serial);
                         facts.directory_entries.push((current, step.clone(), next));
                         match next {
                             Some(next) => current = next,

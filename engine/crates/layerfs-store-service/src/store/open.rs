@@ -254,8 +254,8 @@ pub fn open_store(
     )
     .map(|opened| opened.store)
 }
-/// One control reader opens at startup. Each Workspace reader opens once at bind,
-/// never in the middle of a request. Persistence verifies its 2 MiB page cache.
+/// A control reader opens at startup on SQLite (lazily on PostgreSQL). Each
+/// demand borrows a pooled reader per request; mount opens none.
 pub fn open_store_observed(
     config: impl Into<layerfs_persistence::StoreSelection>,
     binding: &[u8],
@@ -408,10 +408,11 @@ pub(crate) fn open_postgres_read_only(
 
 /// A PostgreSQL Store (#506): one writer session, checked as `selection`
 /// says, and read-only sessions with the light check (#63), each observed as
-/// on SQLite. Readers are shared (#64): the control reader opens at its first
-/// use, and an unmounted Workspace's healthy reader serves the next mount,
-/// so the daemon holds at most the writer, its lane connection, the control
-/// reader, one reader per mounted Workspace and `IDLE_READERS` idle ones.
+/// on SQLite. Readers are lent per demand from a daemon-wide pool capped at
+/// `POOL_CAP`: the control reader opens at its first use, `prefill_reader`
+/// opens at most one idle reader after readiness, and idle pool readers are
+/// trimmed to `POOL_MIN` at last unmount, so PostgreSQL connections stay
+/// independent of mounted Workspace count.
 /// A merge's records never reach the server: they spill to the folder
 /// application assembly sets ([`Store::set_merge_scratch`]).
 fn open_postgres(
@@ -448,8 +449,10 @@ fn open_postgres(
         }
         let provider: Weak<dyn Observed> = Arc::downgrade(&opened.storage) as Weak<_>;
         let session = opened.storage.clone();
+        let stop = opened.storage.stopper();
         let reader = StoreReader::new(Storage::new(opened.storage)?, Arc::new(opened.history))
             .with_usable(move || session.usable())
+            .with_stop(stop)
             .reopening();
         observe(&registry, index, provider, reader)
     });

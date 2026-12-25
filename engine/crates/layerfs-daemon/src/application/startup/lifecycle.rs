@@ -74,7 +74,7 @@ pub struct Application {
     pub(crate) session: super::session::SessionFacts,
     /// Commits answered and unmounts, after which the daemon process gives
     /// freed heap memory back once quiet (layerfs-project#352).
-    pub(crate) quiet: Arc<super::trim::Quiet>,
+    pub(crate) quiet: Arc<layerfs_os::process::heap::Quiet>,
 }
 
 impl Drop for Application {
@@ -186,7 +186,7 @@ impl Application {
                 authority,
             } => Some((
                 layerfs_persistence::StoreSelection::Postgres(
-                    postgres(url, schema, synchronous_commit).with_deferred_pooler_probe(),
+                    postgres(url, schema, synchronous_commit).with_mounts(),
                 ),
                 authority.binding.as_slice(),
                 authority.cursor_key,
@@ -203,8 +203,8 @@ impl Application {
                 ReservationBlocks::default(),
             ) {
                 Ok(mut opened) => {
-                    // #768: the daemon mounts, so its writer prepares the
-                    // mount and unmount statements now, in one flight.
+                    // #768: the daemon mounts, so the statements of its
+                    // mounts and Commits are prepared now.
                     if let Err(cause) = opened.prepare_mounts() {
                         return Err(ApplicationError::AfterOverlay {
                             owner: Box::new(owner),
@@ -252,6 +252,7 @@ impl Application {
                 })
             }
         };
+        let quiet = Arc::default();
         let service = existing.as_ref().map(|opened| {
             super::serving::service(
                 opened.store.clone(),
@@ -260,6 +261,7 @@ impl Application {
                 export.as_ref(),
                 l.serial_low_water,
                 &setup.overlay,
+                &quiet,
             )
         });
         let phase = if service.is_some() {
@@ -290,7 +292,7 @@ impl Application {
             changed: Condvar::new(),
             fences: Table::new((0..count).map(|_| None).collect()),
             session: super::session::SessionFacts::default(),
-            quiet: Arc::default(),
+            quiet,
         }))
     }
     /// Copies actual startup facts. It never opens/refreshes a Store or claims FUSE Ready;
@@ -366,8 +368,14 @@ impl Application {
                 .wait(state)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
-        let (status, session) = self.observation(&state);
+        let (mut status, session) = self.observation(&state);
         drop(state);
+        // The reserved slot closes after one request, so the caller is told
+        // now: what it would send after that could not be told from a
+        // request that was lost.
+        if class == SlotClass::Reserved && status.phase == DaemonPhase::ControlReady {
+            status.phase = DaemonPhase::Recovery;
+        }
         Ok(finished(status, session))
     }
     /// The bounded retained-failure store, pruned at this observation.
@@ -413,8 +421,8 @@ fn store_failure(
 
 /// The PostgreSQL Store selected (#506): Store reads and writes go to the
 /// server. A Sandbox daemon opens it with the light check (#63): the schema
-/// was fully checked when its Store was connected, and the caller's reach
-/// check read its binding just before this daemon started.
+/// was fully checked when its Store was connected, and the light check
+/// compares its binding with the one this daemon was given.
 fn postgres_host(url: &str) -> String {
     let Some((_, rest)) = url.split_once("://") else {
         return String::new();

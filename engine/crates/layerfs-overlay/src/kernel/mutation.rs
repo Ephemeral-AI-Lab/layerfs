@@ -54,19 +54,18 @@ impl Overlay {
         let (kernel, key) = (Some(mount.owner), i64::from_be_bytes(request));
         let file = match (created, open) {
             (true, Some(writable)) => {
-                if let Some(file) = self.open.borrow().files.retained((mount.owner, key)) {
+                // Read first: a borrow in the condition would last through
+                // the other branch, which changes the same state.
+                let retained = self.open.borrow().files.retained((mount.owner, key));
+                if let Some(file) = retained {
                     Some(file)
                 } else {
-                    // One custody row write covers the lookup and the descriptor.
-                    self.insert_kernel_lookup_row(mount, serial, false, 1)?;
-                    let file = self.retain_file_row(kernel, key, serial, writable)?;
-                    self.file_ref(integer(serial)?, crate::ReferenceKind::Lookup, true)?;
-                    self.file_ref(integer(serial)?, crate::ReferenceKind::File, true)?;
-                    Some(file)
+                    self.insert_kernel_lookup(mount, serial, 1)?;
+                    Some(self.retain_file(kernel, key, serial, writable)?)
                 }
             }
             (true, None) => {
-                self.insert_kernel_lookup(mount, serial, false, 1)?;
+                self.insert_kernel_lookup(mount, serial, 1)?;
                 None
             }
             (false, open) => {
@@ -129,9 +128,7 @@ impl Overlay {
                     }
                 }
                 self.open.borrow_mut().parents.remove(serial);
-                if let Some((owner, _, false)) = self.kernel_lookup_row(mount, serial)? {
-                    self.drop_kernel_lookup(mount, serial, owner)?;
-                }
+                self.drop_kernel_lookup(mount, serial)?;
             }
         }
         if let KernelEffect::Open {
@@ -147,10 +144,8 @@ impl Overlay {
                     return Err(OverlayError::Invalid("kernel entry final"));
                 }
                 let key = i64::from_be_bytes(request);
-                self.insert_kernel_lookup_row(mount, serial, false, 1)?;
-                self.retain_file_row(Some(mount.owner), key, serial, writable)?;
-                self.file_ref(integer(serial)?, crate::ReferenceKind::Lookup, true)?;
-                self.file_ref(integer(serial)?, crate::ReferenceKind::File, true)?;
+                self.insert_kernel_lookup(mount, serial, 1)?;
+                self.retain_file(Some(mount.owner), key, serial, writable)?;
             }
         }
         Ok(())

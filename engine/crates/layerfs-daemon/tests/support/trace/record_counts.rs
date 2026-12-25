@@ -340,9 +340,9 @@ impl OverlayCapturedRuns for Counting<'_> {
         self.read("captured_inode");
         self.read_call(|| self.inner.captured_inode(reader, serial))
     }
-    fn captured_run_step(&self, cursor: CapturedRunCursor) -> WorkspaceResult<CapturedRunReply> {
-        self.read("captured_run_step");
-        self.read_call(|| self.inner.captured_run_step(cursor))
+    fn captured_runs(&self, cursor: CapturedRunCursor) -> WorkspaceResult<Vec<CapturedRunReply>> {
+        self.read("captured_runs");
+        self.read_call(|| self.inner.captured_runs(cursor))
     }
 }
 impl OverlayCapturedNamespace for Counting<'_> {
