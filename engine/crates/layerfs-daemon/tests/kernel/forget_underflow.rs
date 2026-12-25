@@ -494,8 +494,8 @@ fn refused_at_the_service(reduced: Reduced) {
     assert_eq!(
         (stopped.loops_configured, stopped.loops_joined),
         (
-            layerfs_fuse::RECEIVE_SLOTS as u16,
-            layerfs_fuse::RECEIVE_SLOTS as u16
+            layerfs_fuse::receive_slots() as u16,
+            layerfs_fuse::receive_slots() as u16
         ),
         "{stopped:?}"
     );

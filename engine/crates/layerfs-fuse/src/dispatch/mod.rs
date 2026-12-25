@@ -3,7 +3,7 @@ mod disposition;
 mod requests;
 mod work;
 pub use disposition::{
-    DispatchError, FailureView, RequestDisposition, RequestFuture, MAX_INPUT_BYTES, RECEIVE_SLOTS,
+    receive_slots, DispatchError, FailureView, RequestDisposition, RequestFuture, MAX_INPUT_BYTES,
 };
 pub use requests::{InputFailure, MountRequests, Received, RequestOwner};
 pub use work::MountWork;

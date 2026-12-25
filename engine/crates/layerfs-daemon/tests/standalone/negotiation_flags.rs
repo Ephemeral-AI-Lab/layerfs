@@ -42,12 +42,9 @@
 //! at or below the negotiated 131072 in both directions. The observation is
 //! the product's, at the callback; it is not an independent trace.
 //!
-//! Loops: section 8.1 said "Loops | 2" until 2026-10-10, when owner decision
-//! C-9 corrected it to the product's one receive loop per mount
-//! (`layerfs-fuse` `dispatch/types.rs`, `RECEIVE_SLOTS = 1`). The test asserts
-//! that the receipt, control Status and the process's own thread table agree
-//! on one. It counts every receive-loop thread of the process, so it is a
-//! binary of its own (#828): another test's mount would add to the count.
+//! Loops: the receipt, control Status and process thread table agree on the
+//! attach-time `layerfs_fuse::receive_slots()` count. This is a separate test
+//! binary (#828): another test's mount would add to the process thread count.
 #![cfg(target_os = "linux")]
 #[allow(dead_code)]
 #[path = "../support/kernel/fusectl.rs"]
@@ -428,7 +425,7 @@ fn fp2_the_ready_receipt_is_exactly_the_section_8_1_profile_with_every_forbidden
     assert_eq!(threads, usize::from(receipt.loops), "thread count");
     assert_eq!(
         usize::from(receipt.loops),
-        layerfs_fuse::RECEIVE_SLOTS,
+        layerfs_fuse::receive_slots(),
         "the mount's declared receive workers"
     );
     // Reported, not judged. The pinned library hides FUSE_INIT_EXT from the

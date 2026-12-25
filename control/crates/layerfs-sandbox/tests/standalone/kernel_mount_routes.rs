@@ -333,7 +333,7 @@ fn fresh_mounts_repeat_and_one_mount_sustains_uncached_work() {
     assert_eq!((after.retained, after.terminal), (0, 0));
     assert_eq!(
         (after.loops_entered, after.loops_exited),
-        (layerfs_fuse::RECEIVE_SLOTS as u16, 0),
+        (layerfs_fuse::receive_slots() as u16, 0),
         "same connection throughout"
     );
     whole_root(&root);

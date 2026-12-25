@@ -198,8 +198,8 @@ fn an_unmount_of_an_already_revoked_mount_keeps_exact_retained_custody() {
     assert_eq!(
         (work.loops_configured, work.loops_joined),
         (
-            layerfs_fuse::RECEIVE_SLOTS as u16,
-            layerfs_fuse::RECEIVE_SLOTS as u16
+            layerfs_fuse::receive_slots() as u16,
+            layerfs_fuse::receive_slots() as u16
         ),
         "{work:?}"
     );

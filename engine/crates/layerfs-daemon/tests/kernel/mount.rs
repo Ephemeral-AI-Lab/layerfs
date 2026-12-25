@@ -139,8 +139,8 @@ fn ready_mount_serves_the_complete_root_to_unregistered_access_then_drains() {
     // Ready evidence: kernel mount, negotiated profile and the loop serving.
     let receipt = ready.receipt;
     // The mount's declared receive workers.
-    const LOOPS: u16 = layerfs_fuse::RECEIVE_SLOTS as u16;
-    assert_eq!(receipt.loops, LOOPS);
+    let loops = layerfs_fuse::receive_slots() as u16;
+    assert_eq!(receipt.loops, loops);
     assert_eq!(receipt.abi_major, 7);
     assert_eq!((receipt.max_write, receipt.max_readahead), (131072, 131072));
     assert_eq!(
@@ -175,7 +175,7 @@ fn ready_mount_serves_the_complete_root_to_unregistered_access_then_drains() {
     let work = kernel.work.unwrap();
     assert_eq!(
         (work.loops_configured, work.loops_entered, work.loops_exited),
-        (LOOPS, LOOPS, 0)
+        (loops, loops, 0)
     );
     assert_eq!((work.active, work.retained), (0, 0));
 

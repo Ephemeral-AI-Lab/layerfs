@@ -1,7 +1,6 @@
 //! One attach attempt: direct mount, handshake and all-loop serving evidence.
 use super::state::{
     AttachFailure, AttachPhase, AttachRemainder, DetachAttempt, KernelSession, SessionConfig,
-    RECEIVE_LOOPS,
 };
 use crate::{
     attributes::Identity,
@@ -24,6 +23,8 @@ impl KernelSession {
         services: Arc<dyn MountServices>,
         identity: Identity,
     ) -> Result<Self, Box<AttachFailure>> {
+        // One observation decides spawn, readiness and all later receipts.
+        let receive_loops = crate::receive_slots();
         // An adopted directory is neither created nor removed here.
         let owned = !config.adopted;
         let unmounted = |phase, cause, directory: bool, queue: &MountRequests| {
@@ -123,6 +124,7 @@ impl KernelSession {
             drain_wait: config.drain_wait,
             invalidator: None,
             writeouts,
+            receive_loops,
         };
         let mut options = Config::default();
         // Kernel permission checks, not a library uid filter, decide access:
@@ -130,7 +132,7 @@ impl KernelSession {
         // mount owner; without it (user) only the owner's identity enters,
         // and a user mount that asked for it admits others too (#1207).
         options.acl = SessionACL::All;
-        options.n_threads = Some(RECEIVE_LOOPS);
+        options.n_threads = Some(receive_loops);
         // The session takes the only descriptor: losing it aborts the connection.
         let kernel = match Session::from_fd(filesystem, device, SessionACL::All, options) {
             Ok(kernel) => kernel,
@@ -169,7 +171,7 @@ impl KernelSession {
             Err(cause) => return Err(session.abandon(AttachPhase::Spawn, cause)),
         }
         let loops = monitor.wait_ready(config.ready_wait);
-        if loops.phase != SessionPhase::Serving || loops.entered != RECEIVE_LOOPS {
+        if loops.phase != SessionPhase::Serving || loops.entered != receive_loops {
             let cause = io::Error::other(format!("receive loops not serving: {loops:?}"));
             return Err(session.abandon(AttachPhase::Serving, cause));
         }
