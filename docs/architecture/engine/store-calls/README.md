@@ -466,7 +466,7 @@ not in `methods::call`, and in this repository only tests call it.
 | Merge on a Store without merge scratch | `BackendUnavailable` | [`store/open.rs`](../../../../engine/crates/layerfs-store-service/src/store/open.rs) |
 | Unknown method, bad argument | `UnknownMethod`, `InvalidInput` at the argument's first use | [`families/dispatch.rs`](../../../../engine/crates/layerfs-store-service/src/families/dispatch.rs), [`families/args.rs`](../../../../engine/crates/layerfs-store-service/src/families/args.rs) |
 | History errors | `HeadMoved`/`StackMoved` → `HeadMoved`; `Missing` → `NoSuchBranch`/`NoSuchCommit`/`NotFound`; `Busy`, `Capacity`; `UnknownOutcome` → `Unknown`; else `Failed` | [`src/lookup.rs`](../../../../engine/crates/layerfs-store-service/src/lookup.rs) |
-| Workspace errors in a change | `NoSuchPath`, `Exists`, `IsDirectory`, `NotDirectory`, `NotEmpty`, `InvalidInput`; no-space `Capacity`; anything else `Unknown` (Workspace kept) | [`change/mutation.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/mutation.rs) |
+| Workspace errors in a change | `NoSuchPath`, `Exists`, `IsDirectory`, `NotDirectory`, `NotEmpty`, `InvalidInput`; no-space `Capacity`; a busy Store `Busy`; anything else `Unknown` (Workspace kept) | [`change/mutation.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/mutation.rs) |
 
 ## Demonstration
 
