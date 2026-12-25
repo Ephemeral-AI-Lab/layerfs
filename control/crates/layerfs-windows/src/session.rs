@@ -212,23 +212,48 @@ pub fn serve(
             reply(client, result);
         }
     })();
-    let finish = (|| -> Result<String> {
+    // Drive::drop has joined the dispatcher. An error after attachment is
+    // not permission to unlink the namespace or forget its registration.
+    let preserve = attached && run.is_err();
+    let cleanup = (|| -> Result<()> {
         owner.client().kernel_revoke(route, mount)?;
+        if preserve {
+            owner.client().call(
+                route,
+                layerfs_store_service::ServiceClass::General,
+                None,
+                move |db| db.windows_preserve_on_close(mount),
+            )?;
+        }
+        // Still release readers and the Store's mount intent on failure.
         workspace.close()?;
         drop(workspace);
-        owner.client().retire_namespace(route.namespace())?;
+        if !preserve {
+            owner.client().retire_namespace(route.namespace())?;
+        }
         drop(opened);
+        // stop closes remaining connections without authorizing deletion.
         owner.stop()?;
+        if preserve {
+            return Ok(());
+        }
         if registered {
             fs::remove_file(endpoint)?;
         }
         drop(lease);
-        if run.is_ok() || !attached {
-            fs::remove_file(dir.join("owner.lock"))?;
-            fs::remove_file(overlay)?;
-            fs::remove_dir(dir)?;
+        fs::remove_file(dir.join("owner.lock"))?;
+        fs::remove_file(overlay)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    })();
+    let finish = (|| -> Result<String> {
+        if let Err(original) = run {
+            return match cleanup {
+                Ok(()) => Err(original),
+                Err(e) => Err(format!("{original}; host cleanup failed: {e}").into()),
+            };
         }
-        run?;
+        cleanup?;
         if forced {
             return Ok(format!("forced discard host:{name}"));
         }

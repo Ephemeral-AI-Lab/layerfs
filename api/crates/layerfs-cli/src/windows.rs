@@ -312,7 +312,10 @@ pub fn main(words: Vec<String>) -> ExitCode {
                     options,
                 )
             }) {
-                println!("ERR {e}");
+                // The launcher may have closed the readiness pipe. Keep the
+                // original error exit even when there is no reader for it.
+                use std::io::Write;
+                let _ = writeln!(std::io::stdout(), "ERR {e}");
                 return ExitCode::from(125);
             }
             return ExitCode::SUCCESS;

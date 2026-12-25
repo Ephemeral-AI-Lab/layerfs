@@ -56,6 +56,14 @@ run the following from LayerFS.
 .\engine\crates\layerfs-winfsp\verify-jsoncpp.ps1 -Source D:\src\jsoncpp -Drive R:
 ~~~
 
+For separate 115-second limits on configure, each build and each CTest run,
+start with a new, empty `-Fixture` directory. Invoke the script once per
+`-Stage` in order, keeping the same drive, device type, source and fixture.
+Use `Setup`, `Configure`, `Full`, `TestFull`, `Incremental`, `TestIncremental`
+and `Publish`. The script keeps the same mount until publication. Stop on
+the first failure. If a timeout interrupts cleanup, inspect `host:cpp`
+with `LAYERFS_ROOT` set to this test fixture.
+
 The script verifies the revision, archives the tracked files into a fresh
 fixture and configures the Visual Studio 17 2022 generator on the mount.
 MSBuild builds ALL_BUILD in Release x64. The second Build changes only
@@ -166,6 +174,13 @@ and owner transfers are refused. Close handles and writable views before
 Commit.
 
 ### Recover after a host process exits
+
+A host that exits with an error after attachment keeps its registration
+even if the launcher lost the readiness reply. Check the original mount
+name before launching a new Workspace. For a stopped owner with a valid
+recovery record, use the same procedure as for an abrupt process exit.
+The release test `verify-host-error.ps1` exercises this case with a free
+drive, with optional `-NetworkVolume`.
 
 To recover **uncommitted** edits, try this explicit operation first.
 

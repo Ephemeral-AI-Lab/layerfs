@@ -10,7 +10,8 @@ $ErrorActionPreference = 'Stop'
 if ($Smb -and $NetworkVolume) {throw 'Choose SMB or WinFsp network mode'}
 $all=$Stage -eq 'All'
 if ($Smb -and $all) {throw 'Run SMB in bounded stages from Setup through Publish'}
-if (!$all -and (!$Smb -or !$Fixture)) { throw 'Staged runs require -Smb and -Fixture' }
+if (!$all -and !$Fixture) { throw 'Staged runs require -Fixture' }
+$runMode="$Drive smb=$([bool]$Smb) acl=$([bool]$FileAcls) network=$([bool]$NetworkVolume)"
 if (!$Child) {
     $start = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
     $start.UseShellExecute = $false
@@ -51,12 +52,12 @@ if ($all) {
     $state="$root\next.txt"
     if ($Stage -eq 'Setup') {
         if (Get-ChildItem -LiteralPath $root -Force) {throw 'Setup needs an empty fixture'}
-    } elseif ([IO.File]::ReadAllText($state) -cne "$Drive $Stage") {
+    } elseif ([IO.File]::ReadAllText($state) -cne "$runMode $Stage") {
         throw 'Wrong fixture, drive or stage'
     }
 }
 function Complete-Stage([string]$Next) {
-    if (!$all) { [IO.File]::WriteAllText($state,"$Drive $Next") }
+    if (!$all) { [IO.File]::WriteAllText($state,"$runMode $Next") }
 }
 $env:LAYERFS_ROOT=$root
 $env:LAYERFS_CALLER='verify-jsoncpp'

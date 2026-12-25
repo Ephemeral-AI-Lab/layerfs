@@ -197,6 +197,17 @@ uncommitted SQL transactions are replayed. A rejected validation leaves the
 old registration in place. A successful recovery keeps the old directory
 for inspection and requires an explicit Commit to publish restored edits.
 
+A failed host can also unwind normally after attaching the drive, for
+example if the launcher closes its readiness pipe. After the dispatcher
+joins, the host revokes the mount and closes the Workspace to release
+Store readers and the mount intent. Only this error path asks the overlay
+to keep an already valid boundary across a change to the in-memory closed
+flag. A write still invalidates the record. Stopping the owner without
+terminal retirement leaves the numbered database, lease file and endpoint
+for explicit recovery. A successful unmount or discard retires the namespace
+and removes the live registration. Failure to acknowledge readiness does
+not imply that the drive was never attached.
+
 The overlay remains MEMORY/OFF/EXCLUSIVE. Recovery is for a host process
 exit at a completed boundary. Application buffers, kernel pages that have
 not reached LayerFS, in-flight operations, machine resets and power loss

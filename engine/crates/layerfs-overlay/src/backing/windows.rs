@@ -33,6 +33,7 @@ pub(super) struct Recovery {
     lease: File,
     identity: (u64, u64),
     invalid: bool,
+    preserve_on_close: bool,
 }
 
 fn identity(path: &Path) -> Result<(u64, u64)> {
@@ -118,8 +119,24 @@ impl Overlay {
             lease,
             identity: identity(Path::new(file))?,
             invalid: true,
+            preserve_on_close: false,
         }));
         self.finish_record(None)
+    }
+
+    /// Preserve an existing boundary across logical close after the failed
+    /// host has detached. SQL writes still invalidate the record as usual.
+    pub fn windows_preserve_on_close(&self, mount: crate::KernelMount) -> Result<()> {
+        self.live()?;
+        if self.open.borrow().mount != Some((mount, true)) {
+            return Err(Error::Stale);
+        }
+        self.recovery
+            .borrow_mut()
+            .as_mut()
+            .ok_or(Error::Stale)?
+            .preserve_on_close = true;
+        Ok(())
     }
 
     /// Bind the side record to the SQL publication, including overwrites
@@ -157,11 +174,22 @@ impl Overlay {
         let Some(after) = self.workspace.get() else {
             return Ok(());
         };
-        let Some(invalid) = self.recovery.borrow().as_ref().map(|r| r.invalid) else {
+        let Some((invalid, preserve)) = self
+            .recovery
+            .borrow()
+            .as_ref()
+            .map(|r| (r.invalid, r.preserve_on_close))
+        else {
             return Ok(());
         };
         if !invalid
+            && !self.quarantined.get()
             && before.is_some_and(|mut b| {
+                // Closing admission alone changes no recoverable data. Never
+                // manufacture a boundary for a torn or quarantined overlay.
+                if preserve {
+                    b.closed = after.closed;
+                }
                 b.base_readers = after.base_readers;
                 b == after
             })
