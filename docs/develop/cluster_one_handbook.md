@@ -684,7 +684,8 @@ on a shared WAL file is a provisioning fact and cannot be detected at open.
 Opening supports schemas1–3 and acquisition variants4–6 without migration.
 Retired PayloadSegments schemas7/10 remain refused; the historical
 [withdrawal](https://github.com/Ephemeral-AI-Lab/layerfs/blob/af2ad92bce866b4e3e11365f016b12806828a53b/core/docs/issues/307/MONOLITHIC-RESTORATION-20261006.md) is unchanged.
-All writes take one `BEGIN IMMEDIATE` with busy timeout zero. A contended begin
+All writes take one `BEGIN IMMEDIATE`, which waits up to 1 s when SQLite is busy;
+every other statement has busy timeout zero. A begin still contended then
 returns typed `PersistenceError::Busy`, `StorageError::Busy` or
 `HistoryError::Busy`, before write effects, with no retry or quarantine. Unknown
 outcomes still quarantine the session. Separate WAL reader connections can read

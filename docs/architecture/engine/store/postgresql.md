@@ -1018,7 +1018,8 @@ same daemon; only another session's lane (another daemon or process) no
 longer delays it. Removing that wait would need a separate admission
 connection, a design decision #768 does not take. On SQLite, register and
 release still run as `BEGIN IMMEDIATE` writes and wait behind a held lane:
-the directory lock is a SQLite writer's only wait (`busy_timeout=0`), and
+the directory lock is a SQLite writer's only unbounded wait (its `BEGIN`
+waits at most 1 s for SQLite's own lock), and
 the same writer lock is the compaction fence
 ([SQLite: Lane](sqlite.md#lane)).
 
