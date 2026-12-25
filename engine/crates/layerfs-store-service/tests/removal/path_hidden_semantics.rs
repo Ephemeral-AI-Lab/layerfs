@@ -284,6 +284,38 @@ fn glob_removed_count_counts_the_hidden_results_at_any_depth_on_every_page() {
     fixture.cleanup();
 }
 
+/// Twelve hidden directories, each with descendant markers, count each
+/// hidden entry once. The markers are path-ordered, so a directory's marker
+/// is processed before its descendants; the names include `hidden-1` and
+/// `hidden-10`, a character-prefix pair that pins the `/` boundary.
+#[test]
+fn glob_hidden_count_counts_each_walked_hidden_directory_once() {
+    let fixture = Fixture::new("t465-glob-walked", |source| {
+        for index in 0..12 {
+            let dir = format!("hidden-{index}");
+            fs::create_dir(source.join(&dir)).unwrap();
+            fs::write(source.join(&dir).join("inside.txt"), "x\n").unwrap();
+            fs::create_dir(source.join(&dir).join("sub")).unwrap();
+            fs::write(source.join(&dir).join("sub/deep.txt"), "y\n").unwrap();
+        }
+        fs::write(source.join("visible.txt"), "v\n").unwrap();
+        49
+    });
+    fixture.fork("work");
+    for index in 0..12 {
+        let dir = format!("/hidden-{index}");
+        // Descendant markers are also in the table; the count must not add
+        // them twice.
+        remove(&fixture, &format!("{dir}/inside.txt"));
+        remove(&fixture, &format!("{dir}/sub/deep.txt"));
+        remove(&fixture, &dir);
+    }
+    let all = glob(&fixture, "/**", "/");
+    assert_eq!(matched(&all), vec!["/visible.txt"], "{all:?}");
+    assert_eq!(all.get_int("removed_count"), Some(48), "{all:?}");
+    fixture.cleanup();
+}
+
 #[test]
 fn glob_hidden_count_uses_the_same_exclusion_on_every_page() {
     let fixture = Fixture::new("t58-glob-filtered-count", |source| {
