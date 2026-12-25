@@ -28,8 +28,10 @@ use std::collections::{BTreeMap, BTreeSet};
 struct Base {
     id: ObjectId,
     body: Vec<u8>,
-    /// Chain depth and canonical work of reading it, as the depth walk charged.
+    /// Chain depth as the depth walk counted it.
     depth: u8,
+    /// Chain depth, canonical and encoded work as the read of `body` found them.
+    read_depth: u8,
     chain_canonical: u64,
     chain_encoded: u64,
 }
@@ -177,6 +179,16 @@ impl State<'_> {
                 self.pool_stats.depth_capped += 1;
                 continue;
             }
+            // Counted below the cap, but its read found it there or past it:
+            // nobody could read a record on it (#1477). One this Save has not
+            // stored yet is read again before it is used.
+            if base.read_depth >= cap
+                && self.storage.source.save_settles()
+                && !self.unsettled(base.id)
+            {
+                self.pool_stats.counted_short += 1;
+                continue;
+            }
             if base
                 .chain_canonical
                 .saturating_add(object.canonical_len() as u64)
@@ -276,6 +288,11 @@ impl State<'_> {
                     decoded: &mut self.groups,
                 }),
             );
+            let past =
+                |error: &StorageError| matches!(error, StorageError::Integrity(limits::LEAF_DEPTH));
+            if parts.as_ref().err().is_some_and(past) && source.recounts(*id) {
+                self.pool_stats.counted_short += 1;
+            }
             let Some((body, canonical)) = limits::within(parts)? else {
                 continue;
             };
@@ -289,11 +306,13 @@ impl State<'_> {
             for (row, pooled) in stored.rows().iter().zip(leaf::rows(&body)?) {
                 known.entry(row.value).or_insert(pooled.ordinal);
             }
+            let (read_depth, chain_canonical) = self.pool.chain_read();
             bases.push(Base {
                 id: *id,
                 body,
                 depth: cost.depth,
-                chain_canonical: cost.canonical,
+                read_depth,
+                chain_canonical,
                 chain_encoded: self.pool.chain_encoded_bytes(),
             });
         }

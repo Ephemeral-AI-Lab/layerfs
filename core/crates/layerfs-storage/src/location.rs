@@ -259,6 +259,12 @@ pub trait Source {
     fn unsettled(&self, _id: ObjectId) -> bool {
         false
     }
+    /// Whether `base` is refused where its read finds it deeper than it was
+    /// counted (#1477). An unsettled one is read again once it is stored, and
+    /// judged then. Tests of the last check alone switch this off too.
+    fn recounts(&self, base: ObjectId) -> bool {
+        !self.unsettled(base)
+    }
     /// Whether `id` is located at a copy of this writer's own that is still to
     /// be published and may lose to another writer's (#1409). Default: never.
     fn unpublished(&self, _id: ObjectId) -> bool {

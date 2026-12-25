@@ -3,6 +3,9 @@ mod base_places;
 mod canonical_lengths;
 mod captured_payload_retention;
 mod carried_pages;
+#[path = "../support/chain_counts.rs"]
+mod chain_count_script;
+mod chain_counts;
 #[path = "../support/chain_provider.rs"]
 mod chains;
 mod concurrent_winner_chain;
@@ -12,6 +15,7 @@ mod encode_workers;
 mod encoder_reuse;
 mod exact_reuse_trust;
 mod kept_ids_pooled_chains;
+mod leaves_counted_short;
 mod memo_lookup;
 #[path = "../support/memory_metadata.rs"]
 mod metadata;

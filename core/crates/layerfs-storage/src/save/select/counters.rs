@@ -390,6 +390,10 @@ pub struct PoolCounters {
     pub work_exceeded: u64,
     /// Candidates refused because their chain already reached the depth cap.
     pub depth_capped: u64,
+    /// Bases counted within the cap and read at it or past it, as
+    /// `DeltaCounters::counted_short`: not used. Is 0. One over a byte budget
+    /// counts in `work_exceeded`, if anywhere.
+    pub counted_short: u64,
     /// Leaves stored, by chain depth (FULL is 0).
     pub depths: crate::encoding::delta::select::DepthHistogram,
 }
@@ -406,6 +410,7 @@ impl PoolCounters {
             (&mut self.trials, other.trials),
             (&mut self.work_exceeded, other.work_exceeded),
             (&mut self.depth_capped, other.depth_capped),
+            (&mut self.counted_short, other.counted_short),
         ] {
             *total = total.saturating_add(value);
         }
