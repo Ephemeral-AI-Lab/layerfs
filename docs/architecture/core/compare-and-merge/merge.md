@@ -200,7 +200,9 @@ time included, even when that root holds the base's bytes in another form.
 
 ## Metadata
 
-A serial both sides changed merges its metadata key by key
+A serial both sides changed, and a file or symlink one side replaced by
+another inode at a name the merge decides (a program that saves a file by
+renaming a new one over it), merges its metadata key by key
 ([`metadata.rs`](../../../../core/crates/layerfs-content/src/merge/decide/metadata.rs),
 [`attribute/merge.rs`](../../../../core/crates/layerfs-content/src/filesystem/tree/attribute/merge.rs)):
 
