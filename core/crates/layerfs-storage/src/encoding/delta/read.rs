@@ -10,10 +10,12 @@
 
 use crate::location::Source;
 
-use layerfs_content::{ObjectId, VerifiedObject};
+use layerfs_content::{ObjectId, ObjectRole, VerifiedObject};
 
 use crate::encoding::codec::DecompressionWorkspace;
-use crate::encoding::decode::{decode_selected_group, GroupCache};
+use crate::encoding::decode::{
+    decode_payload_record, decode_selected_group, payload_record, GroupCache,
+};
 use crate::encoding::delta::full::raw_payload;
 use crate::encoding::limits;
 use crate::encoding::pool::PoolReader;
@@ -268,6 +270,20 @@ impl<'a> Resolver<'a> {
             self.counters.pooled = self.caches.pool.counters().since(before);
             return Ok(verified);
         }
+        let chain = self.walk(root)?;
+        let last = chain.len() - 1;
+        rebuild(chain.iter().rev(), |position, location, base| {
+            // Every object except the requested one is a dependency and is charged
+            // to the chain budget; the requested object is bounded by the canonical
+            // object limit, not by a dependency budget.
+            self.decode_at(location, base, charge_self || position != last)
+        })?
+        .ok_or(StorageError::ObjectMissing(id))
+    }
+
+    /// The stored chain of `root`, an object of a payload role, down to its
+    /// FULL record.
+    fn walk(&mut self, root: ObjectLocation) -> StorageResult<Vec<ObjectLocation>> {
         let role_depth = self.capacities.delta_depth_for_role(root.role);
         let mut chain: Vec<ObjectLocation> = Vec::with_capacity(usize::from(role_depth) + 1);
         let mut current = root;
@@ -300,29 +316,65 @@ impl<'a> Resolver<'a> {
         let depth = (chain.len() - 1) as u64;
         self.counters.edges = depth;
         self.counters.max_depth = depth;
-        let mut canonical: Option<VerifiedObject> = None;
-        for (position, location) in chain.iter().rev().enumerate() {
-            // Every object except the requested one is a dependency and is charged
-            // to the chain budget; the requested object is bounded by the canonical
-            // object limit, not by a dependency budget.
-            let charged = charge_self || position + 1 != chain.len();
-            let decoded = {
-                let base_bytes = match &canonical {
-                    Some(base) => Some(raw_payload(base.as_bytes(), location.role)?),
-                    None => None,
-                };
-                self.decode_at(location, base_bytes, charged)?
-            };
-            // The one hash of these bytes: it authenticates the record against
-            // the locator that named it, and it is handed back to the caller
-            // instead of being recomputed over the same bytes.
-            let verified = VerifiedObject::hash(decoded);
-            if verified.id() != location.object_id {
-                return Err(StorageError::Integrity("dependency identity"));
-            }
-            canonical = Some(verified);
+        Ok(chain)
+    }
+
+    /// The stored records of `id`'s chain, copied out of the pack cache for
+    /// another thread to rebuild ([`ChainRecords::rebuild`]), read and
+    /// charged as [`Self::resolve_dependency`] reads and charges them.
+    /// `None` when the object has no payload role.
+    ///
+    /// Nothing is authenticated here. `None` too when this failed as a stale
+    /// hint can make it fail and a hinted locator was in use, which is then
+    /// dropped: the caller resolves the object itself, as [`Self::resolve_at`]
+    /// repeats such a walk. Any other failure stands.
+    pub(crate) fn dependency_records(
+        &mut self,
+        id: ObjectId,
+    ) -> StorageResult<Option<ChainRecords>> {
+        let root = self
+            .connection
+            .location(id, self.ceiling)?
+            .ok_or(StorageError::ObjectMissing(id))?;
+        if !matches!(root.role, ObjectRole::Chunk | ObjectRole::WholeFile) {
+            return Ok(None);
         }
-        canonical.ok_or(StorageError::ObjectMissing(id))
+        match self.chain_records(root) {
+            Err(error) => {
+                let walked = std::mem::take(&mut self.walked);
+                match stale_hint(self.connection, &error, &walked)? {
+                    true => Ok(None),
+                    false => Err(error),
+                }
+            }
+            records => records.map(Some),
+        }
+    }
+
+    fn chain_records(&mut self, root: ObjectLocation) -> StorageResult<ChainRecords> {
+        *self.counters = ChainCounters::default();
+        self.packs_read = 0;
+        self.walked = vec![root.object_id];
+        let chain = self.walk(root)?;
+        let mut records = Vec::with_capacity(chain.len());
+        for location in chain.iter().rev() {
+            self.charge_object(location, true)?;
+            let (selected, fetched) = group_of(self.caches.packs, self.connection, location)?;
+            if fetched {
+                self.packs_read = self.packs_read.saturating_add(1);
+            }
+            let width = selected_record_width(selected, location)?;
+            charge_encoded(self.counters, self.capacities, width)?;
+            records.push(ChainRecord {
+                location: *location,
+                lane: selected.header.lane,
+                bytes: payload_record(selected, location)?.to_vec(),
+            });
+        }
+        Ok(ChainRecords {
+            id: root.object_id,
+            records,
+        })
     }
 
     /// The direct base identity one stored locator names, or `None` when FULL.
@@ -354,12 +406,9 @@ impl<'a> Resolver<'a> {
         )
     }
 
-    fn decode_at(
-        &mut self,
-        location: &ObjectLocation,
-        base: Option<&[u8]>,
-        charged: bool,
-    ) -> StorageResult<Vec<u8>> {
+    /// Counts one element of a chain and, when `charged`, charges its
+    /// canonical bytes; refuses one above the ceiling.
+    fn charge_object(&mut self, location: &ObjectLocation, charged: bool) -> StorageResult<()> {
         self.counters.objects = self.counters.objects.saturating_add(1);
         if charged {
             if location.canonical_length as u64 > self.capacities.chain_canonical_limit {
@@ -385,17 +434,23 @@ impl<'a> Resolver<'a> {
                 ceiling: self.ceiling,
             });
         }
+        Ok(())
+    }
+
+    fn decode_at(
+        &mut self,
+        location: &ObjectLocation,
+        base: Option<&[u8]>,
+        charged: bool,
+    ) -> StorageResult<Vec<u8>> {
+        self.charge_object(location, charged)?;
         let (selected, fetched) = group_of(self.caches.packs, self.connection, location)?;
         if fetched {
             self.packs_read = self.packs_read.saturating_add(1);
         }
-        let record_bytes = selected_record_width(selected, location)?;
+        let width = selected_record_width(selected, location)?;
         if charged {
-            let encoded = self.counters.encoded_bytes.saturating_add(record_bytes);
-            if encoded > self.capacities.chain_encoded_limit {
-                return Err(StorageError::Integrity(limits::PAYLOAD_ENCODED));
-            }
-            self.counters.encoded_bytes = encoded;
+            charge_encoded(self.counters, self.capacities, width)?;
         }
         decode_selected_group(
             selected,
@@ -406,6 +461,102 @@ impl<'a> Resolver<'a> {
             self.groups,
             &mut self.counters.group_decodes,
         )
+    }
+}
+
+/// Whether a stale delta-chain hint can explain `error`, met on a walk of
+/// `walked`, and one was in use there: it is then dropped, and only such a
+/// walk is repeated (#758).
+fn stale_hint(
+    connection: &dyn Source,
+    error: &StorageError,
+    walked: &[ObjectId],
+) -> StorageResult<bool> {
+    Ok(crate::read::hint_failure(error) && connection.drop_hints(walked)?)
+}
+
+/// Charges one record's stored `width` to the chain's encoded budget.
+fn charge_encoded(
+    counters: &mut ChainCounters,
+    capacities: &StorageCapacities,
+    width: u64,
+) -> StorageResult<()> {
+    let encoded = counters.encoded_bytes.saturating_add(width);
+    if encoded > capacities.chain_encoded_limit {
+        return Err(StorageError::Integrity(limits::PAYLOAD_ENCODED));
+    }
+    counters.encoded_bytes = encoded;
+    Ok(())
+}
+
+/// Rebuilds a chain, root first: `decode` gives each element's canonical
+/// bytes from its position, its location and its base's payload.
+fn rebuild<'l>(
+    chain: impl Iterator<Item = &'l ObjectLocation>,
+    mut decode: impl FnMut(usize, &ObjectLocation, Option<&[u8]>) -> StorageResult<Vec<u8>>,
+) -> StorageResult<Option<VerifiedObject>> {
+    let mut canonical: Option<VerifiedObject> = None;
+    for (position, location) in chain.enumerate() {
+        let decoded = {
+            let base = match &canonical {
+                Some(base) => Some(raw_payload(base.as_bytes(), location.role)?),
+                None => None,
+            };
+            decode(position, location, base)?
+        };
+        // The one hash of these bytes: it authenticates the record against
+        // the locator that named it, and it is handed back to the caller
+        // instead of being recomputed over the same bytes.
+        let verified = VerifiedObject::hash(decoded);
+        if verified.id() != location.object_id {
+            return Err(StorageError::Integrity("dependency identity"));
+        }
+        canonical = Some(verified);
+    }
+    Ok(canonical)
+}
+
+/// The stored records of one payload object's chain, root first, owned: what
+/// rebuilding the object needs, without the pack cache they came from.
+pub(crate) struct ChainRecords {
+    id: ObjectId,
+    records: Vec<ChainRecord>,
+}
+
+struct ChainRecord {
+    location: ObjectLocation,
+    lane: PackLane,
+    bytes: Vec<u8>,
+}
+
+impl ChainRecords {
+    /// [`stale_hint`] for a failure to rebuild these records.
+    pub(crate) fn stale_hint(
+        &self,
+        connection: &dyn Source,
+        error: &StorageError,
+    ) -> StorageResult<bool> {
+        let walked: Vec<_> = (self.records.iter())
+            .map(|record| record.location.object_id)
+            .collect();
+        stale_hint(connection, error, &walked)
+    }
+
+    /// Decodes and authenticates the chain as [`Resolver`] does, and returns
+    /// the object's canonical bytes.
+    pub(crate) fn rebuild(
+        &self,
+        capacities: &StorageCapacities,
+        workspace: &mut DecompressionWorkspace,
+    ) -> StorageResult<Vec<u8>> {
+        let locations = self.records.iter().map(|record| &record.location);
+        let object = rebuild(locations, |position, location, base| {
+            let ChainRecord { lane, bytes, .. } = &self.records[position];
+            decode_payload_record(*lane, bytes, location, capacities, base, workspace)
+        })?;
+        Ok(object
+            .ok_or(StorageError::ObjectMissing(self.id))?
+            .into_bytes())
     }
 }
 

@@ -6,6 +6,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# A worker held, slow or panicking inside a chunk's trial (#433). For tests
+# only, never a default feature; the boundary guard checks it.
+trial-fault = []
+
 [dependencies]
 sha2 = "=0.11.0"
 blake3 = { version = "=1.8.5", default-features = false }

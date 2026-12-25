@@ -63,6 +63,40 @@ pub struct LosingBases {
     file: Losses,
 }
 
+/// The offers between the one being decided and one ahead of it, whose
+/// outcomes are still open ([`LosingBases::certain`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Pending {
+    /// Offers in the file of the one ahead.
+    file: u32,
+    /// Whether that file starts among them.
+    fresh: bool,
+    /// Offers of its base.
+    base: u32,
+}
+
+impl Pending {
+    /// One more offer, of the same base as the one ahead when `same`.
+    pub fn offer(&mut self, same: bool) {
+        self.file = self.file.saturating_add(1);
+        self.base = self.base.saturating_add(u32::from(same));
+    }
+
+    /// The same place with no outcome open: as if none of them lost.
+    pub(crate) fn lost_none(self) -> Self {
+        let fresh = self.fresh;
+        Self {
+            fresh,
+            ..Self::default()
+        }
+    }
+
+    /// The offers after this are the next file's.
+    pub fn end_file(&mut self) {
+        (self.file, self.fresh) = (0, true);
+    }
+}
+
 /// Trials lost in a row, and the offers still to skip for them.
 #[derive(Clone, Copy, Debug, Default)]
 struct Losses {
@@ -76,6 +110,12 @@ impl Losses {
         let admitted = self.skip == 0;
         self.skip = self.skip.saturating_sub(1);
         admitted
+    }
+
+    /// Whether the offer after `pending` open ones is tried even if all of
+    /// those lose.
+    fn certain(&self, pending: u32, limit: u32) -> bool {
+        self.skip == 0 && (pending == 0 || self.trials.saturating_add(pending) < limit)
     }
 
     /// Counts one more loss; from the `limit`th on, a gap follows it.
@@ -122,6 +162,18 @@ impl LosingBases {
         }
         let losses = self.bases.entry(base).or_default();
         losses.add(LOSING_BASE_TRIALS, LOSING_BASE_MAX_GAP_LOG2);
+    }
+
+    /// Whether a chunk offered `base` is tried whatever the `open` offers
+    /// before it turn out to be: then its trial can be prepared ahead and is
+    /// never one this memo leaves out. Changes nothing.
+    pub fn certain(&self, base: ObjectId, open: Pending) -> bool {
+        let file = match open.fresh {
+            true => Losses::default(),
+            false => self.file,
+        };
+        let losses = self.bases.get(&base).copied().unwrap_or_default();
+        file.certain(open.file, LOSING_FILE_TRIALS) && losses.certain(open.base, LOSING_BASE_TRIALS)
     }
 
     /// Starts the next file: the losses of the last one say nothing about it.

@@ -260,3 +260,41 @@ fn a_save_reads_its_own_page_whose_base_lost() {
     fill.extend(payloads(40, 0));
     reads_its_own(page, chunk_cap(), fill, payloads(200, 40), true);
 }
+
+/// Just before the later chunk, one more is declared on a chunk of the same
+/// wave: everything sealed is sent, and the root is stored again whole.
+fn restored_just_before() -> impl Iterator<Item = (String, Result<String, String>)> {
+    [70, 90, 100, 110, 120].into_iter().map(|seal| {
+        let mut fill = unlike_chunks(0, 32);
+        fill.extend(payloads(40, 0));
+        let mut sealing = unlike_chunks(32, seal);
+        let mut bytes = sealing[0].canonical().to_vec();
+        let end = bytes.len();
+        bytes[end - 8..].copy_from_slice(b"an edit.");
+        let edit = FinalizedObject::new(sealing[0].role(), bytes).unwrap();
+        sealing.push(on(edit, &sealing[0]));
+        let ended = ends(chunk, chunk_cap(), fill, payloads(200, 40), sealing);
+        (format!("chunks {seal} and one on the first"), ended)
+    })
+}
+
+/// The later chunk is judged after that, whatever was prepared before it.
+#[test]
+fn a_chunk_is_not_refused_for_what_its_root_was_before_it_was_stored_again() {
+    all(restored_just_before());
+}
+
+/// And on the root as it then is, whole: what the walk of a trial ahead
+/// counted before that is forgotten too, so the same is stored with workers
+/// and without.
+#[test]
+fn a_chunk_is_rebased_to_the_root_stored_again_with_workers_and_without() {
+    for (case, ended) in restored_just_before() {
+        println!("CASE {case}: {ended:?}");
+        let ended = ended.expect("a valid Save was refused");
+        assert!(
+            ended.starts_with("root whole base root late root"),
+            "{case}: {ended}"
+        );
+    }
+}

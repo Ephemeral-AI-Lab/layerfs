@@ -12,7 +12,7 @@ use layerfs_storage::{
         PackDomain, SignatureRow,
     },
     pack::layout,
-    policy::{StoragePolicy, DEPENDENCY_PACK_CACHE_BYTES, PACK_LIMIT},
+    policy::{StoragePolicy, DEPENDENCY_PACK_CACHE_BYTES, GROUP_READ_BYTES, PACK_LIMIT},
     port::*,
     Storage,
 };
@@ -54,6 +54,12 @@ pub struct ChainProvider {
     pub before_publish: Mutex<Option<Step>>,
     /// The next chain locate fails with this, once.
     pub fail_locate: Mutex<Option<PersistenceError>>,
+    /// The next read of groups or of a pack fails with this, once.
+    pub fail_read: Mutex<Option<PersistenceError>>,
+    /// The next read of this pack fails so, once.
+    pub fail_pack: Mutex<Option<(i64, PersistenceError)>>,
+    /// A pack that is still located and whose body answers `Missing`.
+    pub gone: Mutex<Option<i64>>,
     /// Joined locates return the whole eligible packs their rows name that
     /// are not resident, as the PostgreSQL provider does.
     pub joined: bool,
@@ -79,10 +85,73 @@ impl ChainProvider {
             asked: Mutex::new(Vec::new()),
             before_publish: Mutex::new(None),
             fail_locate: Mutex::new(None),
+            fail_read: Mutex::new(None),
+            fail_pack: Mutex::new(None),
+            gone: Mutex::new(None),
             joined: false,
             residents: Mutex::new(Vec::new()),
             sent: Mutex::new(Vec::new()),
         }
+    }
+    /// The scripted failure of a read of pack `id`, if there is one.
+    fn fail(&self, id: i64) -> Result<(), PersistenceError> {
+        if let Some(error) = self.fail_read.lock().unwrap().take() {
+            return Err(error);
+        }
+        let failed = self.fail_pack.lock().unwrap().take_if(|fail| fail.0 == id);
+        if let Some((_, error)) = failed {
+            return Err(error);
+        }
+        match *self.gone.lock().unwrap() == Some(id) {
+            true => Err(PersistenceError::Missing),
+            false => Ok(()),
+        }
+    }
+    /// Records one group read of at most `bound` requested bytes.
+    fn asked_groups(&self, reads: &[GroupRead], bound: usize) {
+        let mut sent = self.sent.lock().unwrap();
+        sent.extend(reads.iter().map(|read| read.pack.pack_id));
+        self.inner
+            .calls
+            .lock()
+            .unwrap()
+            .push(("read_groups", reads.len()));
+        self.requests.lock().unwrap().push(reads.to_vec());
+        let requested: usize = reads
+            .iter()
+            .map(|read| match read.ranges.is_empty() {
+                true => read.pack.length,
+                false => read.ranges.iter().map(|range| range.length).sum(),
+            })
+            .sum();
+        assert!(requested <= bound, "byte cap per call");
+    }
+    /// One pack's answer to a group read.
+    fn group_answer(&self, read: &GroupRead) -> Result<GroupReadAnswer, PersistenceError> {
+        self.fail(read.pack.pack_id)?;
+        let state = self.inner.state.lock().unwrap();
+        let pack = state
+            .packs
+            .get(&read.pack.pack_id)
+            .ok_or(PersistenceError::Missing)?;
+        if read.ranges.is_empty() || !self.ranged {
+            let body = pack.body.as_ref().clone();
+            return PersistedPack::authenticate(pack.info, body).map(GroupReadAnswer::Whole);
+        }
+        let mut bodies: Vec<Vec<u8>> = read
+            .ranges
+            .iter()
+            .map(|range| pack.body[range.offset..range.offset + range.length].to_vec())
+            .collect();
+        if let Some((pack, at)) = *self.corrupt_range.lock().unwrap() {
+            for (range, body) in read.ranges.iter().zip(&mut bodies) {
+                let inside = range.offset <= at && at < range.offset + range.length;
+                if pack == read.pack.pack_id && inside {
+                    body[at - range.offset] ^= 0x5a;
+                }
+            }
+        }
+        Ok(GroupReadAnswer::Ranges(bodies))
     }
     /// A joined locate's bodies: each pack a row names (a Save demand's
     /// only for inode and directory roles; metadata unless `all`), ordinary
@@ -230,53 +299,10 @@ impl PackPersistence for ChainProvider {
         reads: &[GroupRead],
         out: &mut Vec<GroupReadAnswer>,
     ) -> Result<(), PersistenceError> {
-        let mut sent = self.sent.lock().unwrap();
-        sent.extend(reads.iter().map(|read| read.pack.pack_id));
-        drop(sent);
-        self.inner
-            .calls
-            .lock()
-            .unwrap()
-            .push(("read_groups", reads.len()));
-        self.requests.lock().unwrap().push(reads.to_vec());
-        let state = self.inner.state.lock().unwrap();
-        let requested: usize = reads
-            .iter()
-            .map(|read| match read.ranges.is_empty() {
-                true => read.pack.length,
-                false => read.ranges.iter().map(|range| range.length).sum(),
-            })
-            .sum();
-        assert!(
-            requested <= DEPENDENCY_PACK_CACHE_BYTES,
-            "byte cap per call"
-        );
+        self.asked_groups(reads, DEPENDENCY_PACK_CACHE_BYTES);
         out.clear();
         for read in reads {
-            let Some(pack) = state.packs.get(&read.pack.pack_id) else {
-                return Err(PersistenceError::Missing);
-            };
-            if read.ranges.is_empty() || !self.ranged {
-                let body = pack.body.as_ref().clone();
-                out.push(GroupReadAnswer::Whole(PersistedPack::authenticate(
-                    pack.info, body,
-                )?));
-                continue;
-            }
-            let mut bodies: Vec<Vec<u8>> = read
-                .ranges
-                .iter()
-                .map(|range| pack.body[range.offset..range.offset + range.length].to_vec())
-                .collect();
-            if let Some((pack, at)) = *self.corrupt_range.lock().unwrap() {
-                for (range, body) in read.ranges.iter().zip(&mut bodies) {
-                    let inside = range.offset <= at && at < range.offset + range.length;
-                    if pack == read.pack.pack_id && inside {
-                        body[at - range.offset] ^= 0x5a;
-                    }
-                }
-            }
-            out.push(GroupReadAnswer::Ranges(bodies));
+            out.push(self.group_answer(read)?);
         }
         if self.reverse {
             out.reverse();
@@ -293,9 +319,15 @@ impl PackPersistence for ChainProvider {
     ) -> Result<(), PersistenceError> {
         let fault = self.classified_fault.lock().unwrap().take();
         let Some(fault) = fault else {
-            let mut answers = Vec::new();
-            self.read_groups(reads, &mut answers)?;
-            out.extend(answers.into_iter().map(Ok));
+            self.asked_groups(reads, GROUP_READ_BYTES);
+            out.clear();
+            if let Some(error) = self.fail_read.lock().unwrap().take() {
+                return Err(error);
+            }
+            out.extend(reads.iter().map(|read| self.group_answer(read)));
+            if self.reverse {
+                out.reverse();
+            }
             return Ok(());
         };
         self.requests.lock().unwrap().push(reads.to_vec());
@@ -335,6 +367,7 @@ impl PackPersistence for ChainProvider {
         plan: &mut dyn PackReadPlan,
     ) -> Result<PersistedPackRead, PersistenceError> {
         self.sent.lock().unwrap().push(id);
+        self.fail(id)?;
         self.inner.read_pack_selection(id, plan)
     }
     fn read_scoped_pack(
@@ -343,6 +376,7 @@ impl PackPersistence for ChainProvider {
         plan: &mut dyn PackReadPlan,
     ) -> Result<AcquiredPackRead, PersistenceError> {
         self.sent.lock().unwrap().push(id);
+        self.fail(id)?;
         self.inner.read_scoped_pack(id, plan)
     }
     fn inode_values(

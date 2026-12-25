@@ -523,6 +523,18 @@ impl DecompressionWorkspace {
         })
     }
 
+    /// A decode workspace just large enough for the decoder, about an eighth
+    /// of [`DECODE_WORKSPACE_BYTES`]: for a thread that only rebuilds bases
+    /// (#433). It never goes to an idle pool, whose regions have one size.
+    pub fn decoder_only() -> StorageResult<Self> {
+        // SAFETY: this API only computes a size.
+        let bytes = unsafe { zstd_sys::ZSTD_estimateDCtxSize() };
+        Ok(Self {
+            memory: workspace(bytes)?,
+            ready: false,
+        })
+    }
+
     /// A decode workspace over a region returned by [`Self::into_region`]
     /// (F-043), untouched until the first frame needs a decoder. Then the
     /// decoder's own struct at its start is zeroed, and no more: unlike the

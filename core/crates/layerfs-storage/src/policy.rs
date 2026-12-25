@@ -159,6 +159,10 @@ pub const CHAIN_ENCODED_CUTOFFS: u64 = 2;
 /// bounded by READ_OBJECT_LIMIT. Released bytes are acquired again when needed;
 /// the bound costs work and never correctness.
 pub const DEPENDENCY_PACK_CACHE_BYTES: usize = 2 * 1024 * 1024;
+/// Most bytes one classified group read requests: a Save's page of base groups
+/// and the page after it (#433), each at most
+/// [`DEPENDENCY_PACK_CACHE_BYTES`].
+pub const GROUP_READ_BYTES: usize = 2 * DEPENDENCY_PACK_CACHE_BYTES;
 /// Unused pooled ordinals a keeping Storage handle keeps after a finished
 /// Save, for its next Save (#768, `Storage::keeping_ordinals`).
 ///

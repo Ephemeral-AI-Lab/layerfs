@@ -146,14 +146,15 @@ impl State<'_> {
             // objects are admitted a page at a time: one group read holds
             // their bases' chains, consumed before the next.
             // Workers encode the slice's FULL records while it is admitted
-            // (`ahead.rs`).
-            self.with_encode_ahead(&objects, start..end, |state| {
+            // (`ahead.rs`), and try its next chunks against their bases
+            // (`trials.rs`).
+            let admitted = self.with_encode_ahead(&objects, start..end, |state| {
                 let mut index = start;
                 while index < end {
                     let admission = state.storage.work.span(super::super::Stage::Admission);
                     let bases = state.wanted_bases(&objects[index..end]);
-                    let pages = bases.iter().map(Vec::as_slice);
-                    let next = match state.storage.source.page(pages, &mut state.packs)? {
+                    let source = &state.storage.source;
+                    let next = match source.page_ahead(&bases, &mut state.packs)? {
                         0 => end,
                         covered => index + covered,
                     };
@@ -162,6 +163,7 @@ impl State<'_> {
                     while index < next {
                         state.read_base_groups(page)?;
                         state.prepare_bases(&objects[index..next], page)?;
+                        state.prepare_trials(&objects, index, page)?;
                         let losing = state.losing.file_keeps_losing();
                         state.admit(&objects, index, &mut prepared)?;
                         // Selection read bases into the chain memo.
@@ -180,10 +182,16 @@ impl State<'_> {
                             break;
                         }
                     }
+                    state.fail_ahead()?;
+                    let unused = state.trials.restart(index, state.ahead.as_deref());
+                    state.profile.index.trials_unused += unused;
                     drop(admission);
                 }
                 Ok(())
-            })?;
+            });
+            // However the slice ended: its page is read for no other.
+            self.storage.source.drop_page_ahead();
+            admitted?;
             start = end;
         }
         Ok(())
@@ -230,7 +238,7 @@ impl State<'_> {
     /// that base's pack, in one read. The edits of a file name its chunks in
     /// the order the packs hold them, and a read of one group walks the pack's
     /// stored bytes from the start.
-    fn read_base_groups(&mut self, bases: &[Vec<ObjectLocation>]) -> StorageResult<()> {
+    pub(super) fn read_base_groups(&mut self, bases: &[Vec<ObjectLocation>]) -> StorageResult<()> {
         let payload = |bases: &Vec<ObjectLocation>| {
             let base = bases.first().copied()?;
             matches!(base.role, ObjectRole::Chunk | ObjectRole::WholeFile).then_some(base)

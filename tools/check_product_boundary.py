@@ -17,7 +17,8 @@ IMPL = re.compile(
 )
 DOC_CODE = re.compile(r"^\s*(?:///|//!)\s*```", re.MULTILINE)
 # The test-only cargo features product source may name (worker-fault from
-# layerfs-project#177/#179 E/#828; daemon-fault and store-fault from #214). No
+# layerfs-project#177/#179 E/#828; daemon-fault and store-fault from #214;
+# trial-fault from #433). No
 # shipped build turns any of them on: `fault_feature_violations` refuses a
 # default, or a feature or dependency that turns one on, except the declared
 # forward edge from an upper owning crate to its lower owning crate.
@@ -46,6 +47,12 @@ FAULT_FEATURES = {
         "forwards": {
             "layerfs-daemon": ("layerfs-store-service/daemon-fault",),
         },
+    },
+    "trial-fault": {
+        "files": {
+            "layerfs-storage": ("src/handle.rs", "src/save/prepare/trials.rs"),
+        },
+        "forwards": {},
     },
     "store-fault": {
         "files": {

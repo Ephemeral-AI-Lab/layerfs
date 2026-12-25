@@ -232,6 +232,18 @@ class ProductBoundaryTests(unittest.TestCase):
         self.assertTrue(fault_feature_violations(daemon + 'daemon-fault=["layerfs-persistence/store-fault"]\n'))
         self.assertTrue(fault_feature_violations(daemon + 'default=["daemon-fault"]\n'))
 
+        # #433: trial-fault belongs to the trials ahead of layerfs-storage.
+        trial_switch = '#[cfg(feature = "trial-fault")]\nmod gate;'
+        for path in ("handle.rs", "save/prepare/trials.rs"):
+            path = Path("core/crates/layerfs-storage/src") / path
+            self.assertFalse(violations(path, trial_switch), path)
+        for path in ("save/prepare/ahead.rs", "lib.rs"):
+            path = Path("core/crates/layerfs-storage/src") / path
+            self.assertTrue(violations(path, trial_switch), path)
+        storage = '[package]\nname="layerfs-storage"\n[features]\n'
+        self.assertFalse(fault_feature_violations(storage + "trial-fault=[]\n"))
+        self.assertTrue(fault_feature_violations(storage + 'default=["trial-fault"]\n'))
+
         persistence = '[package]\nname="layerfs-persistence"\n[features]\n'
         self.assertFalse(fault_feature_violations(persistence + "store-fault=[]\n"))
         self.assertTrue(fault_feature_violations(persistence + 'default=["store-fault"]\n'))

@@ -9,7 +9,7 @@ use crate::metadata;
 
 use layerfs_content::{AdvisoryPredecessors, FinalizedObject, ObjectId, ObjectRole};
 use layerfs_storage::encoding::delta::losing::{
-    LosingBases, LOSING_BASE_MIN_SAVING, LOSING_BASE_TRIALS, LOSING_FILE_TRIALS,
+    LosingBases, Pending, LOSING_BASE_MIN_SAVING, LOSING_BASE_TRIALS, LOSING_FILE_TRIALS,
 };
 use layerfs_storage::{Storage, StoragePolicy, WriteOutcome};
 use std::sync::Arc;
@@ -238,4 +238,69 @@ fn a_small_prefix_win_ends_the_file_run_and_a_full_trial_continues_it() {
     // It counts as a loss for the per-base memo only (as in the base build).
     memo.note(base(501), true, false);
     assert!((600..620).all(|offer| memo.admits(base(offer))));
+}
+
+/// [`LosingBases::certain`] answers what `admits` will, for every outcome of
+/// the offers still open: those of the same base and of others, in this file
+/// and in the next.
+#[test]
+fn a_certain_trial_is_admitted_whatever_the_open_offers_turn_out_to_be() {
+    let [base, other] = [7, 8].map(|byte| ObjectId::from_bytes(&[byte; 32]).unwrap());
+    let mut certain = [0; 2];
+    // Losses of the base alone, and of other bases in the same file.
+    for (of_base, of_file) in (0..12).flat_map(|n| [(n, 0), (n, 24), (n, 27), (n, 31), (0, 28 + n)])
+    {
+        let memo = || {
+            let mut memo = LosingBases::new();
+            for loss in 0..of_file {
+                let id = ObjectId::from_bytes(&[100 + loss as u8; 32]).unwrap();
+                while !memo.admits(id) {}
+                memo.note(id, false, false);
+            }
+            for _ in 0..of_base {
+                while !memo.admits(base) {}
+                memo.note(base, false, false);
+            }
+            memo
+        };
+        // Which of the open offers are of the base, and where the file ends.
+        for (open, same) in (0..5_u32).flat_map(|n| (0..1_u32 << n).map(move |same| (n, same))) {
+            for end in 0..=open + 1 {
+                let mut pending = Pending::default();
+                for offer in 0..open {
+                    if offer == end {
+                        pending.end_file();
+                    }
+                    pending.offer((same >> offer) & 1 == 1);
+                }
+                if !memo().certain(base, pending) {
+                    continue;
+                }
+                certain[usize::from(of_file > 0)] += 1;
+                for outcomes in 0..1_u32 << open {
+                    let mut memo = memo();
+                    for offer in 0..open {
+                        if offer == end {
+                            memo.end_file();
+                        }
+                        let id = if (same >> offer) & 1 == 1 {
+                            base
+                        } else {
+                            other
+                        };
+                        if memo.admits(id) {
+                            let won = (outcomes >> offer) & 1 == 1;
+                            memo.note(id, won, won);
+                        }
+                    }
+                    assert!(
+                        memo.admits(base),
+                        "{of_base} and {of_file} losses, {open} open ({same:b}, file ends at \
+                         {end}), {outcomes:b}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(certain.iter().all(|&count| count > 100), "{certain:?}");
 }

@@ -301,7 +301,7 @@ impl PackPersistence for PostgresStorage {
             };
             bytes = requested
                 .and_then(|length| bytes.checked_add(length))
-                .filter(|bytes| *bytes <= layerfs_storage::policy::DEPENDENCY_PACK_CACHE_BYTES)
+                .filter(|bytes| *bytes <= layerfs_storage::policy::GROUP_READ_BYTES)
                 .ok_or(PersistenceError::Malformed)?;
         }
         let requests = reads

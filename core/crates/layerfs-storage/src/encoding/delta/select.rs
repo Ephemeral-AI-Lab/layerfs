@@ -43,10 +43,10 @@ use layerfs_content::{ObjectId, ObjectRole};
 
 use crate::encoding::codec::{CompressionWorkspace, DecompressionWorkspace};
 use crate::encoding::delta::candidates::{signature, Candidates};
-use crate::encoding::delta::chain_root::chain_root;
 use crate::encoding::delta::full::{encode_full, encode_prefix, raw_payload, EncodedRecord};
 use crate::encoding::delta::losing::{LosingBases, LOSING_BASE_MIN_SAVING};
-use crate::encoding::delta::read::{ChainBases, ChainCounters, ChainEdge, Resolver};
+use crate::encoding::delta::read::{ChainBases, ChainCounters, ChainEdge};
+use crate::encoding::delta::trial::{acquire_trial, chain_cost, AheadTrial, ChunkTrial};
 use crate::encoding::limits;
 use crate::error::{StorageError, StorageResult};
 use crate::location::ObjectLocation;
@@ -467,10 +467,13 @@ pub fn select(
     advisory: &[ObjectId],
     encode: &mut CompressionWorkspace,
 ) -> StorageResult<EncodedRecord> {
-    select_after_trial(input, id, canonical, role, advisory, encode, false)
+    select_after_trial(input, id, canonical, role, advisory, encode, false, None)
 }
 
-/// Uses a known losing ring trial when no declared predecessor is acquired.
+/// Uses a known losing ring trial when no declared predecessor is acquired,
+/// and `ahead`, what was prepared for a chunk before its admission
+/// (`chunk_trial`), in place of doing it here.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn select_after_trial(
     input: &mut SelectInput<'_>,
     id: ObjectId,
@@ -479,6 +482,7 @@ pub(crate) fn select_after_trial(
     advisory: &[ObjectId],
     encode: &mut CompressionWorkspace,
     ring_lost: bool,
+    ahead: Option<AheadTrial>,
 ) -> StorageResult<EncodedRecord> {
     if matches!(
         role,
@@ -563,12 +567,18 @@ pub(crate) fn select_after_trial(
             // of it is located or read (`LosingBases`).
             Some(id) if !input.losing.admits(id) => {
                 input.counters.losing_skipped = input.counters.losing_skipped.saturating_add(1);
+                input.profile.index.trials_skipped += u64::from(ahead.is_some());
                 input.counters.note_depth(role, 0);
                 return Ok(full);
             }
-            Some(id) => match probe(input, id, role)? {
-                true => Some(id),
-                false => None,
+            Some(id) => match &ahead {
+                // Probed when its trial was prepared.
+                Some(ahead) if matches!(ahead.found, ChunkTrial::Ineligible) => {
+                    input.counters.accumulate(&ahead.counts);
+                    None
+                }
+                Some(_) => Some(id),
+                None => probe(input, id, role)?.then_some(id),
             },
             None => None,
         },
@@ -625,82 +635,54 @@ pub(crate) fn select_after_trial(
         input.counters.note_depth(role, 0);
         return Ok(full);
     };
-    // Acquiring a base charges the work budgets for its whole chain, the base
-    // included, and fails the Save when they are exceeded. A candidate whose chain
-    // is at the depth cap or cannot take this object within them is replaced by its
-    // chain root, judged from the stored sizes of its records before any of it is
-    // reconstructed (#89). A FULL base that cannot fit them alone is refused from
-    // its stored size, before reconstruction/authentication, and stores FULL.
     // A chunk's trial outcome is noted against the base it was offered, which
     // re-basing may replace (`LosingBases`).
     let offered = (role == ObjectRole::Chunk).then_some(base_id);
-    let base_cost = chain_cost(input, base_id)?;
-    let Some((base_id, base_cost, rebased)) =
-        trial_base(input, base_id, base_cost, canonical.len() as u64, depth_cap)?
-    else {
+    let length = canonical.len() as u64;
+    let (trial, tried) = match ahead {
+        Some(ahead) => {
+            input.counters.accumulate(&ahead.counts);
+            match ahead.found {
+                ChunkTrial::Base(base) => (Some(base), ahead.record),
+                _ => (None, None),
+            }
+        }
+        None => {
+            let trial = acquire_trial(input, base_id, length, depth_cap, None)?;
+            (trial, None)
+        }
+    };
+    let Some(base) = trial else {
         return refused_by_budget(input, id, role, raw, prehashed, full);
     };
-    if base_cost.canonical > input.capacities.chain_canonical_limit
-        || base_cost.encoded > input.capacities.chain_encoded_limit
-    {
-        return refused_by_budget(input, id, role, raw, prehashed, full);
-    }
-    // Exactly one trial: the acquired base is read once, authenticated, and used
-    // for one prefix frame. Nothing here retries with another candidate; a
-    // re-based selection never acquired the candidate it replaced.
-    let acquired = acquire(input, base_id);
-    // Counted below the cap, or it would not be the base. That count came from
-    // a table; the depth of the read never does (#1477).
-    let deep = match &acquired {
-        Ok(_) => input.chain.max_depth >= u64::from(depth_cap),
-        Err(StorageError::Integrity(reason)) => *reason == limits::PAYLOAD_DEPTH,
-        Err(_) => false,
+    let mut prefix = match tried {
+        Some(prefix) => prefix,
+        None => {
+            let Some(base_canonical) = base.canonical(input, length)? else {
+                return refused_by_budget(input, id, role, raw, prehashed, full);
+            };
+            let base_raw = raw_payload(&base_canonical, role)?;
+            let started = Instant::now();
+            let prefix = encode_prefix(
+                canonical,
+                role,
+                base.id,
+                base_raw,
+                input.capacities,
+                encode,
+                input.profile,
+            );
+            SaveProfile::charge(&mut input.profile.delta_ns, started);
+            prefix?
+        }
     };
-    if deep && input.connection.recounts() {
-        input.counters.counted_short = input.counters.counted_short.saturating_add(1);
-        return refused_by_budget(input, id, role, raw, prehashed, full);
-    }
-    let Some(base) = limits::within(acquired)? else {
-        return refused_by_budget(input, id, role, raw, prehashed, full);
-    };
-    // A dependency that could not be reconstructed is never created: the chain
-    // budget covers the base chain *and* the dependent. Refusing here stores FULL
-    // by policy, so no stored object depends on bytes a later read could not
-    // reconstruct. A base whose own chain fits is judged only after it was
-    // authenticated.
-    let chained = input
-        .chain
-        .canonical_bytes
-        .saturating_add(canonical.len() as u64);
-    let encoded = input
-        .chain
-        .encoded_bytes
-        .saturating_add(canonical.len() as u64);
-    if chained > input.capacities.chain_canonical_limit
-        || encoded > input.capacities.chain_encoded_limit
-    {
-        return refused_by_budget(input, id, role, raw, prehashed, full);
-    }
-    let base_raw = raw_payload(&base, role)?;
     input.counters.trials = input.counters.trials.saturating_add(1);
-    let started = Instant::now();
-    let prefix = encode_prefix(
-        canonical,
-        role,
-        base_id,
-        base_raw,
-        input.capacities,
-        encode,
-        input.profile,
-    );
-    SaveProfile::charge(&mut input.profile.delta_ns, started);
-    let mut prefix = prefix?;
     // A re-based PREFIX over half the FULL record stores FULL (#758): it would
     // anchor the chain, and every read of it, to a delta that grows with drift.
     // Only a PREFIX that would otherwise win counts as the rule's firing.
     let shorter = prefix.record.len() < full.record.len();
     let over_root_fraction =
-        shorter && rebased && !rebased_delta_kept(prefix.record.len(), full.record.len());
+        shorter && base.rebased && !rebased_delta_kept(prefix.record.len(), full.record.len());
     if over_root_fraction {
         input.counters.rebased_full = input.counters.rebased_full.saturating_add(1);
     }
@@ -715,14 +697,15 @@ pub(crate) fn select_after_trial(
         input.losing.note(offered, won, large_win);
     }
     if won {
-        let depth = base_cost.depth.saturating_add(1);
+        let depth = base.cost.depth.saturating_add(1);
         prefix.depth = depth;
         input.depths.record(
             id,
             ChainCost {
                 depth,
-                canonical: base_cost.canonical.saturating_add(canonical.len() as u64),
-                encoded: base_cost
+                canonical: base.cost.canonical.saturating_add(canonical.len() as u64),
+                encoded: base
+                    .cost
                     .encoded
                     .saturating_add(prefix.charged_width() as u64),
             },
@@ -775,61 +758,6 @@ fn refused_by_budget(
     Ok(full)
 }
 
-/// Depth and work cost of a stored candidate's chain, from its records' sizes.
-fn chain_cost(input: &mut SelectInput<'_>, id: ObjectId) -> StorageResult<ChainCost> {
-    let mut bases = ChainBases::new(input.packs);
-    let started = Instant::now();
-    let cost = input.depths.cost_of(
-        input.connection,
-        input.decode,
-        id,
-        |connection, workspace, location| bases.edge(connection, workspace, location),
-    );
-    SaveProfile::charge(&mut input.profile.resolve.cost_ns, started);
-    cost?.ok_or(StorageError::Integrity("selected base is not stored"))
-}
-
-/// The base the one trial runs against, its chain cost, and whether it is the
-/// re-based root (#89).
-///
-/// The candidate itself when its chain is below the role's depth cap and can take
-/// a `target`-byte object within both work budgets; otherwise the FULL root of
-/// that chain, flagged `true`. The budget test is the one acquisition applies afterwards, made
-/// here from the chain's stored sizes, so a candidate that will not fit is never
-/// reconstructed. A FULL candidate is its own root and is returned as it is, for
-/// the budget checks to decide. `None` stores FULL by policy: a root this Save's
-/// view does not see below the cap, or that waits in its own open group, which
-/// only a concurrent winner can cause.
-fn trial_base(
-    input: &mut SelectInput<'_>,
-    id: ObjectId,
-    cost: ChainCost,
-    target: u64,
-    depth_cap: u8,
-) -> StorageResult<Option<(ObjectId, ChainCost, bool)>> {
-    let capped = cost.depth >= depth_cap;
-    if capped {
-        input.counters.depth_capped = input.counters.depth_capped.saturating_add(1);
-    }
-    let fits = cost.canonical.saturating_add(target) <= input.capacities.chain_canonical_limit
-        && cost.encoded.saturating_add(target) <= input.capacities.chain_encoded_limit;
-    if cost.depth == 0 || (fits && !capped) {
-        return Ok(Some((id, cost, false)));
-    }
-    let started = Instant::now();
-    let root = chain_root(input.connection, input.packs, input.decode, id);
-    SaveProfile::charge(&mut input.profile.resolve.cost_ns, started);
-    let Some(root) = limits::within(root)?.flatten().map(|root| root.object_id) else {
-        return Ok(None);
-    };
-    let root_cost = chain_cost(input, root)?;
-    if root_cost.depth >= depth_cap {
-        return Ok(None);
-    }
-    input.counters.rebased = input.counters.rebased.saturating_add(1);
-    Ok(Some((root, root_cost, true)))
-}
-
 /// Counts one record the encoder stored verbatim, read from its own tag.
 ///
 /// The count is taken where the record is made rather than inside the encoder, so
@@ -848,7 +776,11 @@ fn note_stored(profile: &mut SaveProfile, record: &EncodedRecord) {
 /// Every rejected candidate is counted, whether it was absent or present but
 /// ineligible; neither ever becomes a failure of the operation. A candidate at
 /// the depth cap is eligible: selection re-bases it onto its chain root (#89).
-fn probe(input: &mut SelectInput<'_>, id: ObjectId, role: ObjectRole) -> StorageResult<bool> {
+pub(super) fn probe(
+    input: &mut SelectInput<'_>,
+    id: ObjectId,
+    role: ObjectRole,
+) -> StorageResult<bool> {
     if eligible(input, id, role)? {
         return Ok(true);
     }
@@ -905,27 +837,4 @@ fn eligible(input: &mut SelectInput<'_>, id: ObjectId, role: ObjectRole) -> Stor
     };
     *counted = counted.saturating_add(1);
     Ok(false)
-}
-
-fn acquire(input: &mut SelectInput<'_>, id: ObjectId) -> StorageResult<Vec<u8>> {
-    let started = Instant::now();
-    let value = {
-        let mut groups = crate::encoding::GroupCache::new();
-        let mut resolver = Resolver::new(
-            input.connection,
-            i64::MAX,
-            input.capacities,
-            crate::encoding::delta::read::BodyCaches {
-                packs: input.packs,
-                pool: input.pool,
-            },
-            &mut groups,
-            input.decode,
-            input.chain,
-        );
-        resolver.resolve_dependency(id)?.0
-    };
-    crate::encoding::delta::read::accumulate(input.chain_total, *input.chain);
-    SaveProfile::charge(&mut input.profile.resolve.acquire_ns, started);
-    Ok(value)
 }

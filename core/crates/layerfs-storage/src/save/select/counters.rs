@@ -28,7 +28,8 @@ pub struct SaveProfile {
 /// Save-thread stage walls.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OffThreadProfile {
-    /// Summed worker wall of `encode_full` for records admission took.
+    /// Summed worker wall of the FULL records and the chunk trials
+    /// admission took.
     pub encode_ns: u64,
     /// Save-thread wall across `shared.take(id)` when a worker record is
     /// taken (subset of `full_ns`; includes immediate takes).
@@ -222,6 +223,18 @@ pub struct IndexProfile {
     pub ahead_by_workers: u64,
     /// FULL records admission claimed and encoded itself.
     pub ahead_by_save: u64,
+    /// Chunk delta trials prepared ahead of admission and encoded by a worker.
+    pub trials_by_workers: u64,
+    /// Those the Save thread encoded itself: it reached them before any
+    /// worker, or a worker gave them back undone.
+    pub trials_by_save: u64,
+    /// Those admission never asked for: work for nothing.
+    pub trials_unused: u64,
+    /// Those that took the base the trial before them had read.
+    pub trial_bases_shared: u64,
+    /// Those the losing memo then left out: 0, as only trials it is certain
+    /// to want are prepared.
+    pub trials_skipped: u64,
     /// Demanded ids the Save's published window answered with no locate.
     pub window_hits: u64,
     /// The most bytes that window allocated (the largest of a Save's).
@@ -330,6 +343,11 @@ impl IndexProfile {
         self.packer_steps += other.packer_steps;
         self.ahead_by_workers += other.ahead_by_workers;
         self.ahead_by_save += other.ahead_by_save;
+        self.trials_by_workers += other.trials_by_workers;
+        self.trials_by_save += other.trials_by_save;
+        self.trials_unused += other.trials_unused;
+        self.trial_bases_shared += other.trial_bases_shared;
+        self.trials_skipped += other.trials_skipped;
         self.window_hits += other.window_hits;
         self.window_peak_bytes = self.window_peak_bytes.max(other.window_peak_bytes);
         self.ring_hits += other.ring_hits;

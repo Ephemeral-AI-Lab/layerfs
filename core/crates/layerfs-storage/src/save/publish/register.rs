@@ -495,6 +495,9 @@ impl State<'_> {
             let storage = self.storage;
             let _site = storage.source.locate_site(LocateSite::Lost);
             self.depths = crate::encoding::delta::select::DepthCache::new();
+            // What was prepared ahead may have been judged through a copy that
+            // just lost: nothing of it outlives this.
+            self.profile.index.trials_unused += self.trials.forget(self.ahead.as_deref());
             let ids: Vec<_> = lost.iter().copied().collect();
             // This Save's own copies, while the wave that carried them is held,
             // read from their own records and not from the chain memo.
