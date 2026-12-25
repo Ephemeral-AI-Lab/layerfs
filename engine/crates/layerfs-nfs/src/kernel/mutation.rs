@@ -258,6 +258,9 @@ impl Kernel {
     /// one it does not hold is a companion's (see `crate::apple_double`).
     /// Only a `._` name asks the view.
     fn kept_name(&self, parent: u64, name: &[u8]) -> Result<Kept, Status> {
+        if crate::apple_double::companions::companion(parent) {
+            return Err(Status::NotDir);
+        }
         if !(self.refuses_apple_double() && names::apple_double(name)) || name.len() > 255 {
             return Ok(Kept::Ordinary);
         }
@@ -714,6 +717,12 @@ impl Kernel {
         // A companion holds no engine inode, so its LINK is another `._` name
         // of the same companion, decided in the export alone.
         if crate::apple_double::companions::companion(serial) {
+            // A companion gains only another companion name: a `._` name the
+            // Workspace view holds is that Workspace file's, so a companion
+            // LINK onto it is refused (NFS3ERR_ACCES) instead of shadowing it.
+            if self.kept_name(parent, name)? == Kept::Workspace {
+                return Err(Status::Access);
+            }
             return self.companion_link(serial, parent, name);
         }
         let checked = self.checked(name, true)?;

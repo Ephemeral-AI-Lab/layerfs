@@ -541,6 +541,78 @@ fn apple_double_files_stay_out_of_the_workspace() {
 }
 
 #[test]
+fn apple_double_link_refuses_a_workspace_held_dot_underscore_name() {
+    let base = temp("appledouble-link-workspace-name");
+    let tree = base.join("tree");
+    source(&tree);
+    // The Workspace view holds real `._` entries (file, directory, symlink and
+    // a file in a subdirectory). Those names belong to the Workspace, not a
+    // companion, and a companion must never shadow them.
+    fs::write(tree.join("._held"), b"workspace keeps this\n").unwrap();
+    fs::create_dir(tree.join("._hdir")).unwrap();
+    fs::write(tree.join("._hdir/inside.txt"), b"inside held dir\n").unwrap();
+    std::os::unix::fs::symlink("README.md", tree.join("._hlink")).unwrap();
+    fs::write(tree.join("src/._held"), b"nested workspace keeps this\n").unwrap();
+    let rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(30));
+    let server = rig.export(TcpListener::bind("127.0.0.1:0").unwrap(), UID, GID, false);
+    let mut c = Client::connect(server.local_addr(), UID, GID);
+    let root = c.mnt("/");
+    // The Workspace file is served as an ordinary file under its `._` name.
+    let _ = c.lookup(&root, b"._held").unwrap();
+    // A companion exists under another `._` name.
+    let comp = c.touch(&root, b"._comp", 0o644).unwrap();
+    c.write(&comp.handle, 0, b"AppleDouble header").unwrap();
+    // LINK of that companion onto the Workspace-held `._held` is refused with
+    // NFS3ERR_ACCES, so the companion never shadows the Workspace file.
+    let linked = c.link(&comp.handle, &root, b"._held").map(|_| ());
+    assert_eq!(linked, Err(ACCES));
+    // The Workspace file is untouched: still reachable, with its own bytes.
+    let (again, _) = c.lookup(&root, b"._held").unwrap();
+    assert_eq!(c.read_all(&again, 4096), b"workspace keeps this\n");
+    // Workspace-held `._` directory, symlink and subdirectory file are equally
+    // protected from companion LINK and remain intact.
+    assert_eq!(
+        c.link(&comp.handle, &root, b"._hdir").map(|_| ()),
+        Err(ACCES)
+    );
+    let (hdir, hdir_attr) = c.lookup(&root, b"._hdir").unwrap();
+    assert_eq!(hdir_attr.kind, 2);
+    let (inside, _) = c.lookup(&hdir, b"inside.txt").unwrap();
+    assert_eq!(c.read_all(&inside, 4096), b"inside held dir\n");
+    assert_eq!(
+        c.link(&comp.handle, &root, b"._hlink").map(|_| ()),
+        Err(ACCES)
+    );
+    let (hlink, hlink_attr) = c.lookup(&root, b"._hlink").unwrap();
+    assert_eq!(hlink_attr.kind, 5);
+    assert_eq!(c.readlink(&hlink).unwrap(), b"README.md");
+    let (src, _) = c.lookup(&root, b"src").unwrap();
+    assert_eq!(
+        c.link(&comp.handle, &src, b"._held").map(|_| ()),
+        Err(ACCES)
+    );
+    let (nested, _) = c.lookup(&src, b"._held").unwrap();
+    assert_eq!(c.read_all(&nested, 4096), b"nested workspace keeps this\n");
+    // A companion handle is a regular file, never a directory: using it as the
+    // parent directory for LINK or CREATE answers NFS3ERR_NOTDIR, not STALE.
+    assert_eq!(
+        c.link(&comp.handle, &comp.handle, b"._held").map(|_| ()),
+        Err(NOTDIR)
+    );
+    assert_eq!(
+        c.touch(&comp.handle, b"._x", 0o644).map(|_| ()),
+        Err(NOTDIR)
+    );
+    // Only the companion `._comp` is here; no second name was added.
+    assert_eq!(server.held().companions, 1);
+    drop(c);
+    let released = server.stop();
+    let (_, outstanding) = rig.stop(released);
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn apple_double_companions_spill_preserve_all_bytes_reclaim_orphans_and_clean_up() {
     use layerfs_nfs::apple_double::companions::{FILE_BYTES, HELD};
     let base = temp("appledouble-spill");
