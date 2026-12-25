@@ -4,7 +4,7 @@
 //! Sandbox runs at most one daemon per Store (D9). What the recorded daemon
 //! of the call's Store (`host.store`) is comes from one look at its
 //! recorded endpoint (one-root §3.4a), on a connection this process holds to
-//! it when there is one ([`look`]):
+//! it when there is one ([`look`]), else via `discovery::answer_within`:
 //!
 //! - gone (a definitive answer: nothing listens there, or another daemon
 //!   answers; or no answer and its recorded process is proven gone): its
@@ -29,8 +29,9 @@
 //! Then that Store's daemon is started once in the Sandbox's environment,
 //! holding at most K Workspaces. Run under the Sandbox folder's guard,
 //! which the mount holds.
+use crate::internal::Control;
 use crate::lifecycle::registry::{self, SandboxState};
-use crate::route::daemon::channel::pool::{Heard, ANSWER_WAIT};
+use crate::route::daemon::channel::pool::{end_kept, Heard, ANSWER_WAIT};
 use crate::route::machine::Host;
 use layerfs_protocol::daemon::DaemonBuild;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -51,7 +52,7 @@ pub fn place(
 ) -> Result<(Arc<SandboxState>, bool), SdkRefusal> {
     let env = registry::environment(host)?;
     let directory = crate::record::discovery::sandbox_dir(host)?;
-    let (heard, held) = look(&directory, &host.store)?;
+    let (heard, held, kept) = look_within(&directory, &host.store, true)?;
     match heard {
         // no daemon of that Store recorded
         None => {}
@@ -66,7 +67,10 @@ pub fn place(
             crate::lifecycle::serve::reclaim_daemon(host, &host.store)?;
         }
         Some(heard) => match another_build(host, &heard) {
-            None => match held.map_or_else(|| registry::daemon_live(host, &host.store), Ok) {
+            None => match held.map_or_else(
+                || registry::daemon_live_with_control(host, &host.store, kept),
+                Ok,
+            ) {
                 Ok(state) => {
                     if dials_this(host, &directory, &state.controls, force)? {
                         return Ok((state, false));
@@ -93,6 +97,9 @@ pub fn place(
                 Err(refusal) => return Err(refusal),
             },
             Some(build) => {
+                if let Some(control) = kept {
+                    end_kept(control);
+                }
                 let serving = served(&directory, &host.store)?;
                 if !serving.is_empty() && !force {
                     return Err(busy(&host.store, &serving, &build));
@@ -118,6 +125,8 @@ pub fn place(
     }
 }
 
+type Looked = (Option<Heard>, Option<Arc<SandboxState>>, Option<Control>);
+
 /// The one look at the recorded daemon of Store `store` in Sandbox folder
 /// `directory` (`discovery::answer`), asked on a connection this process
 /// holds to it when there is one; with this process's state of it, when that
@@ -128,28 +137,35 @@ pub fn look(
     directory: &std::path::Path,
     store: &str,
 ) -> Result<(Option<Heard>, Option<Arc<SandboxState>>), SdkRefusal> {
+    let (heard, held, _) = look_within(directory, store, false)?;
+    Ok((heard, held))
+}
+
+fn look_within(directory: &std::path::Path, store: &str, keep: bool) -> Result<Looked, SdkRefusal> {
+    use crate::record::discovery;
     match registry::held(directory, store)? {
         Some(state) => {
             let heard = state.controls.answers(ANSWER_WAIT);
-            match crate::record::discovery::daemon_record(directory, store) {
+            match discovery::daemon_record(directory, store) {
                 Ok(Some(value)) => {
-                    let heard = crate::record::discovery::busy_or_gone(&value, heard);
+                    let heard = discovery::busy_or_gone(&value, heard);
                     let state = matches!(heard, Heard::Answered(_)).then_some(state);
-                    Ok((Some(heard), state))
+                    Ok((Some(heard), state, None))
                 }
-                Ok(None) => Ok((None, None)),
+                Ok(None) => Ok((None, None, None)),
                 Err(_) => Ok((
-                    Some(Heard::Gone(
-                        crate::record::discovery::UNREADABLE_RECORD.to_owned(),
-                    )),
+                    Some(Heard::Gone(discovery::UNREADABLE_RECORD.to_owned())),
+                    None,
                     None,
                 )),
             }
         }
-        None => {
-            let answer = crate::record::discovery::answer;
-            Ok((answer(directory, store, ANSWER_WAIT)?, None))
-        }
+        None => Ok(
+            discovery::answer_within(directory, store, ANSWER_WAIT, keep)?
+                .map_or((None, None, None), |(heard, kept)| {
+                    (Some(heard), None, kept)
+                }),
+        ),
     }
 }
 

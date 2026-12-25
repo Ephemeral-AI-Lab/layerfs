@@ -89,11 +89,16 @@ pub fn close(host: &Host, held: &[String]) -> Outcome {
             bound.push((String::new(), Bound { path, bound: None }));
         }
     }
+    // Validate the environment and every daemon record against this deployment's
+    // run root before cancelling commands or stopping anything.
+    let env_stop = crate::record::reopen::recorded(host, &id, &value)?;
+    let env_delete = crate::record::reopen::recorded(host, &id, &value)?;
+    let daemons = crate::lifecycle::dead_daemon::validated_daemons(host, &id, &directory)?;
     // its running commands are each marked and cancelled first (D-10), so
     // they answer `cancelled`, not the exit of the runtime's kill
     let unreached = &mut crate::exec::settle::unreached;
     crate::exec::settle::settle(&directory, &id, None, true, unreached)?;
-    crate::record::reopen::recorded(host, &id, &value)?.stop_now()?;
+    env_stop.stop_now()?;
     // The runtime is confirmed stopped from here on: a later failure says so,
     // so the record shows it stopped instead of as it was.
     let after_stop = |mut refusal: SdkRefusal| {
@@ -101,29 +106,20 @@ pub fn close(host: &Host, held: &[String]) -> Outcome {
         refusal
     };
     // each daemon, then the environment, each stopped and deleted once
-    for store in crate::record::discovery::daemon_stores(&directory).map_err(after_stop)? {
-        let Some(daemon) =
-            crate::record::discovery::daemon_record(&directory, &store).map_err(after_stop)?
-        else {
-            continue;
-        };
-        let recorded = || crate::record::reopen::recorded_daemon(host, &id, &daemon);
-        let mut owner = match recorded().and_then(|r| r.for_stop()).map_err(after_stop)? {
+    for recorded in daemons {
+        let mut owner = match recorded.clone().for_stop().map_err(after_stop)? {
             Some(mut live) => {
                 live.stop(0)
                     .map_err(|error| after_stop(crate::route::daemon::refusal::wire(error)))?;
                 live
             }
-            None => recorded().map_err(after_stop)?.stopped(),
+            None => recorded.stopped(),
         };
         owner
             .delete()
             .map_err(|error| after_stop(crate::route::daemon::refusal::wire(error)))?;
     }
-    let stopped = crate::record::reopen::recorded(host, &id, &value)
-        .map_err(after_stop)?
-        .stopped();
-    if let Some(mut runtime) = stopped {
+    if let Some(mut runtime) = env_delete.stopped() {
         runtime
             .delete()
             .map_err(|error| after_stop(crate::route::daemon::refusal::wire(error)))?;

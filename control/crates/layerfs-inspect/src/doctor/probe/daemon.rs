@@ -43,7 +43,9 @@
 //! of a Sandbox whose calls run in a worker is probed inside that worker,
 //! by one `doctor.sandbox` request scoped to it (`remote::node`).
 use super::Probe;
+use crate::doctor::remedy::{Remedy, Safety, Step};
 use crate::doctor::verdict::{Reason, Status, Verdict};
+use layerfs_home::names::WorkspaceName;
 use layerfs_home::secret::keys;
 use layerfs_protocol::daemon::StoreSession;
 use layerfs_protocol::daemon::{DaemonPhase, DaemonStatus, HelloRequest, Reply, Request};
@@ -64,6 +66,8 @@ pub const ANSWER: &str = "daemon.answer";
 pub const PHASE: &str = "daemon.phase";
 /// `daemon.store_session`.
 pub const SESSION: &str = "daemon.store_session";
+/// Proven remedy for a confirmed-dead local daemon whose Workspaces remain.
+pub const RECLAIM_WORKSPACES: &str = "daemon.answer.reclaim_workspaces";
 
 /// `daemon.login`.
 pub const LOGIN: &str = "daemon.login";
@@ -86,9 +90,19 @@ pub fn probe(probe: &Probe<'_>) -> Verdict {
 }
 
 /// The probe of `daemon:<sandbox>/<store>` from this side's records: here
-/// for a Sandbox whose calls run here, inside the worker otherwise.
+/// for a Sandbox whose calls run here.
 pub fn local(probe: &Probe<'_>) -> Verdict {
     let (verdict, session) = check(probe);
+    if let Some(session) = session {
+        session.end();
+    }
+    verdict
+}
+
+/// The probe of `daemon:<sandbox>/<store>` inside a worker (`doctor.sandbox`
+/// carries no remedies on the wire).
+pub(crate) fn in_worker(probe: &Probe<'_>) -> Verdict {
+    let (verdict, session) = check_with(probe, false);
     if let Some(session) = session {
         session.end();
     }
@@ -98,13 +112,25 @@ pub fn local(probe: &Probe<'_>) -> Verdict {
 /// The daemon's verdict from this side and, when it answered Hello, its
 /// open session (which the caller ends).
 pub(crate) fn check(probe: &Probe<'_>) -> (Verdict, Option<Session>) {
+    check_with(probe, true)
+}
+
+/// [`check`], emitting a proven dead-daemon Workspace remedy only when
+/// `emit_remedy` is true (never inside `doctor.sandbox` wire answers).
+pub(crate) fn check_with(probe: &Probe<'_>, emit_remedy: bool) -> (Verdict, Option<Session>) {
     let Some((sandbox, store)) = probe.node.id.parts() else {
         return (lost("its name is not <sandbox>/<store>"), None);
     };
     if let Some(verdict) = none_recorded(probe.home, sandbox, store) {
         return (verdict, None);
     }
-    match open(probe.home, sandbox, store, probe.deadline) {
+    match open_with(
+        probe.home,
+        sandbox,
+        store,
+        probe.deadline,
+        emit_remedy && !is_host(sandbox),
+    ) {
         Ok(session) => (judge(store, &session.status), Some(session)),
         // a host daemon that does not answer has ended (one-root §3.4a)
         Err(verdict) if is_host(sandbox) && verdict.check == Some(ANSWER) => {
@@ -435,6 +461,16 @@ pub(crate) fn open(
     store: &str,
     deadline: Instant,
 ) -> Result<Session, Box<Verdict>> {
+    open_with(home, sandbox, store, deadline, true)
+}
+
+fn open_with(
+    home: &Path,
+    sandbox: &str,
+    store: &str,
+    deadline: Instant,
+    emit_remedy: bool,
+) -> Result<Session, Box<Verdict>> {
     let keys = keys_of(home, sandbox, store)?;
     let late = |what: &str| match Instant::now() >= deadline {
         true => unchecked(Reason::Timeout, &format!("its time ran out {what}")),
@@ -451,10 +487,7 @@ pub(crate) fn open(
         Ok(socket) => socket,
         // nothing listens there: an answer, not a lost one
         Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
-            return Err(Box::new(silent(
-                "its daemon does not answer: nothing listens on its saved endpoint",
-                cause("connection_refused"),
-            )))
+            return Err(Box::new(refused_answer(home, sandbox, store, emit_remedy)));
         }
         Err(_) => return Err(Box::new(late("while its daemon was dialled"))),
     };
@@ -498,4 +531,93 @@ pub(crate) fn open(
         )));
     }
     Ok(session)
+}
+
+/// Verdict on `ConnectionRefused`: when `emit_remedy` is enabled and the local
+/// daemon's recorded process is confirmed dead, attaches the proven forced
+/// unmount remedy for its recorded Workspaces.
+fn refused_answer(home: &Path, sandbox: &str, store: &str, emit_remedy: bool) -> Verdict {
+    let fallback = || {
+        silent(
+            "its daemon does not answer: nothing listens on its saved endpoint",
+            cause("connection_refused"),
+        )
+    };
+    if !emit_remedy {
+        return fallback();
+    }
+    let dir = super::workspace::folder(home, sandbox);
+    if !layerfs_sandbox::lifecycle::dead_daemon::daemon_dead(&dir, store) {
+        return fallback();
+    }
+    let workspaces: Vec<String> = super::workspace::recorded(&dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter(|one| one.store.as_deref() == Some(store))
+        .map(|one| one.name)
+        .collect();
+    let handles: Vec<String> = workspaces
+        .iter()
+        .map(|name| format!("{sandbox}:{name}"))
+        .collect();
+    let evidence = SdkValue::map([
+        ("cause", SdkValue::text("daemon_stopped")),
+        (
+            "workspaces",
+            SdkValue::List(handles.iter().map(SdkValue::text).collect()),
+        ),
+    ]);
+    if workspaces.is_empty() {
+        return Verdict::found(
+            Status::Error,
+            ANSWER,
+            "its daemon process has stopped (no Workspaces are recorded for it)",
+        )
+        .evidence(evidence)
+        .no_fix(
+            "no Workspaces are recorded for this stopped daemon; the next mount of its Store \
+             reclaims its folder",
+        );
+    }
+    if !workspaces
+        .iter()
+        .all(|name| WorkspaceName::parse(name).is_ok())
+    {
+        return Verdict::found(
+            Status::Error,
+            ANSWER,
+            "its daemon process has stopped, and any uncommitted changes in its Workspace(s) \
+             were lost",
+        )
+        .evidence(evidence)
+        .no_fix(NO_FIX);
+    }
+    let listed = handles.join(", ");
+    // Closing one Workspace of a gone daemon reclaims the daemon and all its
+    // Workspaces together (one-root §3.4a), so one step suffices.
+    let steps = vec![Step {
+        call: "workspace.unmount",
+        args: SdkValue::map([
+            ("workspace", SdkValue::text(&handles[0])),
+            ("discard", SdkValue::Bool(true)),
+            ("force", SdkValue::Bool(true)),
+        ]),
+        safety: Safety::Destructive,
+    }];
+    let impact = format!(
+        "any uncommitted changes in {listed} were lost when the daemon stopped; unmounting \
+         detaches leftover mounts, cleans up their records and dead daemon folder, and ends \
+         their Store mount holders"
+    );
+    let remedy = Remedy::proven(RECLAIM_WORKSPACES, steps, impact);
+    Verdict::found(
+        Status::Error,
+        ANSWER,
+        format!(
+            "its daemon process has stopped, and any uncommitted changes in {listed} were lost"
+        ),
+    )
+    .evidence(evidence)
+    .remedy(remedy, NO_FIX)
 }

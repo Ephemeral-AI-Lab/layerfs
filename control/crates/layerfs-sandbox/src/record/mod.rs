@@ -16,6 +16,7 @@ mod daemon;
 pub mod discovery;
 mod entry;
 pub mod exec;
+mod orphan;
 #[doc(hidden)]
 pub mod reopen;
 mod sandbox;

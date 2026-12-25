@@ -1,3 +1,4 @@
+mod dead_daemon;
 mod environments;
 mod exec_background;
 mod family;

@@ -39,6 +39,26 @@ pub fn end_mount(
     })
 }
 
+/// Whether Workspace `workspace` on Branch `branch` still holds an active mount
+/// intent in Store `args`.
+pub fn has_mount(
+    args: &OpenArgs,
+    branch: layerfs_history::BranchId,
+    workspace: [u8; 32],
+) -> Result<bool, SdkRefusal> {
+    with_service(args, |service| {
+        let intents = service
+            .store
+            .history()
+            .gc_intents(layerfs_history::GcScopeKind::Branch, branch.as_slice())
+            .map_err(failed)?;
+        Ok(intents.iter().any(|intent| {
+            intent.kind == layerfs_history::GcIntentKind::Mount
+                && intent.workspace == Some(workspace)
+        }))
+    })
+}
+
 /// Settles the intents at `machine` the ordered `incarnation` proves dead,
 /// where that Store's calls run: this process when the Store lives here, else
 /// the machine's worker. The home recorded the incarnation in the

@@ -154,23 +154,31 @@ pub fn daemon(host: &Host, store: &str) -> Result<Arc<SandboxState>, SdkRefusal>
         host,
         store,
         crate::route::daemon::channel::pool::ADMISSION_WAIT,
+        None,
     )
 }
 
-/// [`daemon`], reopening it within `wait`.
+/// [`daemon`], reopening it within `wait` and handing `kept` to a new
+/// reopen's first control slot.
 fn daemon_within(
     host: &Host,
     store: &str,
     wait: std::time::Duration,
+    kept: Option<crate::internal::Control>,
 ) -> Result<Arc<SandboxState>, SdkRefusal> {
     let key = (
         crate::record::discovery::sandbox_dir(host)?,
         store.to_owned(),
     );
     match known(&key)? {
-        Some(state) => Ok(state),
+        Some(state) => {
+            if let Some(control) = kept {
+                crate::route::daemon::channel::pool::end_kept(control);
+            }
+            Ok(state)
+        }
         None => {
-            let state = crate::record::discovery::reopen(host, store, wait)?;
+            let state = crate::record::discovery::reopen_with(host, store, wait, kept)?;
             lock(&SANDBOXES)?.insert(key, state.clone());
             Ok(state)
         }
@@ -208,13 +216,39 @@ pub fn daemon_live_within(
     store: &str,
     wait: std::time::Duration,
 ) -> Result<Arc<SandboxState>, SdkRefusal> {
+    daemon_live_kept_within(host, store, wait, None)
+}
+
+/// [`daemon_live`], handing `kept` to a new reopen's first control slot.
+pub(crate) fn daemon_live_with_control(
+    host: &Host,
+    store: &str,
+    kept: Option<crate::internal::Control>,
+) -> Result<Arc<SandboxState>, SdkRefusal> {
+    daemon_live_kept_within(
+        host,
+        store,
+        crate::route::daemon::channel::pool::ADMISSION_WAIT,
+        kept,
+    )
+}
+
+fn daemon_live_kept_within(
+    host: &Host,
+    store: &str,
+    wait: std::time::Duration,
+    kept: Option<crate::internal::Control>,
+) -> Result<Arc<SandboxState>, SdkRefusal> {
     let key = (
         crate::record::discovery::sandbox_dir(host)?,
         store.to_owned(),
     );
     let Some(state) = known(&key)? else {
-        return daemon_within(host, store, wait);
+        return daemon_within(host, store, wait, kept);
     };
+    if let Some(control) = kept {
+        crate::route::daemon::channel::pool::end_kept(control);
+    }
     let Some(daemon) = &state.daemon else {
         // a forwarded daemon: its forward must still run (#535 G4)
         if let Err(refusal) = crate::route::direct::live(&state) {
@@ -226,7 +260,7 @@ pub fn daemon_live_within(
     if let Err(failure) = daemon.endpoint() {
         forget_state(&key, &state)?;
         return match failure.container_stopped() {
-            true => daemon_within(host, store, wait),
+            true => daemon_within(host, store, wait, None),
             false => Err(crate::route::daemon::refusal::wire(failure)),
         };
     }
@@ -254,7 +288,7 @@ pub fn daemon_live_within(
         // are now say whether a daemon of its Store runs
         Heard::Gone(_) => {
             forget_state(&key, &state)?;
-            daemon_within(host, store, wait)
+            daemon_within(host, store, wait, None)
         }
     }
 }
