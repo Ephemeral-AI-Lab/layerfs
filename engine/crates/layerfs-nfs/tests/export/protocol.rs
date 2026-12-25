@@ -11,7 +11,7 @@ use layerfs_nfs::{
         rpc::{parse_call, write_record, Records, Refused, RECORD_LIMIT},
         xdr::{opaque_size, Reader, Writer},
     },
-    TRANSFER_WINDOW,
+    DIRECTORY_PREFERENCE, TRANSFER_WINDOW,
 };
 use std::{
     fs,
@@ -579,7 +579,8 @@ fn fsinfo_declares_the_transfer_window_over_bounded_engine_windows() {
     let (rtmax, rtpref, wtmax, wtpref, dtpref, properties) = fsinfo(&mut c, &root);
     assert_eq!((rtmax, rtpref), (TRANSFER_WINDOW, TRANSFER_WINDOW));
     assert_eq!((wtmax, wtpref), (TRANSFER_WINDOW, TRANSFER_WINDOW));
-    assert_eq!(dtpref, 32 * 1024);
+    assert_eq!(dtpref, 128 * 1024);
+    assert_eq!(dtpref, DIRECTORY_PREFERENCE);
     assert_eq!(properties, 0x01 | 0x02 | 0x08 | 0x10);
     drop(c);
     let released = server.stop();

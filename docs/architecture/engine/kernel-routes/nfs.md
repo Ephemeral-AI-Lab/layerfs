@@ -44,7 +44,8 @@ The daemon starts it and has the host's own NFS client mount it.
 Every NFSv3 procedure is served; MKNOD answers `NFS3ERR_NOTSUPP`, and a
 read-only export answers each changing procedure `NFS3ERR_ROFS`
 ([`program.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/program.rs)). FSINFO declares
-`TRANSFER_WINDOW` = 256 KiB, asserted equal to the overlay `WRITE_WINDOW`.
+`TRANSFER_WINDOW` = 256 KiB (asserted equal to the overlay `WRITE_WINDOW`) and
+`DIRECTORY_PREFERENCE` = 128 KiB (`131072`, matching `dsize=131072`).
 
 ## RPC and XDR (`rpc.rs`, `xdr.rs`)
 
@@ -422,7 +423,7 @@ or container, where the environment is passed differently.
 | 2 `DUMP`; 3 `UMNT`; 5 `EXPORT` | Empty list; success; one export with no groups |
 
 Client options are the daemon's `Mounter::host`. macOS:
-`vers=3,tcp,port={port},mountport={port},locallocks,nfc,noatime,actimeo=60,rsize=262144,wsize=262144,soft,intr,dumbtimer,timeo=300,retrans=6,mutejukebox,nobrowse`
+`vers=3,tcp,port={port},mountport={port},locallocks,nfc,noatime,actimeo=60,rsize=262144,wsize=262144,dsize=131072,readahead=64,soft,intr,dumbtimer,timeo=300,retrans=6,mutejukebox,nobrowse`
 (`rsize`/`wsize` are `TRANSFER_WINDOW`); elsewhere
 `vers=3,proto=tcp,port={port},mountport={port},mountproto=tcp,nolock,actimeo=60`
 ([`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs)).

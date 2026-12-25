@@ -29,6 +29,8 @@ fn host_mount_disables_access_time_updates() {
     assert!(options[1].split(',').any(|option| option == "noatime"));
     // Keep the existing attribute-cache contract; no global noac tradeoff.
     assert!(options[1].split(',').any(|option| option == "actimeo=60"));
+    assert!(options[1].split(',').any(|option| option == "dsize=131072"));
+    assert!(options[1].split(',').any(|option| option == "readahead=64"));
 }
 
 #[test]
