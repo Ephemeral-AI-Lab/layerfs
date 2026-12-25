@@ -4,7 +4,7 @@
 //! change named by its path with its kind and whether it is a folder.
 //!
 //! At most [`ROWS`] overlay rows are read, changed name bindings first,
-//! then changed inodes; `partial` says rows were left unread. A changed
+//! then changed inodes. `partial` flags potentially missing changes. A changed
 //! name is one entry: a whiteout over a name the base binds is `removed`, a
 //! name the base did not bind is `added`, a name the base binds rebound to
 //! another inode is `modified`; a folder renamed or removed is that one
@@ -105,8 +105,7 @@ pub(crate) struct Page {
 pub(crate) struct Changed {
     /// The changes, in path order.
     pub entries: Vec<Change>,
-    /// Whether a row's path was not found, or, read as no page, whether
-    /// overlay rows were left unread.
+    /// Whether the read may omit changes beyond normal pagination.
     pub partial: bool,
     /// Where the next read starts, when rows were left unread.
     pub next: Option<Position>,
@@ -197,8 +196,11 @@ impl Service {
                 next = Some(Position::Inode(last));
             }
         }
-        // a page says where the next starts; one bounded read is partial
-        let mut partial = next.is_some() && page.is_none();
+        // Active windows omit sealed rows until install or the end of a
+        // failed capture's fold, even if the state stays fixed throughout.
+        let mut partial = state.captured.is_some()
+            || state.consolidating.is_some()
+            || (next.is_some() && page.is_none());
         // which inode each binding of the generation binds: this read's
         // own, and on a page that holds only some, the rest streamed
         let under = under
@@ -452,11 +454,11 @@ impl Service {
         let entries = (changes.into_iter())
             .map(|(path, (change, folder))| (path, change, folder))
             .collect();
-        // Each job has its own short observation. A moving namespace cannot
-        // prove a negative for the selected subtree across those observations.
-        if under.is_some() {
+        // Each job has its own short observation. A capture advances the
+        // active generation even if it folds back before the read ends.
+        if !partial {
             let end = self.job(route, |client, route| client.observe_state(route))?;
-            partial |= end.revision != state.revision
+            partial = end.revision != state.revision
                 || end.active != state.active
                 || end.installed != state.installed
                 || end.captured != state.captured

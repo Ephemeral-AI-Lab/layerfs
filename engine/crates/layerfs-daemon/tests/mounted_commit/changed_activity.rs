@@ -201,6 +201,165 @@ fn filtered_changes_name_a_surviving_hard_link_in_the_selected_subtree() {
     fixture.cleanup();
 }
 
+#[path = "../support/gate/store.rs"]
+mod store_gate;
+
+fn query(directory: &str, paged: bool, scoped: bool) -> SdkValue {
+    SdkValue::map([
+        ("path", SdkValue::text(directory)),
+        (
+            "limit",
+            if paged {
+                SdkValue::Int(10)
+            } else {
+                SdkValue::Null
+            },
+        ),
+        (
+            "under",
+            if scoped {
+                SdkValue::text("/src")
+            } else {
+                SdkValue::Null
+            },
+        ),
+    ])
+}
+
+/// A capture can hold all the changes, even after a refusal while they
+/// fold back. Later active changes must still be listed.
+fn held_changes(label: &str, folding: bool) {
+    let rig = crate::rig::Rig::built(label, |root| {
+        std::fs::create_dir(root.join("src")).unwrap();
+    });
+    let ready = rig.mount(1);
+    let src = Path::new(&ready.directory).join("src");
+    std::fs::write(src.join("sealed"), b"x").unwrap();
+    let operation = rig.harness.service.operation(ready.token).unwrap();
+    let route = operation.workspace().route();
+    let overlay = operation.overlay();
+    let hold = rig.harness.owner.client().hold_maintenance(route).unwrap();
+    let capture = overlay.capture(route).unwrap();
+    if folding {
+        overlay.resolve_failed(route, capture).unwrap();
+    }
+    let check = |partial, expected: &[&str]| {
+        for paged in [false, true] {
+            for scoped in [false, true] {
+                let args = query(&ready.directory, paged, scoped);
+                let answer = answered(&rig.harness, args);
+                assert_eq!(
+                    answer.get("partial"),
+                    Some(&SdkValue::Bool(partial)),
+                    "{answer:?}"
+                );
+                assert_eq!(paths(&answer), expected);
+            }
+        }
+    };
+    check(true, &[]);
+    std::fs::write(src.join("live"), b"y").unwrap();
+    check(true, &["/src/live"]);
+    if !folding {
+        overlay.resolve_failed(route, capture).unwrap();
+    }
+    drop(hold);
+    mounted::until("the failed capture folded back", || {
+        overlay
+            .observe_state(route)
+            .unwrap()
+            .consolidating
+            .is_none()
+    });
+    check(false, &["/src/live", "/src/sealed"]);
+    drop(operation);
+    rig.unmount(&ready);
+    rig.finish();
+}
+
+#[test]
+fn sealed_changes_make_the_list_partial() {
+    held_changes("changed-sealed", false);
+}
+
+#[test]
+fn folding_changes_make_the_list_partial() {
+    held_changes("changed-folding", true);
+}
+
+/// Stop the list in its Store read, after it has read the active rows.
+/// A whole capture and fold can pass before the last observation.
+#[test]
+fn a_capture_during_the_read_makes_the_list_partial() {
+    use layerfs_daemon::store::{ReaderFactory, Store, StoreReader};
+    use layerfs_persistence::SqliteHandles;
+    use layerfs_storage::{ReservationBlocks, Storage};
+    use std::sync::Arc;
+
+    let fixture = installed::Fixture::new(0, "changed-during");
+    let config = fixture.config.clone();
+    let writer =
+        SqliteHandles::open_writable(config.clone(), installed::BINDING, installed::CURSOR)
+            .unwrap();
+    let gate = store_gate::Gate::new();
+    let reader_gate = gate.clone();
+    let factory: ReaderFactory = Arc::new(move |_| {
+        let read =
+            SqliteHandles::open_read_only(config.clone(), installed::BINDING, installed::CURSOR)
+                .unwrap();
+        let storage = Storage::new(Arc::new(store_gate::Gated {
+            inner: read.storage,
+            gate: reader_gate.clone(),
+        }))?;
+        Ok(StoreReader::new(storage, Arc::new(read.history)))
+    });
+    let store = Store::new(
+        writer.storage,
+        Arc::new(writer.history),
+        factory(0).unwrap(),
+        factory,
+        0,
+        ReservationBlocks::default(),
+        4,
+    )
+    .unwrap();
+    let harness = Harness::new(Arc::new(store), &fixture.directory, fixture.branch);
+    let ready = harness.mount(1);
+    std::fs::write(Path::new(&ready.directory).join("added"), b"x").unwrap();
+    let operation = harness.service.operation(ready.token).unwrap();
+    let route = operation.workspace().route();
+    for paged in [false, true] {
+        let overlay = operation.overlay();
+        gate.arm();
+        let answer = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                mounted::until("list inside Store read", || gate.observe().holding > 0);
+                let capture = overlay.capture(route).unwrap();
+                overlay.resolve_failed(route, capture).unwrap();
+                mounted::until("capture folded", || {
+                    overlay
+                        .observe_state(route)
+                        .unwrap()
+                        .consolidating
+                        .is_none()
+                });
+                gate.release();
+            });
+            answered(&harness, query(&ready.directory, paged, false))
+        });
+        assert_eq!(gate.observe().expired, 0);
+        assert_eq!(
+            answer.get("partial"),
+            Some(&SdkValue::Bool(true)),
+            "{answer:?}"
+        );
+    }
+    drop(operation);
+    harness.unmount(&ready);
+    harness.stop();
+    fixture.cleanup();
+}
+
 /// One `list_changed` answer for `args`; a refusal or a lost answer panics.
 fn answered(harness: &Harness, args: SdkValue) -> SdkValue {
     match harness

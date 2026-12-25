@@ -781,7 +781,12 @@ status: the Status is still read,
 and the long form's `drain` carries the refusal's message (null otherwise)
 ([`observe`](../../../../control/crates/layerfs-sandbox/src/route/daemon/workspace/status.rs)). `--path` narrows the answer within the same read. An inode change uses one
 visible name within the selection. Binding additions, removals and replacements
-are reported by the changed name. `partial` also marks incomplete path searches. It changes nothing, is answered while a `sandbox create` or `remove`
+are reported by the changed name. `partial` also marks incomplete path searches.
+Both `status` and `changes` read active rows. They report `partial` when
+a Commit holds changes, a refused Commit is folding them back, or the
+namespace changes during the read. An empty partial list does not mean
+the Workspace is clean, even with `--path`.
+Status changes nothing, is answered while a `sandbox create` or `remove`
 holds the Sandbox, and is the read after an uncertain `exec` or `commit`.
 
 Run on macOS (`macos-host`) with a debug build:
@@ -843,7 +848,8 @@ names is listed once, by that binding when it is in scope. A changed inode
 without an in-scope binding row is reported by one visible name under `--path`,
 including when another hard link to that inode lies outside the selected path.
 A completed search with no visible name yields no row. `partial: true` reports
-an incomplete path search or unread bindings. A base file changed and then removed can be listed twice,
+the same uncertainty as `status`, including incomplete path searches or
+unread bindings. A base file changed and then removed can be listed twice,
 `removed` on its whiteout's page and `modified` on a later one; the first
 listed is the change. Like `status`, it is answered while a `sandbox
 create` or `remove` holds the Sandbox and starts no machine; a worker of an
