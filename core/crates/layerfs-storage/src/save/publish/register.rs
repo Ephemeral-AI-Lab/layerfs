@@ -45,6 +45,8 @@ impl State<'_> {
         // it never repeats an engine operation. A pass leaves none of the ids
         // it names pending, so the next looks only at the packs it sealed.
         let mut walked = 0;
+        // A record stored again on the way out (`settle_bases`) sealed one
+        // more pack: its members' references are looked at too.
         loop {
             let needed: Vec<_> = self.packer.ready()[walked..]
                 .iter()
@@ -64,7 +66,7 @@ impl State<'_> {
             self.storage
                 .source
                 .note(|c| c.forced_seals += forced as u64);
-            if self.packer.ready().len() == before {
+            if self.packer.ready().len() == before && !self.settle_bases()? {
                 break;
             }
         }
@@ -414,34 +416,6 @@ impl State<'_> {
         });
         Ok(())
     }
-    /// Whether this Save made a record of `id` that is unsent or in flight.
-    pub(crate) fn unsettled(&self, id: ObjectId) -> bool {
-        self.storage.source.save_settles() && self.unstored(id)
-    }
-    /// Has `id`, which this Save made, stored: sends it if it was not sent,
-    /// and waits for the waves in flight, oldest first, up to its own. After
-    /// it the locators and chain costs of `id` are those of the record that
-    /// won, this Save's or another writer's (#1439). Refused where `id` stays
-    /// held by something else than a wave of this Save: selection would ask
-    /// for it without end.
-    pub(crate) fn store_first(&mut self, id: ObjectId) -> StorageResult<()> {
-        if self.packer.holds(id) {
-            self.packer.seal_pending(
-                &[id],
-                &mut self.compression,
-                &mut self.next_pack,
-                self.pack_end,
-            )?;
-            self.register_ready(false)?;
-        }
-        while self.storage.source.held_has(&id) && !self.in_flight.is_empty() {
-            self.land_oldest()?;
-        }
-        match self.unstored(id) {
-            true => Err(StorageError::Integrity(super::backstop::BASE_NOT_STORED)),
-            false => Ok(()),
-        }
-    }
     /// Waits for every wave in flight, oldest first, and settles each.
     pub(crate) fn land(&mut self) -> StorageResult<()> {
         while !self.in_flight.is_empty() {
@@ -453,7 +427,7 @@ impl State<'_> {
     }
     /// Waits for the oldest wave in flight and settles it as an
     /// acknowledged publication.
-    fn land_oldest(&mut self) -> StorageResult<()> {
+    pub(super) fn land_oldest(&mut self) -> StorageResult<()> {
         let Some(mut flight) = self.in_flight.pop_front() else {
             return Ok(());
         };
@@ -494,9 +468,11 @@ impl State<'_> {
         lost_ids: &[ObjectId],
         held: Option<u64>,
     ) -> StorageResult<()> {
-        // What was decided on a loser may still be sent (`backstop.rs`).
+        // What was decided on a loser may still be packed (`backstop.rs`), or
+        // be packed and not sent (`unsettled.rs`).
         if !lost_ids.is_empty() {
             self.storage.source.own_met.set(true);
+            self.unsettled.losses += 1;
         }
         self.storage.source.note(|c| {
             c.pack_write_bytes += batch

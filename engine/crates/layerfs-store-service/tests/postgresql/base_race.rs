@@ -126,12 +126,12 @@ fn two_commits_of_one_service_that_store_one_new_file_at_once_read_back() {
     rounds("base-race-one", true, false);
 }
 
-/// The same with selection's checks off and each choice older than the
-/// landing before its check: the large Commit is refused because the reader
-/// does not read its record back. Made again, it succeeds and reads back.
+/// The same with selection's checks off: a record the reader would refuse on
+/// the winner of its base is stored again whole before it is sent, and the
+/// large Commit succeeds and reads back.
 #[test]
-fn a_commit_whose_record_does_not_read_back_succeeds_when_made_again() {
-    rounds("base-race-refused", false, true);
+fn a_commit_whose_record_does_not_read_back_stores_it_whole() {
+    rounds("base-race-restored", false, true);
 }
 
 fn rounds(label: &str, one_service: bool, last_check_alone: bool) {
@@ -149,9 +149,7 @@ fn rounds(label: &str, one_service: bool, last_check_alone: bool) {
         failures.extend(raced.unreadable);
         reached |= match last_check_alone {
             false => raced.lost > 0,
-            true => raced
-                .refused
-                .is_some_and(|why| why.contains("Unreadable { cause: ")),
+            true => raced.restored > 0,
         };
         // A few rounds in any case: each is another interleaving.
         if reached && round >= 3 {
@@ -173,8 +171,8 @@ fn rounds(label: &str, one_service: bool, last_check_alone: bool) {
 struct Raced {
     /// Files the edit won that the large Commit had made too.
     lost: usize,
-    /// Why the large Commit was refused before it was made again.
-    refused: Option<String>,
+    /// Records of the large Commit stored again whole.
+    restored: u64,
     unreadable: Vec<String>,
 }
 
@@ -232,21 +230,16 @@ fn race(
         imports.service.store.set_producer(handle);
     }
     let start = Barrier::new(2);
-    let (refused, made) = std::thread::scope(|scope| {
+    let (restored, made) = std::thread::scope(|scope| {
         let large = scope.spawn(|| {
             start.wait();
-            if !last_check_alone {
-                return (None, committed(&imported, "the large Commit"));
-            }
-            let refused = match verdict(&commit(&imported)) {
-                Verdict::Committed(_) => return (None, 0),
-                Verdict::Refused(why) => why,
-                other => panic!("the large Commit: {other:?}"),
+            let answer = commit(&imported);
+            let (Verdict::Committed(_), Ok(success)) = (verdict(&answer), &answer) else {
+                panic!("the large Commit: {:?}", verdict(&answer));
             };
-            println!("REFUSED {refused}");
-            // The Workspace kept its changes; its next handle is an ordinary one.
-            let made = committed(&imported, "the large Commit made again");
-            (Some(refused), made)
+            let depths = success.saved.delta.whole_file_depths;
+            let index = success.save.as_ref().unwrap().selection.index;
+            (index.unsettled[2], depths.iter().sum::<u64>() as usize)
         });
         scope.spawn(|| {
             start.wait();
@@ -271,7 +264,7 @@ fn race(
         .filter(|(_, bytes)| depth(store, bytes) == Some(cap));
     let lost = (made + edits_won.count()).saturating_sub(all.len());
     println!(
-        "BASE_RACE {{\"round\":{round},\"offset_ms\":{},\"lost\":{lost},\"same_depths\":\"{:?}\",\"similar_depths\":\"{:?}\"}}",
+        "BASE_RACE {{\"round\":{round},\"offset_ms\":{},\"lost\":{lost},\"restored\":{restored},\"same_depths\":\"{:?}\",\"similar_depths\":\"{:?}\"}}",
         offset.as_millis(),
         depths(&same),
         depths(&similar)
@@ -292,7 +285,7 @@ fn race(
     fresh.abandon();
     Raced {
         lost,
-        refused,
+        restored,
         unreadable: failures,
     }
 }

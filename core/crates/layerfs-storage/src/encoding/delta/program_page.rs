@@ -88,8 +88,7 @@ fn counters(counters: &mut super::select::DeltaCounters, role: ObjectRole) -> &m
 }
 
 /// Chooses the record of one program page of `role` whose whole record is
-/// `full`. A program that would win on an unsettled base decides nothing:
-/// `input.unsettled` names the base (#1439).
+/// `full`.
 pub(super) fn select(
     input: &mut SelectInput<'_>,
     id: ObjectId,
@@ -98,17 +97,10 @@ pub(super) fn select(
     advisory: &[ObjectId],
     full: EncodedRecord,
 ) -> StorageResult<EncodedRecord> {
-    let counted = *input.counters;
     let class = counters(input.counters, role);
     class.branches = class.branches.saturating_add(1);
     if let Some(record) = trial(input, id, role, canonical, advisory, &full)? {
-        let unsettled = |id: &ObjectId| input.connection.unsettled(*id);
-        input.unsettled = record.base.filter(unsettled);
-        if input.unsettled.is_none() {
-            return Ok(record);
-        }
-        *input.counters = counted;
-        return Ok(full);
+        return Ok(record);
     }
     let branch = counters(input.counters, role);
     branch.full_branches = branch.full_branches.saturating_add(1);
@@ -158,7 +150,7 @@ fn trial(
         let started = Instant::now();
         let root = chain_root(input.connection, input.packs, input.decode, base_id);
         SaveProfile::charge(&mut input.profile.resolve.cost_ns, started);
-        let Some(root) = limits::within(root)? else {
+        let Some(root) = limits::within(root)?.flatten() else {
             return Ok(None);
         };
         let Some(whole) = limits::within(acquire(input, root))? else {

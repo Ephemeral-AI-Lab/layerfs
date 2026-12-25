@@ -10,12 +10,8 @@ use layerfs_content::{
 };
 use layerfs_storage::{policy::StoragePolicy, port::*, Storage};
 use std::{
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
-        Arc, Condvar, Mutex,
-    },
-    thread,
-    time::{Duration, Instant},
+    sync::{Arc, Condvar, Mutex},
+    time::Duration,
 };
 
 /// Forwards to one Store. On its peer the wave that carries `held` commits
@@ -111,9 +107,9 @@ fn small(count: usize) -> Vec<FinalizedObject> {
 /// 4. With `forgets`, it locates so many objects that it forgets where the
 ///    stored X is.
 /// 5. X is sent, and stays in flight.
-/// 6. A page declared on X, as large as X: on this Save's whole X it fits, so
-///    the Save waits until X is stored (#1439) and chooses again: on the
-///    stored X there is no room.
+/// 6. A page declared on X, as large as X: on this Save's whole X it fits.
+///    The Save goes on, and before that page is sent X has landed: on the
+///    stored X there is no room, so the page is stored again whole (#414).
 fn a_page_on_ones_own_copy(forgets: bool) {
     let store = Arc::new(MemoryMetadata::default());
     store.state.lock().unwrap().policy = StoragePolicy::default();
@@ -154,14 +150,12 @@ fn a_page_on_ones_own_copy(forgets: bool) {
         gate.0.lock().unwrap().1 = true;
         gate.1.notify_all();
     };
-    let taken = AtomicUsize::new(0);
     let mut accept = |object: FinalizedObject| {
         accepted.push(object.clone());
         if sink.accept(object).is_err() {
             open();
             panic!("the Save failed: {:?}", save.take_failure());
         }
-        taken.fetch_add(1, SeqCst);
     };
     let base_of = |object: &FinalizedObject| {
         let state = store.state.lock().unwrap();
@@ -190,37 +184,21 @@ fn a_page_on_ones_own_copy(forgets: bool) {
         assert!(!wait.unwrap().1.timed_out(), "fixture: X was not sent");
     }
     let q = on(page(0, 8, 7_900), &x);
-    let rest: Vec<_> = files(33, 165).collect();
-    let before = taken.load(SeqCst);
-    // The gate opens once the Save has taken nothing for a while: it waits.
-    let done = AtomicBool::new(false);
-    let waited = thread::scope(|scope| {
-        let opener = scope.spawn(|| {
-            let mut last = (taken.load(SeqCst), Instant::now());
-            while !done.load(SeqCst) {
-                thread::sleep(Duration::from_millis(10));
-                let now = taken.load(SeqCst);
-                if now != last.0 {
-                    last = (now, Instant::now());
-                } else if last.1.elapsed() > Duration::from_millis(500) {
-                    open();
-                    return Some(now - before);
-                }
-            }
-            None
-        });
-        accept(q.clone());
-        rest.into_iter().for_each(&mut accept);
-        done.store(true, SeqCst);
-        opener.join().unwrap()
-    });
-    let waited = waited.expect("the Save did not wait for X");
+    // The gate stays shut: a Save that waited for X would never go on.
+    accept(q.clone());
+    files(33, 165).for_each(&mut accept);
+    open();
     let outcome = save.finish().unwrap();
     println!(
-        "OWN_COPY forgets {forgets}: the Save stood after {waited} of Q and 33 files, Q on {:?}, {:?}",
+        "OWN_COPY forgets {forgets}: Q on {:?}, {:?}",
         base_of(&q),
         outcome.delta.directory
     );
+    // Noted on this Save's own X, checked on the stored one, stored again. A
+    // memo asked for X answers with the stored X: no room, and nothing noted.
+    let noted = storage.save_work().recent[0].selection.index.unsettled;
+    assert_eq!(noted, [1, 1, 1], "noted, checked, stored again");
+    assert_eq!(base_of(&q), Some(None), "stored whole");
     let reader = Storage::new(store.clone()).unwrap();
     let reader = reader.reader().unwrap();
     for some in accepted.chunks(50) {

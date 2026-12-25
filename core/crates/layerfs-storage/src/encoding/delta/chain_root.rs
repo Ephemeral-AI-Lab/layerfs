@@ -8,7 +8,10 @@ use crate::error::{StorageError, StorageResult};
 use crate::location::{ObjectLocation, Source};
 use layerfs_content::{ObjectId, MAXIMUM_DELTA_MAX_DEPTH};
 
-/// Location of the FULL record at the bottom of `id`'s stored chain.
+/// Location of the FULL record at the bottom of `id`'s stored chain; `None` when
+/// it is no base. A record names its base by id, and the walk may have found the
+/// root as another writer stored it while the source's caller made that object
+/// too and has not sealed it: such an id has no location (`Source::location`).
 ///
 /// The walk follows the bases the stored records name, as a read does, up to the
 /// profile maximum (`limits::COUNT_DEPTH`); a cycle within it, or another role,
@@ -18,7 +21,7 @@ pub(super) fn chain_root(
     packs: &mut crate::encoding::PackCache,
     workspace: &mut DecompressionWorkspace,
     id: ObjectId,
-) -> StorageResult<ObjectLocation> {
+) -> StorageResult<Option<ObjectLocation>> {
     let mut bases = ChainBases::new(packs);
     let mut location = connection
         .location(id, i64::MAX)?
@@ -26,7 +29,8 @@ pub(super) fn chain_root(
     let mut met = vec![id];
     for _ in 0..=MAXIMUM_DELTA_MAX_DEPTH {
         let Some(base) = bases.base_of(connection, workspace, &location)? else {
-            return Ok(location);
+            let root = connection.location(location.object_id, i64::MAX)?;
+            return Ok(root.map(|_| location));
         };
         // Before the bound below: a cycle is damage, not a long chain.
         if met.contains(&base) {

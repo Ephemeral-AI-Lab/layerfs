@@ -2,10 +2,12 @@
 //! (#1439): the declared base, and every object below it, may be this Save's
 //! own, unsent or in flight, while another writer stores it on another chain.
 //! The tests of a base in flight fail without the wait where a program would
-//! win (`encoding/delta/program_page.rs`, `save/select/pooled.rs`); the
-//! last ones pin what one writer alone stores.
+//! win (`save/select/pooled.rs`) or the check before the page is sent
+//! (`save/publish/unsettled.rs`); the last ones pin what one writer alone
+//! stores.
 use crate::unsettled_bases::{
-    a_later_wave_loses_too, all_read_back, empty, first_wave_loses, on, other_stores,
+    a_later_wave_loses_too, all_read_back, empty, first_wave_loses, noted_as_first_wave_loses, on,
+    other_stores,
 };
 use crate::{metadata::MemoryMetadata, overlapped_waves::payloads, support};
 use layerfs_content::{
@@ -16,7 +18,7 @@ use layerfs_content::{
     },
     FinalizedObject, ObjectId, ObjectRole,
 };
-use layerfs_storage::{Storage, WriteOutcome};
+use layerfs_storage::Storage;
 use std::sync::Arc;
 
 /// The default policy's metadata chain depth cap.
@@ -36,7 +38,7 @@ fn noise_page(role: ObjectRole, nth: u64, at: u64) -> FinalizedObject {
     FinalizedObject::new(role, encode_bytes_object(&bytes).unwrap()).unwrap()
 }
 
-fn directory(nth: u64, at: u64) -> FinalizedObject {
+pub(crate) fn directory(nth: u64, at: u64) -> FinalizedObject {
     noise_page(ObjectRole::DirectoryLeaf, nth, at)
 }
 
@@ -45,7 +47,7 @@ fn extent(nth: u64, at: u64) -> FinalizedObject {
 }
 
 /// The `nth` leaf of 64 rows; its first `rewritten` values are new.
-fn leaf(nth: u64, rewritten: u64) -> FinalizedObject {
+pub(crate) fn leaf(nth: u64, rewritten: u64) -> FinalizedObject {
     let rows: Vec<_> = (1..=64_u64)
         .map(|row| (row, nth * 64 + row))
         .map(|(row, serial)| InodeLeafRow {
@@ -82,32 +84,33 @@ fn chain(page: Page, from: u64, to: u64) -> Vec<FinalizedObject> {
 
 /// `base` in flight in this Save's first wave while another writer stores
 /// `theirs`; then this Save makes `late`. Every object reads back, its bytes
-/// compared.
+/// compared. Answers what the Save noted, found lost and stored again.
 fn races(
     page: Page,
     stored: Vec<FinalizedObject>,
     base: FinalizedObject,
     theirs: Vec<FinalizedObject>,
     late: Vec<FinalizedObject>,
-) -> WriteOutcome {
+) -> [u64; 3] {
     let store = empty();
     other_stores(&store, &stored);
     // Enough pages to fill a pack, which the first wave carries.
     let mut first = vec![base];
     first.extend((1..=200).map(|nth| page(nth, 0)));
     first.extend(payloads(40, 0));
-    let outcome = first_wave_loses(&store, theirs, &first, &late);
+    let (outcome, noted) = noted_as_first_wave_loses(&store, theirs, &first, &late);
     assert_eq!(outcome.reused, 1, "the base lost, and nothing else");
     all_read_back(&store, &first);
     all_read_back(&store, &late);
-    outcome
+    noted
 }
 
-/// A page in flight and the next version, located and not stored, which waits
-/// for it. Another writer stores that version, and the page on it, before the
-/// page's wave commits: the declared base is then one on the version itself,
-/// and is dropped. Both writers start from one stored page, so that the leaves
-/// share ordinals and a program on the winner would be the shorter record.
+/// A page in flight and the next version, located and not stored, made on it
+/// or, a leaf, waiting for it. Another writer stores that version, and the page
+/// on it, before the page's wave commits: the declared base is then one on the
+/// version itself, and is dropped. Both writers start from one stored page, so
+/// that the leaves share ordinals and a program on the winner would be the
+/// shorter record.
 fn a_base_on_the_page_itself(page: Page) {
     let store = empty();
     other_stores(&store, &[page(0, 4)]);
@@ -284,7 +287,11 @@ pub(crate) fn a_large_page_is_not_built_on_one_in_flight_that_loses_to_a_chain_f
 /// The declared base, whole in flight, loses to a chain at the cap.
 fn a_declared_base_loses(page: Page) {
     let late = on(page(0, CAP + 1), &page(0, CAP));
-    races(page, vec![], page(0, CAP), chain(page, 0, CAP), vec![late]);
+    let noted = races(page, vec![], page(0, CAP), chain(page, 0, CAP), vec![late]);
+    match page(0, 0).role() {
+        ObjectRole::InodeLeaf => assert_eq!(noted, [0; 3], "a leaf waits instead"),
+        _ => assert_eq!(noted, [1, 1, 1], "stored again whole"),
+    }
 }
 
 /// The declared base is the other writer's, at the cap; its chain passes

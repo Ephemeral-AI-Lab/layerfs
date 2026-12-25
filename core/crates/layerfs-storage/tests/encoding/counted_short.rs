@@ -104,7 +104,6 @@ fn on_base(role: ObjectRole, depth: u8, counted: Option<u8>) -> (EncodedRecord, 
         chain_total: &mut ChainCounters::default(),
         signature: None,
         full: None,
-        unsettled: None,
         counters: &mut counters,
         profile: &mut SaveProfile::default(),
     };

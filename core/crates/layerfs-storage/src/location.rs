@@ -252,18 +252,12 @@ pub trait Source {
     fn bind_base(&self, _child: &ObjectLocation, _base: Option<ObjectId>) -> StorageResult<()> {
         Ok(())
     }
-    /// Whether this Save made a record of `id` that is unsent or in flight:
-    /// what this source answers for `id`, and the chain cost this Save knows
-    /// it by, are that record's, and another writer may store the object
-    /// first, on a deeper chain (#1439). Default: never.
-    fn unsettled(&self, _id: ObjectId) -> bool {
-        false
-    }
-    /// Whether `base` is refused where its read finds it deeper than it was
-    /// counted (#1477). An unsettled one is read again once it is stored, and
-    /// judged then. Tests of the last check alone switch this off too.
-    fn recounts(&self, base: ObjectId) -> bool {
-        !self.unsettled(base)
+    /// Whether a base is refused where its read finds it deeper than it was
+    /// counted (#1477). One of the Save's own that is still on its way is too:
+    /// a record on it is read back only once another writer was met. Tests of
+    /// the last check alone switch this off.
+    fn recounts(&self) -> bool {
+        true
     }
     /// Whether `id` is located at a copy of this writer's own that is still to
     /// be published and may lose to another writer's (#1409). Default: never.

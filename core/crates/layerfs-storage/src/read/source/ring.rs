@@ -179,6 +179,7 @@ impl Fetch {
         !self.locators.borrow().holds(id)
             && !self.absent.borrow().contains(id)
             && !self.window_holds(id)
+            && !self.held_has(id)
     }
     /// Whether the one fill of `entries` earlier ring entries is due, at a
     /// ring proposal that would locate ([`Self::ring_needs_fill`]): only
