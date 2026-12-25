@@ -48,7 +48,7 @@ fuse -> workspace, never back.
 | `max_write`, `max_readahead` | `READ_WINDOW` (128 KiB) | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
 | `max_background`, `congestion_threshold` | 1, 1; a writeback mount uses `WRITEBACK_BACKGROUND` (4) for both, chosen by an exploratory measurement | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
 | Time granularity; `page_size` | 1 ns; `sysconf(PAGE_SIZE)` for the symlink-target limit | [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs) |
-| Receive loops | `RECEIVE_LOOPS` = `RECEIVE_SLOTS` = 2 | [`state.rs`](../../../../engine/crates/layerfs-fuse/src/session/state.rs), [`disposition.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/disposition.rs) |
+| Receive loops | `receive_slots()` computes `available_parallelism().clamp(2, 16)` once at attach; spawn, readiness and every receipt retain that count | [`state.rs`](../../../../engine/crates/layerfs-fuse/src/session/state.rs), [`disposition.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/disposition.rs), [`attach.rs`](../../../../engine/crates/layerfs-fuse/src/session/attach.rs) |
 
 Serving is returned only after the mount exists, INIT completed and every
 receive loop entered; a spawn or a probe of the mount is not that evidence.
@@ -97,7 +97,7 @@ request is answered, which a receive loop must never wait for.
 ## Dispatch (`dispatch/`)
 
 ```text
- kernel -> receive loop thread (2 per mount)
+ kernel -> receive loop thread (2..=16 per mount, from available CPUs)
    MountRequests::receive()   terminal? -> EIO reply, Disposal::Terminal
    Received::request(bytes)   > MAX_INPUT_BYTES -> ENOTCONN
    RequestOwner::serve(future)  poll here; Pending -> park until woken
@@ -123,8 +123,10 @@ A request that ends itself (fenced, failed base demand, stale serial) is
 | `stop_receive`, `stop_service` | Mark terminal. `stop_service` also stops the fence and unparks every running request. The last active request wakes any `wait_quiescent` callers, including while receiving remains open. | [`requests.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/requests.rs) |
 | `finish` | Releases the owner only when terminal with nothing active or retained; else `Busy` | [`requests.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/requests.rs) |
 
-A receive loop runs its request itself, so a request waiting on a Store
-reader holds its loop; two loops let one request proceed while another waits.
+A receive loop runs its request itself, including owner jobs and Store reads.
+The configured workers execute that many requests at once; owner jobs still
+take the one Workspace lock in turn, while Store reads stay outside it. Each
+worker retains one `READ_WINDOW + 4096`-byte receive buffer and one thread.
 Compare dispatch arms using `OpcodeWork.served_ns / OpcodeWork.served` with
 the same opcode mix. Elapsed time includes time parked waiting for service.
 The mount's `requests` counter also includes inline replies and refusals.
@@ -297,7 +299,7 @@ The fork owns three changes independently of LayerFS:
 | --- | --- | --- |
 | [Signed timestamps](https://github.com/Ephemeral-AI-Lab/fuser/blob/7393bca050fcbd0ed2a03f7e79bec0f8bd9755c4/src/time.rs) | Count nanoseconds forward from a negative whole second and avoid signed-minimum negation overflow. | Signed mtimes; the adapter's own [timestamp conversion](../../../../engine/crates/layerfs-fuse/src/attributes.rs) follows the same rule. |
 | [Session lifecycle](https://github.com/Ephemeral-AI-Lab/fuser/blob/7393bca050fcbd0ed2a03f7e79bec0f8bd9755c4/src/session/lifecycle.rs) | Additive `Session::into_runner`, `SessionRunner` and `SessionMonitor`; all-loop startup observation and retained original receiver joins and cleanup outcomes. `Session::run` remains available. | [Attach and the fence watcher](../../../../engine/crates/layerfs-fuse/src/session/attach.rs), [session facts](../../../../engine/crates/layerfs-fuse/src/session/state.rs) and [drain](../../../../engine/crates/layerfs-fuse/src/session/drain.rs). |
-| [Receive buffer](https://github.com/Ephemeral-AI-Lab/fuser/blob/7393bca050fcbd0ed2a03f7e79bec0f8bd9755c4/src/read_buf.rs) | Receive loops allocate `max_write + 4096` after INIT; the handshake keeps the maximum buffer. | Two loops, each negotiated to 128 KiB + 4 KiB, rather than 16 MiB + 4 KiB. |
+| [Receive buffer](https://github.com/Ephemeral-AI-Lab/fuser/blob/7393bca050fcbd0ed2a03f7e79bec0f8bd9755c4/src/read_buf.rs) | Receive loops allocate `max_write + 4096` after INIT; the handshake keeps the maximum buffer. | Each configured loop gets 128 KiB + 4 KiB, rather than 16 MiB + 4 KiB. |
 
 A monitor deadline returns a snapshot; it does not cancel, detach, retry or
 release the runner. Mount and connection disposition still belong to the caller.

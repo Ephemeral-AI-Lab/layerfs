@@ -11,6 +11,6 @@ pub(crate) use invalidate::Deferred;
 pub use invalidate::Invalidator;
 pub use state::{
     AttachFailure, AttachPhase, AttachRemainder, DetachAttempt, DrainStage, Drained, ForceRefusal,
-    Forced, KernelSession, SessionConfig, SessionFacts, SessionObserver, Undrained, RECEIVE_LOOPS,
+    Forced, KernelSession, SessionConfig, SessionFacts, SessionObserver, Undrained,
 };
 pub(crate) use writeout::Writeouts;

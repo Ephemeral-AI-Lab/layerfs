@@ -22,13 +22,6 @@ use std::{
     time::Duration,
 };
 
-/// Receive loops per connection: one per receive slot. A loop runs its
-/// request itself, its owner job and Store reads included, so a request
-/// waiting on a Store read holds its loop and a second loop lets another
-/// request proceed meanwhile. Their owner jobs still take the one Workspace
-/// lock in turn.
-pub const RECEIVE_LOOPS: usize = crate::RECEIVE_SLOTS;
-
 #[derive(Clone, Debug)]
 pub struct SessionConfig {
     /// A new directory created by this attach; an existing path is refused.
@@ -94,6 +87,8 @@ pub struct KernelSession {
     pub(super) invalidator: Option<super::Invalidator>,
     /// Refused write-out WRITEs of a writeback mount.
     pub(super) writeouts: super::Writeouts,
+    /// The one worker count used for spawn, readiness and every receipt.
+    pub(super) receive_loops: usize,
 }
 /// Maintained observations only: no syscall, SQL job or filesystem request.
 #[derive(Clone, Copy, Debug)]
@@ -196,6 +191,7 @@ impl KernelSession {
             detached: self.detached.clone(),
             abort_bound: self.abort.is_some() || self.aborted.get().is_some(),
             aborted: self.aborted.clone(),
+            receive_loops: self.receive_loops,
         }
     }
     pub(super) fn is_detached(&self) -> bool {
@@ -220,6 +216,7 @@ pub struct SessionObserver {
     detached: Arc<AtomicBool>,
     abort_bound: bool,
     aborted: Arc<OnceLock<AbortWrite>>,
+    receive_loops: usize,
 }
 impl SessionObserver {
     /// Why the mount stopped ([`MountRequests::stopped_by`]).
@@ -234,7 +231,7 @@ impl SessionObserver {
             loops,
             serving: !detached
                 && loops.is_some_and(|loops| {
-                    loops.phase == SessionPhase::Serving && loops.entered == RECEIVE_LOOPS
+                    loops.phase == SessionPhase::Serving && loops.entered == self.receive_loops
                 }),
             detached,
             work: self.queue.work(),
