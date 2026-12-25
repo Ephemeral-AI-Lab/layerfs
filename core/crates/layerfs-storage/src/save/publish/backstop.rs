@@ -31,8 +31,10 @@
 //! it counted goes with each record, and PostgreSQL refuses the batch where one
 //! is past the Store's own cap, or where the base is not stored where the Save
 //! found it when it packed the record (`publish_rows.sql`). It does not count
-//! the chain again. So one thing is noticed nowhere: a chain that one writer alone,
-//! which never reads back, counts too short.
+//! the chain again. A Save with one writer never reads back: there selection
+//! compares the count of a file, chunk or leaf with the read of its base, and
+//! stores the object whole where that is too deep (`counted_short`, #1477). A
+//! page's count is that read.
 use super::super::{prepare::source::WaveSource, state::State};
 use crate::{
     encoding::{

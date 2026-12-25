@@ -96,6 +96,12 @@ pub struct DeltaCounters {
     /// base, or in the same file, kept losing ([`LosingBases`]); each stored
     /// FULL without a trial.
     pub losing_skipped: u64,
+    /// Bases this Save counted below the cap and whose own read found them at
+    /// the cap or past it (#1477): nobody could read a delta on one, so none is
+    /// tried and the object is stored FULL. The count was wrong; nothing is
+    /// known to make it so, and this is 0. Each also counts in `work_exceeded`,
+    /// where alone a base over a byte budget counts.
+    pub counted_short: u64,
     /// Whole-file objects stored, by chain depth (FULL is 0).
     pub whole_file_depths: DepthHistogram,
     /// Chunk objects stored, by chain depth (FULL is 0).
@@ -130,6 +136,7 @@ impl DeltaCounters {
             (&mut self.rebased, other.rebased),
             (&mut self.rebased_full, other.rebased_full),
             (&mut self.losing_skipped, other.losing_skipped),
+            (&mut self.counted_short, other.counted_short),
         ] {
             *total = total.saturating_add(value);
         }
@@ -638,7 +645,19 @@ pub(crate) fn select_after_trial(
     // Exactly one trial: the acquired base is read once, authenticated, and used
     // for one prefix frame. Nothing here retries with another candidate; a
     // re-based selection never acquired the candidate it replaced.
-    let Some(base) = limits::within(acquire(input, base_id))? else {
+    let acquired = acquire(input, base_id);
+    // Counted below the cap, or it would not be the base. That count came from
+    // a table; the depth of the read never does (#1477).
+    let deep = match &acquired {
+        Ok(_) => input.chain.max_depth >= u64::from(depth_cap),
+        Err(StorageError::Integrity(reason)) => *reason == limits::PAYLOAD_DEPTH,
+        Err(_) => false,
+    };
+    if deep && input.connection.recounts(base_id) {
+        input.counters.counted_short = input.counters.counted_short.saturating_add(1);
+        return refused_by_budget(input, id, role, raw, prehashed, full);
+    }
+    let Some(base) = limits::within(acquired)? else {
         return refused_by_budget(input, id, role, raw, prehashed, full);
     };
     // A dependency that could not be reconstructed is never created: the chain

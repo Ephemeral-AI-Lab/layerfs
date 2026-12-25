@@ -534,6 +534,13 @@ pub fn race(seed: u64, setup: Setup, prepare: impl Fn(&Storage, bool), may_refus
         save.finish()
     };
     let first = save(Some(&script));
+    if let Ok(outcome) = &first {
+        let short = outcome.delta.counted_short + outcome.pool.counted_short;
+        if short > 0 {
+            let said = format!("{short} bases counted short (#1477)");
+            ended.broken.push(said);
+        }
+    }
     ended.lost = script.lost.load(Ordering::SeqCst) as u64;
     let read = |ended: &mut Ended, all: bool| {
         let storage = Storage::new(other.clone()).unwrap();
