@@ -143,6 +143,42 @@ fn a_lookup_supplies_its_siblings_lengths_in_one_demand() {
     );
 }
 
+/// Cache pressure can evict lengths while the bounded sibling window remains.
+#[test]
+fn lookup_recovers_a_bound_sibling_after_its_length_is_evicted() {
+    let (store, base, cache, lengths) = base();
+    let lookup = |n: u64| {
+        VisitFacts::default()
+            .supply(&base, &[Need::Name(2, name(&format!("f{n:03}")))], None)
+            .unwrap();
+    };
+    lookup(0);
+    assert_eq!(*lengths.demands.lock().unwrap(), [129]);
+    let reader = CanonicalClient::with_cache(Arc::new(store.clone()), None, cache.clone());
+    for byte in 1..=3 {
+        let object =
+            layerfs_content::object::encode_bytes_object(&vec![byte; 3 * 1024 * 1024]).unwrap();
+        let id = ObjectId::for_bytes(&object);
+        store.objects.lock().unwrap().insert(id, object);
+        reader.read_canonical(id).unwrap();
+    }
+    let f005 = base.inode(3 + 5).unwrap().value.content_root;
+    let resident_client = Arc::new(CanonicalClient::resident(cache.clone()));
+    let resident = base.with_client(resident_client.clone());
+    // Distinguish eviction of the length itself from missing inode metadata.
+    assert!(resident_client.file_length(f005).is_err());
+    lookup(5);
+    assert_eq!(*lengths.demands.lock().unwrap(), [129]);
+    assert_eq!(
+        resident.stat(3 + 5).unwrap().logical_len,
+        "file 5 of the sibling window".len() as u64,
+    );
+    // A name outside that window still falls back to the normal length demand.
+    lookup(200);
+    assert_eq!(lengths.demands.lock().unwrap().len(), 2);
+    assert!(cache.diagnostics().unwrap().charged_cache_bytes <= 8 * 1024 * 1024);
+}
+
 fn stat(base: &BaseView, serial: u64) -> WorkspaceResult<()> {
     VisitFacts::default().supply(base, &[Need::Inode(serial)], None)
 }

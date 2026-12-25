@@ -592,6 +592,19 @@ impl Streams {
         self.sibling_bytes
     }
 
+    /// An exact, single-link base binding already paid for by the sibling window.
+    /// Do not advance its read cursor or combine entries from different views.
+    pub(crate) fn sibling_length(
+        &self,
+        dir: Binding,
+        name: &[u8],
+        serial: u64,
+        root: ObjectId,
+    ) -> Option<u64> {
+        let file = self.sibling_groups.get(&dir)?.entries.get(name)?;
+        (file.serial == serial && file.root == root).then_some(file.length)
+    }
+
     fn group_charge(&self, dir: Binding) -> usize {
         if self.sibling_groups.contains_key(&dir) {
             0
