@@ -1,6 +1,7 @@
 mod allocation_filesystem;
 mod build_options;
 mod captured_namespace;
+mod created_open;
 mod empty_overlay;
 mod error_identity;
 mod forgotten;
