@@ -15,14 +15,15 @@ use crate::lookup::{self as args, invalid, Arg};
 use crate::store::{CatalogHints, Store, StorePorts};
 use layerfs_content::compare::tree::{same_inode, same_metadata};
 use layerfs_content::compare::{
-    line_diff, same_file_bytes, ChangeKind, ChangeWalk, DiffLine, EntryFacts, LineOp, Memo,
-    PathChange, Plan,
+    below, line_diff, same_file_bytes, ChangeKind, ChangeWalk, DiffLine, EntryFacts, LineOp, Memo,
+    Pair, PathChange, Plan,
 };
 use layerfs_content::filesystem::name::path::PathName;
-use layerfs_content::filesystem::tree::attribute::read_portable;
+use layerfs_content::filesystem::tree::attribute::{read_portable, AttributeReadWork};
 use layerfs_content::object::inode_leaf::InodeKind;
-use layerfs_content::AuthenticatedObjects;
+use layerfs_content::{AuthenticatedObjects, ContentError, ObjectId};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 /// Budget one listed change costs besides its path and lines.
@@ -125,7 +126,7 @@ pub(crate) fn change(
     let (mut content, mut identity, mut metadata, mut lines) =
         (false, false, false, SdkValue::Null);
     let mut fields = Vec::new();
-    let mut work = layerfs_content::filesystem::tree::attribute::AttributeReadWork::default();
+    let mut work = AttributeReadWork::default();
     let mut omitted = false;
     // why a changed regular file has no lines: binary, or past the text bound
     let mut no_text = None;
@@ -256,15 +257,9 @@ pub(crate) fn within(path: &str, scope: Option<&str>) -> Within {
     let Some(scope) = scope.filter(|scope| *scope != "/") else {
         return Within::In;
     };
-    let below = |outer: &str, inner: &str| {
-        inner == outer
-            || inner
-                .strip_prefix(outer)
-                .is_some_and(|rest| rest.starts_with('/'))
-    };
-    if below(scope, path) {
+    if below(scope, path).is_some() {
         Within::In
-    } else if path == "/" || below(path, scope) {
+    } else if below(path, scope).is_some() {
         Within::Above
     } else {
         Within::Out
@@ -292,13 +287,14 @@ pub(crate) fn changes(
         return Ok((Vec::new(), SdkValue::Null));
     }
     let hints = CatalogHints::new(store.history());
-    // One memo for the page: lookups share the B-trees' upper pages.
+    // One memo for the page: lookups share the B-trees' upper pages. The
+    // page reads ahead of what it lists, and an object that fails refuses it.
     let memo = Memo::new(reader);
     let key = (left.root, right.root);
     let plan = match super::plans::find(key) {
         Some(kept) => kept,
         None => {
-            let made = Plan::make(&memo, &hints, &left.tree, &right.tree);
+            let made = Plan::together(&memo, &hints, &left.tree, &right.tree);
             if let Some(error) = hints.failure.take() {
                 return Err(args::history(error));
             }
@@ -311,7 +307,7 @@ pub(crate) fn changes(
         Some(cursor) => component(cursor, "/")?,
         None => None,
     };
-    let mut walk = match &plan {
+    let walk = match &plan {
         Some(plan) => ChangeWalk::planned_page(
             &memo,
             &left.tree,
@@ -319,28 +315,31 @@ pub(crate) fn changes(
             plan,
             first.as_ref(),
             request.limit,
-        ),
+        )
+        .map(|walk| walk.reading_ahead(request.cursor.as_deref(), request.scope.as_deref())),
         None => ChangeWalk::full(&memo, &left.tree, &right.tree, first.as_ref()),
     }
     .map_err(args::content)?;
     // §4.3: a hidden entry is absent on its own side, so a removed path is an
-    // \`Added\`/\`Removed\` change, never a spurious \`Modified\`.
+    // `Added`/`Removed` change, never a spurious `Modified`.
     let left_seen = Visibility::for_snap(store, left)?;
     let right_seen = Visibility::for_snap(store, right)?;
-    emit(&memo, &mut walk, &request, &left_seen, &right_seen)
+    emit(Rows {
+        reader: &memo,
+        request: &request,
+        walk,
+        seen: [&left_seen, &right_seen],
+        enter: None,
+        gathered: VecDeque::new(),
+        read: 0,
+        ended: false,
+    })
 }
 
 /// The component of `cursor` right below directory `path`, when `cursor`
 /// lies below it.
 fn component(cursor: &str, path: &str) -> Result<Option<PathName>, SdkRefusal> {
-    let rest = if path == "/" {
-        cursor.strip_prefix('/')
-    } else {
-        cursor
-            .strip_prefix(path)
-            .and_then(|rest| rest.strip_prefix('/'))
-    };
-    match rest.and_then(|rest| rest.split('/').next()) {
+    match below(path, cursor).and_then(|rest| rest.split('/').next()) {
         Some(name) if !name.is_empty() => PathName::new(name)
             .map(Some)
             .map_err(|_| invalid("cursor must be a path or null")),
@@ -348,75 +347,212 @@ fn component(cursor: &str, path: &str) -> Result<Option<PathName>, SdkRefusal> {
     }
 }
 
+/// Rows a page gathers before it reads their contents together.
+const ROWS_AHEAD: usize = 64;
+/// Most stored bytes of contents a page reads together; one row's may be
+/// more. A demand's packs, their decoded groups and its answer are in memory
+/// at once, and each of a worker's threads keeps the peak it reached: with
+/// this bound, and no caches kept between demands, a worker's stays near the
+/// one it had when each object was read alone.
+const CONTENT_BYTES: usize = 128 * 1024;
+
+/// A pair that may be listed: its path, its visible entry on each side, and
+/// the bytes of the contents its row reads (none known: 0).
+struct Row {
+    path: String,
+    before: Option<EntryFacts>,
+    after: Option<EntryFacts>,
+    contents: Vec<ObjectId>,
+    bytes: usize,
+}
+
+/// The rows of a page before they are decided: the walk goes ahead of the
+/// page by at most [`ROWS_AHEAD`] rows, so their contents are read together,
+/// [`CONTENT_BYTES`] at a time. An object that fails there refuses the page,
+/// though the page may have ended before it.
+struct Rows<'a> {
+    reader: &'a Memo<'a>,
+    request: &'a Request,
+    walk: ChangeWalk<'a>,
+    seen: [&'a Visibility; 2],
+    /// The last pair handed on, which the walk enters when it goes on.
+    enter: Option<Pair>,
+    gathered: VecDeque<Row>,
+    /// Gathered rows whose contents were read.
+    read: usize,
+    ended: bool,
+}
+
+impl Rows<'_> {
+    /// The next row, of at most `left` more that the page can hold.
+    fn next(&mut self, left: usize) -> Result<Option<Row>, SdkRefusal> {
+        if self.gathered.is_empty() {
+            self.gather(left.min(ROWS_AHEAD))?;
+            self.measure()?;
+        }
+        if self.read == 0 {
+            self.read_contents()?;
+        }
+        self.read = self.read.saturating_sub(1);
+        Ok(self.gathered.pop_front())
+    }
+
+    fn gather(&mut self, rows: usize) -> Result<(), SdkRefusal> {
+        while !self.ended && self.gathered.len() < rows {
+            match self.walk_on()? {
+                Some(row) => self.gathered.push_back(row),
+                None => self.ended = true,
+            }
+        }
+        Ok(())
+    }
+
+    /// The stored bytes of the contents of each gathered row.
+    fn measure(&mut self) -> Result<(), SdkRefusal> {
+        let contents = self.gathered.iter().flat_map(|row| row.contents.clone());
+        let ids: Vec<ObjectId> = contents.collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let lengths = self.reader.canonical_lengths(&ids);
+        // `None`: one of them is not in the Store.
+        let lengths = lengths.and_then(|known| known.ok_or(ContentError::MissingObject));
+        let mut lengths = lengths.map_err(args::content)?.into_iter();
+        for row in &mut self.gathered {
+            row.bytes = lengths.by_ref().take(row.contents.len()).sum();
+        }
+        Ok(())
+    }
+
+    /// Reads the contents of the next rows into the page's memo: those that
+    /// fit [`CONTENT_BYTES`], one row at least.
+    fn read_contents(&mut self) -> Result<(), SdkRefusal> {
+        let (mut ids, mut bytes) = (Vec::new(), 0usize);
+        for row in &self.gathered {
+            bytes = bytes.saturating_add(row.bytes);
+            if self.read > 0 && bytes > CONTENT_BYTES {
+                break;
+            }
+            self.read += 1;
+            ids.extend_from_slice(&row.contents);
+        }
+        if ids.len() > 1 {
+            self.reader.hold(&ids).map_err(args::content)?;
+        }
+        Ok(())
+    }
+
+    /// Walks to the next pair that may be listed. A cursor resumes the walk:
+    /// pairs at or before it are passed over and only the directories on its
+    /// path are entered, so a later page does not walk what earlier pages
+    /// listed.
+    fn walk_on(&mut self) -> Result<Option<Row>, SdkRefusal> {
+        let (request, walk) = (self.request, &mut self.walk);
+        let mut work = AttributeReadWork::default();
+        if let Some(pair) = self.enter.take() {
+            walk.enter(&pair).map_err(args::content)?;
+        }
+        while let Some(pair) = walk.next_pair().map_err(args::content)? {
+            let (path, raw_before, raw_after) = &pair;
+            let before = (*raw_before).filter(|_| self.seen[0].hidden(path).is_none());
+            let after = (*raw_after).filter(|_| self.seen[1].hidden(path).is_none());
+            // Outside the scope: neither listed nor entered; on the way to it:
+            // entered only.
+            match within(path, request.scope.as_deref()) {
+                Within::Out => continue,
+                Within::Above => {
+                    walk.enter(&pair).map_err(args::content)?;
+                    continue;
+                }
+                Within::In => {}
+            }
+            // Both hidden: the path is absent on both sides, not a change.
+            if before.is_none() && after.is_none() {
+                walk.enter(&pair).map_err(args::content)?;
+                continue;
+            }
+            if let Some(cursor) = &request.cursor {
+                if order(path, cursor) != std::cmp::Ordering::Greater {
+                    if below(path, cursor).is_some() {
+                        let from = component(cursor, path)?;
+                        walk.enter_from(&pair, from.as_ref())
+                            .map_err(args::content)?;
+                    }
+                    continue;
+                }
+            }
+            let children_only = match (before, after) {
+                (Some(x), Some(y))
+                    if x.serial == y.serial
+                        && x.value.kind == InodeKind::Directory
+                        && y.value.kind == InodeKind::Directory =>
+                {
+                    same_metadata(
+                        self.reader,
+                        x.value.kind,
+                        x.value.metadata_root,
+                        y.value.metadata_root,
+                        &mut work,
+                    )
+                    .map_err(args::content)?
+                }
+                _ => false,
+            };
+            if children_only {
+                walk.enter(&pair).map_err(args::content)?;
+                continue;
+            }
+            let row = Row {
+                contents: contents(before, after, request.hunks),
+                path: path.clone(),
+                before,
+                after,
+                bytes: 0,
+            };
+            self.enter = Some(pair);
+            return Ok(Some(row));
+        }
+        Ok(None)
+    }
+}
+
+/// The contents a row reads: of two files whose roots differ both, and with
+/// lines the one file of a side alone.
+fn contents(
+    before: Option<EntryFacts>,
+    after: Option<EntryFacts>,
+    with_hunks: bool,
+) -> Vec<ObjectId> {
+    let file = |entry: Option<EntryFacts>| {
+        entry
+            .filter(|entry| entry.value.kind == InodeKind::RegularFile)
+            .map(|entry| entry.value.content_root)
+    };
+    match (before, after) {
+        (Some(_), Some(_)) => match (file(before), file(after)) {
+            (Some(a), Some(b)) if a != b => vec![a, b],
+            _ => Vec::new(),
+        },
+        _ if with_hunks => file(before.or(after)).into_iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Lists the differing pairs after the cursor, at most `limit` and
-/// within budget. A cursor resumes the walk: pairs at or before it are passed
-/// over and only the directories on its path are entered, so a later page
-/// does not walk what earlier pages listed.
-fn emit(
-    reader: &dyn AuthenticatedObjects,
-    walk: &mut ChangeWalk<'_>,
-    request: &Request,
-    left_seen: &Visibility,
-    right_seen: &Visibility,
-) -> Result<(Vec<SdkValue>, SdkValue), SdkRefusal> {
+/// within budget.
+fn emit(mut rows: Rows<'_>) -> Result<(Vec<SdkValue>, SdkValue), SdkRefusal> {
+    let (reader, request) = (rows.reader, rows.request);
     let limit = request.limit;
     let budget = match request.scope {
         Some(_) => SCOPED_REPLY_BUDGET,
         None => REPLY_BUDGET,
     };
     let (mut items, mut budget, mut more) = (Vec::new(), budget, false);
-    let mut work = layerfs_content::filesystem::tree::attribute::AttributeReadWork::default();
+    let mut work = AttributeReadWork::default();
     let mut last = None;
-    while let Some(pair) = walk.next_pair().map_err(args::content)? {
-        let (path, raw_before, raw_after) = &pair;
-        let before = (*raw_before).filter(|_| left_seen.hidden(path).is_none());
-        let after = (*raw_after).filter(|_| right_seen.hidden(path).is_none());
-        // Outside the scope: neither listed nor entered; on the way to it:
-        // entered only.
-        match within(path, request.scope.as_deref()) {
-            Within::Out => continue,
-            Within::Above => {
-                walk.enter(&pair).map_err(args::content)?;
-                continue;
-            }
-            Within::In => {}
-        }
-        // Both hidden: the path is absent on both sides, not a change.
-        if before.is_none() && after.is_none() {
-            walk.enter(&pair).map_err(args::content)?;
-            continue;
-        }
-        if let Some(cursor) = &request.cursor {
-            if order(path, cursor) != std::cmp::Ordering::Greater {
-                let on_path = cursor == path
-                    || cursor
-                        .strip_prefix(path.as_str())
-                        .is_some_and(|rest| rest.starts_with('/'));
-                if on_path {
-                    let from = component(cursor, path)?;
-                    walk.enter_from(&pair, from.as_ref())
-                        .map_err(args::content)?;
-                }
-                continue;
-            }
-        }
-        let children_only = match (before, after) {
-            (Some(x), Some(y))
-                if x.serial == y.serial
-                    && x.value.kind == InodeKind::Directory
-                    && y.value.kind == InodeKind::Directory =>
-            {
-                same_metadata(
-                    reader,
-                    x.value.kind,
-                    x.value.metadata_root,
-                    y.value.metadata_root,
-                    &mut work,
-                )
-                .map_err(args::content)?
-            }
-            _ => false,
-        };
+    // One row past the limit says whether there are more.
+    while let Some(row) = rows.next(limit - items.len() + 1)? {
+        let (before, after) = (row.before, row.after);
         let pair_differs = match (before, after) {
             (Some(x), Some(y)) if x.serial == y.serial => {
                 // Bytes are compared only when the roots differ and nothing else did.
@@ -435,30 +571,30 @@ fn emit(
             }
             _ => before != after,
         };
-        if pair_differs && !children_only {
-            let cost = path.len() + ITEM_COST;
-            if items.len() == limit || cost > budget {
-                more = true;
-                break;
-            }
-            budget -= cost;
-            let kind = match (before, after) {
-                (None, _) => ChangeKind::Added,
-                (_, None) => ChangeKind::Removed,
-                _ => ChangeKind::Modified,
-            };
-            let listed = PathChange {
-                path: path.clone(),
-                kind,
-                left: before,
-                right: after,
-            };
-            if let Some(item) = change(reader, &listed, &mut budget, request.hunks)? {
-                items.push(item);
-                last = Some(path.clone());
-            }
+        if !pair_differs {
+            continue;
         }
-        walk.enter(&pair).map_err(args::content)?;
+        let cost = row.path.len() + ITEM_COST;
+        if items.len() == limit || cost > budget {
+            more = true;
+            break;
+        }
+        budget -= cost;
+        let kind = match (before, after) {
+            (None, _) => ChangeKind::Added,
+            (_, None) => ChangeKind::Removed,
+            _ => ChangeKind::Modified,
+        };
+        let listed = PathChange {
+            path: row.path,
+            kind,
+            left: before,
+            right: after,
+        };
+        if let Some(item) = change(reader, &listed, &mut budget, request.hunks)? {
+            items.push(item);
+            last = Some(listed.path);
+        }
     }
     let next = match (more, last) {
         (true, Some(path)) => SdkValue::Text(path),
