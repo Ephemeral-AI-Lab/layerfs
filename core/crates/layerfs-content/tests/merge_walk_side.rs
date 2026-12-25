@@ -1997,6 +1997,156 @@ fn a_linked_file_edited_and_written_again_unlinked() {
     );
 }
 
+/// Merges as [`replaced`] does, and in the publication lane ([`lane`]);
+/// `path` then has `mode` on every walk.
+fn replaced_mode(
+    name: &str,
+    left: Change,
+    right: Change,
+    (path, mode): (&str, u32),
+    expected: Option<Body>,
+    conflicts: &[ConflictKind],
+) {
+    replaced(name, left, right, path, expected, conflicts);
+    for (ours_change, theirs_change) in [(left, right), (right, left)] {
+        let pool = Pool::default();
+        let mut base = Model::new();
+        seed(&mut base);
+        let mut ours = base.fork(10_000, 2_000_000);
+        ours_change(&mut ours);
+        let mut theirs = base.fork(20_000, 3_000_000);
+        theirs_change(&mut theirs);
+        let roots = roots(&pool, &base, &ours, &theirs);
+        let hints = Hints::of(&[&base, &theirs]);
+        let laned = lane(&pool, roots, &hints, WalkSide::Theirs).expect("lane merge");
+        assert_eq!(laned.conflicts.len(), conflicts.len(), "{name}, lane");
+        let mut results = vec![laned.root];
+        for walk in [WalkSide::Ours, WalkSide::Theirs, WalkSide::Smaller] {
+            let merged = merge(&pool, roots, walk, RulesFrom::Ours).expect("merge");
+            results.extend([merged.outcome.root, merged.stamped]);
+        }
+        for (result, root) in results.into_iter().enumerate() {
+            let line = held(&pool, root, path).expect("path");
+            assert_eq!(
+                line.split(' ').nth(1),
+                Some(format!("{mode:o}").as_str()),
+                "{name}, result {result}: {path} is {line}"
+            );
+        }
+    }
+}
+
+// A program saves a file by writing a new one over it, so its inode changes.
+// Another Workspace's merge can have given the old one a new time meanwhile.
+#[test]
+fn a_touched_file_written_again_with_another_mode() {
+    replaced_mode(
+        "touch, written again with a mode",
+        |m| {
+            m.touch("/b/y.txt");
+        },
+        |m| {
+            m.rm("/b/y.txt")
+                .add("/b/y.txt", Body::File(b"y\n".to_vec()), 0o755);
+        },
+        ("/b/y.txt", 0o755),
+        Some(Body::File(b"y\n".to_vec())),
+        &[],
+    );
+}
+
+#[test]
+fn a_file_with_a_new_mode_written_again_with_other_bytes() {
+    replaced_mode(
+        "chmod, written again",
+        |m| {
+            m.chmod("/b/y.txt", 0o755);
+        },
+        |m| {
+            m.rm("/b/y.txt").write("/b/y.txt", "y new\n");
+        },
+        ("/b/y.txt", 0o755),
+        Some(Body::File(b"y new\n".to_vec())),
+        &[],
+    );
+}
+
+#[test]
+fn a_file_edited_and_written_again_with_another_edit_and_mode() {
+    replaced_mode(
+        "edit, written again edited apart with a mode",
+        |m| {
+            m.write("/a/f.txt", "one\n2\n3\n4\n5\n");
+        },
+        |m| {
+            m.rm("/a/f.txt")
+                .write("/a/f.txt", "1\n2\n3\n4\nfive\n")
+                .chmod("/a/f.txt", 0o755);
+        },
+        ("/a/f.txt", 0o755),
+        Some(Body::File(b"one\n2\n3\n4\nfive\n".to_vec())),
+        &[],
+    );
+}
+
+#[test]
+fn a_file_with_a_new_mode_written_again_with_another_mode() {
+    replaced(
+        "chmod, written again with another mode",
+        |m| {
+            m.chmod("/b/y.txt", 0o600);
+        },
+        |m| {
+            m.rm("/b/y.txt")
+                .add("/b/y.txt", Body::File(b"y\n".to_vec()), 0o755);
+        },
+        "/b/y.txt",
+        Some(Body::File(b"y\n".to_vec())),
+        &[ConflictKind::Mode],
+    );
+}
+
+#[test]
+fn a_linked_file_written_again_with_a_mode_leaves_the_other_name() {
+    for (path, mode) in [("/h1", 0o755), ("/h2", 0o644)] {
+        replaced_mode(
+            "linked touch, written again with a mode",
+            |m| {
+                m.touch("/h1");
+            },
+            |m| {
+                m.rm("/h1")
+                    .add("/h1", Body::File(b"linked\n".to_vec()), 0o755);
+            },
+            (path, mode),
+            Some(Body::File(b"linked\n".to_vec())),
+            &[],
+        );
+    }
+}
+
+/// The new file has two names; the mode the other side gave the old one goes
+/// to the name both sides hold, not to the second.
+#[test]
+fn a_file_with_a_new_mode_written_again_and_linked() {
+    for (path, mode) in [("/b/y.txt", 0o755), ("/b/z.txt", 0o644)] {
+        replaced_mode(
+            "chmod, written again and linked",
+            |m| {
+                m.chmod("/b/y.txt", 0o755);
+            },
+            |m| {
+                m.rm("/b/y.txt")
+                    .write("/b/y.txt", "y new\n")
+                    .link("/b/y.txt", "/b/z.txt");
+            },
+            (path, mode),
+            Some(Body::File(b"y new\n".to_vec())),
+            &[],
+        );
+    }
+}
+
 /// splitmix64.
 struct Random(u64);
 
