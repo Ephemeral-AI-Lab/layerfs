@@ -7,7 +7,8 @@
 //! names and inodes the walk comes to, so the walk's next windows are taken
 //! from it ([`windows`]), and their pages are read level by level together
 //! ([`read`]) into the caller's memo. The walk then reads them there, with
-//! every check it makes without this.
+//! every check it makes without this. A page that cannot be read ends the
+//! walk there, though the walk may have stopped before it.
 //!
 //! What the plan does not hold is read where the walk reaches it: a name that
 //! moved without a change to its inode, and a folder that is not the same
@@ -21,18 +22,7 @@ use super::tree::{join, TreeTable};
 use crate::error::ContentResult;
 use crate::filesystem::name::path::PathName;
 use crate::filesystem::tree::inode::read::{lookup_tables, InodeReadWork};
-use crate::object::{AuthenticatedObjects, ObjectId};
-
-/// A reader for demands made ahead of their need: it asks for each object's
-/// own result, so an object that fails is not the caller's failure, and is
-/// read again where it is needed.
-pub(super) struct Apart<'a>(pub(super) &'a dyn AuthenticatedObjects);
-
-impl AuthenticatedObjects for Apart<'_> {
-    fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
-        self.0.read_canonical_each(ids)?.into_iter().collect()
-    }
-}
+use crate::object::AuthenticatedObjects;
 
 /// What `inner` adds to `outer` when it is that path or lies below it.
 pub fn below<'p>(outer: &str, inner: &'p str) -> Option<&'p str> {

@@ -1,17 +1,17 @@
-//! `Plan::make` ends where a check of one recorded name after another ends:
-//! at the first page that cannot be read, or at the first inode with a name
-//! not recorded, whichever that check meets first (layerfs-project#448).
-//! The names are checked together, so this compares each answer with the
-//! check spelled out here, over trees with lost pages and lost names. Once a
-//! demand of the check itself fails, the reader answers no other, as a
-//! Store's open does.
+//! `Plan::together` answers as a check of one recorded name after another
+//! does (layerfs-project#448): the same trees and names give a plan, or a
+//! full walk where a name is not recorded. The names are checked together,
+//! so a lost page and a missing name of one difference may be met in the
+//! other order; a plan is only ever given when every name was checked. This
+//! compares each answer with the check spelled out here, over trees with
+//! lost pages and lost names.
 use crate::support;
 
 use layerfs_content::compare::{BindingHints, Memo, Plan, TreeTable};
 use layerfs_content::filesystem::name::path::PathName;
 use layerfs_content::filesystem::FilesystemResources;
 use layerfs_content::{AuthenticatedObjects, ContentError, ContentResult, ObjectId};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use support::filesystem::{synthetic, TreeStore};
 use support::topology::{update_resident, Rowset, Shape, ROOT};
@@ -19,28 +19,13 @@ use support::topology::{update_resident, Rowset, Shape, ROOT};
 struct Lossy {
     store: TreeStore,
     lost: RefCell<HashSet<ObjectId>>,
-    refused: Cell<bool>,
 }
 impl AuthenticatedObjects for Lossy {
     fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
-        if self.refused.get() || ids.iter().any(|id| self.lost.borrow().contains(id)) {
-            self.refused.set(true);
+        if ids.iter().any(|id| self.lost.borrow().contains(id)) {
             return Err(ContentError::MissingObject);
         }
         self.store.read_canonical_batch(ids)
-    }
-    /// A lost object fails all a demand names, as a damaged pack may.
-    fn read_canonical_each(&self, ids: &[ObjectId]) -> ContentResult<Vec<ContentResult<Vec<u8>>>> {
-        let refused = self.refused.get();
-        let read = self.read_canonical_batch(ids);
-        self.refused.set(refused);
-        Ok(match read {
-            Ok(read) => read.into_iter().map(Ok).collect(),
-            Err(error) => ids.iter().map(|_| Err(error.clone())).collect(),
-        })
-    }
-    fn reads_each_at_once(&self) -> bool {
-        true
     }
 }
 
@@ -108,7 +93,7 @@ fn one_by_one(
 }
 
 #[test]
-fn a_plan_ends_at_what_a_check_of_one_name_after_another_meets_first() {
+fn a_plan_answers_as_a_check_of_one_name_after_another() {
     let mut random = Random(0x4480_0448);
     let mut ends: HashMap<(Ends, bool), usize> = HashMap::new();
     for _ in 0..60 {
@@ -169,7 +154,6 @@ fn a_plan_ends_at_what_a_check_of_one_name_after_another_meets_first() {
         let reader = Lossy {
             store,
             lost: RefCell::default(),
-            refused: Cell::new(false),
         };
         let left = TreeTable::open(&reader, old.root).unwrap();
         let right = TreeTable::open(&reader, answer.unwrap().root).unwrap();
@@ -205,18 +189,20 @@ fn a_plan_ends_at_what_a_check_of_one_name_after_another_meets_first() {
             }
             reader.lost.replace(lost.clone());
             let expected = one_by_one(&reader, &hints, trees, &changed);
-            reader.refused.set(false);
-            let made = match Plan::make(&Memo::new(&reader), &hints, &left, &right) {
+            let made = match Plan::together(&Memo::new(&reader), &hints, &left, &right) {
                 Ok(Some(_)) => Ends::Plan,
                 Ok(None) => Ends::FullWalk,
                 Err(_) => Ends::Refused,
             };
-            reader.refused.set(false);
-            assert_eq!(made, expected, "lost {}", lost.len());
+            if lost.is_empty() {
+                assert_eq!(made, expected);
+            }
+            let planned = |ends: Ends| ends == Ends::Plan;
+            assert_eq!(planned(made), planned(expected), "lost {}", lost.len());
             *ends.entry((made, lost.is_empty())).or_default() += 1;
         }
     }
-    println!("FIRST_REFUSAL {ends:?}");
+    println!("PLAN_ENDS {ends:?}");
     for end in [Ends::Plan, Ends::FullWalk, Ends::Refused] {
         assert!(ends.get(&(end, false)).is_some_and(|n| *n > 100), "{end:?}");
     }

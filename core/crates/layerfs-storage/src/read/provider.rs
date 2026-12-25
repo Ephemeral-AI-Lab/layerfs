@@ -344,12 +344,12 @@ impl Storage {
         ids: &[ObjectId],
     ) -> StorageResult<Vec<StorageResult<Vec<u8>>>> {
         let ReadCache(workspace, kept) = cache;
-        let (source, capacities) = (&self.source, self.capacities());
-        let read = kept.0.read_each(workspace, source, &capacities, ids);
-        if !matches!(&read, Ok(each) if each.iter().all(Result::is_ok)) {
-            source.forget_located(ids);
-        }
-        Ok(bytes_each(read?))
+        Ok(bytes_each(kept.0.read_each(
+            workspace,
+            &self.source,
+            &self.capacities(),
+            ids,
+        )?))
     }
     /// [`Reader::file_lengths_each`] through caller-kept caches.
     pub fn lengths_each_with(

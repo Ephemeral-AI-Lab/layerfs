@@ -20,12 +20,12 @@
 //! tree binds that name to that inode. When an inode has fewer checked bindings
 //! than its reference count, or more than [`MAXIMUM_CHANGED`] inodes changed,
 //! [`Plan::make`] answers `None` and the caller uses [`ChangeWalk::full`].
-use std::collections::{btree_map, BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{btree_map, BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::iter::Peekable;
 use std::ops::Bound::{Included, Unbounded};
 
-use super::ahead::{self, Apart, Bounds, Folder};
-use super::climb::{self, Climbed, Dirty};
+use super::ahead::{self, Bounds, Folder};
+use super::climb::{self, Dirty, Frontiers};
 use super::pages::{Difference, DifferenceWork, ReadAhead, READ_AHEAD_PAGES};
 use super::tree::{inode_differences, join, EntryFacts, TreeTable};
 use crate::error::{ContentError, ContentResult};
@@ -251,15 +251,13 @@ impl Plan {
         })
     }
 
-    /// The changed entries of `left` to `right`, or `None` when an inode's
-    /// bindings are not all recorded or more than [`MAXIMUM_CHANGED`] inodes
-    /// changed.
-    pub fn make(
+    /// Per tree, the inodes that differ, in serial order, and the names each
+    /// must have there; `None` past [`MAXIMUM_CHANGED`] of them.
+    fn frontiers(
         reader: &dyn AuthenticatedObjects,
-        hints: &dyn BindingHints,
         left: &TreeTable,
         right: &TreeTable,
-    ) -> ContentResult<Option<Self>> {
+    ) -> ContentResult<Option<Frontiers>> {
         let mut changed: BTreeMap<u64, [Option<InodeValue>; 2]> = BTreeMap::new();
         let mut large = false;
         let differed = inode_differences(
@@ -281,22 +279,45 @@ impl Plan {
         }
         differed?;
         // Each side's changed inodes and the names each must have there.
-        let frontiers = [0, 1].map(|side| -> Vec<(u64, u64)> {
+        let frontiers = [0, 1].map(|side| {
             (changed.iter())
                 .filter_map(|(serial, values)| {
                     values[side].map(|v| (*serial, v.namespace_ref_count.max(1)))
                 })
                 .collect()
         });
-        let initial: Vec<u64> = changed.into_keys().collect();
-        if reader.reads_each_at_once() {
-            match climb::together(reader, hints, [left, right], &frontiers)? {
-                Climbed::Marked(dirty) => return Ok(Some(Self { dirty })),
-                Climbed::Unrecorded => return Ok(None),
-                // A name after another then, which says what is met first.
-                Climbed::Failed => {}
-            }
-        }
+        Ok(Some(frontiers))
+    }
+
+    /// The changed entries of `left` to `right`, or `None` when an inode's
+    /// bindings are not all recorded or more than [`MAXIMUM_CHANGED`] inodes
+    /// changed. The recorded names are checked together ([`climb`]).
+    pub fn together(
+        reader: &dyn AuthenticatedObjects,
+        hints: &dyn BindingHints,
+        left: &TreeTable,
+        right: &TreeTable,
+    ) -> ContentResult<Option<Self>> {
+        let Some(frontiers) = Self::frontiers(reader, left, right)? else {
+            return Ok(None);
+        };
+        let dirty = climb::together(reader, hints, [left, right], frontiers)?;
+        Ok(dirty.map(|dirty| Self { dirty }))
+    }
+
+    /// [`Self::together`], each recorded name checked by itself: what a merge
+    /// uses.
+    pub fn make(
+        reader: &dyn AuthenticatedObjects,
+        hints: &dyn BindingHints,
+        left: &TreeTable,
+        right: &TreeTable,
+    ) -> ContentResult<Option<Self>> {
+        let Some(frontiers) = Self::frontiers(reader, left, right)? else {
+            return Ok(None);
+        };
+        let changed = frontiers.iter().flatten().map(|(serial, _)| *serial);
+        let initial: Vec<u64> = changed.collect::<BTreeSet<_>>().into_iter().collect();
         let mut plan = Self::default();
         let mut locator = Locator {
             reader,
@@ -466,10 +487,9 @@ impl<'a> ChangeWalk<'a> {
     /// This walk, a planned page's, with the pages of its next windows of
     /// names read together ([`super::ahead`]), as many names as the page's
     /// window. `resume` is the path the page starts after; the caller enters
-    /// nothing but what lies in `scope` or on the way to it. The walk may
-    /// stop before what is read ahead: a read that fails there is met where
-    /// the walk reaches it, so `reader` must answer a failed object with the
-    /// same failure and not read it again.
+    /// nothing but what lies in `scope` or on the way to it. A page that
+    /// cannot be read ahead ends the walk, though the caller may have stopped
+    /// before it.
     pub fn reading_ahead(mut self, resume: Option<&'a str>, scope: Option<&'a str>) -> Self {
         self.bounds = Some(Bounds { resume, scope });
         self
@@ -477,15 +497,15 @@ impl<'a> ChangeWalk<'a> {
 
     /// Before `frame` reads its next window of names: reads it and the
     /// windows after it, unless an earlier window's read took it along.
-    fn read_ahead(&mut self, frame: &Frame<'a>) {
+    fn read_ahead(&mut self, frame: &Frame<'a>) -> ContentResult<()> {
         let (Some(bounds), Some(plan), Some(names)) = (self.bounds, self.plan, self.window) else {
-            return;
+            return Ok(());
         };
         let Some(next) = frame.folder().and_then(|folder| folder.next()) else {
-            return;
+            return Ok(());
         };
         if self.foreseen.remove(&next) {
-            return;
+            return Ok(());
         }
         let folders = self.stack.iter().chain([frame]);
         let folders = folders.filter_map(Frame::folder).collect();
@@ -495,8 +515,7 @@ impl<'a> ChangeWalk<'a> {
             .skip(1)
             .filter_map(ahead::Window::key)
             .collect();
-        // Not this walk's failure yet: it is met where the walk reaches it.
-        let _ = ahead::read(&Apart(self.reader), self.sides, &windows);
+        ahead::read(self.reader, self.sides, &windows)
     }
 
     /// This walk, for a caller that enters every folder it is handed: each
@@ -620,7 +639,7 @@ impl<'a> ChangeWalk<'a> {
             };
             if frame.ready.is_empty() {
                 let full = matches!(frame.children, Children::Full(_));
-                self.read_ahead(&frame);
+                self.read_ahead(&frame)?;
                 let names = match &mut frame.children {
                     Children::Full(listings) => self.refill(listings)?,
                     Children::Planned(plan) => {

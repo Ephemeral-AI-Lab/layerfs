@@ -8,7 +8,6 @@
 //! out (`hunksOmitted`); a page narrowed by `path` has a larger budget
 //! ([`SCOPED_REPLY_BUDGET`]). A changed regular file with no lines to
 //! compare says why (`noText`: `binary`, or `too_large` past the text bound).
-use super::super::cache::Together;
 use super::super::root::{self, kind_name, Snap};
 use super::super::tree::positional::REPLY_BUDGET;
 use super::super::tree::visibility::Visibility;
@@ -17,12 +16,12 @@ use crate::store::{CatalogHints, Store, StorePorts};
 use layerfs_content::compare::tree::{same_inode, same_metadata};
 use layerfs_content::compare::{
     below, line_diff, same_file_bytes, ChangeKind, ChangeWalk, DiffLine, EntryFacts, LineOp, Memo,
-    Pair, PathChange, Plan, TreeTable,
+    Pair, PathChange, Plan,
 };
 use layerfs_content::filesystem::name::path::PathName;
 use layerfs_content::filesystem::tree::attribute::{read_portable, AttributeReadWork};
 use layerfs_content::object::inode_leaf::InodeKind;
-use layerfs_content::{AuthenticatedObjects, ObjectId};
+use layerfs_content::{AuthenticatedObjects, ContentError, ObjectId};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -289,15 +288,13 @@ pub(crate) fn changes(
     }
     let hints = CatalogHints::new(store.history());
     // One memo for the page: lookups share the B-trees' upper pages. The
-    // page reads ahead of what it lists; an object that fails refuses it only
-    // where the page comes to it.
-    let together = Together::new(reader);
-    let memo = Memo::new(&together);
+    // page reads ahead of what it lists, and an object that fails refuses it.
+    let memo = Memo::new(reader);
     let key = (left.root, right.root);
     let plan = match super::plans::find(key) {
         Some(kept) => kept,
         None => {
-            let made = Plan::make(&memo, &hints, &left.tree, &right.tree);
+            let made = Plan::together(&memo, &hints, &left.tree, &right.tree);
             if let Some(error) = hints.failure.take() {
                 return Err(args::history(error));
             }
@@ -306,58 +303,37 @@ pub(crate) fn changes(
             plan
         }
     };
-    let walks = Walks {
-        reader: &memo,
-        trees: [&left.tree, &right.tree],
-        plan: plan.as_deref(),
-        request: &request,
+    let first = match &request.cursor {
+        Some(cursor) => component(cursor, "/")?,
+        None => None,
     };
-    let walk = walks.start(true)?;
+    let walk = match &plan {
+        Some(plan) => ChangeWalk::planned_page(
+            &memo,
+            &left.tree,
+            &right.tree,
+            plan,
+            first.as_ref(),
+            request.limit,
+        )
+        .map(|walk| walk.reading_ahead(request.cursor.as_deref(), request.scope.as_deref())),
+        None => ChangeWalk::full(&memo, &left.tree, &right.tree, first.as_ref()),
+    }
+    .map_err(args::content)?;
     // §4.3: a hidden entry is absent on its own side, so a removed path is an
     // `Added`/`Removed` change, never a spurious `Modified`.
     let left_seen = Visibility::for_snap(store, left)?;
     let right_seen = Visibility::for_snap(store, right)?;
     emit(Rows {
-        together: &together,
-        walks,
+        reader: &memo,
+        request: &request,
         walk,
         seen: [&left_seen, &right_seen],
         enter: None,
         gathered: VecDeque::new(),
         read: 0,
-        passed: 0,
         ended: false,
     })
-}
-
-/// How a page starts to walk the two trees.
-struct Walks<'a> {
-    reader: &'a Memo<'a>,
-    trees: [&'a TreeTable; 2],
-    plan: Option<&'a Plan>,
-    request: &'a Request,
-}
-
-impl<'a> Walks<'a> {
-    /// The walk from the page's cursor; with `ahead`, one that reads the
-    /// pages of its next windows together.
-    fn start(&self, ahead: bool) -> Result<ChangeWalk<'a>, SdkRefusal> {
-        let (reader, [left, right], request) = (self.reader, self.trees, self.request);
-        let first = match &request.cursor {
-            Some(cursor) => component(cursor, "/")?,
-            None => None,
-        };
-        let Some(plan) = self.plan else {
-            return ChangeWalk::full(reader, left, right, first.as_ref()).map_err(args::content);
-        };
-        let walk =
-            ChangeWalk::planned_page(reader, left, right, plan, first.as_ref(), request.limit)
-                .map_err(args::content)?;
-        Ok(match ahead {
-            true => walk.reading_ahead(request.cursor.as_deref(), request.scope.as_deref()),
-            false => walk,
-        })
-    }
 }
 
 /// The component of `cursor` right below directory `path`, when `cursor`
@@ -392,12 +368,11 @@ struct Row {
 
 /// The rows of a page before they are decided: the walk goes ahead of the
 /// page by at most [`ROWS_AHEAD`] rows, so their contents are read together,
-/// [`CONTENT_BYTES`] at a time. Once an object read ahead fails, the page
-/// goes on from its last decided row with one row after another, each read
-/// when the page comes to it: that refuses, or not, where it is needed.
+/// [`CONTENT_BYTES`] at a time. An object that fails there refuses the page,
+/// though the page may have ended before it.
 struct Rows<'a> {
-    together: &'a Together<'a>,
-    walks: Walks<'a>,
+    reader: &'a Memo<'a>,
+    request: &'a Request,
     walk: ChangeWalk<'a>,
     seen: [&'a Visibility; 2],
     /// The last pair handed on, which the walk enters when it goes on.
@@ -405,36 +380,20 @@ struct Rows<'a> {
     gathered: VecDeque<Row>,
     /// Gathered rows whose contents were read.
     read: usize,
-    /// Rows handed to the page.
-    passed: usize,
     ended: bool,
 }
 
 impl Rows<'_> {
     /// The next row, of at most `left` more that the page can hold.
     fn next(&mut self, left: usize) -> Result<Option<Row>, SdkRefusal> {
-        if self.gathered.is_empty() && !self.together.failed() {
-            let together = self.together;
-            if together.ahead(|| self.gather(left.min(ROWS_AHEAD))).is_ok() {
-                self.measure();
-            } else {
-                // Not the page's failure yet: back to where the page is.
-                self.gathered.clear();
-                (self.enter, self.ended) = (None, false);
-                self.walk = self.walks.start(false)?;
-                for _ in 0..self.passed {
-                    self.walk_on()?;
-                }
-            }
-        }
         if self.gathered.is_empty() {
-            self.gather(1)?;
+            self.gather(left.min(ROWS_AHEAD))?;
+            self.measure()?;
         }
-        if self.read == 0 && !self.together.failed() {
-            self.read_contents();
+        if self.read == 0 {
+            self.read_contents()?;
         }
         self.read = self.read.saturating_sub(1);
-        self.passed += 1;
         Ok(self.gathered.pop_front())
     }
 
@@ -449,24 +408,25 @@ impl Rows<'_> {
     }
 
     /// The stored bytes of the contents of each gathered row.
-    fn measure(&mut self) {
+    fn measure(&mut self) -> Result<(), SdkRefusal> {
         let contents = self.gathered.iter().flat_map(|row| row.contents.clone());
         let ids: Vec<ObjectId> = contents.collect();
         if ids.is_empty() {
-            return;
+            return Ok(());
         }
-        // One of them is lost: each row's contents are read alone.
-        let lengths = self.walks.reader.canonical_lengths(&ids).ok().flatten();
-        let lengths = lengths.unwrap_or_else(|| vec![CONTENT_BYTES; ids.len()]);
-        let mut lengths = lengths.into_iter();
+        let lengths = self.reader.canonical_lengths(&ids);
+        // `None`: one of them is not in the Store.
+        let lengths = lengths.and_then(|known| known.ok_or(ContentError::MissingObject));
+        let mut lengths = lengths.map_err(args::content)?.into_iter();
         for row in &mut self.gathered {
             row.bytes = lengths.by_ref().take(row.contents.len()).sum();
         }
+        Ok(())
     }
 
     /// Reads the contents of the next rows into the page's memo: those that
     /// fit [`CONTENT_BYTES`], one row at least.
-    fn read_contents(&mut self) {
+    fn read_contents(&mut self) -> Result<(), SdkRefusal> {
         let (mut ids, mut bytes) = (Vec::new(), 0usize);
         for row in &self.gathered {
             bytes = bytes.saturating_add(row.bytes);
@@ -477,9 +437,9 @@ impl Rows<'_> {
             ids.extend_from_slice(&row.contents);
         }
         if ids.len() > 1 {
-            // Not the page's failure yet: the row that needs it meets it.
-            let _ = self.walks.reader.hold(&ids);
+            self.reader.hold(&ids).map_err(args::content)?;
         }
+        Ok(())
     }
 
     /// Walks to the next pair that may be listed. A cursor resumes the walk:
@@ -487,7 +447,7 @@ impl Rows<'_> {
     /// path are entered, so a later page does not walk what earlier pages
     /// listed.
     fn walk_on(&mut self) -> Result<Option<Row>, SdkRefusal> {
-        let (request, walk) = (self.walks.request, &mut self.walk);
+        let (request, walk) = (self.request, &mut self.walk);
         let mut work = AttributeReadWork::default();
         if let Some(pair) = self.enter.take() {
             walk.enter(&pair).map_err(args::content)?;
@@ -528,7 +488,7 @@ impl Rows<'_> {
                         && y.value.kind == InodeKind::Directory =>
                 {
                     same_metadata(
-                        self.walks.reader,
+                        self.reader,
                         x.value.kind,
                         x.value.metadata_root,
                         y.value.metadata_root,
@@ -581,7 +541,7 @@ fn contents(
 /// Lists the differing pairs after the cursor, at most `limit` and
 /// within budget.
 fn emit(mut rows: Rows<'_>) -> Result<(Vec<SdkValue>, SdkValue), SdkRefusal> {
-    let (reader, request) = (rows.walks.reader, rows.walks.request);
+    let (reader, request) = (rows.reader, rows.request);
     let limit = request.limit;
     let budget = match request.scope {
         Some(_) => SCOPED_REPLY_BUDGET,

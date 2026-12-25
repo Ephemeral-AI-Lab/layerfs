@@ -70,15 +70,6 @@ impl Fetch {
             refused.packs.entry(id).or_insert(error);
         }
     }
-    /// Forgets where `ids` are, after a demand of which one failed: a failure
-    /// can drop what a locate gave with them (their chains, their packs'
-    /// directories), and with a locator alone a later read of one takes its
-    /// pack whole, so damage elsewhere in the pack fails it. Located again,
-    /// it is read as if for the first time.
-    pub(crate) fn forget_located(&self, ids: &[ObjectId]) {
-        let mut cache = self.locators.borrow_mut();
-        ids.iter().for_each(|id| cache.remove(id));
-    }
     pub(super) fn is_refused(&self, id: i64) -> bool {
         let refused = self.refused.borrow();
         refused

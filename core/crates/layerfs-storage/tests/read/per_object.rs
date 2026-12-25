@@ -456,33 +456,6 @@ fn a_missing_object_is_its_own_result() {
     }
 }
 
-/// What one demand learned must not change how a later one reads an object
-/// after a failure: it reads it as a new handle does.
-#[test]
-fn after_a_failure_an_object_is_read_as_if_for_the_first_time() {
-    let memory = ordinary_history();
-    let ids = stored(&memory);
-    let mut with_absent = ids.clone();
-    with_absent.push(ObjectId::for_bytes(b"never stored"));
-    for route in ROUTES {
-        for id in &ids {
-            let alone = port(&memory, route, None);
-            let storage = Storage::new(alone.clone()).unwrap();
-            let expected = storage.reader().unwrap().read_objects(&[*id]).unwrap();
-
-            let after = port(&memory, route, None);
-            let storage = Storage::new(after.clone()).unwrap();
-            let mut cache = ReadCache::new().unwrap();
-            let each = storage.read_each_with(&mut cache, &with_absent).unwrap();
-            assert_eq!(each.iter().filter(|read| read.is_err()).count(), 1);
-            after.log.lock().unwrap().clear();
-            let read = storage.reader().unwrap().read_objects(&[*id]).unwrap();
-            assert_eq!(read, expected, "{route:?} {id}");
-            assert_eq!(calls(&after), calls(&alone), "{route:?} {id}");
-        }
-    }
-}
-
 #[test]
 fn a_mismatched_object_is_its_own_result() {
     let memory = ordinary_history();

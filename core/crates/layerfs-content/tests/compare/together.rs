@@ -3,8 +3,9 @@
 //! time, every name of a change went down the inode table and a listing from
 //! their roots: a first difference of 300 files asked for the same few dozen
 //! pages thousands of times. Reading together changes no answer: a recorded
-//! name still counts only where a tree binds it, a page lists the same pairs,
-//! and an object that cannot be read refuses only where the walk reaches it.
+//! name still counts only where a tree binds it and a page lists the same
+//! pairs. A page that cannot be read refuses the walk, though the walk may
+//! have ended before it.
 use crate::support;
 
 use layerfs_content::compare::{below, BindingHints, ChangeWalk, Memo, Pair, Plan, TreeTable};
@@ -36,16 +37,6 @@ impl AuthenticatedObjects for Counting {
         }
         self.store.read_canonical_batch(ids)
     }
-    /// One demand. A lost object fails all it names, as a damaged pack may.
-    fn read_canonical_each(&self, ids: &[ObjectId]) -> ContentResult<Vec<ContentResult<Vec<u8>>>> {
-        Ok(match self.read_canonical_batch(ids) {
-            Ok(read) => read.into_iter().map(Ok).collect(),
-            Err(error) => ids.iter().map(|_| Err(error.clone())).collect(),
-        })
-    }
-    fn reads_each_at_once(&self) -> bool {
-        true
-    }
 }
 impl Counting {
     /// The demands and the largest of them since the last call.
@@ -65,6 +56,83 @@ impl Hints {
 impl BindingHints for Hints {
     fn bindings_of(&self, child: u64) -> ContentResult<Vec<(u64, PathName)>> {
         Ok(self.0.get(&child).cloned().unwrap_or_default())
+    }
+}
+
+/// Two random trees: the left one, and the right one after edits, new names,
+/// removals, moves of files and folders, and names given to another inode.
+fn random(random: &mut impl FnMut(usize) -> usize) -> Changed {
+    let mut shape = Shape::new();
+    let mut hints = Hints::default();
+    let (mut folders, mut names) = (vec![ROOT], Vec::new());
+    let mut next = ROOT;
+    for at in 0..120 {
+        let (parent, name) = (folders[random(folders.len())], format!("n{at:03}"));
+        let folder = random(3) == 0;
+        let serial = match folder {
+            true => shape.dir(parent, &name),
+            false => shape.file(parent, &name),
+        };
+        if folder {
+            folders.push(serial);
+        }
+        next = next.max(serial);
+        hints.record(serial, parent, &name);
+        names.push((parent, name, serial, folder));
+    }
+    let old = shape.build();
+    // Folders with something in them stay where they are or move whole.
+    let used: HashSet<u64> = names.iter().map(|(parent, ..)| *parent).collect();
+    let mut rows = Rowset::new();
+    for (parent, name, serial, folder) in &names {
+        let (empty, to) = (!used.contains(serial), format!("{name}x"));
+        match random(9) {
+            0 | 1 if !folder => {
+                let mut value = old.stored(*serial);
+                value.content_root = synthetic(&format!("changed {serial}"));
+                rows = rows.value(*serial, value);
+            }
+            2 if empty => rows = rows.unbind(*parent, name),
+            3 => {
+                rows = rows.unbind(*parent, name).bind(*parent, &to, *serial);
+                hints.record(*serial, *parent, &to);
+            }
+            4 if empty => {
+                // The name goes to a new inode of the other kind.
+                next += 1;
+                rows = match folder {
+                    true => (rows.fresh(next, InodeKind::RegularFile)).bind(*parent, name, next),
+                    false => rows.mkdir(*parent, name, next),
+                };
+                hints.record(next, *parent, name);
+            }
+            5 if *folder => {
+                next += 1;
+                let file = rows.fresh(next, InodeKind::RegularFile);
+                rows = file.bind(*serial, "new", next);
+                hints.record(next, *serial, "new");
+            }
+            _ => {}
+        }
+    }
+    let (answer, emitted) = update_resident(&old, &rows, FilesystemResources::default());
+    let mut store = old.store;
+    store.absorb(&emitted);
+    let reader = Counting {
+        store,
+        demands: Cell::new(0),
+        largest: Cell::new(0),
+        lost: RefCell::default(),
+    };
+    let left = TreeTable::open(&reader, old.root).unwrap();
+    let right = TreeTable::open(&reader, answer.unwrap().root).unwrap();
+    let files = Vec::new();
+    Changed {
+        reader,
+        left,
+        right,
+        hints,
+        files,
     }
 }
 
@@ -166,7 +234,7 @@ fn listed(
 
 impl Changed {
     fn plan(&self, hints: &Hints) -> Option<Plan> {
-        Plan::make(&Memo::new(&self.reader), hints, &self.left, &self.right).unwrap()
+        Plan::together(&Memo::new(&self.reader), hints, &self.left, &self.right).unwrap()
     }
 
     /// Every differing pair, by the walk of both whole trees.
@@ -292,8 +360,44 @@ fn a_page_read_ahead_lists_the_same_pairs_in_fewer_demands() {
     assert!(together * 3 <= alone, "{together} demands, {alone} without");
 }
 
+/// Reading ahead asks for names and inodes one side may not have; on trees
+/// with nothing lost that is never a failure, and never another answer.
 #[test]
-fn a_lost_page_refuses_only_where_the_walk_reaches_it() {
+fn reading_ahead_of_any_healthy_change_answers_as_a_full_walk() {
+    let mut state = 0x4480_0460_u64;
+    let mut below = |limit: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % limit as u64) as usize
+    };
+    let mut pairs = 0;
+    for _ in 0..200 {
+        let trees = random(&mut below);
+        let plan = trees.plan(&trees.hints).expect("every name is recorded");
+        let all = trees.all();
+        pairs += all.len();
+        for count in [1, 5, 64, 1_000] {
+            let (mut listed, mut after): (Vec<Pair>, Option<String>) = (Vec::new(), None);
+            loop {
+                let page = trees.page(&plan, after.as_deref(), None, count, true);
+                let page = page.unwrap();
+                let more = page.len() == count;
+                after = page.last().map(|pair| pair.0.clone());
+                listed.extend(page);
+                if !more {
+                    break;
+                }
+            }
+            assert_eq!(listed, all, "pages of {count}");
+        }
+    }
+    println!("TOGETHER healthy pairs={pairs}");
+    assert!(pairs > 5_000);
+}
+
+#[test]
+fn a_lost_page_refuses_the_walk_that_reads_ahead_to_it() {
     // A folder's names of its own, so that each listing is an object of its own.
     let mut shape = Shape::new();
     let mut hints = Hints::default();
@@ -336,9 +440,10 @@ fn a_lost_page_refuses_only_where_the_walk_reaches_it() {
     };
     let plan = trees.plan(&trees.hints).unwrap();
     trees.reader.lost.borrow_mut().insert(folder.content_root);
-    // The 41st file is in the folder whose listing is lost.
-    assert_eq!(trees.page(&plan, None, None, 40, true).unwrap().len(), 40);
-    for count in [41, 100] {
+    // The 41st file is in the folder whose listing is lost. A page of n rows
+    // reads n + 2 names ahead, so one of 38 is the last not to come near.
+    assert_eq!(trees.page(&plan, None, None, 38, true).unwrap().len(), 38);
+    for count in [39, 40, 41, 100] {
         let refused = trees.page(&plan, None, None, count, true);
         assert!(
             matches!(refused, Err(ContentError::MissingObject)),
@@ -349,6 +454,6 @@ fn a_lost_page_refuses_only_where_the_walk_reaches_it() {
     assert_eq!(after.unwrap().len(), 1);
     // A new plan checks every recorded name, that one too.
     let memo = Memo::new(&trees.reader);
-    let made = Plan::make(&memo, &trees.hints, &trees.left, &trees.right);
+    let made = Plan::together(&memo, &trees.hints, &trees.left, &trees.right);
     assert!(matches!(made, Err(ContentError::MissingObject)));
 }

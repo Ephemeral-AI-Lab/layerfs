@@ -47,7 +47,7 @@ Both modules work on checked immutable roots and open no database
 
 | Engine call | Content functions | Answer | Source |
 | --- | --- | --- | --- |
-| `branch.diff_commits`, `branch.diff_branches` | `Plan::make`, `ChangeWalk`, `Memo`, `same_file_bytes` | one page of path pairs, resumable by cursor | [`compare/diff.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/compare/diff.rs) |
+| `branch.diff_commits`, `branch.diff_branches` | `Plan::together`, `ChangeWalk`, `Memo`, `same_file_bytes` | one page of path pairs, resumable by cursor | [`compare/diff.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/compare/diff.rs) |
 | `fs.diff_files` | `line_diff`, `same_file_bytes` | `Equal`, `Text` lines or a binary verdict | same |
 | `file.blame` | `match_lines_with_exactness` | line origins and comparison coverage | [`text/blame.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/text/blame.rs) |
 | `branch.merge` | `unit_changes`, `decide_units`, `revert_units`, `merge_roots`, `stamp_branch_merge` | merged root with destination-relative file and folder times, or `Conflict` and nothing created | [`history/branch.rs`](../../../../engine/crates/layerfs-store-service/src/history/branch.rs), [`history/merge_units.rs`](../../../../engine/crates/layerfs-store-service/src/history/merge_units.rs) |
@@ -163,7 +163,7 @@ hint can make naming give up, never give a wrong path.
 ### Change lists
 
 ```text
- Plan::make(hints, left, right)
+ Plan::together(hints, left, right)   (a merge: Plan::make, name by name)
    inode_differences --> changed serials (<= 65,536)
    per level of folders, up to /: one question of hints for its serials,
      then both trees check the recorded names together --> dirty names
@@ -184,25 +184,20 @@ hint can make naming give up, never give a wrong path.
 | `enter_from(pair, from)` | a resumed page: names at or after `from` | same |
 | `planned_page(..).reading_ahead(resume, scope)` | an SDK page: before a window is read, the walk's next windows of up to 64 names, over as many folders as they lie in, are taken from the plan and their pages read level by level together into the caller's memo | same, [`ahead.rs`](../../../../core/crates/layerfs-content/src/compare/ahead.rs) |
 
-`Plan::make` checks up to `CHECKED_NAMES` (1,024) recorded names at a time
+`Plan::together` checks up to `CHECKED_NAMES` (1,024) recorded names at a time
 ([`climb.rs`](../../../../core/crates/layerfs-content/src/compare/climb.rs)):
 one descent of both inode tables for their folders, then one of the folders'
 listings, a demand for each level. The reads of a plan follow the depth of
 the tree and its changed pages, not the changed names (layerfs-project#448).
-When a page fails, the names are checked again one after another, the left
-tree first, then the right one, each level by level, and what that meets
-first decides: an inode before the failed page with a name not recorded still
-means a full walk. A reader that has not every object's own result in one
-demand (`reads_each_at_once`, a merge's Save) checks one name after another
-from the start.
+`Plan::make` gives the same plan and checks one name after another; the merge
+uses it. In both, a page that fails is the plan's failure.
 
 Reading ahead changes no answer. The walk still reads and checks every page
-itself, now mostly from the memo, and a page that could not be read ahead
-refuses only where the walk comes to it. What the plan does not hold (a name
-that moved without a change to its inode, a folder replaced by another one)
-is read where the walk reaches it. Reads ahead ask for each object's own
-result (`read_canonical_each`), so an object that fails there does not make
-the caller's later demands fail.
+itself, now mostly from the memo. What the plan does not hold (a name that
+moved without a change to its inode, a folder replaced by another one) is
+read where the walk reaches it. A page that cannot be read ahead ends the
+walk with its failure, though the caller may have stopped before it; nothing
+is read a second time.
 
 A plan depends only on the two immutable roots, so the engine keeps plans by
 root pair ([`compare/plans.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/compare/plans.rs)).
@@ -242,7 +237,7 @@ deletion spends no table cells and remains exact.
 | Rule | Enforced by |
 | --- | --- |
 | Comparing two sorted trees reads only pages whose IDs differ | `difference` in [`pages.rs`](../../../../core/crates/layerfs-content/src/compare/pages.rs) |
-| A planned walk's work follows changed inodes times depth, not the tree | `Plan::make` in [`changes.rs`](../../../../core/crates/layerfs-content/src/compare/changes.rs) |
+| A planned walk's work follows changed inodes times depth, not the tree | `Plan::make` and `Plan::together` in [`changes.rs`](../../../../core/crates/layerfs-content/src/compare/changes.rs) |
 | A stale or absent hint never changes an answer | [`changes.rs`](../../../../core/crates/layerfs-content/src/compare/changes.rs), [`named.rs`](../../../../core/crates/layerfs-content/src/compare/named.rs) |
 | A bounded listing reports truncation, never a smaller complete answer | `RootChanges::truncated` in [`tree.rs`](../../../../core/crates/layerfs-content/src/compare/tree.rs) |
 | Unequal file roots prove nothing; equality is decided by bytes | [`bytes.rs`](../../../../core/crates/layerfs-content/src/compare/bytes.rs) |
@@ -259,7 +254,7 @@ deletion spends no table cells and remains exact.
 | Largest file merged line by line before the lane (`branch.merge`, a Commit onto a moved head) | `MAXIMUM_MERGE_TEXT_BYTES` 8 MiB a side, and for a side past 1 MiB `MAXIMUM_MERGE_TEXT_LINES` 2^18 + 1 lines; past either a `too_large` conflict, ours kept unmarked (#1265). With the line bound, which caps the per-line part of the merge's memory, no merge holds more than the costliest one before #1265 (180 MiB, 1 MiB of empty lines; `merge_text_cost`). A side within 1 MiB merges at any line count, as before. In the lane a side past 1 MiB but within 8 MiB refuses the Commit `LaneText` (nothing published; the next Commit decides it before the lane) | [`text.rs`](../../../../core/crates/layerfs-content/src/compare/text.rs), [`entries.rs`](../../../../core/crates/layerfs-content/src/merge/decide/entries.rs) |
 | Marker check above the text merge limit | Pending conflict paths are read in 1 MiB windows on one mapping walk per file, whose pages are fetched ahead to the end of the file in calls of up to 32, with bounded mapping and parser state; a scan stops after the window holding the first NUL or invalid UTF-8 byte, having read no payload past it | [`markers.rs`](../../../../core/crates/layerfs-content/src/merge/decide/markers.rs) |
 | Line-diff table | `MAXIMUM_DIFF_CELLS` 2^20 cells, then unique-line matching | same |
-| Changed inodes a plan accepts | `MAXIMUM_CHANGED` 65,536; past it `Plan::make` is `None` and the caller walks fully | [`changes.rs`](../../../../core/crates/layerfs-content/src/compare/changes.rs) |
+| Changed inodes a plan accepts | `MAXIMUM_CHANGED` 65,536; past it there is no plan (`None`) and the caller walks fully | [`changes.rs`](../../../../core/crates/layerfs-content/src/compare/changes.rs) |
 | Recorded names checked together | `CHECKED_NAMES` 1,024, at most 8 MiB of pages in one demand (checked at compile time) | [`climb.rs`](../../../../core/crates/layerfs-content/src/compare/climb.rs) |
 | Comparison memo | `MEMO_PAGES` 256; a batch size mismatch is `BatchCardinality` | [`memo.rs`](../../../../core/crates/layerfs-content/src/compare/memo.rs) |
 | Objects one cross-version demand carries | 128 (the directory window; 1 MiB of pages, one storage `PREPARED_LEAVES` window); a wider wave takes more demands | [`across.rs`](../../../../core/crates/layerfs-content/src/compare/across.rs) |

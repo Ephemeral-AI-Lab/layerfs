@@ -5,9 +5,10 @@
 //! follow the levels of the tree and the windows of a page, not the files.
 //!
 //! Nothing is checked less: a lost listing refuses a first difference, and a
-//! lost listing or content refuses the pages that come to it, and only
-//! those, though a page reads up to 64 rows ahead. On SQLite, and on
-//! PostgreSQL (NOT_RUN without `LAYERFS_TEST_POSTGRES_URL`).
+//! lost listing or content refuses the pages that come to it or read ahead to
+//! it, all with the failure the row's own page has. Nothing is read a second
+//! time after a failure. On SQLite, and on PostgreSQL (NOT_RUN without
+//! `LAYERFS_TEST_POSTGRES_URL`).
 use crate::rt;
 
 use layerfs_content::ObjectId;
@@ -230,7 +231,8 @@ fn check(mut store: Store) {
     };
     opened.stop();
 
-    // Pages of `limit` rows after row `at`: which answer, which refuse.
+    // Pages of `limit` rows after row `at`: which answer, which refuse, the
+    // last of them the row's own page.
     let pages = |tag: &str, answered: &[(usize, usize)], refused: &[(usize, usize)]| {
         let opened = store.open(tag);
         for &(at, limit) in answered {
@@ -239,25 +241,29 @@ fn check(mut store: Store) {
                 .unwrap_or_else(|error| panic!("{tag} {limit} after {after:?}: {error}"));
             assert_eq!(paths, rows[at..(at + limit).min(FOLDERS)], "{tag} {at}");
         }
-        for &(at, limit) in refused {
+        let mut failure = None;
+        for &(at, limit) in refused.iter().rev() {
             let after = at.checked_sub(1).map(|at| rows[at].as_str());
             // A Store open refuses all once one demand failed: each alone.
             let opened = store.open(&format!("{tag}-{at}-{limit}"));
             let answer = page(&opened, sides, limit, after);
-            assert!(answer.is_err(), "{tag} {limit} after {after:?}: {answer:?}");
+            let error = answer.expect_err(&format!("{tag} {limit} after {after:?}"));
+            let failure = failure.get_or_insert_with(|| error.clone());
+            assert_eq!(error, *failure, "{tag} {limit} after {after:?}");
             opened.stop();
         }
         opened.stop();
     };
     // A changed file's content whose bytes changed: the page that lists the
-    // row refuses, and no page before or after it.
+    // row refuses, the page that ends right before it too (it reads one row
+    // more), and no other.
     assert_eq!(rows[250], ALONE);
     for digest_too in [false, true] {
         corrupt(&store, content, digest_too);
         pages(
             &format!("changed-{digest_too}"),
-            &[(0, 100), (200, 40), (200, 50), (251, 49)],
-            &[(200, 51), (200, 100), (250, 1)],
+            &[(0, 100), (100, 100), (200, 40), (200, 49), (251, 49)],
+            &[(200, 50), (200, 51), (200, 100), (250, 1)],
         );
         corrupt(&store, content, digest_too);
     }
@@ -266,16 +272,16 @@ fn check(mut store: Store) {
     lose(&store, content);
     pages(
         "content",
-        &[(0, 100), (200, 40), (200, 50), (251, 49)],
-        &[(200, 51), (200, 100), (250, 1)],
+        &[(0, 100), (100, 100), (200, 40), (200, 49), (251, 49)],
+        &[(200, 50), (200, 51), (200, 100), (250, 1)],
     );
-    // A folder's listing: the walk comes to it one row ahead of the page, and
-    // again where a page resumes in that folder.
+    // A folder's listing: a page reads it ahead with the names after its own,
+    // and again where it resumes in that folder.
     lose(&store, listing);
     pages(
         "listing",
         &[(0, 100), (100, 49), (152, 50)],
-        &[(100, 50), (100, 100), (150, 1), (151, 1)],
+        &[(100, 50), (100, 100), (151, 1), (150, 1)],
     );
     // A first difference checks every recorded name.
     let opened = store.open("first");

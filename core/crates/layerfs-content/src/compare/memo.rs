@@ -22,8 +22,6 @@ use crate::object::{lengths_known_or_asked, AuthenticatedObjects, ObjectId, Obje
 /// Objects one comparison's memo holds before it evicts.
 pub const MEMO_PAGES: usize = 256;
 
-type Fetched = (ObjectId, ContentResult<Vec<u8>>);
-
 /// A provider that serves repeated demands from memory.
 pub struct Memo<'a> {
     inner: &'a dyn AuthenticatedObjects,
@@ -40,49 +38,34 @@ impl<'a> Memo<'a> {
         }
     }
 
-    /// Reads those of `ids` the memo does not hold, each for itself in one
-    /// demand, and holds them, for a caller that reads ahead: without a copy
-    /// to answer with, and an object that fails is left to its own read.
+    /// Reads those of `ids` the memo does not hold in one demand and holds
+    /// them, but nothing of more than [`MEMO_PAGES`]: for a caller that reads
+    /// ahead, without a copy to answer with.
     pub fn hold(&self, ids: &[ObjectId]) -> ContentResult<()> {
-        let fetched = self.fetch_each(ids)?;
-        self.pages.borrow_mut().begin();
-        self.admit_each(ids, fetched);
-        Ok(())
-    }
-
-    /// The `ids` not held, in id order, each with its bytes or its failure.
-    fn fetch_each(&self, ids: &[ObjectId]) -> ContentResult<Vec<Fetched>> {
         let mut misses = ids.to_vec();
         misses.retain(|id| self.pages.borrow().peek(id).is_none());
         misses.sort_unstable();
         misses.dedup();
         if misses.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
-        let values = self.inner.read_canonical_each(&misses)?;
+        let values = self.inner.read_canonical_batch(&misses)?;
         if values.len() != misses.len() {
             return Err(ContentError::BatchCardinality {
                 requested: misses.len(),
                 returned: values.len(),
             });
         }
-        Ok(misses.into_iter().zip(values).collect())
-    }
-
-    /// Holds what was read of `fetched`, but nothing of more than
-    /// [`MEMO_PAGES`]; the held ones of `ids` stay, as this demand uses them.
-    fn admit_each(&self, ids: &[ObjectId], fetched: Vec<Fetched>) {
         let mut pages = self.pages.borrow_mut();
+        pages.begin();
+        // The held ones stay, as this demand uses them.
         for id in ids {
             pages.touch(id);
         }
-        if fetched.len() <= MEMO_PAGES {
-            let read = fetched.into_iter();
-            pages.admit(
-                read.filter_map(|(id, value)| Some((id, value.ok()?)))
-                    .collect(),
-            );
+        if misses.len() <= MEMO_PAGES {
+            pages.admit(misses.into_iter().zip(values).collect());
         }
+        Ok(())
     }
 
     /// Serves `ids` within `bytes` canonical bytes: hits from memory, the
@@ -161,30 +144,6 @@ impl AuthenticatedObjects for Memo<'_> {
         self.serve(ids, usize::MAX, |misses, _| {
             self.inner.read_canonical_batch(misses)
         })
-    }
-
-    /// Each object's own result: hits from memory, the misses in one demand.
-    /// One that failed is not held, so a later demand reads it again.
-    fn read_canonical_each(&self, ids: &[ObjectId]) -> ContentResult<Vec<ContentResult<Vec<u8>>>> {
-        let fetched = self.fetch_each(ids)?;
-        self.pages.borrow_mut().begin();
-        let out = (ids.iter())
-            .map(
-                |id| match fetched.binary_search_by_key(id, |(key, _)| *key) {
-                    Ok(at) => fetched[at].1.clone(),
-                    Err(_) => {
-                        let mut pages = self.pages.borrow_mut();
-                        pages.touch(id).cloned().ok_or(ContentError::MissingObject)
-                    }
-                },
-            )
-            .collect();
-        self.admit_each(ids, fetched);
-        Ok(out)
-    }
-
-    fn reads_each_at_once(&self) -> bool {
-        self.inner.reads_each_at_once()
     }
 
     fn read_canonical_batch_scoped(
