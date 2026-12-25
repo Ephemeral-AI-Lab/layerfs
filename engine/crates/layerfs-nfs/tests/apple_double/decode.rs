@@ -7,9 +7,6 @@
 use crate::client;
 use crate::rig;
 #[allow(dead_code)]
-#[path = "../support/spy.rs"]
-mod spy;
-#[allow(dead_code)]
 #[path = "../support/tree.rs"]
 mod tree;
 use client::{Client, Set, NOENT, STALE};

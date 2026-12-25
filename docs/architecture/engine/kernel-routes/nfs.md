@@ -236,14 +236,19 @@ view by another route) is an ordinary Workspace file, never hidden: READDIR
 lists it, and LOOKUP, GETATTR, READ, WRITE, SETATTR, REMOVE and RENAME reach
 the engine as for any other name, so the two agree. To decide, LOOKUP, CREATE,
 REMOVE and RENAME of a `._` name ask the view first (one engine LOOKUP, also
-for a name that turns out to be a companion's or absent); only a name the view
-does not hold uses the companions.
+for a name that turns out to be a companion's or absent) — except inside
+directories known to hold no Workspace `._` name during the current mount
+(`Table::clean_apple_double_dirs`, bounded at `CLEAN_DIRS_HELD` = 16,384:
+directories created via `MKDIR` or enumerated from offset 0 to EOF via
+`READDIR`/`READDIRPLUS` without seeing a `._` entry), which skip the view
+lookup until a real `._*` write/entry invalidates them, `RMDIR`, or
+`Server::installed`; only a name the view does not hold uses the companions.
 
 | Case | Answer |
 | --- | --- |
 | CREATE of a `._` name the view holds | The ordinary CREATE of that file: UNCHECKED opens it (applying a requested size), GUARDED and EXCLUSIVE answer `NFS3ERR_EXIST`. No companion is made, so nothing shadows it; the attributes a macOS client then stores there go into the Workspace file and a Commit captures them, as on any NFSv3 server |
 | RENAME onto a `._` name the view holds | An ordinary RENAME that replaces it; onto a `._` name the view lacks it stays `NFS3ERR_ACCES` |
-| A companion whose name the view gains later (an install, another route) | The real file answers that name; the companion is unreachable by it and goes with the export or orphan reclamation |
+| A companion whose name the view gains later (an install, another route) | The real file answers that name (`Server::installed` clears `Table::clean_apple_double_dirs` and bumps `clean_dirs_epoch` so created and enumerated directories check the view again); the companion is unreachable by it and goes with the export or orphan reclamation |
 
 | Bound | Value | Over the bound | Source |
 | --- | --- | --- | --- |

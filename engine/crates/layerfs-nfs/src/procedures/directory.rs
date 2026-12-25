@@ -156,11 +156,17 @@ impl Entries {
 pub fn list(kernel: &Kernel, request: Listing) -> Result<Vec<u8>, Status> {
     // The claim keeps another enumeration's open from evicting the
     // descriptor before this reply's cookies are recorded.
-    let (claim, stream) =
+    let initial_epoch = (request.cookie == 0).then(|| kernel.clean_dirs_epoch());
+    let (claim, stream, scan_epoch) =
         match kernel.continuing(request.serial, request.cookie, request.verifier)? {
             Resume::At(claim, offset) => {
+                let scan_epoch = if request.cookie == 0 {
+                    initial_epoch
+                } else {
+                    kernel.match_clean_scan(request.serial, claim.handle(), offset)
+                };
                 let stream = prepare(kernel, &request, claim.handle(), offset)?;
-                (claim, stream)
+                (claim, stream, scan_epoch)
             }
             Resume::After(name) => {
                 let claim = kernel.open_directory(request.serial)?;
@@ -175,12 +181,12 @@ pub fn list(kernel: &Kernel, request: Listing) -> Result<Vec<u8>, Status> {
                     request.plus,
                 ))
                 .map_err(directory_failure)?;
-                (claim, stream)
+                (claim, stream, None)
             }
             Resume::Search => {
                 let (claim, offset) = search(kernel, request.serial, request.cookie)?;
                 let stream = prepare(kernel, &request, claim.handle(), offset)?;
-                (claim, stream)
+                (claim, stream, None)
             }
         };
     let handle = claim.handle();
@@ -193,6 +199,7 @@ pub fn list(kernel: &Kernel, request: Listing) -> Result<Vec<u8>, Status> {
         count: 0,
     };
     let dots: Vec<(&str, u64, u64)> = stream.dots().collect();
+    let mut dot_offset = 0;
     for (name, serial, cookie) in dots {
         if name == ".." && serial != request.serial {
             kernel.saw_directory(request.serial, serial);
@@ -201,12 +208,16 @@ pub fn list(kernel: &Kernel, request: Listing) -> Result<Vec<u8>, Status> {
         if !entries.push_dot(fileid, name.as_bytes(), cookie) {
             return finish(entries, None, handle, false);
         }
+        dot_offset = cookie;
     }
     // Handles are handed out exactly for the entries this request publishes:
     // that visit takes their kernel references, so a reused published reply
     // hands out none, and no handle is left without a reference.
     let (eof, directory) = match wait(stream.next()).map_err(directory_failure)? {
-        DirectoryStep::End(_) => (true, None),
+        DirectoryStep::End(_) => {
+            kernel.finish_clean_scan_end(request.serial, handle, scan_epoch);
+            (true, None)
+        }
         DirectoryStep::Batch(mut batch) => {
             let handed_out = request.plus && batch.publishes();
             // For a dirty cold window, observe only the prefix that could fit
@@ -232,10 +243,14 @@ pub fn list(kernel: &Kernel, request: Listing) -> Result<Vec<u8>, Status> {
             let mut positions = Vec::new();
             let mut handed: Vec<(ViewStat, Vec<u8>)> = Vec::new();
             let mut listed_directories = Vec::new();
+            let mut saw_apple_double = false;
+            let mut last_offset = dot_offset;
             for (entry, cookie) in batch.entries().take(prefix) {
                 let Some(position) = entries.push_entry(kernel, handed_out, entry)? else {
                     break;
                 };
+                saw_apple_double |= crate::kernel::names::apple_double(&entry.name);
+                last_offset = cookie;
                 if let Some(stat) = entry.stat.as_ref().filter(|_| handed_out) {
                     handed.push((stat.clone(), entry.name.to_vec()));
                 } else if entry.kind == InodeKind::Directory
@@ -262,6 +277,14 @@ pub fn list(kernel: &Kernel, request: Listing) -> Result<Vec<u8>, Status> {
                 entries.out.patch_u64(position, cookie);
             }
             kernel.refresh_listed_parents(request.serial, &listed_directories);
+            kernel.record_clean_scan_batch(
+                request.serial,
+                handle,
+                scan_epoch,
+                saw_apple_double,
+                at_end,
+                last_offset,
+            );
             // Each handed-out handle keeps exactly one reference, recorded
             // after the visit that took it, as a LOOKUP records its own.
             for (stat, name) in &handed {

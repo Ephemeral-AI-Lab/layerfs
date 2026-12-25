@@ -237,6 +237,7 @@ impl Server {
     /// Attributes the client cached are revalidated on its own schedule
     /// (`actimeo`, close-to-open). Returns (files, directories) closed.
     pub fn installed(&self) -> Result<(usize, usize), crate::kernel::FileCloseFailure> {
+        self.shared.kernel.clear_clean_apple_double_dirs();
         let directories = self.shared.kernel.close_directories();
         self.shared
             .kernel

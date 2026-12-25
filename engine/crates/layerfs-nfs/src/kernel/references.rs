@@ -302,6 +302,7 @@ impl Kernel {
                 .collect();
             for handle in &directories {
                 table.directories.remove(handle);
+                table.clean_scans.remove(handle);
             }
             if let Some(handle) = retired_handle {
                 if table.retiring_files.get(&handle) == Some(&serial) {
