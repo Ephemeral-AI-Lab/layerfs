@@ -441,7 +441,17 @@ O_NOFOLLOW`, the file `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, and `fstat` must
 show a regular file with the serial's inode on the mount directory's own
 device (`st_dev`). So a renamed directory is walked at its current name,
 depth is no path length limit, no symlink is followed, no FIFO opened and
-nothing mounted below the Workspace reached. A file none of its kernel
+nothing mounted below the Workspace reached. The daemon records the name a
+CREATE or RENAME makes before it replies, and until the kernel has applied
+that reply it can still have the old answer for it: a cached "no such file",
+or the file or empty directory a rename replaces. So when a name is missing,
+names something else or may not be opened, the chain is walked once more, and
+each directory is listed before a name is looked up in it. The kernel holds a directory's lock
+from before it sends the CREATE or RENAME until it has applied the reply, and
+a listing takes that lock: the drain waits for the change. Only a name still
+missing or wrong then is refused. A directory the daemon cannot list (no read
+permission, or no `/proc`) is not waited for, and any other failure starts no
+second walk. A file none of its kernel
 names reaches (none recorded: opened by a name since unlinked, its other
 names never looked up; or each gone under it, a directory above it renamed
 by an installed merge) is named from the live view instead, as the dirty
