@@ -63,9 +63,14 @@ const ADVANCED: &str = "WITH a AS (UPDATE {s}.init_operation SET phase=$3::bigin
 /// bytes credited (`accounting::CREDIT`). Answers the removed rows and bytes and
 /// the rows still held: `Stale` without the record, `Integrity` for
 /// negative held rows.
-const DISCARD: &str = "WITH ek AS (SELECT parent_position,name FROM ((SELECT parent_position,name,0 AS o FROM {s}.init_entry WHERE operation_id=$1::bigint ORDER BY parent_position,name LIMIT 1 OFFSET greatest($3::bigint-1,0)) UNION ALL (SELECT parent_position,name,1 FROM {s}.init_entry WHERE operation_id=$1::bigint ORDER BY parent_position DESC,name DESC LIMIT 1)) k WHERE $3::bigint>0 ORDER BY o LIMIT 1), \
+///
+/// Both keys are `MATERIALIZED`, so each is found once. The statistics may
+/// know only an earlier operation (one analyzed on its way; `TRUNCATE` keeps
+/// them); the planner then expects one row in each table, and inlined it
+/// found `hk` again for every host file left (layerfs-project#448).
+const DISCARD: &str = "WITH ek AS MATERIALIZED (SELECT parent_position,name FROM ((SELECT parent_position,name,0 AS o FROM {s}.init_entry WHERE operation_id=$1::bigint ORDER BY parent_position,name LIMIT 1 OFFSET greatest($3::bigint-1,0)) UNION ALL (SELECT parent_position,name,1 FROM {s}.init_entry WHERE operation_id=$1::bigint ORDER BY parent_position DESC,name DESC LIMIT 1)) k WHERE $3::bigint>0 ORDER BY o LIMIT 1), \
 de AS (DELETE FROM {s}.init_entry e USING ek WHERE e.operation_id=$1::bigint AND (e.parent_position,e.name)<=(ek.parent_position,ek.name) RETURNING (octet_length(e.name)+coalesce(octet_length(e.host_path),0)+coalesce(octet_length(e.host_identity),0)+32+coalesce(octet_length(e.content_root),0))::bigint AS b), \
-hk AS (SELECT max(canonical_position) AS p FROM (SELECT canonical_position FROM {s}.init_host_file WHERE operation_id=$1::bigint ORDER BY canonical_position LIMIT greatest($3::bigint-(SELECT count(*) FROM de),0)) l), \
+hk AS MATERIALIZED (SELECT max(canonical_position) AS p FROM (SELECT canonical_position FROM {s}.init_host_file WHERE operation_id=$1::bigint ORDER BY canonical_position LIMIT greatest($3::bigint-(SELECT count(*) FROM de),0)) l), \
 dh AS (DELETE FROM {s}.init_host_file h USING hk WHERE h.operation_id=$1::bigint AND h.canonical_position<=hk.p RETURNING (octet_length(h.host_path)+60+coalesce(octet_length(h.file_root),0))::bigint AS b), \
 t AS (SELECT (SELECT count(*) FROM de)+(SELECT count(*) FROM dh) AS r,(coalesce((SELECT sum(b) FROM de),0)+coalesce((SELECT sum(b) FROM dh),0))::bigint AS y), \
 c AS (UPDATE {s}.init_operation o SET held_rows=o.held_rows-t.r,held_bytes=o.held_bytes-t.y,removed_rows=o.removed_rows+t.r,removed_bytes=o.removed_bytes+t.y FROM t WHERE o.operation_id=$1::bigint AND o.owner_epoch=$2::bigint RETURNING o.held_rows) \
