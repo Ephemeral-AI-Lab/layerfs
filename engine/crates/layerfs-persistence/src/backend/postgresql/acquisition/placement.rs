@@ -35,17 +35,23 @@ pub(super) const DEPENDENCIES: &str = "SELECT min(s.slot) FROM unnest($2::bigint
 /// order; a slot with no bound or placed row answers NULL there. Names,
 /// positions and identities in the window are distinct, so no row is
 /// touched twice.
+///
+/// Each child is looked up alone by its whole key (`OFFSET 0` keeps the
+/// planner from turning the lookup into a join) and updated at the row found.
+/// As a plain join, the cached plan expected the parent to have one child: it
+/// read them all for every window and compared each with every row of it.
 pub(super) const PLACE_CHILDREN: &str = "WITH s AS (SELECT * FROM unnest($3::bigint[],$4::bytea[],$5::bigint[],$6::bytea[],$7::bytea[],$8::bytea[],$9::bytea[]) AS s(slot,name,position,device,inode,evidence,path)), \
  b AS (INSERT INTO {s}.init_host_file(operation_id,canonical_position,device,inode,evidence,host_path) \
   SELECT $1::bigint,s.position,s.device,s.inode,s.evidence,s.path FROM s WHERE s.device IS NOT NULL ORDER BY s.slot \
   ON CONFLICT(operation_id,device,inode) DO UPDATE SET aliases=init_host_file.aliases+1 WHERE init_host_file.evidence=excluded.evidence \
   RETURNING device,inode,canonical_position), \
- p AS (UPDATE {s}.init_entry AS e SET position=s.position,canonical_position=b.canonical_position,host_identity=NULL \
-  FROM s LEFT JOIN b ON b.device=s.device AND b.inode=s.inode \
-  WHERE e.operation_id=$1::bigint AND e.parent_position=$2::bigint AND e.name=s.name AND e.position IS NULL \
-  RETURNING s.slot,e.kind) \
- SELECT s.slot,b.canonical_position,p.kind FROM s LEFT JOIN b ON b.device=s.device AND b.inode=s.inode \
- LEFT JOIN p ON p.slot=s.slot ORDER BY s.slot";
+ c AS MATERIALIZED (SELECT s.slot,s.name,s.position,b.canonical_position \
+  FROM s LEFT JOIN b ON b.device=s.device AND b.inode=s.inode), \
+ p AS (UPDATE {s}.init_entry AS e SET position=c.position,canonical_position=c.canonical_position,host_identity=NULL \
+  FROM c CROSS JOIN LATERAL (SELECT f.ctid AS at FROM {s}.init_entry f \
+   WHERE f.operation_id=$1::bigint AND f.parent_position=$2::bigint AND f.name=c.name AND f.position IS NULL OFFSET 0) r \
+  WHERE e.ctid=r.at RETURNING c.slot,e.kind) \
+ SELECT c.slot,c.canonical_position,p.kind FROM c LEFT JOIN p ON p.slot=c.slot ORDER BY c.slot";
 
 /// Assigns positions to one window of unpositioned children of `parent`.
 pub(super) fn place_children(

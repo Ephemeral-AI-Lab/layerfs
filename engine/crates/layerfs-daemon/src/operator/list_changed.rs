@@ -66,10 +66,13 @@ pub(crate) fn changed(service: &Service, args: &SdkValue) -> Answer {
     };
     let asked = page.as_ref().map(|read| read.rows);
     let mut empty = 0;
+    // whether a Commit held changes at any page this call read
+    let mut held = false;
     loop {
-        let found = service
+        let mut found = service
             .changed(&workspace, under, page.as_ref())
             .map_err(|e| args::failed(format!("{e:?}")))?;
+        held |= found.held;
         // a page that holds nothing under `under` reads on from its `next`,
         // so the caller does not page through empty answers (#1146)
         if let (Some(read), Some(_), Some(next)) = (page.as_mut(), under, &found.next) {
@@ -81,6 +84,7 @@ pub(crate) fn changed(service: &Service, args: &SdkValue) -> Answer {
                 continue;
             }
         }
+        found.partial |= held;
         let mut answer = answer(found, [&word, &phase, &since]);
         if fits(&answer) {
             return Ok(answer);

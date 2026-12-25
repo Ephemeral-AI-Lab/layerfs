@@ -91,6 +91,18 @@ for the same inode on another page
 suppresses its inode row only if that binding is in scope. Exhausting the subtree
 proves absence. A directory-walk limit leaves the report partial.
 
+A change report, with or without a path filter and on every page, lists the
+active generation's rows. The changes a Commit captured are not among them
+until it publishes them or, refused, folds them back, though they are still
+uncommitted. A Commit whose merge conflicted does neither: it leaves the
+merge as the local base, in no row, until a later Commit publishes it. So the
+report is `partial` when its first state read finds a capture in flight
+(`captured`) or folding back (`consolidating`), when the local base is not the
+root the Workspace is bound to, or when the active generation at its end is
+not the one it began with: a Commit captured in between. Each page checks its
+own reads
+([`changed.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/changed.rs)).
+
 | Call | Reads | Settles |
 | --- | --- | --- |
 | `Status(token)` | Registry copy (binding, activity, epoch, last publication, `MountStatus` from maintained counters: no syscall, SQL job or kernel request) and one engine `observe_state()` job, which drains no queued maintenance (#679) | Nothing; a failed engine read goes in `local_failure` |
@@ -161,6 +173,7 @@ else stream active entries and inodes (64-row windows):
   changed name -> parent path + name;  changed file -> its path
   base directory whose mode moved -> its path
   base paths: bounded base walk (WALK 4096, DEPTH 256)
+state job again after the windows: active moved -> never clean, truncated
 reply Dirty(DirtyReport { paths <= 256, inodes, entries,
                           pending_merge, truncated })
 ```
@@ -170,9 +183,12 @@ with the Workspace. No-op rows (an unbound local inode, a base directory
 with an unchanged mode) neither refuse nor truncate. An in-flight capture
 (`captured`) or a failed Commit's capture folding back (`consolidating`)
 refuses unmount and sets `truncated`. The active windows still list later
-changes but cannot enumerate the captured paths. The whole Unmount
-runs under a maintenance hold, and a refused one hands the queue back to the
-reclaim thread as the hold ends
+changes but cannot enumerate the captured paths. A Commit that captures while
+the check reads does the same: the check compares the active generation at its
+end with the one it began with, since a refused Commit gives its changes back.
+If that Commit published, nothing it captured is left, and an Unmount with no
+later change closes. The whole Unmount runs under a maintenance hold, and a
+refused one hands the queue back to the reclaim thread as the hold ends
 (#679, [`normal.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/normal.rs)).
 Force skips it. Source:
 [`dirty.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/dirty.rs).

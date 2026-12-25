@@ -1,3 +1,4 @@
+mod commit_during_check;
 mod detach_stages;
 mod forced_producers;
 mod forced_smoke;
@@ -15,7 +16,6 @@ mod history_gate;
 #[allow(dead_code)]
 #[path = "../support/kernel/holds.rs"]
 mod holds;
-#[cfg(target_os = "linux")]
 #[allow(dead_code)]
 #[path = "../support/installed_store.rs"]
 mod installed;
@@ -32,3 +32,6 @@ mod reclaim;
 #[allow(dead_code)]
 #[path = "../support/mounted_commit.rs"]
 mod rig;
+#[allow(dead_code)]
+#[path = "../support/gate/store.rs"]
+mod store_gate;

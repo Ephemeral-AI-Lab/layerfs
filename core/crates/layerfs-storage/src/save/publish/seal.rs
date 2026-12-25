@@ -122,10 +122,15 @@ impl Packer {
         }
     }
     pub(crate) fn location(&self, id: ObjectId) -> Option<ObjectLocation> {
-        match self.slot(id)? {
+        self.held(id).flatten()
+    }
+    /// The location of `id` when the packer holds it: `Some(None)` before it
+    /// is sealed.
+    pub(crate) fn held(&self, id: ObjectId) -> Option<Option<ObjectLocation>> {
+        Some(match self.slot(id)? {
             Slot::Ready(location) => Some(location),
             Slot::Pending { .. } => None,
-        }
+        })
     }
     /// `lane`'s open group.
     pub(crate) fn group(&self, lane: PackLane) -> &Group {
@@ -161,6 +166,32 @@ impl Packer {
     /// The ready pack `pack_id`.
     pub(crate) fn sealed(&self, pack_id: i64) -> Option<&Sealed> {
         self.packs.get(&pack_id).map(|at| &self.ready[*at])
+    }
+    /// Changes what a ready member tells the provider of its base's place and
+    /// its depth, once they are known again (`publish/unsettled.rs`).
+    pub(super) fn remeasure(&mut self, id: ObjectId, change: impl FnOnce(&mut Member)) {
+        let Some(location) = self.location(id) else {
+            return;
+        };
+        let Some(&pack) = self.packs.get(&location.pack_id) else {
+            return;
+        };
+        if let Some((_, member)) = self.ready[pack]
+            .members
+            .iter_mut()
+            .find(|(row, _)| row.object_id == id)
+        {
+            change(member);
+        }
+    }
+    /// Takes `id` out of the ready pack that names it; its record stays in
+    /// the pack's body, unnamed.
+    pub(super) fn withdraw(&mut self, id: ObjectId) -> Option<Member> {
+        let pack = *self.packs.get(&self.location(id)?.pack_id)?;
+        let members = &mut self.ready[pack].members;
+        let at = members.iter().position(|(row, _)| row.object_id == id)?;
+        self.index.remove(&id);
+        Some(members.remove(at).1)
     }
     /// Forgets the ready packs once registration took them.
     pub(crate) fn clear_ready(&mut self) {

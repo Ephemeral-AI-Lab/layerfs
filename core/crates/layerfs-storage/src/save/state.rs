@@ -141,6 +141,8 @@ pub(super) struct State<'a> {
     pub(super) stored_full: Resolved,
     /// Whole-file objects waiting for this Save to publish their delta base.
     pub(super) deferred: super::prepare::deferred::Deferred,
+    /// Unsent records whose delta base is in a wave in flight.
+    pub(super) unsettled: super::publish::unsettled::Unsettled,
     /// Values this Save assigned and has not published yet, by ordinal.
     pub(super) values: BTreeMap<u32, [u8; INODE_VALUE_BYTES]>,
     /// Fingerprint of each value this Save assigned and the ordinal it got.
@@ -221,6 +223,7 @@ impl<'a> State<'a> {
             resolved,
             stored_full: Resolved::new(SAVE_PENDING_BASE_BYTES),
             deferred: Default::default(),
+            unsettled: Default::default(),
             values: BTreeMap::new(),
             value_memo: BTreeMap::new(),
             pool_stats: crate::save::PoolCounters::default(),

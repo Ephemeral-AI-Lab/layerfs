@@ -1,3 +1,4 @@
+mod counted_short;
 mod install_directory;
 #[allow(dead_code)]
 #[path = "../support/installed_store.rs"]

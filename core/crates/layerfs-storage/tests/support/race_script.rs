@@ -17,13 +17,14 @@ use layerfs_content::{
     AdvisoryPredecessors, FinalizedConsumer, FinalizedObject, ObjectId, ObjectRole,
 };
 use layerfs_storage::{
-    location::{InodeValueRow, LocatedChains, LocatedObject, SignatureRow},
+    location::{InodeValueRow, LocatedChains, LocatedObject, ObjectLocation, SignatureRow},
     policy::StoragePolicy,
     port::*,
     Storage, StorageError,
 };
 use std::{
-    collections::BTreeMap,
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc::Receiver,
@@ -210,6 +211,14 @@ struct Script {
     sent: AtomicUsize,
     /// Objects whose registration another writer's preceded.
     lost: AtomicUsize,
+    /// The object another writer's chain stands on while it waits, and
+    /// whether it lost, as it is meant to.
+    waits: Option<ObjectId>,
+    waiting_lost: AtomicUsize,
+    /// Deltas sent.
+    deltas: AtomicUsize,
+    /// Those sent in one publication with their base.
+    together: AtomicUsize,
     failed: Mutex<Vec<String>>,
     after: Option<Box<dyn Fn() + Send + Sync>>,
 }
@@ -271,13 +280,27 @@ struct Scripted {
 }
 
 impl Scripted {
-    /// Counts what a publication of the Save lost.
+    /// Counts what a publication of the Save lost. A delta is never sent with
+    /// its base: the Store would count its chain on a base that may lose.
     fn counted(
         &self,
+        batch: &Publication,
         answer: Result<Published, PersistenceError>,
     ) -> Result<Published, PersistenceError> {
+        for object in &batch.objects {
+            let base = |other: &ObjectLocation| Some(other.object_id) == object.base;
+            let together = usize::from(batch.objects.iter().any(base));
+            let delta = usize::from(object.base.is_some());
+            self.script.deltas.fetch_add(delta, Ordering::SeqCst);
+            self.script.together.fetch_add(together, Ordering::SeqCst);
+        }
         let lost = answer.as_ref().map_or(0, |answer| answer.lost.len());
-        self.script.lost.fetch_add(lost, Ordering::SeqCst);
+        let meant = answer.as_ref().map_or(0, |answer| {
+            let meant = |id: &&ObjectId| Some(**id) == self.script.waits;
+            answer.lost.iter().filter(meant).count()
+        });
+        self.script.lost.fetch_add(lost - meant, Ordering::SeqCst);
+        self.script.waiting_lost.fetch_add(meant, Ordering::SeqCst);
         answer
     }
 }
@@ -313,13 +336,13 @@ impl PackPersistence for Scripted {
         fn publication_pack_cost(&self, pack: &PublishedPack) -> Result<(usize, u64), PersistenceError>;
     }
     fn publish(&self, batch: &Publication) -> Result<Published, PersistenceError> {
-        self.counted(self.inner.publish(batch))
+        self.counted(batch, self.inner.publish(batch))
     }
     fn publish_captured(&self, batch: &Publication) -> Result<Published, PersistenceError> {
-        self.counted(self.inner.publish_captured(batch))
+        self.counted(batch, self.inner.publish_captured(batch))
     }
     fn publish_captured_tail(&self, batch: &Publication) -> Result<Published, PersistenceError> {
-        self.counted(self.inner.publish_captured_tail(batch))
+        self.counted(batch, self.inner.publish_captured_tail(batch))
     }
     fn publish_captured_after(
         &self,
@@ -334,7 +357,7 @@ impl PackPersistence for Scripted {
             previous_committed(after)?;
             return self.publish(batch);
         }
-        self.counted(self.inner.publish_captured_after(batch, after))
+        self.counted(batch, self.inner.publish_captured_after(batch, after))
     }
     fn publication_peer(&self) -> Result<Option<Provider>, PersistenceError> {
         let inner = match self.stand_in {
@@ -361,6 +384,12 @@ pub struct Ended {
     /// Registrations another writer's preceded: not what the Save found
     /// stored before it made a record.
     pub lost: u64,
+    /// Whether the object lost that waits for it, apart from the others.
+    pub waiting_lost: bool,
+    /// Deltas the Save sent.
+    pub deltas: u64,
+    /// Objects of its own the Save read back.
+    pub own_reads: u64,
     /// Every way the race broke the rule, the seed's role and size first.
     pub broken: Vec<String>,
 }
@@ -385,6 +414,53 @@ pub struct Setup {
     pub full: usize,
     /// Runs after each time other writers stored something.
     pub after: Option<Box<dyn Fn() + Send + Sync>>,
+    /// The Save also reads objects back that it was given before, as a
+    /// Commit's producer does, and most races get a [`Knot`]. The rest is the
+    /// same race.
+    pub reads: bool,
+}
+
+/// This Save makes a root on a base of its own; another writer stores the root
+/// whole, and the base on it, up to the cap or near it. Until this Save stores
+/// its root again, that one is on itself. A last object is declared on the top.
+struct Knot {
+    ours: Vec<(usize, FinalizedObject)>,
+    theirs: Vec<FinalizedObject>,
+    wave: usize,
+    named: Vec<(String, FinalizedObject)>,
+}
+fn knot(seed: u64, dice: &mut Dice, span: usize, full: usize) -> Knot {
+    let family = Family {
+        kind: KINDS[[0, 0, 2, 3, 4, 5, 7, 9][dice.of(8)]],
+        tag: seed * 64 + 33,
+    };
+    let root = 1 + dice.of(3);
+    let top = root + family.kind.cap - dice.of(2);
+    let mut theirs = vec![family.version(root)];
+    for at in root + 1..=top {
+        theirs.push(on(family.version(at), family.version(at - 1).id()));
+    }
+    let place = dice.of(span / 3);
+    let base = family.version(root + 1);
+    let own = on(family.version(root), base.id());
+    let late = on(family.version(top + 1), family.version(top).id());
+    let Kind { role, len, .. } = family.kind;
+    let named = (root..=top + 1)
+        .map(|at| (format!("knot {role:?}/{len} v{at}"), family.version(at)))
+        .collect();
+    let mut ours = vec![(place, base)];
+    if role != ObjectRole::WholeFile {
+        ours.extend(family.fillers().map(|object| (place, object)));
+    }
+    let at = place + full / 2 + dice.of(full);
+    ours.push((at, own));
+    ours.push((at + dice.of(2 * full), late));
+    Knot {
+        ours,
+        theirs,
+        wave: place / full,
+        named,
+    }
 }
 
 /// The race `seed`. `prepare` sets the Save's handle up, for the first try or
@@ -396,6 +472,7 @@ pub fn race(seed: u64, setup: Setup, prepare: impl Fn(&Storage, bool), may_refus
         peers,
         full,
         after,
+        reads,
     } = setup;
     let mut dice = Dice::new(seed);
     let families: Vec<_> = (0..3 + dice.of(3))
@@ -490,6 +567,56 @@ pub fn race(seed: u64, setup: Setup, prepare: impl Fn(&Storage, bool), may_refus
             }
         }
     }
+    // In some, another writer's chain stands on an object that still waits
+    // with this Save, which then builds on the top of it.
+    let mut waits = None;
+    let on_waiting = (seed % 6 == 1).then(|| {
+        let family = Family {
+            kind: KINDS[[2, 3, 2, 3, 0, 4, 7, 9][dice.of(8)]],
+            tag: seed * 64 + 32,
+        };
+        let root = 1 + dice.of(3);
+        let top = root + family.kind.cap + dice.of(3) - 1;
+        let mut object = family.version(root);
+        note(&family, root, &object);
+        waits = Some(object.id());
+        let mut theirs = vec![object.clone()];
+        if dice.of(2) == 0 {
+            // This Save's is a delta.
+            let below = family.version(root - 1);
+            note(&family, root - 1, &below);
+            object = on(object, below.id());
+            before.push(below);
+        }
+        for at in root + 1..=top {
+            let next = on(family.version(at), family.version(at - 1).id());
+            note(&family, at, &next);
+            theirs.push(next);
+        }
+        let late = on(family.version(top + 1), family.version(top).id());
+        note(&family, top + 1, &late);
+        let place = dice.of(span / 2);
+        let id = late.id();
+        placed.extend([(place, object), (place + full + dice.of(full), late)]);
+        (id, theirs)
+    });
+    // Of its own dice, so that the race without the reads stays as it is.
+    let mut reading = Dice::new(seed ^ (1 << 50));
+    if reads && seed % 4 != 3 {
+        let knot = knot(seed, &mut reading, span, full);
+        for (name, object) in knot.named {
+            every.insert(object.id(), (object, name));
+        }
+        placed.extend(knot.ours);
+        others.push(Other {
+            wave: peers != Peers::None,
+            at: match peers {
+                Peers::None => span / 3 + reading.of(full),
+                _ => knot.wave,
+            },
+            objects: knot.theirs,
+        });
+    }
     placed.sort_by_key(|(place, _)| *place);
     let mut placed = placed.into_iter().peekable();
     for (nth, file) in unlike()[..span].iter().enumerate() {
@@ -499,8 +626,19 @@ pub fn race(seed: u64, setup: Setup, prepare: impl Fn(&Storage, bool), may_refus
         objects.push(file.clone());
     }
     objects.extend(placed.map(|(_, object)| object));
+    if let Some((late, theirs)) = on_waiting {
+        others.push(Other {
+            wave: false,
+            at: objects
+                .iter()
+                .position(|object| object.id() == late)
+                .unwrap(),
+            objects: theirs,
+        });
+    }
     let script = Arc::new(Script {
         after,
+        waits,
         ..Script::default()
     });
     script.others.lock().unwrap().push(Other {
@@ -520,9 +658,12 @@ pub fn race(seed: u64, setup: Setup, prepare: impl Fn(&Storage, bool), may_refus
     .unwrap();
     prepare(&storage, true);
     let mut ended = Ended::default();
+    let own_reads = Cell::new(0);
     let save = |script: Option<&Script>| {
         let save = storage.begin_save()?;
         let mut sink = save.captured_sink();
+        let mut reading = Dice::new(seed ^ (1 << 51));
+        let mut given: Vec<&FinalizedObject> = Vec::new();
         for (at, object) in objects.iter().enumerate() {
             if let Some(script) = script {
                 script.run(&other, false, at);
@@ -530,10 +671,38 @@ pub fn race(seed: u64, setup: Setup, prepare: impl Fn(&Storage, bool), may_refus
             if sink.accept(object.clone()).is_err() {
                 return Err(save.take_failure().expect("the failure of the Save"));
             }
+            // Not the unlike files: they are never deltas.
+            if !reads || !every.contains_key(&object.id()) {
+                continue;
+            }
+            given.push(object);
+            if reading.of(3) == 0 {
+                continue;
+            }
+            // Mostly the last ones, which wait to be sent.
+            let near = given.len().min(4);
+            let ids: BTreeSet<ObjectId> = (0..1 + reading.of(3))
+                .map(|_| match reading.of(3) {
+                    0 => given[reading.of(given.len())].id(),
+                    _ => given[given.len() - 1 - reading.of(near)].id(),
+                })
+                .collect();
+            let ids: Vec<ObjectId> = ids.into_iter().collect();
+            let read = save.read_objects(&ids)?;
+            own_reads.set(own_reads.get() + read.len() as u64);
+            let same = |(read, id): (&Vec<u8>, &ObjectId)| read == every[id].0.canonical();
+            assert!(read.iter().zip(&ids).all(same), "a read of other bytes");
         }
         save.finish()
     };
     let first = save(Some(&script));
+    if let Ok(outcome) = &first {
+        let short = outcome.delta.counted_short + outcome.pool.counted_short;
+        if short > 0 {
+            let said = format!("{short} bases counted short (#1477)");
+            ended.broken.push(said);
+        }
+    }
     ended.lost = script.lost.load(Ordering::SeqCst) as u64;
     let read = |ended: &mut Ended, all: bool| {
         let storage = Storage::new(other.clone()).unwrap();
@@ -572,6 +741,15 @@ pub fn race(seed: u64, setup: Setup, prepare: impl Fn(&Storage, bool), may_refus
         }
         Err(error) => ended.broken.push(format!("the Save failed: {error:?}")),
     }
+    ended.waiting_lost = script.waiting_lost.load(Ordering::SeqCst) > 0;
+    ended.deltas = script.deltas.load(Ordering::SeqCst) as u64;
+    ended.own_reads = own_reads.get();
+    let together = script.together.load(Ordering::SeqCst);
+    if together > 0 {
+        ended
+            .broken
+            .push(format!("{together} deltas sent with their base"));
+    }
     let failed = std::mem::take(&mut *script.failed.lock().unwrap());
     ended.broken.extend(
         failed
@@ -590,9 +768,13 @@ pub fn races(what: &str, seeds: &[u64], each: impl Fn(u64) -> Ended) {
         (first..first + count).collect()
     });
     let (mut refused, mut lost, mut raced, mut broken) = (BTreeMap::new(), 0, 0, 0);
+    let (mut deltas, mut waiting, mut own_reads) = (0, 0, 0);
     for seed in &seeds {
         let ended = each(*seed);
         lost += ended.lost;
+        deltas += ended.deltas;
+        own_reads += ended.own_reads;
+        waiting += u64::from(ended.waiting_lost);
         raced += u64::from(ended.lost > 0 || ended.refused.is_some());
         if let Some(words) = ended.refused {
             *refused.entry(words).or_insert(0) += 1;
@@ -603,9 +785,10 @@ pub fn races(what: &str, seeds: &[u64], each: impl Fn(u64) -> Ended) {
         broken += u64::from(!ended.broken.is_empty());
     }
     println!(
-        "RACES {what}: {} seeds, {raced} lost an object ({lost} in all), refused {refused:?}, broken {broken}",
+        "RACES {what}: {} seeds, {raced} lost an object ({lost} in all), refused {refused:?}, broken {broken}, {deltas} deltas sent, {waiting} waiting roots lost, {own_reads} own objects read",
         seeds.len()
     );
     assert_eq!(broken, 0, "races broke");
-    assert!(raced > 0, "no race was lost");
+    assert!(raced > 0, "no race was lost, waiting roots apart");
+    assert!(deltas > 0, "no delta was sent");
 }

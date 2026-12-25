@@ -47,6 +47,17 @@ fn explicit_release_removes_only_the_final_use() {
 }
 
 #[test]
+fn a_shared_use_keeps_the_lease_until_it_ends_too() {
+    let home = Home::new();
+    let one = lease::hold(&home.0, "shop").unwrap();
+    let two = one.share();
+    drop(one);
+    assert!(home.lease_file().is_file() && lease::held_here(&home.0, "shop"));
+    drop(two);
+    assert!(!home.lease_file().exists() && !lease::held_here(&home.0, "shop"));
+}
+
+#[test]
 fn explicit_release_reports_a_failed_unlink() {
     let home = Home::new();
     let lease = lease::hold(&home.0, "shop").unwrap();

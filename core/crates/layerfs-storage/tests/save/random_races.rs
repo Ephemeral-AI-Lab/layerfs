@@ -10,9 +10,21 @@ use std::sync::Arc;
 
 /// Each breaks a Save without the wait for its own bases (#1439), by a chain
 /// too deep or with too many bytes, or by a leaf's ordinals.
-const SEEDS: [u64; 8] = [0, 9, 39, 51, 102, 122, 141, 147];
+///
+/// The last three failed a Save whose object was re-based to a root that
+/// waited in its own open group (`unsettled_roots.rs`).
+const SEEDS: [u64; 11] = [0, 9, 39, 51, 102, 122, 141, 147, 67, 103, 169];
 
 fn in_memory(seed: u64, prepare: impl Fn(&Storage, bool), may_refuse: bool) -> Ended {
+    in_memory_reading(seed, prepare, may_refuse, false)
+}
+
+fn in_memory_reading(
+    seed: u64,
+    prepare: impl Fn(&Storage, bool),
+    may_refuse: bool,
+    reads: bool,
+) -> Ended {
     let store = Arc::new(crate::metadata::MemoryMetadata::default());
     let setup = Setup {
         mine: store.clone(),
@@ -20,6 +32,7 @@ fn in_memory(seed: u64, prepare: impl Fn(&Storage, bool), may_refuse: bool) -> E
         peers: Peers::StandIn,
         full: 32,
         after: None,
+        reads,
     };
     race(seed, setup, prepare, may_refuse)
 }
@@ -40,5 +53,14 @@ fn random_races_with_the_last_check_alone_leave_every_object_readable() {
             storage.set_lands_late(u32::from(first) * (seed % 5) as u32);
         };
         in_memory(seed, prepare, true)
+    });
+}
+
+/// The Save also reads its own objects back while it goes on, as a Commit's
+/// producer does, among them deltas whose base lost before they were sent.
+#[test]
+fn random_races_of_a_save_that_reads_its_own_objects() {
+    races("memory, reading its own", &SEEDS, |seed| {
+        in_memory_reading(seed, |_, _| (), false, true)
     });
 }

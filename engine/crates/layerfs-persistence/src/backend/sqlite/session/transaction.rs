@@ -6,8 +6,16 @@ use crate::backend::seam::{Param, Record};
 use rusqlite::Connection;
 use std::{
     cell::{Cell, RefCell},
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+/// How long a write's `BEGIN IMMEDIATE` waits when SQLite is busy. The writer
+/// lane is already held, so no other LayerFS write has the WAL write lock.
+/// Any connection's read or checkpoint takes it for one re-read of the
+/// wal-index header, when it met a commit writing it: microseconds, more
+/// when the system runs something else meanwhile. The session's turn, its
+/// connection and the lane stay held for the wait.
+const WRITE_LOCK_WAIT: Duration = Duration::from_secs(1);
 pub(crate) struct Transaction<'a> {
     pub(crate) connection: &'a Connection,
     pub(crate) work: &'a RefCell<SqlWork>,
@@ -119,6 +127,22 @@ impl Transaction<'_> {
             self.uncertain.set(true);
         }
         result
+    }
+    /// `BEGIN IMMEDIATE`, waiting up to [`WRITE_LOCK_WAIT`] in all for any lock
+    /// it finds busy, in practice the WAL write lock. The wait is readiness,
+    /// as the lane's is: no transaction has begun and nothing was attempted.
+    /// It is SQLite's own, for this one statement: every other statement
+    /// keeps `busy_timeout=0`.
+    fn begin_write(&self) -> Result<(), BackendError> {
+        let wait = |bound| {
+            self.connection
+                .busy_timeout(bound)
+                .map_err(|_| BackendError::Unknown)
+        };
+        wait(WRITE_LOCK_WAIT)?;
+        let begun = self.query("BEGIN IMMEDIATE", vec![]);
+        wait(Duration::ZERO)?;
+        begun.map(|_| ())
     }
     pub(crate) fn query(&self, sql: &str, params: Vec<Param>) -> Result<Vec<Record>, BackendError> {
         {
@@ -331,7 +355,12 @@ impl Session {
                 uncertain: Cell::new(false),
                 owner: self,
             };
-            if let Err(e) = tx.query(if writable { "BEGIN IMMEDIATE" } else { "BEGIN" }, vec![]) {
+            let begun = if writable {
+                tx.begin_write()
+            } else {
+                tx.query("BEGIN", vec![]).map(|_| ())
+            };
+            if let Err(e) = begun {
                 if e == BackendError::Unknown {
                     s.quarantined = true;
                 }

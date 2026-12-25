@@ -12,10 +12,10 @@
 //!
 //! Any checkpoint, NOOP included, reads the wal-index header; when that read
 //! meets a commit's half-written header, SQLite takes the WAL write lock for
-//! the re-read, and a writer's `BEGIN IMMEDIATE` in that instant fails `Busy`
-//! (no busy handler). The probe runs after every write, so it runs where no
-//! laned commit can be writing that header: under the writer's own turn and
-//! lane. Counting there, not on the thread, also keeps the decision
+//! the re-read, and a writer's `BEGIN IMMEDIATE` in that instant waits for it
+//! (`Transaction::begin_write`). The probe runs after every write, so it runs
+//! where no laned commit can be writing that header: under the writer's own
+//! turn and lane. Counting there, not on the thread, also keeps the decision
 //! independent of how many of the session's writers are queued.
 //!
 //! After 250 ms without a committed write, the thread finds the writer lane
@@ -171,7 +171,7 @@ fn checkpoint_result(
 /// writable session's own connection, right after its COMMIT and before it
 /// lets the writer lane go (`Session::run_decided`). No laned commit can be
 /// writing the wal-index header then, so this read cannot make a later
-/// `BEGIN IMMEDIATE` fail `Busy`. NOOP copies, waits and syncs nothing. Its
+/// `BEGIN IMMEDIATE` wait. NOOP copies, waits and syncs nothing. Its
 /// statement is maintenance, not the Commit's work: it is not counted in the
 /// session's `SqlWork`.
 pub(crate) fn probe(connection: &Connection) -> Result<CheckpointOutcome, String> {

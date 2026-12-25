@@ -86,7 +86,7 @@ runs:
 | `sandbox.list` | none: records only | none | none |
 | `sandbox.get` | none; no Store opened, nothing written | none at the home; the worker writes no record and opens no Store | none; no Store opened, nothing written |
 | `sandbox.create`, `sandbox.remove` | lease; a sqlite Store is opened here and keeps the lease until it closes (idle 60 s); a PostgreSQL Store's lease lasts the call | none at the home; the worker keeps the Store's and project's records and opens the Store under its root | as a machine with a worker |
-| `workspace.mount`, `commit`, `unmount`, `status` | as `sandbox.create` | as `sandbox.create` | lease for the call; no Store opened by the Sandbox code |
+| `workspace.mount`, `commit`, `unmount`, `status` | as `sandbox.create`; a mount also keeps the lease until it returns, so a `machine stop` in the same process, which closes the open Store, still finds it | as `sandbox.create` | lease for the call; no Store opened by the Sandbox code |
 | `workspace.exec`, `workspace.cancel` | as `sandbox.create` | as `sandbox.create` | as a machine with a worker |
 
 `sandbox.get` is the call a client polls, so it is the one that holds
