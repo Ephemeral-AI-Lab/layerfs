@@ -59,7 +59,10 @@ use std::time::Instant;
 /// Live entries of the per-save chain-depth cache.
 const DEPTH_CACHE_ENTRIES: usize = 4_096;
 
-/// What selection actually did for one object.
+/// What selection chose. A delta whose base then lost to another writer may be
+/// stored again FULL (`save/publish/unsettled.rs`): these counts keep the
+/// choice, the Save's outcome (`full_records`, `prefix_records`) and the third
+/// of `IndexProfile::unsettled` say what was stored.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DeltaCounters {
     /// Objects whose FULL alternative was prepared.
@@ -251,8 +254,9 @@ impl DepthCache {
             &ObjectLocation,
         ) -> StorageResult<ChainEdge>,
     {
-        // Each element's identity, canonical length and stored record width.
-        let mut path: Vec<(ObjectId, u64, u64)> = Vec::new();
+        // Each element's identity, canonical length and stored record width, and
+        // whether its cost may be kept under its identity.
+        let mut path: Vec<(ObjectId, u64, u64, bool)> = Vec::new();
         let mut current = id;
         // Whether the walk stopped on an **already cached** cost rather than on
         // the chain root. The cached entry is not pushed onto `path`, but the
@@ -261,10 +265,12 @@ impl DepthCache {
         let mut cached_edge = 0_u8;
         let mut child: Option<ObjectLocation> = None;
         let cost = loop {
-            if path.iter().any(|(id, _, _)| *id == current) {
+            if path.iter().any(|(id, ..)| *id == current) {
                 return Err(StorageError::Integrity("dependency cycle"));
             }
-            // A cached cost may be that of this Save's own record.
+            // A cached cost may be that of this Save's own record; this walk
+            // goes on through another writer's of it, whose cost is not kept:
+            // until this Save's is stored, the identity means that one (#1439).
             let crossed = child.is_some_and(|child| connection.crosses(&child, current));
             if let Some(cost) = self.costs.get(&current).copied().filter(|_| !crossed) {
                 cached_edge = 1;
@@ -277,7 +283,7 @@ impl DepthCache {
             let Some(location) = location else {
                 return Ok(None);
             };
-            path.push((current, location.canonical_length as u64, 0));
+            path.push((current, location.canonical_length as u64, 0, !crossed));
             child = Some(location);
             // A chain of depth `d` has `d + 1` records, and the deepest supported
             // chain is exactly `MAXIMUM_DELTA_MAX_DEPTH` deep: the walk bound has to
@@ -321,7 +327,7 @@ impl DepthCache {
         }
         let mut level = cost;
         let mut result = cost;
-        for (position, (id, own, width)) in path.iter().rev().enumerate() {
+        for (position, (id, own, width, kept)) in path.iter().rev().enumerate() {
             let depth = cost
                 .depth
                 .saturating_add(cached_edge)
@@ -331,7 +337,9 @@ impl DepthCache {
                 canonical: level.canonical.saturating_add(*own),
                 encoded: level.encoded.saturating_add(*width),
             };
-            self.record(*id, level);
+            if *kept {
+                self.record(*id, level);
+            }
             result = level;
         }
         Ok(Some(result))
@@ -410,10 +418,6 @@ pub struct SelectInput<'a> {
     /// The payload's FULL record when the caller already prepared it with
     /// [`prepare_full`]; `None` means the selection prepares it.
     pub full: Option<EncodedRecord>,
-    /// Set when a delta would win on this base, which is unsettled
-    /// ([`Source::unsettled`]). Nothing was decided; only the pass's reads and
-    /// time stay charged. The FULL record returned is the next pass's `full` (#1439).
-    pub unsettled: Option<ObjectId>,
     /// Selection outcomes.
     pub counters: &'a mut DeltaCounters,
     /// Nanosecond cost split of the operation this selection belongs to.
@@ -526,7 +530,6 @@ pub(crate) fn select_after_trial(
     // caller may have computed it to ask the winner cache a question before this
     // selection ran, and the cache is exactly what consumes it here.
     let prehashed = input.signature;
-    let counted = *input.counters;
     let full = match input.full.take() {
         Some(full) => full,
         None => prepare_full(canonical, role, input.capacities, encode, input.profile)?,
@@ -653,7 +656,7 @@ pub(crate) fn select_after_trial(
         Err(StorageError::Integrity(reason)) => *reason == limits::PAYLOAD_DEPTH,
         Err(_) => false,
     };
-    if deep && input.connection.recounts(base_id) {
+    if deep && input.connection.recounts() {
         input.counters.counted_short = input.counters.counted_short.saturating_add(1);
         return refused_by_budget(input, id, role, raw, prehashed, full);
     }
@@ -702,11 +705,6 @@ pub(crate) fn select_after_trial(
         input.counters.rebased_full = input.counters.rebased_full.saturating_add(1);
     }
     let won = shorter && !over_root_fraction;
-    if won && input.connection.unsettled(base_id) {
-        input.unsettled = Some(base_id);
-        *input.counters = counted;
-        return Ok(full);
-    }
     if let Some(offered) = offered {
         // A win that saves less than 1/LOSING_BASE_MIN_SAVING of the FULL
         // record is still stored, and ends the file's losing run; only the
@@ -799,8 +797,9 @@ fn chain_cost(input: &mut SelectInput<'_>, id: ObjectId) -> StorageResult<ChainC
 /// that chain, flagged `true`. The budget test is the one acquisition applies afterwards, made
 /// here from the chain's stored sizes, so a candidate that will not fit is never
 /// reconstructed. A FULL candidate is its own root and is returned as it is, for
-/// the budget checks to decide. `None` stores FULL by policy: no root below the
-/// cap within the walk's bound, which only another writer's chain can cause.
+/// the budget checks to decide. `None` stores FULL by policy: a root this Save's
+/// view does not see below the cap, or that waits in its own open group, which
+/// only a concurrent winner can cause.
 fn trial_base(
     input: &mut SelectInput<'_>,
     id: ObjectId,
@@ -820,7 +819,7 @@ fn trial_base(
     let started = Instant::now();
     let root = chain_root(input.connection, input.packs, input.decode, id);
     SaveProfile::charge(&mut input.profile.resolve.cost_ns, started);
-    let Some(root) = limits::within(root)?.map(|root| root.object_id) else {
+    let Some(root) = limits::within(root)?.flatten().map(|root| root.object_id) else {
         return Ok(None);
     };
     let root_cost = chain_cost(input, root)?;

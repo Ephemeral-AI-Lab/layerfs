@@ -8,9 +8,10 @@
 //! save: every call goes to the real PostgreSQL handle.
 //!
 //! The tests `backstop_alone_…` run with selection's own checks off
-//! (`Storage::set_save_settles`): the Save is then refused before a record
-//! nobody could read is stored, by the check at packing
-//! (`save/publish/backstop.rs`). The tests `the_statement_…` show the second
+//! (`Storage::set_save_settles`): a record on a base in flight that nobody
+//! could read is then stored again whole before it is sent
+//! (`save/publish/unsettled.rs`), and one on a chain that passes through such
+//! an object refuses the Save (`save/publish/backstop.rs`). The tests `the_statement_…` show the second
 //! limit in the statement that inserts the row, by the depth the Save counted.
 //!
 //! Needs `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it.
@@ -182,6 +183,8 @@ pub(crate) fn version(at: usize) -> FinalizedObject {
 thread_local! {
     /// Set while all a Save made is stored between a choice and its check.
     static KEPT: Cell<bool> = const { Cell::new(false) };
+    /// Set while selection's own checks are off and nothing may be refused.
+    static ALONE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Runs `race` with each choice kept across a landing (`set_lands_late`).
@@ -195,10 +198,22 @@ pub(crate) fn is_kept() -> bool {
     KEPT.get()
 }
 
+/// Runs `race` with selection's own checks off: the Save must succeed by what
+/// is checked before a record is sent (`save/publish/unsettled.rs`).
+pub(crate) fn alone(race: impl FnOnce()) {
+    ALONE.set(true);
+    race();
+    ALONE.set(false);
+}
+
+pub(crate) fn is_alone() -> bool {
+    ALONE.get()
+}
+
 /// Selection's own checks for the Save under test: off where it is to be
-/// refused.
+/// refused, and in [`alone`].
 pub(crate) fn checks(storage: &Storage, on: bool) {
-    storage.set_save_settles(on);
+    storage.set_save_settles(on && !is_alone());
     storage.set_lands_late(u32::from(is_kept()));
 }
 
@@ -240,7 +255,10 @@ fn a_base_in_flight_loses_at(tag: &str, depth: usize, named: Named, refusal: Opt
     let store = Store::with_policy(&url, tag, StoragePolicy::default());
     let other = store.open();
     let forget = tag.ends_with("no_list").then(|| store.admin());
-    let race = Arc::new(Race::default());
+    let race = Arc::new(Race {
+        early: tag.starts_with("early"),
+        ..Race::default()
+    });
     *race.before.lock().unwrap() = Some(Box::new(move || {
         let theirs = storage(&other);
         let mut last: Option<FinalizedObject> = None;
@@ -288,8 +306,21 @@ fn a_base_in_flight_loses_at(tag: &str, depth: usize, named: Named, refusal: Opt
         depth_of(&later),
     );
     race.assert_reached(LATER);
-    assert_eq!(depth_of(&base), depth, "the other session stored the base");
-
+    match tag.ends_with("no_list") {
+        // Its list was forgotten; this Save's own whole record has one.
+        true => assert!(row(&store, base.id()).ancestors.is_none(), "not theirs"),
+        false => assert_eq!(depth_of(&base), depth, "the other session stored the base"),
+    }
+    // Asked of the rows. Sent with the place this Save had of the base, the
+    // statement would have refused the wave.
+    let noted = mine.save_work().recent[0].selection.index.unsettled;
+    if !tag.starts_with("large") {
+        let expected = if depth < cap() { depth + 1 } else { 0 };
+        assert_eq!(depth_of(&later), expected, "{noted:?}");
+    }
+    if is_alone() {
+        assert!(is_whole(&store, &later), "on the winner");
+    }
     assert_reads_back(&store, &objects);
 }
 
@@ -444,6 +475,13 @@ fn refused(
     true
 }
 
+/// Whether `object` is stored whole: its list is known, and names nothing.
+fn is_whole(store: &Store, object: &FinalizedObject) -> bool {
+    row(store, object.id())
+        .ancestors
+        .is_some_and(|list| list.is_empty())
+}
+
 /// The stored chain depth of `object`.
 fn depth_of(store: &Store, object: &FinalizedObject) -> usize {
     let row = row(store, object.id());
@@ -544,6 +582,9 @@ fn a_late_read_index_proposes(tag: &str, edited: usize, last: usize, refusal: Op
         last,
         "and the versions after it"
     );
+    if is_alone() {
+        assert!(is_whole(&store, &later), "on the winner");
+    }
     assert_reads_back(&store, &objects);
 }
 
@@ -566,6 +607,14 @@ fn a_declared_base_in_flight_loses_to_a_full_chain() {
     a_base_in_flight_loses_at("race_declared", cap(), Named::Declared, None);
 }
 
+/// The other session has the base before the later object is chosen; this
+/// Save has not asked how its wave ended.
+#[test]
+fn a_base_lost_before_the_choice_is_checked_at_the_send() {
+    a_base_in_flight_loses_at("early_race", cap(), Named::Declared, None);
+    a_base_in_flight_loses_at("early_below", cap() - 1, Named::Declared, None);
+}
+
 /// Full by its bytes, at depth 3.
 #[test]
 fn a_large_base_in_flight_loses_to_a_chain_full_of_bytes() {
@@ -582,23 +631,25 @@ fn a_declared_base_in_flight_loses_to_a_chain_below_the_cap() {
     a_base_in_flight_loses_at("race_below", cap() - 1, Named::Declared, None);
 }
 
-/// The refusals of the check at packing and of the PostgreSQL statement.
+/// The refusal of the check before a pack is sent. A file made on a file in
+/// flight is noted and checked before it is sent, with selection's checks on
+/// or off, so no race refuses it.
 pub(crate) const UNSTORED: &str = "delta base not stored yet";
 pub(crate) const UNREADABLE: &str = "delta does not read back on its stored chain";
 
 #[test]
 fn backstop_alone_a_declared_base_in_flight() {
-    a_base_in_flight_loses_at("alone_declared", cap(), Named::Declared, Some(UNSTORED));
+    alone(|| a_base_in_flight_loses_at("alone_declared", cap(), Named::Declared, None));
 }
 
 #[test]
 fn backstop_alone_a_similar_base_in_flight() {
-    a_base_in_flight_loses_at("alone_similar", cap(), Named::Similar, Some(UNSTORED));
+    alone(|| a_base_in_flight_loses_at("alone_similar", cap(), Named::Similar, None));
 }
 
 #[test]
 fn backstop_alone_an_index_read_late_proposes_a_base_in_flight() {
-    a_late_read_index_proposes("alone_late", cap(), cap(), Some(UNSTORED));
+    alone(|| a_late_read_index_proposes("alone_late", cap(), cap(), None));
 }
 
 /// The base is stored; only its chain passes through an object in flight.
@@ -623,20 +674,24 @@ fn backstop_alone_a_chain_through_one_in_flight_with_no_list_recorded() {
     a_late_read_index_proposes("alone_no_list", cap() - 1, cap(), Some(UNREADABLE));
 }
 
-/// Chosen while the base was whole in flight, checked after it lost.
+/// PostgreSQL has no list to count the winner's chain by.
 #[test]
 fn kept_a_declared_base_in_flight_with_no_list() {
     kept(|| {
-        let tag = "kept_declared_no_list";
-        a_base_in_flight_loses_at(tag, cap(), Named::Declared, Some(UNREADABLE));
+        alone(|| {
+            let tag = "kept_declared_no_list";
+            a_base_in_flight_loses_at(tag, cap(), Named::Declared, None);
+        });
     });
 }
 
 #[test]
 fn kept_a_similar_base_in_flight_with_no_list() {
     kept(|| {
-        let tag = "kept_similar_no_list";
-        a_base_in_flight_loses_at(tag, cap(), Named::Similar, Some(UNREADABLE));
+        alone(|| {
+            let tag = "kept_similar_no_list";
+            a_base_in_flight_loses_at(tag, cap(), Named::Similar, None);
+        });
     });
 }
 
@@ -800,6 +855,59 @@ fn the_captured_statement_refuses_a_chain_past_the_cap() {
 #[test]
 fn the_statement_holds_the_cap_on_a_base_with_no_list() {
     told_a_higher_cap("deep_no_list", false, List::Forgotten);
+}
+
+/// The same for a delta chosen on a base in flight, whole there, which another
+/// writer stored first at the Store's cap: the statement is told the depth on
+/// that chain, not the one the choice was made at.
+#[test]
+fn the_statement_refuses_a_chain_past_the_cap_below_a_base_that_lost() {
+    let Some(url) = url() else { return };
+    let store = Store::with_policy(&url, "deep_lost", StoragePolicy::default());
+    let other = store.open();
+    let own = StoragePolicy::default();
+    let told = StoragePolicy::new(
+        own.format_profile(),
+        own.small_file_threshold_bytes(),
+        50,
+        50,
+    );
+    let race = Arc::new(Race {
+        policy: Some(told),
+        ..Race::default()
+    });
+    *race.before.lock().unwrap() = Some(Box::new(move || {
+        let theirs = storage(&other);
+        crate::chains::save(&theirs, vec![version(0)]);
+        for at in 1..=cap() {
+            crate::chains::save(&theirs, vec![hinted(version(at), &version(at - 1))]);
+        }
+    }));
+    let mine = Storage::new(Arc::new(Raced {
+        inner: store.handles.storage.clone(),
+        race: race.clone(),
+    }))
+    .unwrap();
+    let late = hinted(version(cap() + 1), &version(cap()));
+    let mut objects = vec![version(cap())];
+    objects.extend((0..400).map(|seed| whole(&noise(seed + 31, 128 * 1024 - 1))));
+    objects.insert(LATER, late.clone());
+    let ended = saved(&mine, &race, &objects, |_| ());
+    race.assert_reached(LATER);
+    assert_eq!(depth_of(&store, &version(cap())), cap(), "fixture");
+    let mut rows = Vec::new();
+    let session = store.open();
+    session.storage.locate(&[late.id()], &mut rows).unwrap();
+    if !rows.is_empty() {
+        let reader = storage(&store.open());
+        let read = reader.reader().unwrap().read_objects(&[late.id()]);
+        panic!("stored past the cap, read: {:?}", read.map(|_| "bytes"));
+    }
+    let error = format!("{:?}", ended.unwrap_err());
+    assert!(
+        error.contains("past its depth cap; nothing was stored"),
+        "{error}"
+    );
 }
 
 /// The same where the list would be too long for its column.

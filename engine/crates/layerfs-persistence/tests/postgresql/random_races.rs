@@ -13,12 +13,15 @@ use std::sync::Mutex;
 /// Each breaks a Save without the wait for its own bases on PostgreSQL (#1439):
 /// by depth and ordinals, by bytes, by depth.
 const SEEDS: [u64; 3] = [0, 5, 52];
-/// The same on SQLite, both by depth: with nothing in flight few races do.
-const SQLITE_SEEDS: [u64; 3] = [58, 125, 0];
+/// The same on SQLite, the first two by depth: with nothing in flight few races
+/// do. The last two failed a Save whose object was re-based to a root that
+/// waited in its own open group, whole there and as a delta
+/// (`layerfs-storage/tests/save/unsettled_roots.rs`).
+const SQLITE_SEEDS: [u64; 5] = [58, 125, 0, 145, 13];
 
-fn on_sqlite(seed: u64, prepare: impl Fn(&Storage, bool), may_refuse: bool) -> Ended {
+fn on_sqlite(seed: u64, prepare: impl Fn(&Storage, bool), may_refuse: bool, reads: bool) -> Ended {
     let dir = std::env::temp_dir().join(format!(
-        "lfs414-race-{seed}-{may_refuse}-{}",
+        "lfs414-race-{seed}-{may_refuse}-{reads}-{}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
@@ -37,6 +40,7 @@ fn on_sqlite(seed: u64, prepare: impl Fn(&Storage, bool), may_refuse: bool) -> E
         peers: Peers::None,
         full: 32,
         after: None,
+        reads,
     };
     let ended = race(seed, setup, prepare, may_refuse);
     drop(handles);
@@ -44,9 +48,14 @@ fn on_sqlite(seed: u64, prepare: impl Fn(&Storage, bool), may_refuse: bool) -> E
     ended
 }
 
-fn on_postgresql(seed: u64, prepare: impl Fn(&Storage, bool), may_refuse: bool) -> Ended {
+fn on_postgresql(
+    seed: u64,
+    prepare: impl Fn(&Storage, bool),
+    may_refuse: bool,
+    reads: bool,
+) -> Ended {
     let url = url().expect("asked before");
-    let tag = format!("random_{seed}_{may_refuse}");
+    let tag = format!("random_{seed}_{may_refuse}_{reads}");
     let store = Store::with_policy(&url, &tag, StoragePolicy::default());
     let other = store.open();
     let admin = Mutex::new(store.admin());
@@ -60,6 +69,7 @@ fn on_postgresql(seed: u64, prepare: impl Fn(&Storage, bool), may_refuse: bool) 
         peers: Peers::Own,
         full: 128,
         after: (seed % 3 == 2).then(|| Box::new(after) as _),
+        reads,
     };
     race(seed, setup, prepare, may_refuse)
 }
@@ -67,7 +77,7 @@ fn on_postgresql(seed: u64, prepare: impl Fn(&Storage, bool), may_refuse: bool) 
 #[test]
 fn sqlite_random_races_leave_every_object_readable() {
     races("sqlite", &SQLITE_SEEDS, |seed| {
-        on_sqlite(seed, |_, _| (), false)
+        on_sqlite(seed, |_, _| (), false, false)
     });
 }
 
@@ -75,7 +85,7 @@ fn sqlite_random_races_leave_every_object_readable() {
 fn postgresql_random_races_leave_every_object_readable() {
     if url().is_some() {
         races("postgresql", &SEEDS, |seed| {
-            on_postgresql(seed, |_, _| (), false)
+            on_postgresql(seed, |_, _| (), false, false)
         });
     }
 }
@@ -87,7 +97,7 @@ fn postgresql_random_races_landing_late_leave_every_object_readable() {
     if url().is_some() {
         races("postgresql, landing late", &SEEDS, |seed| {
             let late = |storage: &Storage, _| storage.set_lands_late(1 + (seed % 3) as u32);
-            on_postgresql(seed, late, false)
+            on_postgresql(seed, late, false, false)
         });
     }
 }
@@ -105,7 +115,7 @@ fn alone(seed: u64) -> impl Fn(&Storage, bool) {
 #[test]
 fn sqlite_random_races_with_the_last_check_alone() {
     races("sqlite, last check alone", &SQLITE_SEEDS, |seed| {
-        on_sqlite(seed, alone(seed), true)
+        on_sqlite(seed, alone(seed), true, false)
     });
 }
 
@@ -113,7 +123,24 @@ fn sqlite_random_races_with_the_last_check_alone() {
 fn postgresql_random_races_with_the_last_check_alone() {
     if url().is_some() {
         races("postgresql, last check alone", &SEEDS, |seed| {
-            on_postgresql(seed, alone(seed), true)
+            on_postgresql(seed, alone(seed), true, false)
+        });
+    }
+}
+
+/// The Save also reads its own objects back while it goes on.
+#[test]
+fn sqlite_random_races_of_a_save_that_reads_its_own_objects() {
+    races("sqlite, reading its own", &SQLITE_SEEDS, |seed| {
+        on_sqlite(seed, |_, _| (), false, true)
+    });
+}
+
+#[test]
+fn postgresql_random_races_of_a_save_that_reads_its_own_objects() {
+    if url().is_some() {
+        races("postgresql, reading its own", &SEEDS, |seed| {
+            on_postgresql(seed, |_, _| (), false, true)
         });
     }
 }

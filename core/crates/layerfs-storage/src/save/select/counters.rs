@@ -9,7 +9,7 @@ pub struct SaveProfile {
     pub delta_ns: u64,
     /// Group codec/framing wall, including pooled value-group compression.
     pub group_ns: u64,
-    /// Non-chunk records selected.
+    /// Non-chunk records selected; one stored again FULL counts twice.
     pub stored_records: u64,
     /// Dependency selection work.
     pub resolve: ResolveProfile,
@@ -205,6 +205,10 @@ pub struct IndexProfile {
     pub locates: LocateSites,
     /// The Store calls the Save's handle waited on (on the Save thread).
     pub waits: PortWaits,
+    /// Records selected on a base in flight, those whose base another writer
+    /// stored first, and those stored again FULL for it
+    /// (`publish/unsettled.rs`).
+    pub unsettled: [u64; 3],
     /// Membership ids this Save held itself (open, queued, sealed or deferred).
     pub membership_own: u64,
     /// Membership ids handed to the locate.
@@ -317,6 +321,9 @@ impl IndexProfile {
     fn add(&mut self, other: Self) {
         self.locates.add(other.locates);
         self.waits.add(other.waits);
+        for (sum, more) in self.unsettled.iter_mut().zip(other.unsettled) {
+            *sum += more;
+        }
         self.membership_own += other.membership_own;
         self.membership_located += other.membership_located;
         self.packer_lookups += other.packer_lookups;

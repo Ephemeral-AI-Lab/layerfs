@@ -1,29 +1,28 @@
-//! A captured Save reaches objects whose delta base is in a wave still in
-//! flight (#1439). Another writer may store such a base first, with a deeper
-//! chain, so the base's wave lands before a record is made on it
-//! (`save/select/representation.rs`): every record of this Save must read
-//! back within the reader's budgets, whichever publication loses. Metadata
-//! pages and leaves: `unsettled_pages.rs`.
+//! A captured Save selects objects against delta bases whose wave is still
+//! in flight (`save/publish/unsettled.rs`). Another writer may store such a
+//! base first, with a deeper chain: every record of this Save must still read
+//! back within the reader's budgets, whichever publication loses. A record
+//! noted on a base that lost is checked before it is sent and stored again
+//! FULL where a reader would refuse it. Metadata pages and leaves:
+//! `unsettled_pages.rs`.
 //!
 //! `…_is_not_built_on`, the tests of an index read late and the chunk test
-//! fail without that wait, but for two: `a_large_file_…` and
-//! `a_rewritten_file_…` pass without it too. They show that a file built on a
-//! base that lost to a chain full of bytes, not of records, reads back: a
+//! fail without the note. The large and rewritten file cases show a file built
+//! on a base that lost to a chain full of bytes, not of records, reads back: a
 //! reader charges a file's bases, not the file. The others are controls that
-//! pass without it as well: they pin the cases around it. `backstop_alone.rs`
-//! runs the races again with that wait, and every other check of selection,
-//! off.
+//! pass as well. `backstop_alone.rs` runs the races again with every other
+//! check of selection off.
 use crate::overlapped_waves::{payloads, reads_back, Peered, Script, Step};
 use crate::{metadata::MemoryMetadata, support};
 use layerfs_content::{
     file::mapping::encode_chunk_object, AdvisoryPredecessors, FinalizedConsumer, FinalizedObject,
-    ObjectRole,
+    ObjectId, ObjectRole,
 };
 use layerfs_storage::{
-    policy::StoragePolicy,
+    policy::{StoragePolicy, READ_OBJECT_LIMIT},
     port::{PackPersistence, PersistenceError},
 };
-use layerfs_storage::{Storage, StorageResult, WriteOutcome};
+use layerfs_storage::{Save, Storage, StorageResult, WriteOutcome};
 use std::{
     cell::Cell,
     path::PathBuf,
@@ -36,13 +35,13 @@ use std::{
 };
 
 /// The default policy's whole-file chain depth cap.
-fn cap() -> usize {
+pub(crate) fn cap() -> usize {
     usize::from(StoragePolicy::default().whole_file_delta_max_depth())
 }
 
 /// Version `at` of one 8 KiB file: each differs from the one before it in
 /// eight bytes.
-fn version(at: usize) -> FinalizedObject {
+pub(crate) fn version(at: usize) -> FinalizedObject {
     let mut bytes = support::noise(8 * 1024);
     for edit in 0..at {
         bytes[edit * 97 % 8000..][..8].copy_from_slice(&(edit as u64 + 1).to_le_bytes());
@@ -66,7 +65,7 @@ pub(crate) fn other_stores(store: &Arc<MemoryMetadata>, objects: &[FinalizedObje
 }
 
 /// `version(0)` to `version(depth)`, each on the one before it.
-fn chain(depth: usize) -> Vec<FinalizedObject> {
+pub(crate) fn chain(depth: usize) -> Vec<FinalizedObject> {
     let mut objects = vec![version(0)];
     for at in 1..=depth {
         objects.push(on(version(at), &objects[at - 1]));
@@ -108,6 +107,11 @@ pub(crate) enum Alone {
     Refused(&'static str),
     /// The Save succeeds: the race ends as it does with the checks on.
     Passes,
+    /// The Save succeeds: a record on a base that lost was stored again FULL.
+    Restored,
+    /// The Save succeeds, and stored nothing again: the base proposed waited
+    /// unsealed in the packer, so it was none.
+    Stored,
 }
 thread_local! {
     /// Set while this thread's Saves run without selection's checks (#1439).
@@ -125,7 +129,7 @@ pub(crate) fn backstop_alone(race: fn(), end: Alone) {
     let ended = std::panic::catch_unwind(race);
     ALONE.set(None);
     match (ended, end) {
-        (Ok(()), Alone::Passes) => {}
+        (Ok(()), Alone::Passes | Alone::Restored | Alone::Stored) => {}
         (Ok(()), Alone::Refused(_)) => panic!("no record was refused: the case was not reached"),
         (Err(panic), _) if panic.is::<Ended>() => {}
         (Err(panic), _) => std::panic::resume_unwind(panic),
@@ -158,8 +162,22 @@ fn outcome_of(
     ended: StorageResult<WriteOutcome>,
 ) -> WriteOutcome {
     let error = match (ended, ALONE.get()) {
-        (Ok(outcome), _) => return outcome,
-        (Err(error), None | Some(Alone::Passes)) => panic!("the Save failed: {error:?}"),
+        (Ok(outcome), alone) => {
+            let again = unsettled(storage)[2];
+            match alone {
+                Some(Alone::Restored) => assert!(again > 0, "nothing was stored again"),
+                Some(Alone::Stored) => {
+                    assert_eq!(again, 0, "stored again");
+                    let absent = outcome.delta.absent_candidates;
+                    assert!(absent > 0, "no base that waits unsealed was proposed");
+                }
+                _ => {}
+            }
+            return outcome;
+        }
+        (Err(error), None | Some(Alone::Passes | Alone::Restored | Alone::Stored)) => {
+            panic!("the Save failed: {error:?}")
+        }
         (Err(error), Some(Alone::Refused(words))) => {
             assert!(
                 error.to_string().contains(words),
@@ -251,6 +269,37 @@ pub(crate) fn first_wave_loses(
     first: &[FinalizedObject],
     late: &[FinalizedObject],
 ) -> WriteOutcome {
+    noted_as_first_wave_loses(store, theirs, first, late).0
+}
+
+fn unsettled(storage: &Storage) -> [u64; 3] {
+    storage.save_work().recent[0].selection.index.unsettled
+}
+
+/// [`first_wave_loses`], with what the Save noted of bases in flight: the
+/// records noted, those whose base lost, and those stored again FULL.
+pub(crate) fn noted_as_first_wave_loses(
+    store: &Arc<MemoryMetadata>,
+    theirs: Vec<FinalizedObject>,
+    first: &[FinalizedObject],
+    late: &[FinalizedObject],
+) -> (WriteOutcome, [u64; 3]) {
+    let more = payloads(160, 200);
+    first_wave_loses_before(store, theirs, first, late, &more, &|save| save.finish())
+}
+
+/// How a Save ends once it was handed everything.
+pub(crate) type End<'e> = &'e dyn for<'a> Fn(Save<'a>) -> StorageResult<WriteOutcome>;
+
+/// The same with `more` as the unlike files after `late`, ended by `end`.
+pub(crate) fn first_wave_loses_before(
+    store: &Arc<MemoryMetadata>,
+    theirs: Vec<FinalizedObject>,
+    first: &[FinalizedObject],
+    late: &[FinalizedObject],
+    more: &[FinalizedObject],
+    end: End<'_>,
+) -> (WriteOutcome, [u64; 3]) {
     let (handle, script) = Peered::new(store.clone());
     let storage = under_test(handle);
     let (gate, other) = (script.clone(), store.clone());
@@ -266,8 +315,8 @@ pub(crate) fn first_wave_loses(
     // The Save may wait for the wave before it was handed all of `first`.
     let before = if late.is_empty() { 0 } else { first.len() };
     let release = release_when_reached(&script, &handed, before);
-    let objects = [first, late, &payloads(160, 200)].concat();
-    let ended = saved(&storage, &script, &objects, |at| {
+    let objects = [first, late, more].concat();
+    let ended = saved_by(&storage, &script, &objects, end, |at| {
         let started = Instant::now();
         while at == first.len() && !script.waiting.load(Ordering::SeqCst) {
             assert!(
@@ -287,16 +336,26 @@ pub(crate) fn first_wave_loses(
     );
     let outcome = outcome_of(store, &storage, &objects, ended);
     all_lost(&script, &outcome);
-    outcome
+    (outcome, unsettled(&storage))
 }
 
 /// One captured Save of `objects`, `before` called with the place of each
 /// just before it is handed over. A Save that fails opens the gate, which
 /// its own waves in flight may wait at.
-fn saved(
+pub(crate) fn saved(
     storage: &Storage,
     script: &Script,
     objects: &[FinalizedObject],
+    before: impl Fn(usize),
+) -> StorageResult<WriteOutcome> {
+    saved_by(storage, script, objects, &|save| save.finish(), before)
+}
+
+fn saved_by(
+    storage: &Storage,
+    script: &Script,
+    objects: &[FinalizedObject],
+    end: End<'_>,
     before: impl Fn(usize),
 ) -> StorageResult<WriteOutcome> {
     let save = storage.begin_save().unwrap();
@@ -308,7 +367,7 @@ fn saved(
             return Err(save.take_failure().expect("the failure of the Save"));
         }
     }
-    save.finish()
+    end(save)
 }
 
 pub(crate) fn empty() -> Arc<MemoryMetadata> {
@@ -320,34 +379,176 @@ pub(crate) fn empty() -> Arc<MemoryMetadata> {
 /// This Save stores `version(depth)` FULL in its first wave and its edit in
 /// the second, declared on it, while another writer wins the base at chain
 /// depth `depth`.
-fn a_declared_base_loses_at(depth: usize) {
+fn a_declared_base_loses_at(depth: usize) -> [u64; 3] {
     let store = empty();
     let mut first = vec![version(depth)];
     first.extend(payloads(40, 0));
     let late = [on(version(depth + 1), &first[0])];
-    let outcome = first_wave_loses(&store, chain(depth), &first, &late);
+    let (outcome, noted) = noted_as_first_wave_loses(&store, chain(depth), &first, &late);
     assert_eq!(outcome.reused, 1, "the base lost, and nothing else");
-    // Its edit is a delta either way: on the winner, or on its chain's root.
-    assert_eq!(outcome.prefix_records, 1);
     all_read_back(&store, &first);
     all_read_back(&store, &late);
+    noted
 }
 
 #[test]
 pub(crate) fn a_declared_base_in_flight_that_loses_to_a_full_chain_is_not_built_on() {
-    a_declared_base_loses_at(cap());
+    assert_eq!(a_declared_base_loses_at(cap()), [1, 1, 1]);
 }
 
 /// Files of 120 KiB: four of them are all the bytes one chain may rebuild,
 /// far below the depth cap.
 fn large(at: usize) -> FinalizedObject {
+    whole(&large_bytes(at))
+}
+
+fn large_bytes(at: usize) -> Vec<u8> {
     // Backwards, unlike every file of `payloads`.
     let mut bytes: Vec<u8> = support::noise(120 * 1024).into_iter().rev().collect();
     for edit in 0..at {
         bytes[edit * 97..][..8].copy_from_slice(&(edit as u64 + 1).to_le_bytes());
     }
-    let canonical = support::assembled_small_object(&bytes);
+    bytes
+}
+
+fn whole(bytes: &[u8]) -> FinalizedObject {
+    let canonical = support::assembled_small_object(bytes);
     FinalizedObject::new(ObjectRole::WholeFile, canonical).unwrap()
+}
+
+/// A file of this Save is in flight, on a base that lost to a chain with as
+/// many bytes as one may have. Another writer stored the same file on a short
+/// chain, and a version on it, which a file of this Save is then made on: that
+/// walk passes through the other writer's record. The next file is declared
+/// on this Save's own, and must be judged by the chain of that one.
+#[test]
+fn a_walk_through_the_other_writers_record_says_nothing_about_this_saves() {
+    let store = empty();
+    let mut theirs = vec![large(0)];
+    // The last but one is at 4 records; the next, at one too many, is made on
+    // the root, and one more on that.
+    for at in 1..=5 {
+        theirs.push(on(large(at), &theirs[at - 1]));
+    }
+    let mut objects = vec![large(3)];
+    objects.extend(payloads(40, 0));
+    objects.push(on(large(4), &large(3)));
+    objects.extend(payloads(120, 40));
+    objects.push(on(large(6), &large(5)));
+    objects.push(on(large(7), &large(4)));
+    objects.extend(payloads(120, 200));
+    let outcome = a_later_wave_loses_too(&store, theirs, &objects);
+    assert_eq!(outcome.reused, 2, "the base lost, and the file on it");
+    all_read_back(&store, &objects);
+}
+
+/// Small objects of an earlier Save, enough to push every location kept
+/// before them out of a Save's cache.
+fn crowd() -> Vec<FinalizedObject> {
+    let small = |nth: usize| unlike_chunk(&[&nth.to_le_bytes()[..], b"crowd"].concat());
+    (0..3 * READ_OBJECT_LIMIT).map(small).collect()
+}
+
+/// This Save has a file on a base in flight, and another writer stores both:
+/// the base at the end of a chain with as many bytes as one may have, the file
+/// itself on a short one, and one more on it. This Save meets that record
+/// while its own waits in the packer, on a walk that does not see the packer:
+/// it reads a winner whose chain passes there, or, with `reads`, a stored
+/// object. Two files are then declared on this Save's own record, in flight
+/// now, the second once no location met before is kept any more. Both must be
+/// judged by the chain of this Save's own.
+fn a_file_waits_while_the_other_writers_is_met(reads: bool) {
+    let store = empty();
+    let crowd = crowd();
+    {
+        let earlier = Storage::new(store.clone()).unwrap();
+        let save = earlier.begin_save().unwrap();
+        for object in &crowd {
+            save.accept(object.clone()).unwrap();
+        }
+        save.finish().unwrap();
+    }
+    let mut theirs = vec![large(0)];
+    // The last is one too many on the one before, and is made on the root.
+    for at in 1..=4 {
+        theirs.push(on(large(at), &theirs[at - 1]));
+    }
+    // Most of it is new, unlike every other file: no index proposes a base.
+    let mut part = large_bytes(4);
+    let new = support::noise(115 * 1024).into_iter().map(|byte| !byte);
+    part.splice(..115 * 1024, new);
+    let part = whole(&part);
+    theirs.push(on(part.clone(), &large(4)));
+
+    let (handle, script) = Peered::new(store.clone());
+    let storage = under_test(handle);
+    let (gate, other, stores) = (script.clone(), store.clone(), theirs.clone());
+    let wins = Box::new(move || {
+        gate.wait();
+        other_stores(&other, &stores);
+    });
+    script.steps.lock().unwrap().push_back(Step::Other(wins));
+    // The files fill a pack, which the first wave carries; the chunks fill
+    // waves and leave the pack of files open.
+    let mut objects = vec![large(3)];
+    if !reads {
+        objects.push(part.clone());
+    }
+    objects.extend(payloads(12, 0));
+    objects.extend(unlike_chunks(0, 140));
+    objects.push(on(large(4), &large(3)));
+    objects.extend(unlike_chunks(140, 140));
+    let waits = objects.len();
+    objects.extend(payloads(12, 12));
+    objects.extend(unlike_chunks(280, 140));
+    objects.push(on(large(7), &large(4)));
+    objects.extend(crowd.iter().cloned());
+    objects.push(on(large(8), &large(4)));
+    objects.extend(payloads(40, 24));
+
+    let save = storage.begin_save().unwrap();
+    let mut sink = save.captured_sink();
+    for (at, object) in objects.iter().enumerate() {
+        if at == waits {
+            script.open();
+            let started = Instant::now();
+            while !store.state.lock().unwrap().objects.contains_key(&part.id()) {
+                assert!(started.elapsed() < Duration::from_secs(8), "not stored");
+                thread::sleep(Duration::from_millis(1));
+            }
+            if reads {
+                let read = save.read_objects(&[part.id(), crowd[0].id()]).unwrap();
+                assert_eq!(read[0], part.canonical());
+            }
+        }
+        if sink.accept(object.clone()).is_err() {
+            panic!("the Save failed: {:?}", save.take_failure());
+        }
+    }
+    let outcome = save.finish().unwrap();
+    assert!(!script.timed_out(), "the wave was released by an event");
+    let base = |object: FinalizedObject| store.state.lock().unwrap().objects[&object.id()].base;
+    assert_eq!(base(large(3)), Some(large(2).id()), "the long chain");
+    assert_eq!(base(large(4)), Some(large(0).id()), "the short chain");
+    assert_eq!(base(part), Some(large(4).id()), "through the short chain");
+    let lost = if reads { 2 } else { 3 };
+    assert_eq!(outcome.reused, (crowd.len() + lost) as u64);
+    assert_eq!(unsettled(&storage), [1, 1, 0], "the file, checked and kept");
+    // This Save's own chain has no room for one more: both are on its root.
+    for at in [7, 8] {
+        assert_eq!(base(large(at)), Some(large(0).id()), "file {at}");
+    }
+    all_read_back(&store, &objects);
+}
+
+#[test]
+fn a_winners_chain_through_a_file_not_sent_yet_says_nothing_about_that_file() {
+    a_file_waits_while_the_other_writers_is_met(false);
+}
+
+#[test]
+fn a_stored_chain_read_through_a_file_not_sent_yet_says_nothing_about_that_file() {
+    a_file_waits_while_the_other_writers_is_met(true);
 }
 
 /// The same size, 100 KiB of it new in each version: two records of them are
@@ -391,36 +592,36 @@ pub(crate) fn a_rewritten_file_is_not_built_on_one_in_flight_that_loses_to_a_cha
 
 /// Control, below the cap: the winner's chain has room for one more.
 #[test]
-fn a_declared_base_in_flight_that_loses_within_the_budgets_is_built_on() {
-    a_declared_base_loses_at(cap() - 1);
+fn a_declared_base_in_flight_that_loses_within_the_budgets_is_kept() {
+    assert_eq!(a_declared_base_loses_at(cap() - 1), [1, 1, 0]);
 }
 
-/// Control: the ring proposes an unpublished FULL file for each similar one
-/// of the wave. They are held, their base is sent and lands, and only then
-/// are they placed.
+/// The ring proposes an unpublished FULL file for each similar one of the
+/// wave: they are held, their base is sent, and they are placed while it is
+/// in flight.
 #[test]
 fn held_files_whose_base_loses_to_a_full_chain_read_back() {
     let store = empty();
     let mut first = vec![version(cap())];
     first.extend((1..=5).map(|more| version(cap() + more)));
     first.extend(payloads(40, 0));
-    let outcome = first_wave_loses(&store, chain(cap()), &first, &[]);
-    assert_eq!(outcome.reused, 1, "the base lost, and nothing else");
+    let (_, noted) = noted_as_first_wave_loses(&store, chain(cap()), &first, &[]);
+    assert_eq!(noted, [5, 5, 5]);
     all_read_back(&store, &first);
 }
 
-/// Control: nothing is lost without another writer.
 #[test]
-fn with_one_writer_no_base_is_lost() {
+fn with_one_writer_no_base_is_lost_and_no_wave_waits_to_place_a_held_file() {
     let store = empty();
     let mut first: Vec<_> = (0..6).map(version).collect();
     first.extend(payloads(40, 0));
-    assert_eq!(first_wave_loses(&store, Vec::new(), &first, &[]).reused, 0);
+    let (_, noted) = noted_as_first_wave_loses(&store, Vec::new(), &first, &[]);
+    assert_eq!(noted, [5, 0, 0]);
     all_read_back(&store, &first);
 }
 
 /// `version` of one 16 KiB chunk.
-fn chunk(at: usize) -> FinalizedObject {
+pub(crate) fn chunk(at: usize) -> FinalizedObject {
     let mut bytes = support::noise(16 * 1024);
     for edit in 0..at {
         bytes[edit * 197..][..8].copy_from_slice(&(edit as u64 + 1).to_le_bytes());
@@ -447,8 +648,9 @@ pub(crate) fn a_chunk_is_not_built_on_a_chunk_in_flight_that_loses_to_a_full_cha
     first.extend(bytes.chunks_exact(32 * 1024).skip(1).map(unlike_chunk));
     first.extend(payloads(40, 0));
     let late = [on(chunk(cap + 1), &first[0])];
-    let outcome = first_wave_loses(&store, theirs, &first, &late);
+    let (outcome, noted) = noted_as_first_wave_loses(&store, theirs, &first, &late);
     assert_eq!(outcome.reused, 1, "the base lost, and nothing else");
+    assert_eq!(noted, [1, 1, 1], "stored again whole");
     all_read_back(&store, &first);
     all_read_back(&store, &late);
 }
@@ -477,6 +679,7 @@ pub(crate) fn a_chunk_is_not_built_on_one_whose_base_in_flight_loses() {
 #[test]
 fn a_chain_stored_before_any_publication_leaves_every_object_readable() {
     let mut lost = 0;
+    let mut noted = [0; 3];
     for turn in 0..12 {
         let store = empty();
         let (handle, script) = Peered::new(store.clone());
@@ -512,10 +715,56 @@ fn a_chain_stored_before_any_publication_leaves_every_object_readable() {
         }
         save.finish().unwrap();
         lost += script.lost.lock().unwrap().len();
+        for (sum, more) in noted.iter_mut().zip(unsettled(&storage)) {
+            *sum += more;
+        }
         assert!(script.broken.lock().unwrap().is_empty(), "turn {turn}");
         all_read_back(&store, &objects);
     }
     assert!(lost > 0, "some turn lost an object to the other writer");
+    assert!(noted.iter().all(|count| *count > 0), "fixture: {noted:?}");
+}
+
+/// The same at the root: another writer stores this Save's own chunk whole,
+/// and a chain on it up to the cap. The next chunk is declared on the last of
+/// those, which is stored and has no room, so the record is made on the root:
+/// the one object of that chain this Save still has to land. It is noted.
+#[test]
+pub(crate) fn a_chunk_rebased_onto_a_root_in_flight_that_loses_is_noted_and_kept() {
+    let store = empty();
+    store.state.lock().unwrap().policy = StoragePolicy::new(1, 131_072, 16, 4);
+    let theirs = chunk_chain(4);
+    let mut first = vec![chunk(0)];
+    first.extend(unlike_chunks(0, 32));
+    first.extend(payloads(40, 0));
+    let late = [on(chunk(5), &theirs[4])];
+    let (outcome, noted) = noted_as_first_wave_loses(&store, theirs, &first, &late);
+    assert_eq!(outcome.reused, 1, "the root lost, and nothing else");
+    assert_eq!(noted, [1, 1, 0], "read on the winner, and kept");
+    assert_eq!(base_of(&store, &late[0]), Some(first[0].id()), "re-based");
+    all_read_back(&store, &first);
+    all_read_back(&store, &late);
+}
+
+/// The same with whole files, at their cap.
+#[test]
+pub(crate) fn a_file_rebased_onto_a_root_in_flight_that_loses_is_noted_and_kept() {
+    let store = empty();
+    let theirs = chain(cap());
+    let mut first = vec![version(0)];
+    first.extend(payloads(40, 0));
+    let late = [on(version(cap() + 1), &theirs[cap()])];
+    let (outcome, noted) = noted_as_first_wave_loses(&store, theirs, &first, &late);
+    assert_eq!(outcome.reused, 1, "the root lost, and nothing else");
+    assert_eq!(noted, [1, 1, 0], "read on the winner, and kept");
+    assert_eq!(base_of(&store, &late[0]), Some(first[0].id()), "re-based");
+    all_read_back(&store, &first);
+    all_read_back(&store, &late);
+}
+
+/// The object `object`'s stored record was made on.
+fn base_of(store: &Arc<MemoryMetadata>, object: &FinalizedObject) -> Option<ObjectId> {
+    store.state.lock().unwrap().objects[&object.id()].base
 }
 
 /// Another writer can win an object this Save has not even sent: the first
@@ -527,7 +776,20 @@ fn a_chain_stored_before_any_publication_leaves_every_object_readable() {
 fn a_late_read_index_proposes(edited: usize, last: usize) {
     let store = empty();
     other_stores(&store, &[version(0)]);
-    let mut objects = vec![on(version(edited), &version(0))];
+    let first = on(version(edited), &version(0));
+    let theirs: Vec<_> = (1..=last).map(version).collect();
+    a_late_read_index_proposes_one_of(&store, first, &theirs, version(last + 1));
+}
+
+/// The same for any `first` file that stays unsent, another writer's
+/// `theirs`, `first` among them, and the new file `late`.
+fn a_late_read_index_proposes_one_of(
+    store: &Arc<MemoryMetadata>,
+    first: FinalizedObject,
+    theirs: &[FinalizedObject],
+    late: FinalizedObject,
+) {
+    let mut objects = vec![first];
     objects.extend((0..400_u32).map(|nth| {
         let mut bytes = support::noise(32 * 1024);
         bytes[..4].copy_from_slice(&nth.to_le_bytes());
@@ -540,16 +802,49 @@ fn a_late_read_index_proposes(edited: usize, last: usize) {
     for object in &objects {
         save.accept(object.clone()).unwrap();
     }
-    for at in 1..=last {
-        other_stores(&store, &[version(at)]);
+    for object in theirs {
+        other_stores(store, std::slice::from_ref(object));
     }
-    objects.push(version(last + 1));
-    let accepted = save.accept(version(last + 1));
+    objects.push(late.clone());
+    let accepted = save.accept(late);
     let ended = accepted.and_then(|_| save.finish());
-    let outcome = outcome_of(&store, &storage, &objects, ended);
+    let outcome = outcome_of(store, &storage, &objects, ended);
     all_lost(&script, &outcome);
     assert_eq!(outcome.reused, 1, "the first file lost, and nothing else");
-    all_read_back(&store, &objects);
+    all_read_back(store, &objects);
+}
+
+/// The first file is the root of the other writer's chain: whole there, and
+/// in this Save an unsent delta, since a file this Save stores whole has the
+/// index read at once. Its base shares no window of the signature with it, so
+/// the other writer finds none. The file the index proposes has no room, and
+/// that root, which waits in this Save's open pack, is no base: the new file
+/// is stored whole, and nothing is refused (`unsettled_roots.rs`).
+#[test]
+pub(crate) fn an_index_read_late_proposes_a_file_whose_root_is_not_sent_yet() {
+    let store = empty();
+    store.state.lock().unwrap().policy = StoragePolicy::new(1, 131_072, 4, 4);
+    let whole = |bytes: &[u8]| {
+        let canonical = support::assembled_small_object(bytes);
+        FinalizedObject::new(ObjectRole::WholeFile, canonical).unwrap()
+    };
+    let noise = support::noise(8 * 1024);
+    let base = whole(&noise);
+    let file = |at: usize| {
+        let mut bytes = noise.clone();
+        bytes.iter_mut().step_by(12).for_each(|byte| *byte ^= 0xff);
+        for edit in 0..at {
+            bytes[edit * 997..][..8].copy_from_slice(&(edit as u64 + 1).to_le_bytes());
+        }
+        whole(&bytes)
+    };
+    other_stores(&store, std::slice::from_ref(&base));
+    let theirs: Vec<_> = (0..=4).map(file).collect();
+    let first = on(file(0), &base);
+    a_late_read_index_proposes_one_of(&store, first, &theirs, file(5));
+    assert_eq!(base_of(&store, &file(0)), None, "fixture: not a root");
+    assert_eq!(base_of(&store, &file(4)), Some(file(3).id()), "fixture");
+    assert_eq!(base_of(&store, &file(5)), None, "stored whole");
 }
 
 #[test]
@@ -594,7 +889,7 @@ pub(crate) fn a_later_wave_loses_too(
 }
 
 /// `count` unlike chunks, enough to fill packs, from the `skip`th.
-fn unlike_chunks(skip: usize, count: usize) -> Vec<FinalizedObject> {
+pub(crate) fn unlike_chunks(skip: usize, count: usize) -> Vec<FinalizedObject> {
     let bytes = support::noise((skip + count + 1) * 32 * 1024);
     let chunks = bytes.chunks_exact(32 * 1024).skip(skip + 1);
     chunks.map(unlike_chunk).collect()
@@ -609,7 +904,7 @@ fn chunk_chain(depth: usize) -> Vec<FinalizedObject> {
     objects
 }
 
-fn chunk_cap() -> usize {
+pub(crate) fn chunk_cap() -> usize {
     usize::from(StoragePolicy::default().chunk_delta_max_depth())
 }
 
@@ -789,10 +1084,11 @@ fn an_index_read_late_proposes_a_file_built_on_this_very_one() {
 }
 
 /// A declared base can be built on this very object too. A version is in
-/// flight and the next one, not stored when it was located, waits for it.
+/// flight and the next one, not stored when it was located, is made on it.
 /// Another writer stores the next one, and the first on it, before the wave
-/// commits: the first loses, and the declared base is one on the object itself.
-/// `alike` fill a pack with the first, so that the first wave carries it.
+/// commits: the first loses, and the declared base is one on the object itself,
+/// which is stored again whole before it is sent. `alike` fill a pack with the
+/// first, so that the first wave carries it.
 fn a_declared_base_on_the_object_itself(
     at: fn(usize) -> FinalizedObject,
     alike: Vec<FinalizedObject>,

@@ -41,6 +41,14 @@ fn save(storage: &Storage, objects: impl IntoIterator<Item = FinalizedObject>) -
     }
     save.finish().unwrap().pool
 }
+/// As many objects as make a Save forget the places it keeps: each of those has
+/// a second chance before it goes.
+pub(crate) fn others() -> Vec<FinalizedObject> {
+    (0..3 * READ_OBJECT_LIMIT as u64)
+        .map(|nth| encode_chunk_object(&nth.to_le_bytes()).unwrap())
+        .map(|bytes| FinalizedObject::new(ObjectRole::Chunk, bytes).unwrap())
+        .collect()
+}
 /// Saves a leaf on a base that is stored `depth` deep and was counted whole.
 /// Answers the counts of its Save without those of the leaf that had the base
 /// counted; a new handle reads it back.
@@ -62,11 +70,7 @@ fn on_base(rows: u64, depth: u8) -> PoolCounters {
         assert_eq!(pool.depths[usize::from(at)], 1, "the chain below");
     }
     let deep = rewrite(whole.unwrap()).unwrap();
-    // Each place kept has a second chance before it goes.
-    let others: Vec<FinalizedObject> = (0..3 * READ_OBJECT_LIMIT as u64)
-        .map(|nth| encode_chunk_object(&nth.to_le_bytes()).unwrap())
-        .map(|bytes| FinalizedObject::new(ObjectRole::Chunk, bytes).unwrap())
-        .collect();
+    let others = others();
     save(&before, others.iter().cloned());
 
     store.state.lock().unwrap().policy = policy;

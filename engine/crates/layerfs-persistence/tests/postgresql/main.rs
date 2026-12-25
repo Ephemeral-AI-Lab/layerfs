@@ -10,6 +10,7 @@ mod commit_round_trips;
 mod history_scaling;
 mod identical_ids;
 mod leaf_ordinals;
+mod own_reads;
 #[path = "../../../../../core/crates/layerfs-storage/tests/support/race_script.rs"]
 mod race_script;
 mod random_races;

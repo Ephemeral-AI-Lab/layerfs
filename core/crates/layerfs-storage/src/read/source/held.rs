@@ -90,10 +90,25 @@ impl Fetch {
     pub(crate) fn release_held_one(&self, key: u64) {
         self.held.borrow_mut().retain(|(held, _)| *held != key);
     }
+    /// Whether the held publication `key` carries `id`.
+    pub(crate) fn held_by(&self, key: u64, id: ObjectId) -> bool {
+        let held = self.held.borrow();
+        held.iter()
+            .any(|(held, rows)| *held == key && rows.locations.contains_key(&id))
+    }
     /// Whether a held publication carries `id`.
     pub(crate) fn held_has(&self, id: &ObjectId) -> bool {
         let held = self.held.borrow();
         held.iter().any(|(_, rows)| rows.locations.contains_key(id))
+    }
+    /// The location of `id` in a held publication.
+    pub(crate) fn held_location(&self, id: ObjectId) -> StorageResult<Option<ObjectLocation>> {
+        let held = self.held.borrow();
+        let found = held.iter().find_map(|(_, rows)| rows.locations.get(&id));
+        found.map_or(Ok(None), |row| {
+            self.remember_pack(row.pack)?;
+            Ok(Some(row.location))
+        })
     }
     /// Whether a location of `id` is kept, wherever: asks the Store nothing.
     pub(crate) fn located_here(&self, id: &ObjectId) -> bool {

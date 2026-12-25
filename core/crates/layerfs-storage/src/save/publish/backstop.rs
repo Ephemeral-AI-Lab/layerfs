@@ -4,7 +4,9 @@
 //! nothing. Made again it meets the winners as stored bases and succeeds.
 //!
 //! Before it is packed, its base must be stored: no unsent and no in-flight
-//! record of it is this Save's. A stored base keeps its chain for ever.
+//! record of it is this Save's. A stored base keeps its chain for ever. A
+//! base that is not is noted instead, except a leaf's, and lands before the
+//! record is sent (`unsettled.rs`).
 //!
 //! Before its pack is sent, the reader itself reads it back, from the very
 //! bytes to be sent and on the chain the Store has, and compares the
@@ -32,9 +34,9 @@
 //! is past the Store's own cap, or where the base is not stored where the Save
 //! found it when it packed the record (`publish_rows.sql`). It does not count
 //! the chain again. A Save with one writer never reads back: there selection
-//! compares the count of a file, chunk or leaf with the read of its base, and
-//! stores the object whole where that is too deep (`counted_short`, #1477). A
-//! page's count is that read.
+//! compares the count of a file, chunk or leaf with the read of its base, also
+//! of one that is noted, and stores the object whole where that is too deep
+//! (`counted_short`, #1477). A page's count is that read.
 use super::super::{prepare::source::WaveSource, state::State};
 use crate::{
     encoding::{
@@ -51,6 +53,17 @@ use layerfs_content::ObjectId;
 
 /// The refusal of a delta whose base this Save has not stored yet.
 pub(crate) const BASE_NOT_STORED: &str = "delta base not stored yet";
+
+/// The refusal of a record the reader answered with `error`: its reason is
+/// kept, a failed call to the Store is passed on.
+pub(super) fn unreadable(error: StorageError) -> StorageError {
+    match error {
+        cause @ StorageError::Integrity(_) => StorageError::Unreadable {
+            cause: Box::new(cause),
+        },
+        error => error,
+    }
+}
 
 impl State<'_> {
     /// For tests only (`StorageHandle::set_lands_late`): stores all this Save
@@ -143,14 +156,7 @@ impl State<'_> {
             )
             .resolve(location.object_id);
             self.storage.source.note(|c| c.read_back += 1);
-            match read {
-                Ok(_) => {}
-                Err(cause @ StorageError::Integrity(_)) => {
-                    let cause = Box::new(cause);
-                    return Err(StorageError::Unreadable { cause });
-                }
-                Err(error) => return Err(error),
-            }
+            read.map_err(unreadable)?;
         }
         Ok(())
     }

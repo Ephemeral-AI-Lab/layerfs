@@ -15,18 +15,33 @@ pub(crate) struct WaveSource<'a> {
     /// Values this Save assigned and has not published yet, by ordinal.
     pub(crate) values: &'a BTreeMap<u32, [u8; INODE_VALUE_BYTES]>,
 }
+impl WaveSource<'_> {
+    /// The location of `id` that this Save made and has not stored:
+    /// `Some(None)` before it is sealed. Until its record is stored, `id` means
+    /// that one to the Save. Another writer may have stored the object, and a
+    /// read that does not see the packer (a winner's chain, a walk ahead of a
+    /// read) may have kept that location: here it is neither an answer nor a
+    /// chain cost (#1439).
+    fn own(&self, id: ObjectId) -> StorageResult<Option<Option<ObjectLocation>>> {
+        match self.packer.held(id) {
+            Some(place) => Ok(Some(place)),
+            None => Ok(self.fetch.held_location(id)?.map(Some)),
+        }
+    }
+}
 impl Source for WaveSource<'_> {
     fn ordered_dependencies(&self) -> bool {
         false
     }
     fn location(&self, id: ObjectId, ceiling: i64) -> StorageResult<Option<ObjectLocation>> {
-        match self.packer.location(id) {
-            Some(row) => Ok(Some(row)),
+        match self.own(id)? {
+            Some(place) => Ok(place),
             None => self.fetch.location(id, ceiling),
         }
     }
     fn base_location(&self, id: ObjectId, ceiling: i64) -> StorageResult<Option<ObjectLocation>> {
-        match self.packer.location(id) {
+        // A record that names an unsealed one is not this Save's.
+        match self.own(id)?.flatten() {
             Some(row) => Ok(Some(row)),
             None => self.fetch.base_location(id, ceiling),
         }
@@ -166,11 +181,8 @@ impl Source for WaveSource<'_> {
     fn bind_base(&self, child: &ObjectLocation, base: Option<ObjectId>) -> StorageResult<()> {
         self.fetch.bind_base(child, base)
     }
-    fn unsettled(&self, id: ObjectId) -> bool {
-        self.fetch.save_settles() && (self.packer.holds(id) || self.fetch.held_has(&id))
-    }
-    fn recounts(&self, base: ObjectId) -> bool {
-        self.fetch.save_settles() && !self.unsettled(base)
+    fn recounts(&self) -> bool {
+        self.fetch.save_settles()
     }
     fn unpublished(&self, id: ObjectId) -> bool {
         self.packer.location(id).is_some() || self.fetch.unpublished(id)

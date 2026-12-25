@@ -225,10 +225,11 @@ fn a_lost_race_costs_the_next_save_of_the_handle_nothing() {
     assert!(lost.0 < new.0, "{lost:?}, a new handle {new:?}");
 }
 
-/// The locate statements, and the ids they ask for, of one Save: more objects
-/// than its window of own locators keeps ([`SAVE_PUBLISHED_LOCATORS`]), then a
-/// file, then `last` and pages that name old objects of the Save.
-fn asked_by_a_large_save(last: FinalizedObject) -> (usize, usize) {
+/// The locate statements, the ids they ask for, and the waves of one Save:
+/// more objects than its window of own locators keeps
+/// ([`SAVE_PUBLISHED_LOCATORS`]), then a file, then `last` and pages that name
+/// old objects of the Save.
+fn asked_by_a_large_save(last: FinalizedObject) -> (usize, usize, usize) {
     let store = Arc::new(MemoryMetadata::default());
     store.state.lock().unwrap().policy = StoragePolicy::default();
     let (handle, script) = Peered::new(store.clone());
@@ -258,27 +259,32 @@ fn asked_by_a_large_save(last: FinalizedObject) -> (usize, usize) {
     let calls = store.calls.lock().unwrap();
     let locates = calls.iter().filter(|(name, _)| *name == "locate");
     let (statements, ids) = locates.fold((0, 0), |(n, all), (_, ids)| (n + 1, all + ids));
-    println!(
-        "LARGE_SAVE statements {statements} ids {ids} waves {}",
-        script.sent.load(Ordering::SeqCst)
-    );
-    (statements, ids)
+    let waves = script.sent.load(Ordering::SeqCst);
+    println!("LARGE_SAVE statements {statements} ids {ids} waves {waves}");
+    (statements, ids, waves)
 }
 
 /// What the wait for a base costs one writer. Rows of a wave in flight are
-/// answered from memory; the wait lands them all, and those past the window
-/// are asked for again where a later object names them. Never a read back.
+/// answered from memory; the wait lands the waves up to the base's, and rows
+/// past the window are asked for again where a later object names them. A
+/// base located while its wave was in flight is kept in the window, so it
+/// adds no locate of its own (#432 D7). Never a read back.
 #[test]
 fn a_large_save_that_waits_for_a_base_asks_a_few_statements_more() {
     let waits = asked_by_a_large_save(on(version(4), &version(3)));
     let never = asked_by_a_large_save(payloads(1, 0).remove(0));
     println!("LARGE_SAVE waits {waits:?} never {never:?}");
-    assert!(
-        waits.0 >= never.0 && waits.0 <= never.0 + 4,
-        "{waits:?} {never:?}"
+    assert_eq!(
+        waits.2,
+        never.2 + 1,
+        "the base was waited for: {waits:?} {never:?}"
     );
     assert!(
-        waits.1 > never.1,
-        "the case was not reached: {waits:?} {never:?}"
+        waits.0 >= never.0 && waits.0 <= never.0 + 1,
+        "the wait adds at most the one statement the rows past the window cost: {waits:?} {never:?}"
+    );
+    assert!(
+        waits.1 <= never.1 + 1,
+        "D7: the base located in flight adds no locate; only the rows past the window cost one id: {waits:?} {never:?}"
     );
 }
