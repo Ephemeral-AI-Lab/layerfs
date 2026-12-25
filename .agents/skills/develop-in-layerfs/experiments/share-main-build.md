@@ -41,6 +41,6 @@ long; it costs a Sandbox per piece and a Branch per take.
 
 | Lesson | Skill change | Status |
 | --- | --- | --- |
-| Take `main` by merging the piece onto it, not `main` into the piece | [Rust example](../examples/rust-layerfs.md#take-newer-main) | done |
+| Take `main` by merging the piece onto it, not `main` into the piece | [Rust example](../examples/rust-layerfs.md#a-task) | done |
 | Every build over a shared build starts with the freshness step | [work](../references/work.md#freshness), rule 4 | done |
 | A kept build pays only when every task can mount it: one build of `main`, not one per builder | see [Rust build shape](rust-build-shape.md) | done (this change) |

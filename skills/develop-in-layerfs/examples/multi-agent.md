@@ -26,9 +26,9 @@ every call.
 - its Sandbox and mount names: the shared Sandbox with its own mount
   names (`<task>-a`), distinct from every other piece's; or, when the
   project keeps build output, its own Sandbox with the build's fixed
-  names (`<build>-src`, `<build>-target`), since the names are what keeps
+  names (`build-src`, `build-target`), since the names are what keeps
   the build warm and one Sandbox holds them once
-  ([Rust example](rust-layerfs.md#a-tasks-build));
+  ([Rust example](rust-layerfs.md#a-task));
 - its own files in the Sandbox's shared `$HOME`: the log
   `$HOME/<task>-a.log`, everything else under `$HOME/<task>-a/`, removed
   when it is done ([work](../references/work.md#run-commands));
@@ -143,10 +143,10 @@ required trait method without telling the pieces.
   write replaces the other's work. Pieces meet only through merges; a lead
   who shares a Branch anyway follows rules 3 and 9
   ([SKILL.md](../SKILL.md#rules)).
-- **Two builds in one Sandbox:** a second `<build>-target` in a Sandbox is
-  refused `Exists`. Each piece keeps its `<build>-target` in its own
+- **Two builds in one Sandbox:** a second `build-target` in a Sandbox is
+  refused `Exists`. Each piece keeps its `build-target` in its own
   Sandbox; pieces never save builds
-  ([Rust example](rust-layerfs.md#a-tasks-build)).
+  ([Rust example](rust-layerfs.md#a-task)).
 - **A piece cannot see another's uncommitted work.** The other commits and
   reports its head first.
 - **Never rebuild a conflicted file with `git merge-file --union`:** it

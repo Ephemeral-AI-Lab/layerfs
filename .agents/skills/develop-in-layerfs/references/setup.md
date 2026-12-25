@@ -15,7 +15,7 @@ when the user asks.
 
 | Project | Stores | Dependencies | Build output |
 | --- | --- | --- | --- |
-| **Rust (cargo)** | **two**: source, and build output | the cargo cache in the Sandbox's home | **kept**: one stripped build of `main`, test executables kept, saved after `main` moves, at most once a day; every task mounts it warm, keeps it through its rounds and discards it ([Rust](../examples/rust-layerfs.md)) |
+| **Rust (cargo)** | **two**: source, and build output | the cargo cache in the Sandbox's home | **kept**: one stripped build of `main` with its test programs, mounted by every task and kept current by one script ([Rust](../examples/rust-layerfs.md)) |
 | **Node / TypeScript** | one | `node_modules` committed | rebuilt per mount ([TypeScript](../examples/node-typescript.md)) |
 
 Other languages take the choices below. Python, for example: one Store;
@@ -83,7 +83,7 @@ import: each step needs the one before.
    One Sandbox is shared by every agent on the project. When the project
    keeps build output, the build's fixed mount names fit once per Sandbox:
    each agent that builds at the same time as another gets its own, from
-   the same image ([Rust example](../examples/rust-layerfs.md#a-tasks-build)).
+   the same image ([Rust example](../examples/rust-layerfs.md#a-task)).
    Check `machine stats <machine>` before adding one.
 5. **Checks before import.** One tool call, all reads:
 
@@ -180,11 +180,11 @@ home of its own on the Sandbox's disk.
 | Profile | What is kept | Example |
 | --- | --- | --- |
 | **Committed dependencies** | source and installed dependencies, installed in the Sandbox on `setup`; reinstall after any merge that changed the lockfile | [TypeScript](../examples/node-typescript.md) |
-| **Build output kept** | output in a second Store: one build Branch of `main` in `<build-store>/<name>`, saved after `main` moves (at most once a day) by one writer, fixed mount names; task builds mount it and discard, never save | [Rust](../examples/rust-layerfs.md) |
+| **Build output kept** | output in a second Store: one saved build of `main` in `<build-store>/<name>`, fixed mount names; task builds mount it and discard, unless the task published exactly what it built | [Rust](../examples/rust-layerfs.md) |
 
 A project for build output: import a folder holding only a README as
-`<build-store>/<name>`, the source project's name in the build Store, then
-`branch fork <build-store>/<name> <build> main`. Adding the second Store to a project that has one:
+`<build-store>/<name>`, the source project's name in the build Store. Rust: the
+[script's `setup`](../examples/rust-layerfs.md#set-up-once-per-project) does the rest. Adding the second Store to a project that has one:
 [change the setup later](#8-change-the-setup-later).
 
 ## 5. The `/.lww` file
@@ -261,8 +261,8 @@ Store ([why two](../experiments/rust-build-shape.md#decision)):
    <build-store> <url> --user <role> --password-stdin`, then `store attach
    <build-store> --machine <machine>` for each machine) or a SQLite Store.
 2. `project init` a folder holding only a README as
-   `<build-store>/<name>`; `branch fork <build-store>/<name> <build> main`.
-3. Build the first `main` build into it ([Rust](../examples/rust-layerfs.md#the-main-build)).
+   `<build-store>/<name>`.
+3. Build the first `main` build into it ([Rust](../examples/rust-layerfs.md#set-up-once-per-project)).
    That build is the migration: nothing is copied from the old target.
 4. The old build project in the source Store (often `<store>/<name>-target`)
    stays until the user decides.
@@ -282,8 +282,7 @@ Store ([why two](../experiments/rust-build-shape.md#decision)):
 4. Every `<old>/<name>` is now `<new>/<name>`: update the record and any
    agent guide that names the old one.
 
-**Move a Rust build to the current shape** (stripped profile, test
-executables kept, saved at most once a day): build a new build Branch with the
-[main build](../examples/rust-layerfs.md#the-main-build) and point the
+**Move a Rust build to the current shape:** make a new build project with the
+[script's `setup`](../examples/rust-layerfs.md#set-up-once-per-project) and point the
 record at it. Old build Branches stay as they are; their mounts would be cold
-for the new profile anyway.
+anyway.

@@ -165,7 +165,7 @@ again.
 | `Tier:` line | R | R | R | R |
 | [Agent review report for the current head](#contributor-agent-review-report) | C: contributor PR requiring code review | C: same | C: same | C: same |
 | `Production LOC: <before> -> <after> (delta <±n>)` per commit, with scope and method | R | R | R | R |
-| Tests: `cargo +1.85.1 test --locked --workspace --tests --no-run` (the one build shape, never narrowed by `-p`, `--exclude` or `--test`), then the test executables the change reaches, each under a ≤120 s wall timeout ([test speed](../develop/test-speed.md)) | R | R | R | C: Rust changed |
+| Tests: the test executables the change reaches, built with `cargo +1.85.1 test --locked --workspace --test <name> --no-run` (or `--lib`, `--bin <name>`; never `-p` or `--exclude`: they compile a second copy). The PR says which it did not run: nothing runs them before the merge. Then the runs, each under a ≤120 s wall timeout ([test speed](../develop/test-speed.md)) | R | R | R | C: Rust changed |
 | `clippy --locked --workspace --all-targets -- -D warnings` and `fmt --all -- --check`; a finding only in `layerfs-node` does not block (the owner keeps it out) | R | R | R | C: Rust changed |
 | `python3 -B tools/check_product_boundary.py` and the tool tests | R | R | R | C: Rust or tools changed |
 | Linux mount proof: the affected `ci_tests.py` mount targets in a fresh container with `/dev/fuse` | C: reachable from a mount | R for fuse, nfs, daemon, vfs, overlay | C: Sandbox backend, daemon channel | — |

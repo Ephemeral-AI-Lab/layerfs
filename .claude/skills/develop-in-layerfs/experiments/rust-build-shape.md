@@ -40,7 +40,7 @@ Narrowing or changing the build, on a fresh mount of C:
 | Command | Time | Crates compiled |
 | --- | --- | --- |
 | `cargo test -p <top crate> --no-run` | 162 s | 131 |
-| `cargo test --workspace --test <target> --no-run` | 119 s | 127 |
+| `cargo test --workspace --test <target> --no-run` (0 crates on 2026-12-25: [measured again](rust-two-stores.md#does-a-narrowed-build-reuse-the-saved-one)) | 119 s | 127 |
 | `cargo test --no-run` over a `cargo build --tests` baseline | 435 s | most |
 | `cargo build --workspace` after a `cargo test` baseline | 54 s | 2 (the program binaries) |
 | `cargo test --workspace --tests -- <filter matching nothing>`, first run | 163 s | 0 (274 executables read from the Store) |
@@ -60,8 +60,8 @@ Narrowing or changing the build, on a fresh mount of C:
 
 **C as the default:** one build of `main`, stripped, test executables kept,
 `incremental/` deleted, saved once per new `main`; task builds discard.
-Revised 2026-12-21: saved at most once a day, and a task keeps its build
-mount through its rounds; the "0.1–0.3 GB per `main` move" above and the
+Revised 2026-12-21: a task keeps its build mount through its rounds (the
+once-a-day limit of that day was [dropped](rust-two-stores.md) on 2026-12-25); the "0.1–0.3 GB per `main` move" above and the
 "~136 MB per save" in the Reflection are superseded by the measured
 0.47–0.97 GB per `main`-build Save after a `main` move; 136 MB holds for a
 one-crate change ([Build Save reuse](build-save-reuse.md)).
@@ -97,11 +97,11 @@ they were measured.
 | --- | --- | --- |
 | Keep build output in its own Store once you keep it at all | [setup](../references/setup.md#1-decide): two Stores once build output is kept | done (this change) |
 | A kept build pays only if a fresh mount is warm | [Rust example](../examples/rust-layerfs.md): one main build, task builds discard | done (this change) |
-| Never prune what the next build needs to be warm | [The main build](../examples/rust-layerfs.md#the-main-build): keep test executables, prune old variants and `incremental/` | done (this change) |
-| Debug info is most of a test executable | the stripped profile in [Setup answers](../examples/rust-layerfs.md#setup-answers) | done (this change) |
-| Build the baseline with exactly the commands the checks run | [Test tiers](../examples/rust-layerfs.md#test-tiers) and [Pitfalls](../examples/rust-layerfs.md#pitfalls) | done (this change) |
+| Never prune what the next build needs to be warm | [The main build](../examples/rust-layerfs.md#the-builder): keep test executables, prune old variants and `incremental/` | done (this change) |
+| Debug info is most of a test executable | the stripped profile in [Setup answers](../examples/rust-layerfs.md#set-up-once-per-project) | done (this change) |
+| Build the baseline with exactly the commands the checks run | [Test tiers](../examples/rust-layerfs.md#a-task) and [Pitfalls](../examples/rust-layerfs.md#why-it-is-shaped-this-way) | done (this change) |
 | A build script that watches absolute paths reruns under another mount name: keep names fixed; the identity variables guard against slips | [When the project is LayerFS](../examples/rust-layerfs.md#when-the-project-is-layerfs) | done (#1214; cause corrected here) |
-| Running every test executable reads each one from the Store once | [Test tiers](../examples/rust-layerfs.md#test-tiers): run one executable directly | done (this change) |
+| Running every test executable reads each one from the Store once | [Test tiers](../examples/rust-layerfs.md#a-task): run one executable directly | done (this change) |
 | Measure the number a decision rests on; mark estimates | [experiments](README.md) template | done (this change) |
 | Moving to this shape removes Sandboxes first (`store disconnect` refuses while a daemon serves the Store) | [setup §8](../references/setup.md#8-change-the-setup-later) | done (this change) |
 | Which `.git` file makes the build script rerun is unknown | a LayerFS issue once found (fingerprint log) | to do |

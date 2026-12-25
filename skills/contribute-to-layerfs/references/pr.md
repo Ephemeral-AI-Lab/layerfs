@@ -44,12 +44,14 @@ What the final checks run is the evidence your tier asks for
 ([review policy](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/policy/code-review.md#evidence-the-author-reports)),
 nothing more. For a Rust change that is the repository's one build shape
 over the warm build of `main`
-([Rust example](../../develop-in-layerfs/examples/rust-layerfs.md#a-tasks-build)):
-`cargo +1.85.1 test --locked --workspace --tests --no-run` and the clippy
-line, never narrowed by `-p` or `--test`, then only the test executables
-the change reaches. A small fix costs the files it rebuilds, not a fresh
-target: no git worktree, no new target per commit compared, no source copy
-next to the evidence.
+([Rust example](../../develop-in-layerfs/examples/rust-layerfs.md#a-task)):
+the clippy line on the whole workspace, never narrowed, then the test
+executables the change reaches, built with `cargo +1.85.1 test --locked
+--workspace --test <name> --no-run` (or `--lib`, `--bin <name>`), never with
+`-p`, each run under 120 s. Say in the pull request which tests you did not
+run. A small fix costs the files it rebuilds, not a fresh target: no git
+worktree, no new target per commit compared, no source copy next to the
+evidence.
 
 Stop after step 6. The pull request continues below, with the evidence;
 never publish `<task>-pub` to `main`.

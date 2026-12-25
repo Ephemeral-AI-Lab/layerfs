@@ -292,16 +292,19 @@ python3 -B tools/check_product_boundary.py --retired-names  # must PASS
 python3 -B -m unittest discover -s tools -p 'test_*.py'
 ```
 
-- **One build shape, scoped runs.** Build exactly the two commands above
-  (clippy checks `--all-targets`, examples and benches too; the test build
-  needs only `--tests`; the two build apart and both stay fixed), never
-  narrowed by `-p` or `--test` and with the repository profile
-  (`Cargo.toml`): a narrowed build resolves features differently, recompiles
-  over a hundred crates and leaves a second variant of them in the target
-  (#1344). Scope what you *run* to the change. Inside LayerFS the build
-  starts from the warm build of `main`
-  ([Rust example](../skills/develop-in-layerfs/examples/rust-layerfs.md)).
-  Tests that need a Linux Store or mount run on Linux.
+- **One build shape, scoped builds.** Clippy runs exactly as above, on the
+  whole workspace (`--all-targets`: examples and benches too). The test build
+  may name the targets the change reaches (`--workspace` with `--test
+  <target>`, `--lib` or `--bin <name>`) in place of `--tests`; say which tests
+  you did not run. Nobody runs them before the merge, and after it only a
+  builder of `main` does, without those that need a kernel mount or
+  PostgreSQL: run these yourself when the change may reach them. Both use the
+  repository profile (`Cargo.toml`) and never `-p` or `--exclude`: those
+  resolve features differently and leave a second variant of crates in the
+  target (#1344). Inside LayerFS the build starts from the warm build of
+  `main` ([Rust
+  example](../skills/develop-in-layerfs/examples/rust-layerfs.md)). Tests that
+  need a Linux Store or mount run on Linux.
 - **A bug fix** adds a test that fails on the parent commit and passes on the
   fix; run it once against the parent's source and report the result.
 - **Run once, at final identity:** the required covering checks; diagnose a

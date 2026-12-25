@@ -143,14 +143,14 @@ exit $rc
 | Profile (from the record) | What to do |
 | --- | --- |
 | committed dependencies | after a merge that changed the lockfile, install again in the Sandbox and commit the install |
-| build output kept | mount the main build Branch under fixed mount names, build, and discard; only the main build's writer saves ([Rust example](../examples/rust-layerfs.md)) |
+| build output kept | mount the saved build under fixed mount names, build, and discard; the builder saves ([Rust example](../examples/rust-layerfs.md)) |
 
 - **Fixed names keep a build warm.** A compiler's records include absolute
   paths. A Workspace's path follows its name alone,
   `/layerfs/workspaces/<name>` in every Sandbox: the same name lands on the
   same path in any Sandbox; a new name rebuilds everything. Name the
-  mounts after the build Branch (`<build>-src`, `<build>-target`), never
-  after a task or a session.
+  mounts after what they hold (`build-src`, `build-target`), never after a
+  task or a session.
 - **`--writeback` on build output only.** It caches writes in the kernel and
   speeds a write-heavy build; commit, status and unmount write the cache out
   first. Use it on a build output mount with one writer. Leave it off for
@@ -197,23 +197,18 @@ File times: every build on reused output starts with this step, not only
 the first after a merge.
 
 1. `<built>` is the source Commit the output was last built from (record it
-   in the output's Commit message, as the
-   [Rust example](../examples/rust-layerfs.md#the-main-build) does).
+   in the output's Commit message).
 2. In the source mount, `touch` every path
    `commit diff <project> <source commit> --from <built>` lists. Past 1000
    paths, page with `--cursor`, or clean the output.
 3. Never `workspace commit` the source mount after touching it: the Commit
    can record time-only changes. Unmount it `--discard`.
-4. Output kept mounted from round to round (a task's build): `<built>` is
-   the source of the build that mount came from, not the build Branch's
-   current head, and each round also touches every path that differs from
-   any earlier round's source. `commit diff` lists time-only changes
-   (`mtime`) too, so a file that `file` calls change back to `<built>`'s
-   bytes is listed from `<built>` already; the earlier rounds catch a file a
-   merge restored to `<built>`'s bytes and time (not reproduced), whose kept
-   output was built from the task's version. Every file the task changed
-   then rebuilds each round: the cost of staying correct
-   ([Rust example](../examples/rust-layerfs.md#a-tasks-build)).
+4. Output used for more than one build: comparing with the last build is not
+   enough. It keeps parts that build did not compile again (a failed or
+   narrowed build, another set of features), and they may be older. Give each
+   file the time its *content* last changed since the oldest part, and every
+   other file one old time. The [Rust script](../examples/rust-layerfs.md)
+   does this and keeps those times with the output.
 
 ## Test
 
@@ -367,7 +362,7 @@ one for the same work.
    which caller.
 3. `layerfs workspace list --project <project>`: a mount left by the old
    session. Unmount it only if it was that session's and its work is
-   committed; otherwise ask. A task's `<build>-target` is mounted from
+   committed; otherwise ask. A task's `build-target` is mounted from
    the build Store: find it with `layerfs workspace list --project
    <build-store>/<name> --by <old caller>`; it holds only build output:
    discard it.
