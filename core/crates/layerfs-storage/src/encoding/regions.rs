@@ -20,6 +20,21 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 /// scheduler's affinity and the cgroup's limits from files, for every read.
 static PROCESSORS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
+/// Retention policy for an idle [`RegionPool`].
+pub trait RegionRetention {
+    /// Whether idle entries survive quiescence up to the CPU bound rather than
+    /// shrinking to `lent.clamp(1, processors)`.
+    const KEEP_UP_TO_CPUS: bool;
+}
+
+impl RegionRetention for Vec<u64> {
+    const KEEP_UP_TO_CPUS: bool = false;
+}
+
+impl RegionRetention for crate::encoding::DecompressionWorkspace {
+    const KEEP_UP_TO_CPUS: bool = true;
+}
+
 /// Idle regions of one kind and the number lent out.
 pub struct RegionPool<R = Vec<u64>>(Mutex<Regions<R>>);
 
@@ -52,14 +67,21 @@ impl<R> RegionPool<R> {
 
     /// Ends one use. `region` is the user's region, `None` when it never held
     /// one. Regions past the bound are freed, outside the lock.
-    pub fn give_back(&self, region: Option<R>) {
+    pub fn give_back(&self, region: Option<R>)
+    where
+        R: RegionRetention,
+    {
         let processors =
             *PROCESSORS.get_or_init(|| std::thread::available_parallelism().map_or(1, usize::from));
         let surplus = {
             let mut regions = self.regions();
             regions.lent = regions.lent.saturating_sub(1);
             regions.idle.extend(region);
-            let bound = regions.lent.clamp(1, processors);
+            let bound = if R::KEEP_UP_TO_CPUS {
+                processors
+            } else {
+                regions.lent.clamp(1, processors)
+            };
             let keep = bound.min(regions.idle.len());
             regions.idle.split_off(keep)
         };
