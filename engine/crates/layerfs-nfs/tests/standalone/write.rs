@@ -636,6 +636,33 @@ fn apple_double_exclusive_create_honors_its_verifier() {
     assert_eq!(other.map(|_| ()), Err(EXIST));
     let guarded = c.create(&root, b"._xattr", How::Guarded(Set::default()));
     assert_eq!(guarded.map(|_| ()), Err(EXIST));
+    // After REMOVE and recreation (GUARDED or a new EXCLUSIVE verifier), a
+    // retransmission with the retired verifier answers EXIST, while the new
+    // verifier matches the recreated companion.
+    c.remove(&root, b"._xattr").unwrap();
+    let recreated_guarded = c
+        .create(&root, b"._xattr", How::Guarded(Set::default()))
+        .unwrap();
+    assert_ne!(recreated_guarded.attr.fileid, first.attr.fileid);
+    assert_eq!(
+        c.create(&root, b"._xattr", How::Exclusive(*b"verifier"))
+            .map(|_| ()),
+        Err(EXIST)
+    );
+    c.remove(&root, b"._xattr").unwrap();
+    let second = c
+        .create(&root, b"._xattr", How::Exclusive(*b"secondv2"))
+        .unwrap();
+    assert_ne!(second.attr.fileid, first.attr.fileid);
+    assert_eq!(
+        c.create(&root, b"._xattr", How::Exclusive(*b"verifier"))
+            .map(|_| ()),
+        Err(EXIST)
+    );
+    let second_replay = c
+        .create(&root, b"._xattr", How::Exclusive(*b"secondv2"))
+        .unwrap();
+    assert_eq!(second.attr.fileid, second_replay.attr.fileid);
     assert_eq!(server.held().companions, 1);
     drop(c);
     let released = server.stop();
