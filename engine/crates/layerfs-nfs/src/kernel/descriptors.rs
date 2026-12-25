@@ -32,12 +32,18 @@ pub enum Resume<'a> {
 /// Dropping the claim gives it back.
 pub struct DirectoryClaim<'a> {
     kernel: &'a Kernel,
+    serial: u64,
     handle: u64,
 }
 impl<'a> DirectoryClaim<'a> {
-    fn take(kernel: &'a Kernel, table: &mut Table, handle: u64) -> Self {
+    fn take(kernel: &'a Kernel, table: &mut Table, serial: u64, handle: u64) -> Self {
         *table.directory_claims.entry(handle).or_default() += 1;
-        Self { kernel, handle }
+        *table.active_listings.entry(serial).or_default() += 1;
+        Self {
+            kernel,
+            serial,
+            handle,
+        }
     }
     /// The claimed descriptor.
     pub fn handle(&self) -> u64 {
@@ -51,6 +57,12 @@ impl Drop for DirectoryClaim<'_> {
             *users -= 1;
             if *users == 0 {
                 table.directory_claims.remove(&self.handle);
+            }
+        }
+        if let Some(users) = table.active_listings.get_mut(&self.serial) {
+            *users -= 1;
+            if *users == 0 {
+                table.active_listings.remove(&self.serial);
             }
         }
     }
@@ -199,7 +211,10 @@ impl Kernel {
                 }
             }
             table.directories.insert(handle, (serial, tick));
-            (DirectoryClaim::take(self, &mut table, handle), evicted)
+            (
+                DirectoryClaim::take(self, &mut table, serial, handle),
+                evicted,
+            )
         };
         for (old, descriptor) in evicted {
             self.close_directory(old, descriptor);
@@ -251,12 +266,13 @@ impl Kernel {
             return Err(Status::BadCookie);
         }
         let mut table = self.table();
-        let publisher = match table.cookies.get(&(serial, cookie)) {
-            Some(named) => named.publisher,
-            None if table.cookies_refused.contains(&(serial, cookie)) => {
-                return Err(Status::BadCookie)
-            }
-            None => return Ok(Resume::Search),
+        let publisher = if let Some(named) = table.cookies.get_mut(&(serial, cookie)) {
+            named.resumable = true;
+            named.publisher
+        } else if table.cookies_refused.contains(&(serial, cookie)) {
+            return Err(Status::BadCookie);
+        } else {
+            return Ok(Resume::Search);
         };
         if let Some((handle, offset)) = publisher {
             if let Some(claim) = self.claim_open(&mut table, serial, handle) {
@@ -283,7 +299,11 @@ impl Kernel {
         serial: u64,
         handle: u64,
         published: Vec<(Vec<u8>, u64)>,
+        resumable: bool,
     ) -> Vec<u64> {
+        if published.is_empty() {
+            return Vec::new();
+        }
         let mut table = self.table();
         let mut cookies = Vec::with_capacity(published.len());
         for (name, offset) in published {
@@ -294,6 +314,7 @@ impl Kernel {
                     Some(named) if *named.name == *name => {
                         named.publisher = Some((handle, offset));
                         named.pinned |= probed;
+                        named.resumable |= resumable;
                         break;
                     }
                     Some(other) => {
@@ -310,6 +331,7 @@ impl Kernel {
                                 publisher: Some((handle, offset)),
                                 pinned: probed,
                                 removed: None,
+                                resumable,
                             },
                         );
                         break;
@@ -321,16 +343,29 @@ impl Kernel {
         self.prune_cookies(&mut table, false);
         cookies
     }
+    /// Marks `cookie` of directory `serial` as resumable after `search`
+    /// matched it, recording `serial` in `pruned_resumable` if a concurrent
+    /// pruning already dropped the entry.
+    pub(crate) fn cookie_resumed(&self, serial: u64, cookie: u64) {
+        let mut table = self.table();
+        if let Some(named) = table.cookies.get_mut(&(serial, cookie)) {
+            named.resumable = true;
+            return;
+        }
+        let limit = self.cookies_held.max(64);
+        let Table {
+            cookie_key,
+            pruned_resumable,
+            ..
+        } = &mut *table;
+        pruned_resumable.note(serial, cookie_key, limit);
+    }
     /// Keeps the cookie of `name`, which this export just removed from
-    /// directory `serial`, resumable: a client may still hold it, and
-    /// `NFS3ERR_BAD_COOKIE` ends a macOS reader's listing without an error
-    /// (see [`Kernel::continuing`]). The name's entry is marked, so the next
-    /// pruning keeps it; an entry already pruned is recorded again at the
-    /// name's hash, with no publisher, unless another name holds that value.
-    /// A continuation at the cookie then resumes after the name on a fresh
-    /// descriptor, which the engine's byte-order cursor allows for a name
-    /// that is gone. The `cookies_held`-th mark since the last pruning prunes
-    /// at once, so a pruning keeps at most that many removed names.
+    /// directory `serial`, resumable when a client may hold one: an entry still
+    /// in `table.cookies`, or an absent entry of a directory with an in-flight
+    /// listing or a previously pruned resumable cookie. Unlisted directories
+    /// and pruned single-page directories without an in-flight listing skip
+    /// inserting dead entries and triggering prunings.
     pub(crate) fn name_removed(&self, serial: u64, name: &[u8]) {
         let mut table = self.table();
         let pruning = table.cookie_prunings;
@@ -339,6 +374,9 @@ impl Kernel {
         loop {
             match table.cookies.get_mut(&(serial, cookie)) {
                 Some(named) if *named.name == *name => {
+                    if named.removed == Some(pruning) {
+                        return;
+                    }
                     named.removed = Some(pruning);
                     break;
                 }
@@ -346,6 +384,9 @@ impl Kernel {
                 // them, so its entry is still on this chain.
                 Some(_) => cookie = following(cookie),
                 None if cookie == hashed => {
+                    if !table.may_have_untracked_cookie(serial) {
+                        return;
+                    }
                     table.cookies_refused.remove(&(serial, cookie));
                     table.cookies.insert(
                         (serial, cookie),
@@ -354,6 +395,7 @@ impl Kernel {
                             publisher: None,
                             pinned: false,
                             removed: Some(pruning),
+                            resumable: false,
                         },
                     );
                     break;
@@ -368,23 +410,31 @@ impl Kernel {
     }
     /// Forgets the names that no open descriptor published, except pinned
     /// names and names removed since the last pruning, once the table has
-    /// doubled since that pruning, or at once when `force`.
+    /// doubled since that pruning, or at once when `force`. Any dropped
+    /// resumable entry atomically records its directory in `pruned_resumable`.
     fn prune_cookies(&self, table: &mut Table, force: bool) {
         if !force && table.cookies.len() <= 2 * table.cookies_pruned.max(self.cookies_held) {
             return;
         }
         let pruning = table.cookie_prunings;
+        let limit = self.cookies_held.max(64);
         let Table {
             cookies,
             directories,
+            cookie_key,
+            pruned_resumable,
             ..
         } = table;
-        cookies.retain(|_, named| {
-            named.pinned
+        cookies.retain(|&(serial, _), named| {
+            let keep = named.pinned
                 || named.removed == Some(pruning)
                 || named
                     .publisher
-                    .is_some_and(|(handle, _)| directories.contains_key(&handle))
+                    .is_some_and(|(handle, _)| directories.contains_key(&handle));
+            if !keep && named.resumable {
+                pruned_resumable.note(serial, cookie_key, limit);
+            }
+            keep
         });
         table.cookies_pruned = table.cookies.len();
         table.cookie_prunings += 1;
@@ -445,7 +495,7 @@ impl Kernel {
             .get_mut(&handle)
             .filter(|entry| entry.0 == serial)?;
         entry.1 = tick;
-        Some(DirectoryClaim::take(self, table, handle))
+        Some(DirectoryClaim::take(self, table, serial, handle))
     }
     /// The client cookie a name's hash gives it in directory `serial`.
     fn hashed(&self, table: &Table, serial: u64, name: &[u8]) -> u64 {

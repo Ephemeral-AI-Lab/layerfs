@@ -256,7 +256,8 @@ pub fn list(kernel: &Kernel, request: Listing) -> Result<Vec<u8>, Status> {
             drop(wait(batch.accept(accepted)).map_err(directory_failure)?);
             // Recorded before the reply is sent: the client may continue at
             // any of these cookies, on any connection, with any verifier.
-            let cookies = kernel.published_cookies(request.serial, handle, published);
+            let resumable = !at_end || request.cookie > 2;
+            let cookies = kernel.published_cookies(request.serial, handle, published, resumable);
             for (position, cookie) in positions.into_iter().zip(cookies) {
                 entries.out.patch_u64(position, cookie);
             }
@@ -357,8 +358,9 @@ fn search(kernel: &Kernel, serial: u64, cookie: u64) -> Result<(DirectoryClaim<'
         let at_end = batch.at_end(listed.len());
         drop(wait(batch.accept(listed.len())).map_err(directory_failure)?);
         let offsets: Vec<u64> = listed.iter().map(|(_, offset)| *offset).collect();
-        let cookies = kernel.published_cookies(serial, claim.handle(), listed);
+        let cookies = kernel.published_cookies(serial, claim.handle(), listed, false);
         if let Some(index) = cookies.iter().position(|listed| *listed == cookie) {
+            kernel.cookie_resumed(serial, cookie);
             return Ok((claim, offsets[index]));
         }
         match offsets.last() {

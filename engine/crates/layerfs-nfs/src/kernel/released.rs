@@ -70,6 +70,8 @@ impl Kernel {
             files: table.files.len(),
             directories: table.directories.len(),
             directory_parents: table.parents.len(),
+            cookies: table.cookies.len(),
+            cookie_prunings: table.cookie_prunings,
             lookups: table.lookups.len(),
             silly: table.silly.len(),
             retained: self.retained_count(),
@@ -90,6 +92,10 @@ pub struct Released {
     pub directories: usize,
     /// Parent records retained by the export for directory handles and moves.
     pub directory_parents: usize,
+    /// Directory cookie entries currently held in the export's cookie table.
+    pub cookies: usize,
+    /// Number of cookie-table prunings performed over the export's life.
+    pub cookie_prunings: u64,
     pub lookups: usize,
     /// Silly names whose inode was kept alive until release.
     pub silly: usize,
