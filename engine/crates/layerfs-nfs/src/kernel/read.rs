@@ -286,14 +286,17 @@ impl Kernel {
         if crate::apple_double::companions::companion(serial) {
             return self.companion_read(serial, offset, length, out);
         }
-        let open = self.open_file(serial, false)?;
+        // Only an already open (written, created, or silly-renamed) file uses an
+        // implicit descriptor; ordinary reads use the lookup reference.
+        let open = self.claim_file(serial);
+        let handle = open.as_ref().map(|claim| claim.handle);
         let (services, request) = self.request()?;
         let data = KernelData::read_guarded(
             services,
             self.mount,
             request,
             serial,
-            Some(open.handle),
+            handle,
             ReadDataInput::File { offset, length },
             open,
         )

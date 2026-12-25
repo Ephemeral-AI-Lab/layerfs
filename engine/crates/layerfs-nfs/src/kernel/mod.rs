@@ -9,10 +9,11 @@
 //!   reference, taken by the LOOKUP visit or the creating mutation that
 //!   decided it; a later visit that adds one more for the same serial is
 //!   answered by forgetting the extra one at once;
-//! - READ and WRITE use one implicit descriptor per file (read-only until the
-//!   first WRITE, which reopens it writable), and READDIR one implicit
-//!   directory descriptor per enumeration; both are bounded and the least
-//!   recently used is closed when the bound is reached. A READDIR cookie
+//! - WRITE, CREATE and silly-renamed files use one implicit writable
+//!   descriptor per file (READ uses an open descriptor when one is held, and
+//!   otherwise reads under the kernel's lookup reference), and READDIR one
+//!   implicit directory descriptor per enumeration; both are bounded and the
+//!   least recently used is closed when the bound is reached. A READDIR cookie
 //!   stands for a listed name, the same in every enumeration, and resumes
 //!   after it on whichever descriptor can (see
 //!   [`crate::kernel::Kernel::continuing`]);
@@ -42,6 +43,7 @@ mod descriptors;
 pub use descriptors::{DirectoryClaim, Resume};
 mod file_claim;
 pub use file_claim::FileCloseFailure;
+mod lru;
 pub mod mutation;
 pub mod names;
 pub mod read;

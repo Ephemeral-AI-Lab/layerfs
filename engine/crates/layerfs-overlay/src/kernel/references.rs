@@ -60,6 +60,18 @@ impl Overlay {
         for serial in references {
             self.remove_kernel_lookup(serial)?;
         }
+        {
+            let mut state = self.open.borrow_mut();
+            let files: Vec<_> = state
+                .kernel_files
+                .rows
+                .range((revoked.owner, 0)..=(revoked.owner, u64::MAX))
+                .map(|(&key, _)| key)
+                .collect();
+            for key in files {
+                state.kernel_files.remove(key);
+            }
+        }
         if self.open.borrow().naming.rows.get(&()) == Some(&revoked.owner) {
             let mut state = self.open.borrow_mut();
             let writers: Vec<_> = state

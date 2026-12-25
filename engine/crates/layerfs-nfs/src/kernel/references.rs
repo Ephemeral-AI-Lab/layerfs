@@ -287,7 +287,7 @@ impl Kernel {
             let directories: Vec<u64> = table
                 .directories
                 .iter()
-                .filter(|(_, entry)| entry.0 == serial)
+                .filter(|(_, held)| **held == serial)
                 .map(|(handle, _)| *handle)
                 .collect();
             for handle in &directories {
@@ -306,6 +306,11 @@ impl Kernel {
                 .and_then(|file| table.retire_file(serial, file));
             (file, directories, table.lookups.remove(&serial))
         };
+        // Forget the lookup before closing the descriptor so a racing
+        // Held::Lookup READ never sees an orphan without an open descriptor.
+        if held && !retired_in_job {
+            self.forget(serial, 1);
+        }
         if let Some((serial, handle)) = file {
             self.close_retired_file(serial, handle);
         }
@@ -313,9 +318,6 @@ impl Kernel {
             if !retired_in_job || retired_handle != Some(handle) {
                 self.close_directory(serial, handle);
             }
-        }
-        if held && !retired_in_job {
-            self.forget(serial, 1);
         }
         // An inode's last name is gone: so is its AppleDouble companion.
         self.companion_drop_inode(serial);
@@ -354,8 +356,8 @@ fn collectable(table: &mut Table, keep: usize) -> Vec<u64> {
     });
     let busy: HashSet<u64> = table
         .pinned_files()
-        .chain(table.files.keys().copied())
-        .chain(table.directories.values().map(|entry| entry.0))
+        .chain(table.files.keys())
+        .chain(table.directories.values().copied())
         .chain(held_parents)
         .collect();
     let recent = table.tick.saturating_sub(RECENT_KEPT);

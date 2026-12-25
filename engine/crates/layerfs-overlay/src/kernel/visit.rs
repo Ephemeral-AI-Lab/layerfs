@@ -265,12 +265,13 @@ impl Overlay {
             directory_candidate,
         }
     }
-    /// The local part of one READ window, through its descriptor, or of one
-    /// READLINK window, under the kernel's lookup reference, and the base
-    /// root its inherited bytes belong to. The job only reads: it records no
+    /// The local part of one READ window (through its descriptor, or under the
+    /// mount's lookup reference) or of one READLINK window, and the base root
+    /// its inherited bytes belong to. The job only reads: it records no
     /// request, source or reader, so its request has nothing to release and
-    /// holds back no install, revoke or close. An unlinked file is read
-    /// through its descriptor from the layers and root its orphan retains.
+    /// holds back no install, revoke or close. An unlinked regular file is
+    /// read from the layers and root its orphan retains whenever the request
+    /// names a descriptor or the same mount holds an open descriptor for it.
     pub fn read_kernel_visit(
         &self,
         mount: KernelMount,
@@ -285,7 +286,14 @@ impl Overlay {
         // No orphan row exists while this engine holds none.
         if self.orphan_seen.get() {
             if let Some(orphan) = self.orphan(key)? {
-                let local = self.orphan_read(key, &orphan, offset, length, handle.is_none())?;
+                let lookup_only = handle.is_none()
+                    && !self
+                        .open
+                        .borrow()
+                        .kernel_files
+                        .rows
+                        .contains_key(&(mount.owner, serial));
+                let local = self.orphan_read(key, &orphan, offset, length, lookup_only)?;
                 return Ok((orphan.root, local));
             }
         }

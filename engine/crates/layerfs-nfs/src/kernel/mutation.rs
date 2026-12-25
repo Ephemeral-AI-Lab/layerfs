@@ -440,7 +440,7 @@ impl Kernel {
     fn drop_silly(&self, parent: u64, name: &[u8]) {
         let serial = {
             let mut table = self.table();
-            let serial = table.silly.remove(&(parent, name.to_vec()));
+            let serial = table.remove_silly(&(parent, name.to_vec()));
             serial.filter(|serial| !table.pinned(*serial))
         };
         if let Some(serial) = serial {
@@ -487,7 +487,7 @@ impl Kernel {
             table
                 .directories
                 .iter()
-                .find(|(_, (held, _))| *held == serial)
+                .find(|(_, held)| **held == serial)
                 .map(|(handle, _)| *handle)
         } else {
             None
@@ -603,10 +603,15 @@ impl Kernel {
             if !names::silly(new_name) {
                 return Err(Status::Access);
             }
-            let mut table = self.table();
-            table.silly.remove(&(from, name.to_vec()));
-            table.silly.insert((to, new_name.to_vec()), serial);
-            drop(table);
+            let replaced = {
+                let mut table = self.table();
+                table.remove_silly(&(from, name.to_vec()));
+                let replaced = table.insert_silly((to, new_name.to_vec()), serial);
+                replaced.filter(|old| !table.pinned(*old))
+            };
+            if let Some(old) = replaced {
+                self.unlinked(old);
+            }
             // No engine change either: the directories answer what they did.
             let wcc = self.directory_wcc(from);
             let destination = if to == from {
@@ -645,7 +650,7 @@ impl Kernel {
                 self.silly_renamed.fetch_add(1, Ordering::Relaxed);
                 let replaced = {
                     let mut table = self.table();
-                    let replaced = table.silly.insert((to, new_name.to_vec()), source.serial);
+                    let replaced = table.insert_silly((to, new_name.to_vec()), source.serial);
                     replaced.filter(|serial| !table.pinned(*serial))
                 };
                 if let Some(serial) = replaced {

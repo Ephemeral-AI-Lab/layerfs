@@ -138,6 +138,7 @@ impl Overlay {
             let mut open = self.open.borrow_mut();
             open.files
                 .insert(owner, (mount, request), file, "duplicate open request")?;
+            open.kernel_file(mount, file, true)?;
             open.kernel_writer(mount, file, true)?;
         }
         self.file_ref(key, ReferenceKind::File, true)?;
@@ -190,6 +191,7 @@ impl Overlay {
         {
             let mut open = self.open.borrow_mut();
             let (mount, _) = open.files.remove(file.owner, |held| *held == file)?;
+            open.kernel_file(mount, file, false)?;
             open.kernel_writer(mount, file, false)?;
         }
         self.file_ref(integer(file.serial)?, ReferenceKind::File, false)?;
