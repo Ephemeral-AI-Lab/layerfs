@@ -351,9 +351,15 @@ impl Ctx<'_, '_> {
             }
         }
         let write = !self.rerunnable();
-        let Some(result) = self.decide_writing(&path, [base, ours, theirs], write)? else {
-            // A file written where both sides bound a name: walking ours
-            // decides which serial carries it, and this walk writes nothing.
+        let entries = [base, ours, theirs];
+        let result = match self.decide_writing(&path, entries, write)? {
+            Some(result) => Some(self.merge_replaced(&path, entries, result)?),
+            None => None,
+        };
+        let Some(result) = result.filter(|result| write || !matches!(result, Some(Err(_)))) else {
+            // A file written, or given merged metadata, where both sides
+            // bound a name: walking ours decides which serial carries it,
+            // and this walk writes nothing.
             self.rerun = true;
             return Ok(());
         };

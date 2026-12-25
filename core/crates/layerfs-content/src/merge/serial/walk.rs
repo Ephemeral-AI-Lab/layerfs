@@ -509,6 +509,40 @@ impl Ctx<'_, '_> {
         Ok(Some(value))
     }
 
+    /// What a decision gives a name whose entries `[base, from, into]` are
+    /// not one serial, with the metadata merged as [`Self::result_value`]
+    /// merges one serial's. A program that saves a file by writing a new one
+    /// over it changes its inode, and a mode it gave the new one is a change
+    /// of the file like any other. Entries of different kinds, folders and a
+    /// name one side does not bind keep the decided entry's metadata.
+    pub(super) fn merge_replaced(
+        &mut self,
+        path: &str,
+        entries: [Option<EntryFacts>; 3],
+        result: Decided,
+    ) -> ContentResult<Decided> {
+        let (Some(decided), [Some(b), Some(f), Some(i)]) = (result, entries) else {
+            return Ok(result);
+        };
+        let (like, value) = match decided {
+            Ok(entry) => (entry, entry.value),
+            Err(written) => written,
+        };
+        let sides = [b.value, f.value, i.value];
+        if value.kind == InodeKind::Directory || sides.iter().any(|side| side.kind != value.kind) {
+            return Ok(result);
+        }
+        let metadata_root = self.merged_metadata(sides, value, Some(path))?;
+        if metadata_root == value.metadata_root {
+            return Ok(result);
+        }
+        let value = InodeValue {
+            metadata_root,
+            ..value
+        };
+        Ok(Some(Err((like, value))))
+    }
+
     /// The value of a file both sides changed, when nothing about it needs
     /// its path (#1409): at most one side changed its content root, and its
     /// inline metadata has no mode changed two ways, so no `/.lww` rule and
@@ -711,7 +745,9 @@ impl Ctx<'_, '_> {
         f: EntryFacts,
         there: EntryFacts,
     ) -> ContentResult<()> {
-        let result = self.decide(path, [Some(b), Some(f), Some(there)])?;
+        let entries = [Some(b), Some(f), Some(there)];
+        let result = self.decide(path, entries)?;
+        let result = self.merge_replaced(path, entries, result)?;
         if let Some(Ok(kept)) = result {
             if kept.serial == f.serial {
                 self.plan.fresh(kept.serial)?;
