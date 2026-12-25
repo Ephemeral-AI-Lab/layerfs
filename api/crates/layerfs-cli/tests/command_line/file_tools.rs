@@ -1,5 +1,5 @@
 //! One Agent-style Branch session through the real CLI.
-use crate::common::{bare_layerfs, run, run_with_stdin, tempdir, text};
+use crate::common::{bare_layerfs, remove_home, run, run_with_stdin, tempdir, text};
 use layerfs_home::json;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -462,7 +462,7 @@ fn an_agent_reads_searches_and_changes_a_branch_without_a_mount() {
     );
 
     std::fs::remove_dir_all(source).unwrap();
-    std::fs::remove_dir_all(home).unwrap();
+    remove_home(&home);
 }
 
 fn head_of(home: &Path) -> String {
@@ -610,7 +610,7 @@ fn two_writers_of_one_path_are_refused_by_the_path_guards() {
     assert_eq!(json::parse(&race).unwrap().get_text("text"), Some(won[0]));
 
     std::fs::remove_dir_all(source).unwrap();
-    std::fs::remove_dir_all(home).unwrap();
+    remove_home(&home);
 }
 
 /// A refused change of `file apply`, or a refused pair of `file edit`, is
@@ -730,7 +730,7 @@ fn a_refused_change_is_named_and_the_echo_is_cut() {
     );
 
     std::fs::remove_dir_all(source).unwrap();
-    std::fs::remove_dir_all(home).unwrap();
+    remove_home(&home);
 }
 
 /// The whole text of `path` on Branch dev at its head, page by page as the
@@ -866,5 +866,5 @@ fn cp_from_main_takes_a_whole_file_that_one_read_would_cut() {
         "{message}"
     );
     std::fs::remove_dir_all(source).unwrap();
-    std::fs::remove_dir_all(home).unwrap();
+    remove_home(&home);
 }

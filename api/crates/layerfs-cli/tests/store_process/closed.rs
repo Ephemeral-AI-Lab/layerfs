@@ -36,6 +36,6 @@ fn a_cli_call_leaves_no_write_ahead_log() {
     let wal = store.join("store.sqlite-wal");
     let left = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
     assert_eq!(left, 0, "{} holds {left} bytes", wal.display());
-    std::fs::remove_dir_all(&home).unwrap();
+    crate::common::remove_home(&home);
     std::fs::remove_dir_all(&source).unwrap();
 }

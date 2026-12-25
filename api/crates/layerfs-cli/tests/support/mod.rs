@@ -39,6 +39,51 @@ pub fn tempdir(tag: &str) -> PathBuf {
     dir
 }
 
+/// Removes `home`, a home that calls of this test used, once the host worker
+/// they may have started has ended: that worker runs on after them, and what
+/// it writes last would make the folder again. When the test has already
+/// failed, only the folder is removed, since a second panic would abort the
+/// process; a worker may then still make it again.
+pub fn remove_home(home: &Path) {
+    if std::thread::panicking() {
+        let _ = std::fs::remove_dir_all(home);
+        return;
+    }
+    #[cfg(feature = "machine")]
+    end_host_worker(home);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// Ends the host worker of `home`, if one runs or is starting, and returns
+/// once it is gone.
+#[cfg(feature = "machine")]
+fn end_host_worker(home: &Path) {
+    use layerfs_home::disk::paths;
+    let held = |lock: &Path| match std::fs::File::open(lock) {
+        Ok(file) => !layerfs_home::lock::flock::try_lock(&file, true).unwrap(),
+        Err(error) if error.kind() == ErrorKind::NotFound => false,
+        Err(error) => panic!("{}: {error}", lock.display()),
+    };
+    let until = Instant::now() + DEADLINE;
+    let freed = |lock: &Path| {
+        while held(lock) {
+            assert!(Instant::now() < until, "{} stays held", lock.display());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    // a worker holds the first lock while it starts, the second for its life
+    freed(&paths::host_worker_startup_lock(home));
+    let life = paths::host_worker_lock(home);
+    if held(&life) {
+        // The stop tells the worker to end before it looks for what else
+        // holds the machine, so a refusal (`InUse` after a host mount) is
+        // no failure here: the lock says when the worker is gone.
+        let host = layerfs_home::names::HOST_MACHINE;
+        run(&mut layerfs(home, &["machine", "stop", host, "--force"]));
+        freed(&life);
+    }
+}
+
 /// Most command tests assert the machine-readable answer; opt into it explicitly.
 pub fn layerfs<S: AsRef<std::ffi::OsStr>>(home: &Path, words: &[S]) -> Command {
     let standard_call = words.first().is_some_and(|first| {
