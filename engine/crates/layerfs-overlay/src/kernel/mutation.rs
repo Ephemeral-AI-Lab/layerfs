@@ -54,7 +54,10 @@ impl Overlay {
         let (kernel, key) = (Some(mount.owner), i64::from_be_bytes(request));
         let file = match (created, open) {
             (true, Some(writable)) => {
-                if let Some(file) = self.open.borrow().files.retained((mount.owner, key)) {
+                // Read first: a borrow in the condition would last through
+                // the other branch, which changes the same state.
+                let retained = self.open.borrow().files.retained((mount.owner, key));
+                if let Some(file) = retained {
                     Some(file)
                 } else {
                     self.insert_kernel_lookup(mount, serial, 1)?;
