@@ -360,19 +360,7 @@ impl Kernel {
             self.file_taken(stat.serial, file.owner_id(), &stat, true);
         }
         if let How::Exclusive(verifier) = how {
-            let mut table = self.table();
-            let tick = table.tick();
-            if table.verifiers.len() >= crate::kernel::VERIFIERS_HELD {
-                let oldest = table
-                    .verifiers
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.2)
-                    .map(|(key, _)| key.clone());
-                if let Some(oldest) = oldest {
-                    table.verifiers.remove(&oldest);
-                }
-            }
-            table.verifiers.insert(key, (verifier, stat.serial, tick));
+            self.table().remember_verifier(key, verifier, stat.serial);
         }
         let stat = self.settle(stat, rest, tickets)?;
         Ok((stat, directory))
