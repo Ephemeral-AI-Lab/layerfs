@@ -190,6 +190,8 @@ pub(super) struct State<'a> {
     /// The current membership slice's FULL records, encoded by workers
     /// while it is admitted (`prepare/ahead.rs`, #342).
     pub(super) ahead: Option<std::sync::Arc<super::prepare::ahead::Shared>>,
+    /// The current page's chunk trials prepared ahead (`prepare/trials.rs`).
+    pub(super) trials: super::prepare::trials::Trials,
 }
 impl<'a> State<'a> {
     pub(super) fn new(storage: &'a Storage) -> StorageResult<Self> {
@@ -247,6 +249,7 @@ impl<'a> State<'a> {
             wave_chain: None,
             peers: vec![None; super::publish::register::IN_FLIGHT],
             ahead: None,
+            trials: Default::default(),
             next_pack: 0,
             pack_end: 0,
         };

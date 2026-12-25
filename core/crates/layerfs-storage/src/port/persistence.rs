@@ -253,8 +253,9 @@ pub trait PackPersistence: Send + Sync {
         }
         Ok(())
     }
-    /// Same bounded group demand, with missing or malformed bodies reported
-    /// for the particular pack that failed. Transport and invalid reply
+    /// The same group demand, at most GROUP_READ_BYTES requested in all: a
+    /// Save asks for two pages of its bases at once (#433). A missing or
+    /// malformed body is reported for the particular pack that failed. Transport and invalid reply
     /// framing fail the whole call. A provider without classified replies
     /// returns its original call-level result, which cannot soften a hint.
     fn read_groups_classified(

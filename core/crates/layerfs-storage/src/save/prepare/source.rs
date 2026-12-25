@@ -23,10 +23,14 @@ impl WaveSource<'_> {
     /// read) may have kept that location: here it is neither an answer nor a
     /// chain cost (#1439).
     fn own(&self, id: ObjectId) -> StorageResult<Option<Option<ObjectLocation>>> {
-        match self.packer.held(id) {
-            Some(place) => Ok(Some(place)),
-            None => Ok(self.fetch.held_location(id)?.map(Some)),
+        let own = match self.packer.held(id) {
+            Some(place) => Some(place),
+            None => self.fetch.held_location(id)?.map(Some),
+        };
+        if own.is_some() {
+            self.fetch.unstored_met.set(true);
         }
+        Ok(own)
     }
 }
 impl Source for WaveSource<'_> {
@@ -59,11 +63,13 @@ impl Source for WaveSource<'_> {
     }
     fn crosses(&self, child: &ObjectLocation, id: ObjectId) -> bool {
         let own = |row: ObjectLocation| locator_key(&row) == locator_key(child);
-        self.fetch.crossed(
-            (self.packer.holds(id) || self.fetch.held_has(&id))
-                && !self.packer.location(child.object_id).is_some_and(own)
-                && !self.fetch.held_row(child),
-        )
+        let crossed = (self.packer.holds(id) || self.fetch.held_has(&id))
+            && !self.packer.location(child.object_id).is_some_and(own)
+            && !self.fetch.held_row(child);
+        if crossed {
+            self.fetch.unstored_met.set(true);
+        }
+        self.fetch.crossed(crossed)
     }
     fn located(&self, id: ObjectId) -> bool {
         self.fetch.located_here(&id)

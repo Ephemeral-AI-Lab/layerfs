@@ -295,6 +295,7 @@ FEATURED = {
     ("layerfs-persistence", "store_fault"): ("store-fault", 0.18),
     ("layerfs-store", "export_race"): ("store-fault", 0.06),
     ("layerfs-store", "store_fault"): ("store-fault", 0.30),
+    ("layerfs-storage", "trial_fault"): ("trial-fault", 14.82),
 }
 
 # SDK timings are recorded above without adding the owner-excluded API to CI.

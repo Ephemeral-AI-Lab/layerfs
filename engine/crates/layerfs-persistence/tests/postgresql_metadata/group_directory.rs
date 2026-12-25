@@ -9,11 +9,11 @@ use chains::*;
 use layerfs_storage::{
     location::LocatedChains,
     pack::layout,
-    policy::DEPENDENCY_PACK_CACHE_BYTES,
+    policy::{DEPENDENCY_PACK_CACHE_BYTES, GROUP_READ_BYTES},
     port::{GroupRead, GroupReadAnswer, ObjectKey, PackPersistence, PackRange, PersistenceError},
     Storage,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[test]
 fn every_directory_is_its_body_prefix() {
@@ -201,7 +201,7 @@ fn classified_group_reads_bind_missing_width_and_digest_to_each_pack() {
     );
 
     let mut oversize = good;
-    oversize.pack.length = DEPENDENCY_PACK_CACHE_BYTES + 1;
+    oversize.pack.length = GROUP_READ_BYTES + 1;
     assert_eq!(
         handles
             .storage
@@ -213,6 +213,73 @@ fn classified_group_reads_bind_missing_width_and_digest_to_each_pack() {
         after.round_trips
     );
     assert!(out.is_empty());
+}
+
+/// Two pages of a Save's base reads go in one classified call (#433): more
+/// than 2 MiB is one statement, and a pack both name answers each.
+#[test]
+fn a_classified_read_of_two_pages_is_one_statement() {
+    let Some(url) = url() else { return };
+    let store = Store::new(&url, "two_pages");
+    let storage = storage(&store.handles);
+    let objects: Vec<_> = (0..28).map(|n| whole(&noise(n, 100_000))).collect();
+    let ids: Vec<_> = objects.iter().map(|object| object.id()).collect();
+    save(&storage, objects);
+    let handles = store.open();
+    let mut rows = Vec::new();
+    handles.storage.locate(&ids, &mut rows).unwrap();
+    let packs: BTreeMap<_, _> = rows
+        .iter()
+        .map(|row| (row.pack.pack_id, row.pack))
+        .collect();
+    let mut reads: Vec<_> = (packs.values())
+        .map(|&pack| GroupRead {
+            pack,
+            ranges: Vec::new(),
+        })
+        .collect();
+    let shared = reads[0].pack;
+    reads.push(GroupRead {
+        pack: shared,
+        ranges: vec![PackRange {
+            offset: 1,
+            length: 5,
+        }],
+    });
+    let bytes: usize = packs.values().map(|pack| pack.length).sum();
+    assert!(
+        (DEPENDENCY_PACK_CACHE_BYTES + 1..GROUP_READ_BYTES).contains(&bytes),
+        "fixture: {bytes} bytes"
+    );
+    let mut out = Vec::new();
+    // The first call prepares the statement.
+    let one = &reads[reads.len() - 1..];
+    handles
+        .storage
+        .read_groups_classified(one, &mut out)
+        .unwrap();
+    let before = handles.diagnostics().unwrap();
+    handles
+        .storage
+        .read_groups_classified(&reads, &mut out)
+        .unwrap();
+    let after = handles.diagnostics().unwrap();
+    assert_eq!(after.statements - before.statements, 1);
+    assert_eq!(after.round_trips - before.round_trips, 1);
+    assert_eq!(out.len(), reads.len());
+    let Some(Ok(GroupReadAnswer::Ranges(ranges))) = out.pop() else {
+        panic!("ranges expected");
+    };
+    for (answer, read) in out.iter().zip(&reads) {
+        let Ok(GroupReadAnswer::Whole(pack)) = answer else {
+            panic!("whole pack expected: {answer:?}");
+        };
+        assert_eq!(pack.info().pack_id, read.pack.pack_id);
+    }
+    let Ok(GroupReadAnswer::Whole(first)) = &out[0] else {
+        panic!("whole pack expected");
+    };
+    assert_eq!(ranges, [first.body()[1..6].to_vec()]);
 }
 
 /// One demand whose needed groups pass 2 MiB (#758 phase 3): one locate

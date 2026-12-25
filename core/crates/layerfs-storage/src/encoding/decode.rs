@@ -183,73 +183,65 @@ pub(crate) fn decode_selected_group(
             }
             Ok(canonical)
         }
-        PackLane::Chunk => {
-            if view.codec != GroupCodec::Raw {
-                return Err(StorageError::Integrity("chunk group codec"));
-            }
-            let bytes = framed_record(selected, location.record_number)?;
-            let parsed = record::parse_chunk(bytes)?;
-            let canonical = decode_onto(
-                PackLane::Chunk,
-                &parsed,
-                base,
-                capacities,
-                workspace,
-                begin_chunk_object,
-            )?;
-            if canonical.len() != canonical_length {
-                return Err(StorageError::Integrity("chunk record length"));
-            }
-            Ok(canonical)
-        }
-        PackLane::WholeFile => {
-            if view.codec != GroupCodec::Raw {
-                return Err(StorageError::Integrity("compact group codec"));
-            }
-            // The group's own directory carries the record boundaries, so the
-            // record is extracted exactly as a chunk group's is. The compact
-            // record inside has no length fields of its own; `parse` re-derives
-            // the raw length from the canonical length the locator records.
-            let bytes = framed_record(selected, location.record_number)?;
-            let parsed = record::parse(PackLane::WholeFile, bytes, canonical_length)?;
-            let canonical = decode_onto(
-                PackLane::WholeFile,
-                &parsed,
-                base,
-                capacities,
-                workspace,
-                begin_whole_file_payload,
-            )?;
-            if canonical.len() != canonical_length {
-                return Err(StorageError::Integrity("whole-file record length"));
-            }
-            Ok(canonical)
-        }
-        PackLane::Singleton => {
-            if view.codec != GroupCodec::Raw || location.record_number != 0 {
-                return Err(StorageError::Integrity("singleton record framing"));
-            }
-            let bytes = framed_record(selected, 0)?;
-            let parsed = record::parse(PackLane::Singleton, bytes, canonical_length)?;
-            let begin = match location.role {
-                ObjectRole::WholeFile => begin_whole_file_payload,
-                ObjectRole::Chunk => begin_chunk_object,
-                _ => return Err(StorageError::Integrity("singleton record role")),
+        PackLane::Chunk | PackLane::WholeFile | PackLane::Singleton => {
+            let slice = crate::encoding::GroupSlice {
+                header,
+                view,
+                bytes: selected,
             };
-            let canonical = decode_onto(
-                PackLane::Singleton,
-                &parsed,
-                base,
-                capacities,
-                workspace,
-                begin,
-            )?;
-            if canonical.len() != canonical_length {
-                return Err(StorageError::Integrity("singleton record length"));
-            }
-            Ok(canonical)
+            let record = payload_record(slice, location)?;
+            decode_payload_record(header.lane, record, location, capacities, base, workspace)
         }
     }
+}
+
+/// The framed record `location` names in one payload lane's group.
+pub(crate) fn payload_record<'a>(
+    selected: crate::encoding::GroupSlice<'a>,
+    location: &ObjectLocation,
+) -> StorageResult<&'a [u8]> {
+    let raw = selected.view.codec == GroupCodec::Raw;
+    match selected.header.lane {
+        PackLane::Ordinary => Err(StorageError::Integrity("payload record lane")),
+        PackLane::Chunk if !raw => Err(StorageError::Integrity("chunk group codec")),
+        // The group's own directory carries the record boundaries, so the
+        // record is extracted exactly as a chunk group's is.
+        PackLane::WholeFile if !raw => Err(StorageError::Integrity("compact group codec")),
+        PackLane::Singleton if !raw || location.record_number != 0 => {
+            Err(StorageError::Integrity("singleton record framing"))
+        }
+        _ => framed_record(selected.bytes, location.record_number),
+    }
+}
+
+/// The canonical object one payload record of `lane` ([`payload_record`])
+/// holds, rebuilt against `base`, its base's payload.
+pub(crate) fn decode_payload_record(
+    lane: PackLane,
+    bytes: &[u8],
+    location: &ObjectLocation,
+    capacities: &StorageCapacities,
+    base: Option<&[u8]>,
+    workspace: &mut DecompressionWorkspace,
+) -> StorageResult<Vec<u8>> {
+    // The compact whole-file record has no length fields of its own; `parse`
+    // re-derives the raw length from the canonical length the locator records.
+    let parsed = match lane {
+        PackLane::Chunk => record::parse_chunk(bytes)?,
+        _ => record::parse(lane, bytes, location.canonical_length)?,
+    };
+    let (begin, length): (fn(usize) -> _, _) = match (lane, location.role) {
+        (PackLane::Chunk, _) => (begin_chunk_object, "chunk record length"),
+        (PackLane::WholeFile, _) => (begin_whole_file_payload, "whole-file record length"),
+        (_, ObjectRole::WholeFile) => (begin_whole_file_payload, "singleton record length"),
+        (_, ObjectRole::Chunk) => (begin_chunk_object, "singleton record length"),
+        _ => return Err(StorageError::Integrity("singleton record role")),
+    };
+    let canonical = decode_onto(lane, &parsed, base, capacities, workspace, begin)?;
+    if canonical.len() != location.canonical_length {
+        return Err(StorageError::Integrity(length));
+    }
+    Ok(canonical)
 }
 
 /// Rebuilds a record's canonical object in one buffer: `begin` writes the

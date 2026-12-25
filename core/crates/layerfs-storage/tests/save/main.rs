@@ -8,6 +8,7 @@ mod chain_count_script;
 mod chain_counts;
 #[path = "../support/chain_provider.rs"]
 mod chains;
+mod chunks_counted_short;
 mod concurrent_winner_chain;
 mod demand_locality;
 mod edited_chunks;
@@ -36,6 +37,8 @@ mod root_to_restore;
 mod settle_faults;
 #[path = "../support/mod.rs"]
 mod support;
+mod trials_ahead;
+mod trials_and_waiting_records;
 mod unsettled_bases;
 mod unsettled_pages;
 mod unsettled_points;

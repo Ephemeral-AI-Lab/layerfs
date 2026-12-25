@@ -42,7 +42,7 @@ use crate::{
     encoding::{
         delta::{
             read::{BodyCaches, ChainCounters, Resolver},
-            select::prepare_full,
+            select::{prepare_full, DepthCache},
         },
         pool::PoolReader,
         GroupCache,
@@ -284,6 +284,10 @@ impl State<'_> {
             .packer
             .withdraw(id)
             .ok_or(StorageError::Integrity("refused record is not sealed"))?;
+        // What was judged on the record withdrawn: trials prepared ahead, and
+        // the chain costs that finding one kept before this check.
+        self.profile.index.trials_unused += self.trials.forget(self.ahead.as_deref());
+        self.depths = DepthCache::new();
         let record = prepare_full(
             &canonical,
             member.role,

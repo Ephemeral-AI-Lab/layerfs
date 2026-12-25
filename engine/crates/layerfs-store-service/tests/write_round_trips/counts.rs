@@ -112,6 +112,12 @@
 //!   [0, 1, 1, 0], `rm.dir_100_recursive` [0, 9, 9, 0] -> [0, 8, 8, 0] and
 //!   `apply.10_dirs` [0, 7, 7, 0] -> [0, 6, 6, 0]. Cold cases, the other
 //!   `.warm` cases and the writer and control roles are unchanged.
+//! - layerfs-project#433, not lane W: a Save reads a page of its bases' groups
+//!   with the text its other group reads use (`read_groups_classified`), no
+//!   longer with that of `read_groups` too. The writer of `overwrite.cold` and
+//!   `edit.2000_lines.cold` read groups with both, and now prepares one text
+//!   less: one `Parse`, one round trip (35 to 34, 32 to 31). The statements
+//!   stay 35: the same four group reads are sent, none is left out.
 use crate::rt;
 
 use layerfs_protocol::sdk::SdkValue;
@@ -233,7 +239,7 @@ const POSTGRESQL: &[Pin] = &[
     // probe write.overwrite: 24
     pin(
         "write.overwrite.cold",
-        [1, 35, 35, 7],
+        [1, 34, 35, 7],
         [0, 0, 0, 0],
         [1, 20, 18, 1],
     ),
@@ -246,7 +252,7 @@ const POSTGRESQL: &[Pin] = &[
     // probe edit.2000_lines: 23
     pin(
         "edit.2000_lines.cold",
-        [1, 32, 35, 6],
+        [1, 31, 35, 6],
         [0, 0, 0, 0],
         [1, 15, 13, 1],
     ),

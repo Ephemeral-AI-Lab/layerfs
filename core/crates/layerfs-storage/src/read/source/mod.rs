@@ -7,6 +7,7 @@ pub(crate) mod hints;
 pub(crate) mod joined;
 pub(crate) mod locator_cache;
 pub(crate) mod own_packs;
+pub(crate) mod pages;
 pub(crate) mod per_object;
 pub(crate) mod ring;
 pub(crate) mod units;

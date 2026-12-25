@@ -151,6 +151,9 @@ impl State<'_> {
             self.flush_signatures()?;
             self.register_ready(false)?;
         }
+        // Only now, after the check and every send above: a landing or a record
+        // stored again may have dropped it (`Trials::forget`).
+        let trial = self.take_trial(object)?;
         let capacities = self.storage.capacities();
         let site = storage.source.locate_site(LocateSite::Selection);
         let record = if object.role() == ObjectRole::InodeLeaf {
@@ -186,6 +189,7 @@ impl State<'_> {
                 &advisory,
                 &mut self.compression,
                 ring_lost,
+                trial,
             )?
         };
         drop(site);

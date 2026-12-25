@@ -35,7 +35,14 @@ pub struct Storage {
     /// What one Commit's Saves read, while it carries it from one Save to its
     /// reader and its next Save ([`Self::carrying_pages`]).
     pub(crate) carried: RefCell<Option<Carried>>,
+    /// For tests only ([`Self::set_trial_gate`]).
+    #[cfg(feature = "trial-fault")]
+    pub(crate) trial_gate: RefCell<Option<TrialGate>>,
 }
+/// What an encode worker runs once it has claimed the trial of the chunk
+/// named, before it works on it.
+#[cfg(feature = "trial-fault")]
+pub type TrialGate = Arc<dyn Fn(layerfs_content::ObjectId) + Send + Sync>;
 /// The caches one finished Save hands on.
 pub(crate) struct Carried {
     /// The canonical pages it resolved.
@@ -87,6 +94,8 @@ impl Storage {
             kept: Cell::new(None),
             keeps_ordinals: false,
             carried: RefCell::new(None),
+            #[cfg(feature = "trial-fault")]
+            trial_gate: RefCell::new(None),
         })
     }
     /// A handle whose finished Saves keep up to
@@ -238,5 +247,11 @@ impl Storage {
     /// Cumulative operation counts, labelled diagnostics; no timing claims.
     pub fn diagnostics(&self) -> Diagnostics {
         self.source.counters()
+    }
+    /// For tests only: `gate` runs on each encode worker that has claimed a
+    /// chunk's trial, so a test can hold it there.
+    #[cfg(feature = "trial-fault")]
+    pub fn set_trial_gate(&self, gate: TrialGate) {
+        self.trial_gate.replace(Some(gate));
     }
 }

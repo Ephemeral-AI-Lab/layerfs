@@ -11,3 +11,4 @@ pub mod program_page;
 pub mod read;
 pub mod record;
 pub mod select;
+pub(crate) mod trial;

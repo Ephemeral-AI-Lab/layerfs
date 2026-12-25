@@ -142,6 +142,9 @@ pub(crate) struct Fetch {
     /// Whether another writer was found to have stored an object of a Save
     /// here: each delta is read back before it is sent (`publish/backstop.rs`).
     pub(crate) own_met: Cell<bool>,
+    /// Set when a Save's walk met an object the Save made and has not stored:
+    /// what it found may change without a landing (`save/prepare/trials.rs`).
+    pub(crate) unstored_met: Cell<bool>,
     /// A read binds members to locators; a Save only prefetches their groups.
     pub(super) bind_hints: Cell<bool>,
     /// Set while a Save reads through a reader (its lost registrations'
@@ -185,6 +188,7 @@ impl Fetch {
             save_settles: Cell::new(true),
             lands_late: Cell::new((0, 0)),
             own_met: Cell::new(false),
+            unstored_met: Cell::new(false),
             bind_hints: Cell::new(true),
             saving: Cell::new(false),
             trust_hints: Cell::new(true),
