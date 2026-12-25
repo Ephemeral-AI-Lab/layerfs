@@ -408,10 +408,11 @@ impl Daemon {
 }
 
 impl Sandbox {
-    /// Lazily detaches, in this running Sandbox's mount namespace, the
-    /// Workspace mounts `points` (paths inside it) a dead daemon left: one
-    /// run of the helper's `clear` stage. A Sandbox whose inner stage is
-    /// gone took its mounts with it: nothing is run.
+    /// Forces off, in this running Sandbox's mount namespace, the Workspace
+    /// mounts `points` (paths inside it) a dead daemon left, which also
+    /// frees a killed one still waiting on them: one run of the helper's
+    /// `clear` stage. A Sandbox whose inner stage is gone took its mounts
+    /// with it: nothing is run.
     pub fn clear_mounts(&self, points: &[PathBuf]) -> Result<(), Box<WireFailure>> {
         let local = |cause| WireFailure::local(cause);
         let Some(inner) = self.inner().filter(|inner| inner.alive()) else {

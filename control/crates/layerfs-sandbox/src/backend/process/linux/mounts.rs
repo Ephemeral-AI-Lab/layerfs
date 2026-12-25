@@ -7,7 +7,8 @@
 //! with `fusermount3 -uz`, one bounded run each; nothing is retried.
 use layerfs_os::process::Retained;
 use std::{
-    io,
+    fs::File,
+    io::{self, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::LazyLock,
@@ -22,6 +23,46 @@ const REAP_WAIT: Duration = Duration::from_secs(5);
 /// Children a `fusermount3` KILL did not release, reaped later by the
 /// shared retained queue, never by a second wait here.
 static RETAINED: LazyLock<Retained> = LazyLock::new(Retained::default);
+
+/// The kernel's FUSE control files, one folder per connection.
+const CONTROL: &str = "/sys/fs/fuse/connections";
+
+/// Ends the FUSE connections of those of `points` that are LayerFS mounts,
+/// once each: the kernel fails every request in one that waits for a reply,
+/// so whatever waits for one goes on, a killed daemon's own threads
+/// included, which no signal ends and a lazy unmount leaves waiting. The
+/// `abort` control belongs to the user who mounted. One that cannot be ended
+/// is said on stderr.
+fn end_connections(points: &[PathBuf]) {
+    let named = |point: &Path| {
+        let table = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+        let real = real(point);
+        let mounts = crate::backend::namespaces::linux::mounts::fuse_under(&table, Path::new("/"));
+        (mounts.into_iter().rev())
+            .find(|(_, at, _)| at == point || real.as_deref() == Some(at.as_path()))
+    };
+    for point in points {
+        let Some(mount) = named(point) else {
+            continue;
+        };
+        let control = Path::new(CONTROL).join(mount.2.to_string()).join("abort");
+        let ended = (File::options().write(true).open(&control)).and_then(|mut file| {
+            // the same mount after the open, so the control is its own: an
+            // ended connection's number can become another's
+            match named(point).as_ref() == Some(&mount) {
+                true => file.write_all(b"1"),
+                false => Ok(()),
+            }
+        });
+        if let Err(error) = ended {
+            eprintln!(
+                "layerfs: ending the FUSE connection of {}: {}: {error}",
+                point.display(),
+                control.display()
+            );
+        }
+    }
+}
 
 /// Mount points at or under `directory`, deepest first, from this
 /// process's mount table; with its `workspaces` link's target (the
@@ -61,13 +102,16 @@ pub(crate) fn detach(directory: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Clears the mount points `points` a host daemon found dead left: each
+/// Clears the mount points `points` a host daemon found dead left: their
+/// FUSE connections are ended (a killed daemon can still wait on its own,
+/// [`end_connections`]), then each
 /// one still in the mount table is detached lazily once (`fusermount3
 /// -uz`: its daemon cannot answer, so a plain unmount could wait on it),
 /// none may remain, then each folder in the environment's mount home
 /// `home` is removed once (`rmdir`; one gone or not empty is left). A
 /// `--path` folder is the caller's and stays.
 pub(crate) fn clear(points: &[PathBuf], home: &Path) -> io::Result<()> {
+    end_connections(points);
     for point in points {
         if still_mounted(point)? {
             unmount(point, true)?;
@@ -103,15 +147,19 @@ pub(crate) fn mounted(points: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
     Ok(found)
 }
 
+/// `point` by its folder's real path and its own name.
+fn real(point: &Path) -> Option<PathBuf> {
+    let parent = point.parent()?.canonicalize().ok()?;
+    Some(parent.join(point.file_name()?))
+}
+
 /// Whether `point` is a mount point now, matched by its path or by its
 /// folder's real path and its own name (the table names real paths): the
 /// point itself is never resolved or `stat`ed, which can block on a FUSE
 /// mount whose daemon hangs.
 fn still_mounted(point: &Path) -> io::Result<bool> {
     let table = std::fs::read_to_string("/proc/self/mountinfo")?;
-    let real = (point.parent().and_then(|parent| parent.canonicalize().ok()))
-        .zip(point.file_name())
-        .map(|(parent, name)| parent.join(name));
+    let real = real(point);
     Ok(crate::backend::namespaces::linux::mounts::table(&table)
         .iter()
         .any(|(_, at, _)| at == point || real.as_deref() == Some(at.as_path())))

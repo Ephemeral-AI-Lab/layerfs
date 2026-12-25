@@ -447,10 +447,11 @@ impl Daemon {
     /// one, and the host environment on Linux) stay in this kernel's mount
     /// table until taken off, and the daemon's folder is not the
     /// environment's, so nothing else detaches them: on macOS each is
-    /// forced off (`umount -f`), on Linux detached lazily (`fusermount3
-    /// -uz`), and their folders in `home` are then removed. A namespaces
-    /// Sandbox's (`None`) are in its own mount namespace, which this
-    /// process does not enter: [`Sandbox::clear_mounts`] clears them.
+    /// forced off (`umount -f`), on Linux its FUSE connection is ended and it
+    /// is detached lazily (`fusermount3 -uz`), and their folders in `home`
+    /// are then removed. A namespaces Sandbox's (`None`) are in its own mount
+    /// namespace, which this process does not enter:
+    /// [`Sandbox::clear_mounts`] clears them.
     pub fn clear_mounts(points: &[PathBuf], home: Option<&std::path::Path>) -> std::io::Result<()> {
         let Some(home) = home else {
             return Ok(());

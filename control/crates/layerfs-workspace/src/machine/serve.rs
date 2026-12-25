@@ -698,13 +698,14 @@ const UNMOUNT_STATUS_WAIT: std::time::Duration = std::time::Duration::from_secs(
 pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> Outcome {
     let path = required(path, "path")?;
     // its daemon definitively gone: it is closed with that daemon's
-    // Workspaces, its stale mount detached first (one-root §3.4a)
+    // Workspaces, its stale mount detached first (one-root §3.4a); another
+    // Store's record can name the same `--path` folder
     let directory = layerfs_sandbox::record::discovery::sandbox_dir(host).ok();
     if let Some(directory) = directory.filter(|directory| directory.is_dir()) {
         let _guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
-        if let Some((store, handed)) =
-            reclaim_if_gone(host, &directory, |record| record.path() == Some(path))?
-        {
+        if let Some((store, handed)) = reclaim_if_gone(host, &directory, |record| {
+            record.store() == Some(host.store.as_str()) && record.path() == Some(path)
+        })? {
             return values::unmounted_reclaimed(&store, &handed);
         }
     }
