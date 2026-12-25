@@ -773,7 +773,14 @@ gained Commits since the mount (a Commit will merge). `state` is left out
 when `ready`: `busy` with its `op` (`{name, phase, started_at}`: `mount` in
 `attach`, `commit` in `flush`, `publish` or `invalidate`, `unmount` in
 `close`) and `broken` with a `fix` after a failure, from the daemon's
-`activity`. The long form adds `branch`, `commit`, `base_layer`,
+`activity`. The mount's own failure comes first on FUSE (#1426): a FUSE mount that a
+failed kernel request stopped answers every later request `EIO`, so it is
+`broken` with no `fix` whatever its `activity` (still reported: `uncertain`
+keeps `reason: unresolved`, every other activity is `reason: failed`),
+because a forced unmount is refused while the daemon retains that request;
+`workspace doctor` names the cause. An NFS export keeps serving when
+`work.retained` is above zero and is not read as stopped. The long form adds
+`branch`, `commit`, `base_layer`,
 `branch_head`, `activity`, `overlay` (`{inode_count, entry_count}`),
 `pending_merge` and `writeback` (whether the mount's negotiated kernel
 profile has the writeback cache). For a writeback Workspace the call first
@@ -862,7 +869,7 @@ layerfs workspace doctor <sandbox>:<name>
 layerfs.workspace.doctor("sandbox>:<name")
 ```
 
-Check whether the daemon lists the Workspace, whether its root is mounted and whether it retains an uncertain outcome or custody.
+Check whether the daemon lists the Workspace, whether its root is mounted and whether it retains an uncertain outcome, a stopped mount or custody: a mount a failed kernel request stopped is an error whose evidence names the cause (`stopped`).
 
 The [finding contract](../../control/doctor/findings.md) defines status, rollup, evidence and
 remedies. `--detail` includes all checked nodes. In the CLI, `--fail-on`

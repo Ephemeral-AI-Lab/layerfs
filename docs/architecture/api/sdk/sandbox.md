@@ -239,7 +239,9 @@ Reading never clears an `op`.
 Each Workspace is named by its handle `workspace` (`<sandbox>:<name>`), its
 `branch`, the exec ids `running` in it now and, when not ready, its `state`
 (`busy` with `op.name` `mount`, `commit` or `unmount`; `broken` with
-`fix: layerfs workspace unmount <workspace> --discard --force`). The long
+`fix: layerfs workspace unmount <workspace> --discard --force`, or with no
+`fix` when a failed kernel request stopped a FUSE mount — `reason: unresolved`
+for `uncertain`, `failed` otherwise, matching `workspace status`, #1426). The long
 row adds `path`, `commit`, `base_layer`, `mounted_at`, `branch_moved`,
 `pending_merge`, `commands` (`[{exec, started_at, program, tag, caller}]`; no
 argument or environment value is shown) and `id`. The Sandbox's long form
