@@ -33,6 +33,7 @@ pub use backend::sqlite::compact::{compact_op_status, CompactOpStatus};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use backend::sqlite::lifecycle::headroom::STORE_HEADROOM_BYTES;
 pub use backend::sqlite::lifecycle::heads::{heads_digest, read_heads};
+pub use backend::sqlite::lifecycle::lost::{lost, Losses, Lost};
 pub use backend::sqlite::lifecycle::reclamation::{SpaceReclamation, RECLAMATION_PAGE_LIMIT};
 pub(crate) use backend::sqlite::objects::provider as storage_provider;
 pub use backend::sqlite::session::connection::{ConnectionProfile, SqlWork};

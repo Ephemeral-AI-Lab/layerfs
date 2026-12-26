@@ -782,7 +782,10 @@ layerfs backup test-write lab
   `Unsupported` on a host with none): a new Store, or one that replaces an
   idle Store there. Replacing a Store
   that changed since its last backup or restore through that bucket is
-  `Conflict`; one that a process holds open, or one of whose projects has a
+  `Conflict`, and so is, in builds after 2.0.1, a file that lacks something the
+  Store holds (an older file, or one that went another way): nothing is
+  replaced, and the `fix` restores the file under a new name; 2.0.1 and older
+  replace the Store with such a file without a word; a Store that a process holds open, or one of whose projects has a
   running Sandbox, is `InUse`. A Store on another machine is `Unsupported`
   (`store move <store> macos-host` first). Progress: `check`, `download`,
   `verify`, `install`. Short: `{projects}`, or `{"ok":true}` for an empty

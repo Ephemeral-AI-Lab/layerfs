@@ -3,6 +3,7 @@ mod family;
 mod invariants;
 mod lost_reply;
 mod not_listed;
+mod older_file;
 mod progress;
 mod refusals;
 mod requests;
@@ -11,4 +12,6 @@ mod root;
 mod rotate;
 mod tree;
 mod unchanged;
+#[path = "../support/upgrade.rs"]
+mod upgrade;
 mod visibility;
