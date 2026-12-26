@@ -294,8 +294,16 @@ fn diff(value: &SdkValue, scoped: bool) -> String {
             _ => (old_path.as_str(), new_path.as_str()),
         };
         let groups = groups(&lines);
-        // a change of metadata only has no line to show
+        // a change of metadata only has no line to show; an added or removed
+        // empty file has a single empty row and still needs a zero-line hunk
+        // so `file apply --patch` recreates or removes it
         if groups.is_empty() {
+            let empty_file = matches!(item.get_text("change"), Some("added" | "removed"))
+                && rows.len() == 1
+                && rows[0].1.is_empty();
+            if empty_file {
+                let _ = writeln!(out, "--- {from}\n+++ {to}\n@@ -0,0 +0,0 @@");
+            }
             continue;
         }
         let _ = writeln!(out, "--- {from}\n+++ {to}");
