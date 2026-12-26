@@ -5,6 +5,9 @@
 //! Nothing runs: a stand-in daemon answers Hello and Status, records what it
 //! was sent, and drops the connection on a ForceUnmount when the scenario
 //! asks for a lost answer.
+//!
+//! The stand-in's Status also stands for a mount a failed kernel request
+//! stopped (#1426): `workspace.status` reads that mount as broken.
 use layerfs_content::ObjectId;
 use layerfs_history::{
     BranchId, BranchRecord, BranchSnapshot, CommitId, HistoryName, LayerId, LayerStackId,
@@ -13,7 +16,7 @@ use layerfs_history::{
 use layerfs_home::{disk::paths, secret::keys};
 use layerfs_protocol::daemon::{
     Activity, Answer, Call as ControlCall, ControlCode, ControlRefusal, DaemonPhase, DaemonStatus,
-    MountPhase, MountReceipt, MountStatus, ReadyMount, Reply, Request, WorkspaceStatus,
+    MountPhase, MountReceipt, MountStatus, MountWork, ReadyMount, Reply, Request, WorkspaceStatus,
     WorkspaceToken,
 };
 use layerfs_protocol::duplex;
@@ -25,7 +28,8 @@ use layerfs_sandbox::route::daemon::channel::pool::{Controls, Dial};
 use layerfs_sandbox::route::machine::{Call, Host, Message};
 use layerfs_store::data::project::record::discovery as records;
 use layerfs_workspace::machine::serve;
-use layerfs_workspace::route::dispatch;
+use layerfs_workspace::machine::values;
+use layerfs_workspace::{answers, route::dispatch};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -46,6 +50,8 @@ type Sent = Arc<Mutex<Vec<&'static str>>>;
 struct Mode {
     missing: bool,
     unattached: bool,
+    /// Answer Status with a mount that stopped on a retained kernel request.
+    stopped: bool,
     /// Flip Status to Missing, then drop the connection without answering:
     /// the daemon completed the force but its answer was lost.
     process_then_drop: bool,
@@ -135,6 +141,20 @@ fn unattached() -> MountStatus {
     }
 }
 
+/// A mount a failed kernel request stopped: still `Ready` on the wire, it
+/// retains that request and refuses every later one.
+fn stopped() -> MountStatus {
+    MountStatus {
+        phase: MountPhase::Ready,
+        ready: ready().ready,
+        detached: false,
+        work: Some(MountWork {
+            retained: 1,
+            ..Default::default()
+        }),
+    }
+}
+
 fn refused(code: ControlCode, phase: &str) -> ControlRefusal {
     ControlRefusal {
         code,
@@ -177,11 +197,21 @@ fn serve(stream: TcpStream, mode: Arc<Mutex<Mode>>, seen: Sent) {
                 let state = *mode.lock().unwrap();
                 if state.missing {
                     Reply::Refused(refused(ControlCode::Missing, "status:probe"))
+                } else if state.stopped {
+                    Reply::Status(Box::new(status(Some(stopped()))))
                 } else if state.unattached {
                     Reply::Status(Box::new(status(Some(unattached()))))
                 } else {
                     Reply::Status(Box::new(status(Some(ready()))))
                 }
+            }
+            // the changed-path read that follows a `workspace.status`
+            Request::Sdk(call) if call.method == "backend.daemon.workspace.list_changed" => {
+                Reply::Sdk(SdkValue::map([
+                    ("entries", SdkValue::List(Vec::new())),
+                    ("partial", SdkValue::Bool(false)),
+                    ("next", SdkValue::Null),
+                ]))
             }
             Request::ForceUnmount { .. } => {
                 note("force");
@@ -513,6 +543,74 @@ fn owner_failure_after_departure_reports_failure_and_clears_mount() {
         *sent.lock().unwrap(),
         ["force"],
         "a terminal mount is not dialed again"
+    );
+    cleanup(&home);
+}
+
+/// #1426: a mount that stopped on a retained kernel request has a daemon
+/// whose activity still reads `Idle`, while every later kernel request is
+/// refused. Its status is broken `failed` with no fix: retained request
+/// custody is not forceable. A serving mount reads as before.
+#[test]
+fn a_stopped_mount_is_broken_failed_with_no_fix() {
+    let broken = |answer: &SdkValue| {
+        assert_eq!(answer.get_text("state"), Some("broken"), "{answer:?}");
+        assert_eq!(answer.get_text("reason"), Some("failed"));
+        assert_eq!(answer.get("fix"), Some(&SdkValue::Null));
+        assert_eq!(answer.get("op"), Some(&SdkValue::Null));
+        assert_eq!(answer.get_text("activity"), Some("idle"));
+    };
+    let stopped = values::status(&status(Some(stopped())), None);
+    assert_eq!(stopped.get("mountStopped"), Some(&SdkValue::Bool(true)));
+    broken(&answers::status(&stopped, "s1:agent"));
+    let serving = values::status(&status(Some(ready())), None);
+    assert_eq!(serving.get("mountStopped"), Some(&SdkValue::Bool(false)));
+    assert_eq!(
+        answers::status(&serving, "s1:agent").get_text("state"),
+        Some("ready")
+    );
+
+    // An NFS export (`abi_major == 0`) keeps serving when `work.retained > 0`:
+    // it is never read as a stopped mount, and `LocalFailure` keeps its fix.
+    let mut nfs_ready = ready();
+    if let Some(ready) = nfs_ready.ready.as_mut() {
+        ready.receipt.abi_major = 0;
+        ready.receipt.abi_minor = 0;
+    }
+    nfs_ready.work = Some(MountWork {
+        retained: 1,
+        ..Default::default()
+    });
+    let nfs_idle = values::status(&status(Some(nfs_ready.clone())), None);
+    assert_eq!(nfs_idle.get("mountStopped"), Some(&SdkValue::Bool(false)));
+    assert_eq!(
+        answers::status(&nfs_idle, "s1:agent").get_text("state"),
+        Some("ready")
+    );
+    let mut nfs_failed_status = status(Some(nfs_ready));
+    nfs_failed_status.activity = Activity::LocalFailure;
+    let nfs_failed = answers::status(&values::status(&nfs_failed_status, None), "s1:agent");
+    assert_eq!(nfs_failed.get_text("state"), Some("broken"));
+    assert_eq!(
+        nfs_failed.get_text("fix"),
+        Some("layerfs workspace unmount s1:agent --force")
+    );
+
+    // The same read over the daemon's wire answer.
+    let (home, _, mode, _) = mounted("stopped");
+    let over = || {
+        serve::status_with(
+            &host(&home),
+            (Some(MOUNT), serve::Listing::default()),
+            &mut |_, _| None,
+        )
+    };
+    mode.lock().unwrap().stopped = true;
+    broken(&answers::status(&over().unwrap(), "s1:agent"));
+    mode.lock().unwrap().stopped = false;
+    assert_eq!(
+        answers::status(&over().unwrap(), "s1:agent").get_text("state"),
+        Some("ready")
     );
     cleanup(&home);
 }

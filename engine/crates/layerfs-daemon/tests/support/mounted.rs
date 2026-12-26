@@ -101,14 +101,56 @@ impl Harness {
         branch: BranchId,
         profile: layerfs_overlay::ProfileConfig,
     ) -> Self {
-        Self::with_profile_command(store, directory, branch, profile, (COMMAND, COMMAND))
+        Self::with_profile_command_mounting(
+            store,
+            directory,
+            branch,
+            profile,
+            (COMMAND, COMMAND),
+            layerfs_fuse::mount::Mounting::Direct,
+        )
+    }
+    /// [`Self::with_command`] using an explicit kernel mount route (`Direct` or
+    /// `User` via `fusermount3`).
+    pub fn with_mounting(
+        store: Arc<Store>,
+        directory: &Path,
+        branch: BranchId,
+        command: (u32, u32),
+        mounting: layerfs_fuse::mount::Mounting,
+    ) -> Self {
+        Self::with_profile_command_mounting(
+            store,
+            directory,
+            branch,
+            layerfs_overlay::ProfileConfig::default(),
+            command,
+            mounting,
+        )
     }
     fn with_profile_command(
         store: Arc<Store>,
         directory: &Path,
         branch: BranchId,
         profile: layerfs_overlay::ProfileConfig,
+        command: (u32, u32),
+    ) -> Self {
+        Self::with_profile_command_mounting(
+            store,
+            directory,
+            branch,
+            profile,
+            command,
+            layerfs_fuse::mount::Mounting::Direct,
+        )
+    }
+    fn with_profile_command_mounting(
+        store: Arc<Store>,
+        directory: &Path,
+        branch: BranchId,
+        profile: layerfs_overlay::ProfileConfig,
         (command_uid, command_gid): (u32, u32),
+        mounting: layerfs_fuse::mount::Mounting,
     ) -> Self {
         let serial = Serial::take();
         let owner = Owner::start(
@@ -130,7 +172,7 @@ impl Harness {
                 ready_wait: Duration::from_secs(3),
                 drain_wait: Duration::from_secs(3),
                 control: layerfs_fuse::mount::CONTROL.into(),
-                mounting: layerfs_fuse::mount::Mounting::Direct,
+                mounting,
             })
             .unwrap(),
         );

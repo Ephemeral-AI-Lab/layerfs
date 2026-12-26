@@ -93,6 +93,7 @@ fn workspaces_name_branches_beyond_the_first_page() {
         binding,
         activity: "idle",
         mounted: true,
+        mount_stopped: false,
         directory: Some("/workspaces/4".into()),
         dirty: None,
         pending_merge: false,
@@ -111,6 +112,7 @@ fn workspaces_name_branches_beyond_the_first_page() {
         workspaces[0].get("headMovedSinceMount"),
         Some(&SdkValue::Bool(true))
     );
+    assert_eq!(workspaces[0].get("mountStopped"), None);
     fixture.cleanup();
 }
 
@@ -152,6 +154,7 @@ fn the_workspaces_alone_are_the_snapshot_s_workspaces() {
         binding,
         activity: "idle",
         mounted: true,
+        mount_stopped: n == 1,
         directory: Some(format!("/workspaces/{n}")),
         dirty: Some((n as u64, 2)),
         pending_merge: n % 2 == 1,
@@ -184,6 +187,11 @@ fn the_workspaces_alone_are_the_snapshot_s_workspaces() {
         ["workspace-1", "workspace-2", "workspace-3", "workspace-4"]
     );
     assert_eq!(names(&alone, "workspaces", "branch")[2], "b70");
+    let Some(SdkValue::List(listed)) = alone.get("workspaces") else {
+        panic!("{alone:?}")
+    };
+    assert_eq!(listed[0].get("mountStopped"), Some(&SdkValue::Bool(true)));
+    assert_eq!(listed[1].get("mountStopped"), None);
     let SdkValue::Map(fields) = &alone else {
         panic!("{alone:?}")
     };

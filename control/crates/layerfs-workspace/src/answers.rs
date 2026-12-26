@@ -138,13 +138,24 @@ fn snake(word: &str) -> String {
 }
 
 /// A Workspace's state from its daemon's `activity` (as `sandbox.get`
-/// reads it): `idle` is ready; attaching, committing and closing are busy
+/// reads it) and whether a failed kernel request stopped its mount:
+/// `idle` is ready; attaching, committing and closing are busy
 /// with that operation, in the `phase` and since `since_ms` the daemon's
 /// changed-path read names; without them, the activity's own phase word
-/// and no time.
-/// `uncertain` is broken `unresolved` and `local_failure` broken `failed`,
-/// each fixed by a forced unmount of handle `ws`.
-pub fn state(activity: &str, phase: Option<&str>, since_ms: Option<i64>, ws: &str) -> State {
+/// and no time. A stopped mount is broken with no fix whatever its
+/// `activity`: it serves nothing, and a forced unmount is refused while
+/// the daemon retains its request; `workspace doctor` names the cause.
+/// `uncertain` keeps `reason: unresolved` and every other activity is
+/// `failed`. When the mount is still serving, `uncertain` is broken
+/// `unresolved` and `local_failure` broken `failed`, each fixed by a
+/// forced unmount of handle `ws`.
+pub fn state(
+    activity: &str,
+    stopped: bool,
+    phase: Option<&str>,
+    since_ms: Option<i64>,
+    ws: &str,
+) -> State {
     let busy = |name: &str, first: &str| State::Busy {
         name: name.to_owned(),
         phase: phase.unwrap_or(first).to_owned(),
@@ -155,11 +166,12 @@ pub fn state(activity: &str, phase: Option<&str>, since_ms: Option<i64>, ws: &st
         ws = shell_word(ws)
     );
     match activity {
+        "uncertain" => State::broken(Reason::Unresolved, (!stopped).then_some(fix.as_str())),
+        "local_failure" => State::broken(Reason::Failed, (!stopped).then_some(fix.as_str())),
+        _ if stopped => State::broken(Reason::Failed, None),
         "attaching" => busy("mount", "attach"),
         "committing" => busy("commit", "publish"),
         "closing" => busy("unmount", "close"),
-        "uncertain" => State::broken(Reason::Unresolved, Some(&fix)),
-        "local_failure" => State::broken(Reason::Failed, Some(&fix)),
         _ => State::Ready,
     }
 }
@@ -197,7 +209,9 @@ pub fn status(answer: &SdkValue, ws: &str) -> SdkValue {
         ),
     ];
     let since = answer.get_int("activitySinceMs");
-    let state = state(&activity, answer.get_text("activityPhase"), since, ws);
+    let stopped = answer.get_bool("mountStopped");
+    let phase = answer.get_text("activityPhase");
+    let state = state(&activity, stopped, phase, since, ws);
     let companions = state.fields();
     for key in ["state", "op", "reason", "fix"] {
         let value = (companions.iter())

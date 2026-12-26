@@ -145,6 +145,58 @@ fn a_status_says_whether_the_workspace_has_the_writeback_cache() {
     assert_eq!(cached.get_text("drain"), Some("/db.sqlite was renamed"));
 }
 
+/// A mount that a failed kernel request stopped is broken with no fix
+/// (#1426) whatever its `activity`: `uncertain` keeps `unresolved`, every
+/// other activity is `failed`, and no `--force` fix is named because the
+/// daemon refuses a forced unmount while it retains that request. An answer
+/// that does not say `mountStopped` (a worker of an earlier build) reads
+/// as before.
+#[test]
+fn a_stopped_mount_is_broken_failed_whatever_the_activity() {
+    let daemon = |activity: &str, stopped: SdkValue| {
+        answers::status(
+            &SdkValue::map([
+                ("baseLayer", SdkValue::text(LAYER)),
+                ("activity", SdkValue::text(activity)),
+                ("mountStopped", stopped),
+            ]),
+            "box:agent",
+        )
+    };
+    for activity in ["Idle", "Attaching", "Committing", "Closing", "LocalFailure"] {
+        let answer = daemon(activity, SdkValue::Bool(true));
+        assert_eq!(answer.get_text("state"), Some("broken"), "{activity}");
+        assert_eq!(answer.get_text("reason"), Some("failed"), "{activity}");
+        assert_eq!(answer.get("fix"), Some(&SdkValue::Null), "{activity}");
+    }
+    let custody = daemon("Uncertain", SdkValue::Bool(true));
+    assert_eq!(custody.get_text("state"), Some("broken"));
+    assert_eq!(custody.get_text("reason"), Some("unresolved"));
+    assert_eq!(custody.get("fix"), Some(&SdkValue::Null));
+
+    assert_eq!(
+        daemon("Closing", SdkValue::Bool(false)).get_text("state"),
+        Some("busy")
+    );
+    assert_eq!(
+        daemon("Idle", SdkValue::Bool(false)).get_text("state"),
+        Some("ready")
+    );
+    for (activity, reason) in [("Uncertain", "unresolved"), ("LocalFailure", "failed")] {
+        let serving = daemon(activity, SdkValue::Bool(false));
+        assert_eq!(serving.get_text("state"), Some("broken"), "{activity}");
+        assert_eq!(serving.get_text("reason"), Some(reason), "{activity}");
+        assert_eq!(
+            serving.get_text("fix"),
+            Some("layerfs workspace unmount box:agent --force"),
+            "{activity}"
+        );
+    }
+    let older = status(SdkValue::Null, SdkValue::Null, SdkValue::Bool(false));
+    assert_eq!(older.get_text("state"), Some("ready"));
+    assert_eq!(older.get("fix"), Some(&SdkValue::Null));
+}
+
 /// `workspace commit --expected` compares with the head `branch get`
 /// answers (RC-A F2): the listed Branch's `commit`, which is the Layer it
 /// was forked at while it has no Commit of its own, and only for the
