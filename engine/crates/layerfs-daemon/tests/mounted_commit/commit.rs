@@ -8,7 +8,7 @@ use crate::model;
 use crate::mounted;
 use crate::mutating;
 use crate::rig;
-use layerfs_protocol::daemon::Activity;
+use layerfs_protocol::daemon::{Activity, Reply};
 use model::{assert_same, Flat, Seen, DIRECTORY, FILE, SYMLINK};
 use mounted::{until, COMMAND};
 use mutating::{counter, direct, Mapping};
@@ -240,6 +240,16 @@ fn r5_1_external_bash_changes_of_every_kind_are_committed_and_read_back_on_a_fre
     let expected = host(mount);
     every_kind_happened(&expected);
     let replay = rig.replay();
+    // The rig's own claim: a replay starts from the mounted base.
+    assert_same(&rig.base, &host(&replay), "a replay before any script");
+    assert!(kernel(&replay)
+        .values()
+        .all(|stat| (stat.uid, stat.gid) == (COMMAND, COMMAND)));
+    assert_eq!(
+        clocked(&rig.base, rig.started),
+        0,
+        "every base time is explicit"
+    );
     passed(&bash_in(COMMAND, &replay, EVERY_KIND), "script on the copy");
     let replayed = host(&replay);
     // Kind, mode, names per inode, bytes or target and alias classes of every
@@ -906,29 +916,6 @@ fn r5_9_stores_through_shared_mappings_are_committed_once_written_back() {
     rig.finish();
 }
 
-/// The rig's own claim that a replay starts from the mounted base.
-#[test]
-fn the_kernel_replay_starts_from_the_same_tree_as_the_mounted_base() {
-    let rig = Rig::new("r5-rig");
-    let replay = rig.replay();
-    assert_same(&rig.base, &host(&replay), "a replay before any script");
-    let table = kernel(&replay);
-    assert!(table
-        .values()
-        .all(|stat| (stat.uid, stat.gid) == (COMMAND, COMMAND)));
-    assert_eq!(
-        clocked(&rig.base, rig.started),
-        0,
-        "every base time is explicit"
-    );
-    println!(
-        "R5-RIG base_paths={} replay_paths={}",
-        rig.base.len(),
-        table.len()
-    );
-    rig.finish();
-}
-
 /// An mtime-only edit is a change (layerfs-project#387): the Commit beside
 /// it saves the live time, so history, the same mount and a fresh mount all
 /// show it. A later mode change to that file keeps it.
@@ -984,43 +971,27 @@ touch -d '2003-03-03 03:03:03.3 UTC' src/main.rs",
     let fresh = rig.mount(2);
     assert_same(&published, &host(root(&fresh)), "the fresh mount");
     assert_eq!(at(&host(root(&fresh)), "src/main.rs").mtime, TOUCHED);
-    rig.unmount(&fresh);
-    rig.finish();
-}
 
-/// #359 E10: after a Commit that saves an mtime-only change and a second
-/// Commit that finds the Branch up to date, nothing is uncommitted: an
-/// Unmount without `discard` is not refused.
-#[test]
-fn an_unmount_without_discard_succeeds_after_an_mtime_only_commit() {
-    use layerfs_protocol::daemon::{Reply, Request, UnmountControl};
-    let rig = Rig::new("e10-unmount");
-    let ready = rig.mount(1);
-    let mount = root(&ready);
+    // #359 E10: after a Commit that saves an mtime-only change and a second
+    // Commit that finds the Branch up to date, nothing is uncommitted: an
+    // Unmount without `discard` is not refused.
     passed(
         &bash_in(
             COMMAND,
-            mount,
-            "set -euo pipefail; umask 022; printf 'new\\n' > made.txt
-touch -d '2003-03-03 03:03:03.3 UTC' src/main.rs",
+            root(&fresh),
+            "set -euo pipefail; umask 022; printf 'new\\n' > again.txt
+touch -d '2004-04-04 04:04:04.4 UTC' src/main.rs",
         ),
-        "an mtime-only edit beside a real one",
+        "a second mtime-only edit beside a real one",
     );
-    rig.committed(ready.token, "E10 first");
-    rig.up_to_date(ready.token, "E10 again");
-    let done = rig
-        .harness
-        .service
-        .execute_control(&Request::Unmount(UnmountControl {
-            token: ready.token,
-            discard: false,
-        }))
-        .unwrap();
+    rig.committed(fresh.token, "E10 first");
+    rig.up_to_date(fresh.token, "E10 again");
+    let done = rig.harness.try_unmount_kept(fresh.token).unwrap();
     assert_eq!(
         done.reply,
-        Reply::Unmounted(ready.token),
+        Reply::Unmounted(fresh.token),
         "an Unmount without discard after an mtime-only Commit"
     );
-    assert!(mounted::mount_entry(&ready.directory).is_none());
+    assert!(mounted::mount_entry(&fresh.directory).is_none());
     rig.finish();
 }

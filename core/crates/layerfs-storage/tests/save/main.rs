@@ -40,6 +40,10 @@ mod settle_faults;
 mod support;
 mod trials_ahead;
 mod trials_and_waiting_records;
+#[allow(dead_code)]
+#[path = "../support/turn.rs"]
+mod turn;
+mod turns;
 mod unsettled_bases;
 mod unsettled_pages;
 mod unsettled_points;

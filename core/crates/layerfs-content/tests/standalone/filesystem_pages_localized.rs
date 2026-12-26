@@ -14,6 +14,7 @@ mod support;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
+use std::sync::OnceLock;
 
 use layerfs_content::filesystem::name::path::PathName;
 use layerfs_content::filesystem::tree::directory::codec::{decode_directory_page, DirectoryPage};
@@ -43,7 +44,7 @@ impl AuthenticatedObjects for Counted<'_> {
 }
 
 /// One table kind under the shared engine.
-trait Kind {
+trait Kind: Clone {
     type Key: Ord + Clone + std::fmt::Debug;
     type Value: PartialEq + std::fmt::Debug;
     const NAME: &'static str;
@@ -64,7 +65,9 @@ trait Kind {
     fn children(store: &TreeStore, root: ObjectId) -> Option<(u8, Vec<(u64, ObjectId)>)>;
 }
 
+#[derive(Clone)]
 struct Inodes;
+#[derive(Clone)]
 struct Names;
 
 impl Kind for Inodes {
@@ -76,13 +79,17 @@ impl Kind for Inodes {
         index + 1
     }
     fn value(payload: u64) -> InodeValue {
+        static METADATA: OnceLock<[ObjectId; 5]> = OnceLock::new();
+        let metadata = METADATA.get_or_init(|| {
+            [0, 1, 2, 3, 4].map(|which| synthetic(&format!("localized/metadata/{which}")))
+        });
         InodeValue {
             kind: InodeKind::RegularFile,
             namespace_ref_count: 1 + payload % 3,
             content_root: synthetic(&format!("localized/content/{payload}")),
-            metadata_root: layerfs_content::object::inode_leaf::InodeMetadata::Root(synthetic(
-                &format!("localized/metadata/{}", payload % 5),
-            )),
+            metadata_root: layerfs_content::object::inode_leaf::InodeMetadata::Root(
+                metadata[(payload % 5) as usize],
+            ),
         }
     }
     fn apply(
@@ -212,6 +219,7 @@ struct Applied {
 }
 
 /// One evolving table, its model and the digest of everything it produced.
+#[derive(Clone)]
 struct Tree<K: Kind> {
     store: TreeStore,
     root: ObjectId,
@@ -550,7 +558,8 @@ fn beneath<K: Kind>(tree: &Tree<K>) -> Vec<Vec<u64>> {
 /// Whole children of the root removed around children no change reaches, and
 /// children of the root left too small to stand alone. Every case starts from
 /// the built tree again; the cases share one digest.
-fn edges<K: Kind>(tree: &mut Tree<K>, rows: u64) {
+fn edges<K: Kind>(tree: &mut Tree<K>) {
+    let built = tree.clone();
     let children = beneath(tree).len();
     let middle = children / 2;
     // Which children keep every row, and how many rows each other child keeps.
@@ -566,7 +575,7 @@ fn edges<K: Kind>(tree: &mut Tree<K>, rows: u64) {
         (&[1], 40),
     ];
     for (untouched, kept) in cases {
-        let mut case = Tree::<K>::build(rows);
+        let mut case = built.clone();
         let mut batch = BTreeMap::new();
         for (child, indices) in beneath(&case).into_iter().enumerate() {
             if untouched.contains(&child) {
@@ -712,16 +721,15 @@ const RECORDED: &[(&str, &str)] = &[
     ),
 ];
 
-fn family<K: Kind>(shape: &str, rows: u64, name: &str, seed: u64) -> (String, String) {
-    let mut tree = Tree::<K>::build(rows);
-    tree.check();
+fn family<K: Kind>(shape: &str, built: &Tree<K>, name: &str, seed: u64) -> (String, String) {
+    let mut tree = built.clone();
     let mut stream = Stream(seed);
     match name {
         "scattered" => scattered(&mut tree, &mut stream),
         "dense" => dense(&mut tree, &mut stream),
         "insert-heavy" => insert_heavy(&mut tree, &mut stream),
         "delete-heavy" => delete_heavy(&mut tree, &mut stream),
-        _ => edges(&mut tree, rows),
+        _ => edges(&mut tree),
     }
     (
         format!("{}/{shape}/{name}", K::NAME),
@@ -732,13 +740,15 @@ fn family<K: Kind>(shape: &str, rows: u64, name: &str, seed: u64) -> (String, St
 fn families<K: Kind>() {
     let mut produced = Vec::new();
     for (shape, rows, depth) in SHAPES {
-        assert_eq!(Tree::<K>::build(rows).depth(), depth, "{shape}");
+        let built = Tree::<K>::build(rows);
+        assert_eq!(built.depth(), depth, "{shape}");
+        built.check();
         for (number, name) in FAMILIES.into_iter().enumerate() {
             // The largest shape runs the families that reach its branch pages.
             if shape == "wide" && matches!(name, "dense" | "insert-heavy") {
                 continue;
             }
-            produced.push(family::<K>(shape, rows, name, 0x5EED_0000 + number as u64));
+            produced.push(family(shape, &built, name, 0x5EED_0000 + number as u64));
         }
     }
     for (label, digest) in &produced {

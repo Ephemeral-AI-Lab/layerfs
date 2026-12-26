@@ -283,7 +283,7 @@ fn a_peer_taking_the_body_in_a_trickle_fails_the_request() {
     });
     let started = Instant::now();
     let error = upload(
-        client(&endpoint, Duration::from_secs(1), 64 * MIB),
+        client(&endpoint, Duration::from_millis(300), 64 * MIB),
         file("trickle", 32 * MIB),
     )
     .unwrap_err();

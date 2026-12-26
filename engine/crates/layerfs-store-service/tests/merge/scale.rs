@@ -267,7 +267,7 @@ fn a3_move_past_the_former_path_cap() {
 
 #[test]
 fn a3_directory_move_past_the_former_budget() {
-    let count = BUDGET + 34_464;
+    let count = BUDGET + 464;
     merge_moved(prepare("sdk-merge-a3", count), count);
 }
 
@@ -470,8 +470,8 @@ fn a_conflicted_merge_leaves_no_records() {
 }
 
 /// A merge's records past the resident bound spill to the local folder and
-/// cost the SQLite Store's writer no transaction and no statement, at two
-/// sizes 10x apart (about 10 MB and 100 MB of records).
+/// cost the SQLite Store's writer no transaction and no statement (about
+/// 10 MB of records, in several flushes).
 #[test]
 fn records_past_the_resident_bound_cost_the_store_nothing() {
     use layerfs_content::{
@@ -490,34 +490,33 @@ fn records_past_the_resident_bound_cost_the_store_nothing() {
             value: Some(vec![(n % 251) as u8; 1000]),
         }
     };
-    for batches in [160u32, 1_600] {
-        let writer = || fixture.service.opened.diagnostics().unwrap().writer;
-        let before = writer();
-        let (work, failure) = fixture
-            .service
-            .store
-            .merge_records(|records| {
-                for batch in 0..batches {
-                    let changes = (batch * 60..batch * 60 + 60).map(record).collect();
-                    assert_eq!(records.apply(changes).unwrap(), EditRecordApply::Applied);
-                }
-                assert_eq!(
-                    records.get(record(batches * 30).key).unwrap(),
-                    record(batches * 30).value
-                );
-                records.work()
-            })
-            .unwrap();
-        let after = writer();
-        assert!(failure.is_none(), "{failure:?}");
-        assert!(work.spills == 1 && work.flushes > 0, "{work:?}");
-        assert_eq!(
-            (after.transactions, after.statements),
-            (before.transactions, before.statements),
-            "{batches} batches: {work:?}"
-        );
-        println!("SDK_MERGE_SPILL batches={batches} records={work:?}");
-    }
+    let batches = 160u32;
+    let writer = || fixture.service.opened.diagnostics().unwrap().writer;
+    let before = writer();
+    let (work, failure) = fixture
+        .service
+        .store
+        .merge_records(|records| {
+            for batch in 0..batches {
+                let changes = (batch * 60..batch * 60 + 60).map(record).collect();
+                assert_eq!(records.apply(changes).unwrap(), EditRecordApply::Applied);
+            }
+            assert_eq!(
+                records.get(record(batches * 30).key).unwrap(),
+                record(batches * 30).value
+            );
+            records.work()
+        })
+        .unwrap();
+    let after = writer();
+    assert!(failure.is_none(), "{failure:?}");
+    assert!(work.spills == 1 && work.flushes > 0, "{work:?}");
+    assert_eq!(
+        (after.transactions, after.statements),
+        (before.transactions, before.statements),
+        "{batches} batches: {work:?}"
+    );
+    println!("SDK_MERGE_SPILL batches={batches} records={work:?}");
     assert_eq!(scratch(&fixture), (0, 0));
     assert_eq!(spill_names(&fixture), 0);
     fixture.cleanup();

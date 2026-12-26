@@ -323,7 +323,7 @@ fn free_text_credentials_content_and_json_are_byte_counts() {
         "store.connect",
         &[
             ("store", t("pg")),
-            ("url", t("postgres://db.internal/x")),
+            ("url", t("postgres://127.0.0.1:1/x")),
             ("user", t("app")),
             ("password", t("hunter2")),
         ],

@@ -122,7 +122,7 @@ fn edits_of_stored_files() {
     assert_eq!(
         stores_and_asks("stored", &objects),
         "inserted 210 prefix 10 packs 200 sent 6 locates 9 pack reads 3 placed \
-         0fd34afc2d6fed5a75370df5a5a29d046cb9808564b41ddd19f2b236c13e9304"
+         6253a0b3b67ca26760394a368cb7ceb77c67b85a0bf6c0d277c8f561e464c264"
     );
 }
 
@@ -137,7 +137,7 @@ fn similar_files_of_the_same_save() {
     assert_eq!(
         stores_and_asks("similar", &objects),
         "inserted 210 prefix 10 packs 200 sent 6 locates 8 pack reads 1 placed \
-         4e0165e2fef4c8a1e4a134e4abbeb60dddb6d54dcb36ce5c2c4b445ff6320a40"
+         5c4c0c0beeffc792c9ea40ef5089d5af9ac2288e169844add5721280ea1a63eb"
     );
 }
 
@@ -152,7 +152,7 @@ fn files_declared_on_one_of_the_same_save() {
     assert_eq!(
         stores_and_asks("declared", &objects),
         "inserted 211 prefix 11 packs 200 sent 10 locates 8 pack reads 1 placed \
-         67fa307a1e6231f389fc1bcc46c89ca24cfaf007aed6f06a9b2bc8b2f53fdd08"
+         7a94c9af9979954893aeb05f49061258c33163ea5e0086701d2c8ff179555c95"
     );
 }
 

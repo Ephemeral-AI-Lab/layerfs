@@ -41,7 +41,7 @@ const SLOTS: u16 = 2;
 /// How long a caller that is to get its turn may wait for it.
 const WAIT: Duration = Duration::from_secs(20);
 /// How long a caller that is to get none waits.
-const SHORT: Duration = Duration::from_millis(600);
+const SHORT: Duration = Duration::from_millis(300);
 
 struct Process(Child);
 impl Drop for Process {

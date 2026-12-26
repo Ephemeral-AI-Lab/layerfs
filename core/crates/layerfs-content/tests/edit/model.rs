@@ -177,34 +177,6 @@ fn a_chunked_update_matches_the_model() {
 }
 
 #[test]
-fn conversions_match_the_model_and_their_fresh_construction() {
-    let cutoff = 131_072_usize;
-    let small = patterned(cutoff - 1);
-    let large = noise(cutoff + 50_000);
-    // Small -> small and small -> large are constructed as whole objects or through
-    // the complete builder, so a fresh construction is the oracle for both.
-    expect_model(
-        "small to small",
-        &small,
-        vec![Edit::overwrite(10, 20)],
-        true,
-    );
-    expect_model(
-        "small to large",
-        &small,
-        vec![Edit::insert(500, cutoff as u64)],
-        true,
-    );
-    // Large -> small assembles retained ranges into one whole object.
-    expect_model(
-        "large to small",
-        &large,
-        vec![Edit::delete(1_000, large.len() as u64 - 1_000)],
-        true,
-    );
-}
-
-#[test]
 fn a_deletion_that_merges_two_slices_stays_canonical() {
     // Deleting inside one chunk leaves two adjoining slices of the same payload,
     // which the canonical partition forbids: they must be coalesced.

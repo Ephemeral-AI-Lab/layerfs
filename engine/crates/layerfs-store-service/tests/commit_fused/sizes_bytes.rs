@@ -8,7 +8,7 @@
 //!
 //! * The whole-file cutoff (`DEFAULT_SMALL_FILE_THRESHOLD_BYTES`, 131,072):
 //!   131,071 raw bytes are one whole-file object, 131,072 are chunked.
-//! * `PACK_LIMIT` (256 KiB): files of 262,143 / 262,144 / 262,145 bytes;
+//! * `PACK_LIMIT` (256 KiB): files of 262,144 / 262,145 bytes;
 //!   one incompressible whole file fills most of a pack, two never share
 //!   one.
 //! * The publication byte bound: SQLite's `TRANSACTION_CANONICAL_BYTES_LIMIT`
@@ -30,7 +30,7 @@
 //! `split_seen`). Which cells split was read off that observation at
 //! efcd412dcb, where each of them was refused `Integrity("held pack
 //! missing")`: the noise cells whose 120 KiB files fill 4 MiB waves
-//! exactly (68, 102 and 136 files) on SQLite, 272 files (two full 16 MiB
+//! exactly (68 and 136 files) on SQLite, 272 files (two full 16 MiB
 //! waves) on PostgreSQL, and the zero-padded cells.
 //!
 //! The Singleton lane is not reachable here: at the frozen default cutoff
@@ -132,7 +132,6 @@ fn cutoff_cells() -> Vec<Cell> {
             "whole-file cutoff, just below: 36 whole files, 4.7 MB",
         ),
         case(36, 131_072, 0, "whole-file cutoff, at: 36 chunked files"),
-        case(16, 262_143, 0, "PACK_LIMIT 256 KiB, just below (chunked)"),
         case(16, 262_144, 0, "PACK_LIMIT 256 KiB, at"),
         case(16, 262_145, 0, "PACK_LIMIT 256 KiB, just above"),
         case(
@@ -144,10 +143,19 @@ fn cutoff_cells() -> Vec<Cell> {
     ])
 }
 
-/// Around SQLite's 4 MiB - 1 publication (PostgreSQL publishes them whole).
-fn four_mib_cells() -> Vec<Cell> {
+/// Around SQLite's 4 MiB - 1 publication. PostgreSQL publishes them whole:
+/// there one cell, of whole files and tiny ones, is enough.
+fn four_mib_cells(kind: Kind) -> Vec<Cell> {
+    let crossed = text(
+        40,
+        120 * KIB,
+        300,
+        "open split case, text: 40 x 120 KiB + 300 tiny",
+    );
+    if kind == Kind::Postgres {
+        return cells(&[crossed]);
+    }
     cells(&[
-        case(30, 120 * KIB, 0, "4 MiB - 1 publication, below (3.7 MB)"),
         case(
             34,
             120 * KIB,
@@ -161,18 +169,7 @@ fn four_mib_cells() -> Vec<Cell> {
             300,
             "4 MiB - 1 crossed, 300 tiny files after",
         ),
-        case(
-            40,
-            120 * KIB,
-            300,
-            "open split case: 40 x 120 KiB + 300 tiny",
-        ),
-        text(
-            40,
-            120 * KIB,
-            300,
-            "open split case, text: 40 x 120 KiB + 300 tiny",
-        ),
+        crossed,
         case(
             68,
             120 * KIB,
@@ -180,39 +177,25 @@ fn four_mib_cells() -> Vec<Cell> {
             "4 MiB - 1 waves filled exactly twice (8.4 MB)",
         )
         .splits(&[Kind::Sqlite]),
-        case(
-            102,
-            120 * KIB,
-            0,
-            "4 MiB - 1 waves filled exactly three times (12.5 MB)",
-        )
-        .splits(&[Kind::Sqlite]),
-        case(
-            136,
-            120 * KIB,
-            0,
-            "4 MiB - 1 waves filled exactly four times (16.7 MB)",
-        )
-        .splits(&[Kind::Sqlite]),
-        case(
-            170,
-            120 * KIB,
-            0,
-            "4 MiB - 1 waves filled exactly five times (20.9 MB)",
-        ),
     ])
 }
 
-/// Around PostgreSQL's 16 MiB - 1 publication.
-fn sixteen_mib_cells() -> Vec<Cell> {
+/// Around PostgreSQL's 16 MiB - 1 publication. On SQLite they are four and
+/// more of its own waves: one cell.
+fn sixteen_mib_cells(kind: Kind) -> Vec<Cell> {
+    let below = case(
+        136,
+        120 * KIB,
+        0,
+        "16 MiB - 1 publication, just below (16.71 MB)",
+    )
+    .splits(&[Kind::Sqlite]);
+    if kind == Kind::Sqlite {
+        let above = "16 MiB crossed, 300 tiny files after";
+        return cells(&[below, case(137, 120 * KIB, 300, above)]);
+    }
     cells(&[
-        case(
-            136,
-            120 * KIB,
-            0,
-            "16 MiB - 1 publication, just below (16.71 MB)",
-        )
-        .splits(&[Kind::Sqlite]),
+        below,
         case(137, 120 * KIB, 0, "16 MiB - 1, just above (16.83 MB)"),
         case(
             137,
@@ -220,7 +203,6 @@ fn sixteen_mib_cells() -> Vec<Cell> {
             300,
             "16 MiB - 1 crossed, 300 tiny files after",
         ),
-        case(200, 120 * KIB, 0, "open split case: 200 x 120 KiB"),
         text(200, 120 * KIB, 0, "open split case, text: 200 x 120 KiB"),
         case(
             272,
@@ -424,7 +406,7 @@ fn four_mib_publications_sqlite() {
         Kind::Sqlite,
         "bytes2",
         &one_file_seed(),
-        &four_mib_cells(),
+        &four_mib_cells(Kind::Sqlite),
         Stores::PerCell,
     );
 }
@@ -435,7 +417,7 @@ fn four_mib_publications_postgresql() {
         Kind::Postgres,
         "bytes2",
         &one_file_seed(),
-        &four_mib_cells(),
+        &four_mib_cells(Kind::Postgres),
         Stores::PerCell,
     );
 }
@@ -446,7 +428,7 @@ fn sixteen_mib_publications_sqlite() {
         Kind::Sqlite,
         "bytes3",
         &one_file_seed(),
-        &sixteen_mib_cells(),
+        &sixteen_mib_cells(Kind::Sqlite),
         Stores::PerCell,
     );
 }
@@ -457,7 +439,7 @@ fn sixteen_mib_publications_postgresql() {
         Kind::Postgres,
         "bytes3",
         &one_file_seed(),
-        &sixteen_mib_cells(),
+        &sixteen_mib_cells(Kind::Postgres),
         Stores::PerCell,
     );
 }

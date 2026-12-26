@@ -322,7 +322,7 @@ fn write_outs_held_while_the_drain_s_fsync_fails() {
             expected: None,
         })));
     });
-    let early = receive.recv_timeout(Duration::from_secs(1)).ok();
+    let early = receive.recv_timeout(Duration::from_millis(300)).ok();
     println!(
         "WB_STALE held: Commit returned while held: {}",
         early.is_some()

@@ -1,24 +1,23 @@
 //! Real kernel mounts: the low-water early serial refill of owner ruling P-1
 //! (R8b track P-A).
 //!
-//! `mounted_failure_scope.rs` holds the exhaustion half: a create that finds
+//! `mounted/failure_scope.rs` holds the exhaustion half: a create that finds
 //! no local range under a held Store writer is `EAGAIN` with no effect. This
 //! file holds the other half. With an explicit low-water just below the
-//! refill window, the second create of a Workspace is already below it:
+//! refill window, the second create of a Workspace is already below it (the
+//! single early attempt of an undisturbed create, and none with low-water 0,
+//! are `observed_application.rs` of `layerfs-sandbox` and the allocator tests
+//! of `layerfs-vfs`):
 //!
-//! - it makes exactly one early reservation attempt and succeeds;
 //! - while a real external process holds the Store's SQLite writer, that one
 //!   attempt is refused, the create still succeeds with its exact effect and
 //!   makes no second attempt; a later create makes its own single attempt,
 //!   and once the peer has released it succeeds and extends the range;
-//! - with low-water 0 on the same shape no early attempt is made at all: the
-//!   next reservation is the one of the create that finds the range
-//!   exhausted;
 //! - while the Store is full, an early attempt is refused the same way, and
 //!   the create that finds the range exhausted is `ENOSPC` with no effect;
 //!   the mount serves on, and with room again the create succeeds.
 //!
-//! As in `mounted_failure_scope.rs`, the Store is composed from the same
+//! As in `mounted/failure_scope.rs`, the Store is composed from the same
 //! public pieces `open_store` composes, so that the test keeps the writable
 //! session and counts reservations at the public History port. Every call is
 //! forwarded to the real provider, except a reservation while the test says
@@ -69,7 +68,7 @@ const HELD_WAIT: Duration = Duration::from_secs(2);
 const LOW: u64 = SERIAL_REFILL - 1;
 
 /// The real catalog, with every serial reservation and its answer recorded.
-/// Copied from `mounted_failure_scope.rs`.
+/// Copied from `mounted/failure_scope.rs`.
 mod counted {
     use layerfs_history::*;
     use layerfs_persistence::SqliteHandles;
@@ -453,86 +452,6 @@ fn first_window(checks: &mut Checks, fx: &Fx, mount: &Path) -> u64 {
 }
 
 #[test]
-fn the_second_create_below_an_explicit_low_water_makes_one_early_attempt_and_succeeds() {
-    let fx = Fx::new("low-a", LOW);
-    let ready = fx.harness.mount(1);
-    let mounted = Mounted(ready.directory.clone());
-    let mount = root(&ready).to_path_buf();
-    let token = ready.token;
-    let mut checks = Checks::default();
-    let names_before = names(&mount);
-    let start = first_window(&mut checks, &fx, &mount);
-
-    // 1,022 serials are left after this create's own: below 1,023.
-    let transactions_before = fx.write_transactions();
-    let second = create(&mount, "second.txt");
-    let attempts_second = fx.attempts();
-    let counted_second = fx.store.work().serial_reservations;
-    let transactions_second = fx.write_transactions();
-    // 2,045 are left: the next creates are above the low-water.
-    let third = create(&mount, "third.txt");
-    let fourth = create(&mount, "dir/fourth.txt");
-    let counts_after = fx.counts();
-    println!(
-        "PA low_water={LOW} second create: attempts={attempts_second:?} store_serial_reservations={counted_second} writer write_transactions {transactions_before} -> {transactions_second} | after two more creates: attempts={} store_serial_reservations={}",
-        counts_after.0, counts_after.1
-    );
-    expect!(
-        checks,
-        attempts_second.len() == 2 && counted_second == 2,
-        "the second create did not make exactly one early attempt: {attempts_second:?}, Store count {counted_second}"
-    );
-    expect!(
-        checks,
-        attempts_second.get(1).and_then(|attempt| attempt.reserved)
-            == Some((start + SERIAL_REFILL, SERIAL_REFILL)),
-        "the early attempt did not reserve the next window after {start}: {attempts_second:?}"
-    );
-    // The create used the range it found; the new window waits behind it.
-    created(
-        &mut checks,
-        "second create",
-        &second,
-        made(&mount, "second.txt"),
-        start + 1,
-    );
-    created(
-        &mut checks,
-        "third create",
-        &third,
-        made(&mount, "third.txt"),
-        start + 2,
-    );
-    created(
-        &mut checks,
-        "fourth create",
-        &fourth,
-        made(&mount, "dir/fourth.txt"),
-        start + 3,
-    );
-    expect!(
-        checks,
-        counts_after == (2, 2),
-        "a create above the low-water made a reservation attempt: {counts_after:?}"
-    );
-    let mut expected = names_before.clone();
-    expected.extend(["first.txt", "second.txt", "third.txt"].map(str::to_owned));
-    expected.sort();
-    let names_after = names(&mount);
-    expect!(
-        checks,
-        names_after == expected && names(&mount.join("dir")) == ["fourth.txt", "inherited.txt"],
-        "the directories after four creates: {names_after:?} {:?}",
-        names(&mount.join("dir"))
-    );
-
-    let clean = fx.unmount(token, "low-water early attempt");
-    drop(mounted);
-    fx.finish(clean);
-    checks.done("P-1 early attempt below the low-water");
-}
-
-#[test]
 fn an_early_attempt_refused_under_a_held_store_writer_leaves_the_create_successful() {
     let fx = Fx::new("low-b", LOW);
     let ready = fx.harness.mount(1);
@@ -809,109 +728,4 @@ fn a_full_store_refuses_a_create_that_needs_a_new_range_and_the_mount_serves_on(
     drop(mounted);
     fx.finish(clean);
     checks.done("a create on a full Store");
-}
-
-#[test]
-fn zero_low_water_makes_no_early_attempt_until_the_range_is_exhausted() {
-    let fx = Fx::new("low-d", 0);
-    let ready = fx.harness.mount(1);
-    let mounted = Mounted(ready.directory.clone());
-    let mount = root(&ready).to_path_buf();
-    let token = ready.token;
-    let mut checks = Checks::default();
-    let names_before = names(&mount);
-    let start = first_window(&mut checks, &fx, &mount);
-
-    // The same shape as above: a held writer and creates inside the range.
-    let held = HeldWriter::acquire(&fx.fixture.config.path);
-    let second = create(&mount, "held.txt");
-    let made_second = made(&mount, "held.txt");
-    let operation = fx.harness.service.operation(token).unwrap();
-    let taken = operation.ports().take_serial(operation.workspace());
-    drop(operation);
-    let counts_held = fx.counts();
-    held.release();
-    println!(
-        "PA low_water=0 held writer: create made={made_second:?} port take_serial={} | attempts={} store_serial_reservations={}",
-        brief(&taken),
-        counts_held.0,
-        counts_held.1
-    );
-    created(
-        &mut checks,
-        "create under the held writer",
-        &second,
-        made_second,
-        start + 1,
-    );
-    expect!(
-        checks,
-        matches!(&taken, Ok((serial, None)) if *serial == start + 2) && counts_held == (1, 1),
-        "an early attempt was made with low-water 0: {} {counts_held:?}",
-        brief(&taken)
-    );
-
-    // Three serials are consumed and `mkdir bulk` consumes the fourth. The
-    // rest of the window, to its last serial, is consumed without one
-    // further reservation attempt.
-    let rest = SERIAL_REFILL - 4;
-    let bulk = bash_in(
-        COMMAND,
-        &mount,
-        &format!("mkdir bulk && cd bulk && for n in $(seq 1 {rest}); do : > $n || exit 1; done"),
-    );
-    let counts_bulk = fx.counts();
-    let last = made(&mount, &format!("bulk/{rest}"));
-    let listed = names(&mount.join("bulk")).len() as u64;
-    // The window is exhausted: this create makes the one reservation.
-    let exhausted = create(&mount, "exhausted.txt");
-    let attempts_after = fx.attempts();
-    println!(
-        "PA low_water=0 window: {rest} further creates status={:?} names={listed} last={last:?} attempts={} store_serial_reservations={} | create on the exhausted range attempts={attempts_after:?}",
-        bulk.status.code(),
-        counts_bulk.0,
-        counts_bulk.1
-    );
-    expect!(
-        checks,
-        bulk.status.success()
-            && listed == rest
-            && last == Some((start + SERIAL_REFILL - 1, true, 0, COMMAND)),
-        "the creates to the end of the window: {:?} {:?} names={listed} last={last:?}",
-        bulk.status,
-        String::from_utf8_lossy(&bulk.stderr)
-    );
-    expect!(
-        checks,
-        counts_bulk == (1, 1),
-        "a reservation attempt was made before the range was exhausted: {counts_bulk:?}"
-    );
-    expect!(
-        checks,
-        attempts_after.len() == 2
-            && attempts_after[1].reserved == Some((start + SERIAL_REFILL, SERIAL_REFILL))
-            && fx.counts() == (2, 2),
-        "the create on the exhausted range did not make exactly one successful reservation: {attempts_after:?}"
-    );
-    created(
-        &mut checks,
-        "create on the exhausted range",
-        &exhausted,
-        made(&mount, "exhausted.txt"),
-        start + SERIAL_REFILL,
-    );
-    let mut expected = names_before.clone();
-    expected.extend(["bulk", "exhausted.txt", "first.txt", "held.txt"].map(str::to_owned));
-    expected.sort();
-    let names_after = names(&mount);
-    expect!(
-        checks,
-        names_after == expected,
-        "the root after the creates: {names_after:?}"
-    );
-
-    let clean = fx.unmount(token, "low-water 0");
-    drop(mounted);
-    fx.finish(clean);
-    checks.done("P-1 with low-water 0");
 }

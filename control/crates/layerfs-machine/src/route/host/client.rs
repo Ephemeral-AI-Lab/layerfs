@@ -18,7 +18,10 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const READY_WAIT: Duration = Duration::from_secs(10);
+/// How long starting a worker and management wait for its hello: 10 s.
+/// `LAYERFS_TEST_HOST_READY_MS` (hidden, for tests only) shortens it, and
+/// [`CALL_HELLO_WAIT`] with it.
+pub const READY_WAIT: Duration = Duration::from_secs(10);
 const TRANSFER_WAIT: Duration = Duration::from_secs(10);
 /// How often a caller that waits for a starting worker probes its socket:
 /// a probe is one `lstat` and at most one `connect`, and a worker binds a
@@ -29,7 +32,7 @@ const READY_POLL: Duration = Duration::from_millis(2);
 /// running worker: three times the start and management deadline, so a call
 /// queued behind 8 calls of ordinary length still gets a pool thread (§16.1
 /// C7), while a stopped or wedged worker gives a pre-send `Unavailable` (§11).
-const CALL_HELLO_WAIT: Duration = Duration::from_secs(30);
+pub const CALL_HELLO_WAIT: Duration = Duration::from_secs(30);
 /// Streamed writes the worker holds at once, running or waiting for a
 /// write thread: past it the write endpoint accepts no caller, which waits
 /// in its listen queue and, past [`CALL_HELLO_WAIT`], is refused
@@ -224,7 +227,9 @@ impl HostPaths {
         let control = endpoint == Endpoint::Control;
         let path = self.endpoint(endpoint);
         let began = Instant::now();
-        let end = began + READY_WAIT;
+        let ready = crate::test_wait("LAYERFS_TEST_HOST_READY_MS", READY_WAIT);
+        let call_hello = CALL_HELLO_WAIT.min(ready * 3);
+        let end = began + ready;
         let id = token()?;
         let request = request(op, args.take(), &id, &"0".repeat(CORRELATION_LEN));
         let request = layerfs_home::secret::wipe::Guard::new(request, secret);
@@ -256,7 +261,7 @@ impl HostPaths {
         let startup = startup.filter(|_| started);
         let queued = !control && !started;
         let hello_by = if queued {
-            Instant::now() + CALL_HELLO_WAIT
+            Instant::now() + call_hello
         } else {
             end
         };
@@ -264,7 +269,7 @@ impl HostPaths {
             host_check_peer(&stream)?;
             let hello = Self::read_hello(&stream, Some(hello_by)).map_err(|error| {
                 if queued && Instant::now() >= hello_by {
-                    let wait = CALL_HELLO_WAIT.as_secs();
+                    let wait = call_hello.as_secs();
                     unavailable(
                         "admission",
                         match endpoint {

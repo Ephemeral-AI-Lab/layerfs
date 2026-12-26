@@ -86,9 +86,8 @@ fn split(store: &MemoryMetadata) -> bool {
 
 /// Files of 45,000 bytes, unlike any other.
 pub(crate) fn medium(skip: usize, count: usize) -> Vec<FinalizedObject> {
-    let bytes = support::noise(45_000 * (skip + count + 1));
-    let files = bytes.chunks_exact(45_000).skip(skip + 1);
-    files
+    support::noise_at(45_000 * (skip + 1), 45_000 * count)
+        .chunks_exact(45_000)
         .map(|bytes| {
             let canonical = support::assembled_small_object(bytes);
             FinalizedObject::new(ObjectRole::WholeFile, canonical).unwrap()

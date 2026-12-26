@@ -468,12 +468,12 @@ fn worst_case_shapes_report_their_stored_rows_bytes_and_pages() {
         }
     });
     let large = shape(|file| {
-        for at in 0..512 {
+        for at in 0..64 {
             file.write(at * WINDOW as u64, &window);
         }
     });
     println!(
-        "R7_RUN_SHAPES (rows,bytes,pages) alternating={alternating:?} appends={appends:?} boundary_bytes={boundary_bytes:?} shrink_inside={shrink_inside:?} sparse_put={sparse_put:?} dense_2mib={dense:?} dense_64mib={large:?}"
+        "R7_RUN_SHAPES (rows,bytes,pages) alternating={alternating:?} appends={appends:?} boundary_bytes={boundary_bytes:?} shrink_inside={shrink_inside:?} sparse_put={sparse_put:?} dense_2mib={dense:?} dense_8mib={large:?}"
     );
     // (rows, bytes, pages) of each shape with one cell per row, measured at
     // 935fdc685 on this host, beside the rows and bytes stored now. No shape
@@ -493,8 +493,8 @@ fn worst_case_shapes_report_their_stored_rows_bytes_and_pages() {
         // above, beside the three other rows of the window.
         ("sparse put inside a row", sparse_put, (32, 131_583, 36), 6),
         ("dense 2 MiB", dense, (512, 2 << 20, 582), 64),
-        // Not measured before: 32 times the 2 MiB file's rows and pages.
-        ("dense 64 MiB", large, (16_384, 64 << 20, 32 * 582), 2_048),
+        // Not measured before: 4 times the 2 MiB file's rows and pages.
+        ("dense 8 MiB", large, (2_048, 8 << 20, 4 * 582), 256),
     ] {
         assert_eq!((now.0, now.1), (rows, before.1), "{name}");
         assert!(

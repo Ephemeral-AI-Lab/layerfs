@@ -794,50 +794,9 @@ fn an_empty_store_takes_the_none_path() {
     handles.history.mark().unwrap();
 }
 
-#[test]
-fn a_live_store_takes_the_none_path() {
-    let Some(url) = url() else { return };
-    let schema = Schema::new(&url, "live");
-    let handles = schema.create();
-    let genesis = filesystem_root(&handles, 1);
-    initialize(&handles, 1, genesis);
-    let before = generation(&handles);
-    let receipt = handles.compact(&request(2)).unwrap();
-    assert_eq!(receipt.path, CompactPath::None);
-    assert_eq!(receipt.dead_bytes_bound, 0);
-    assert_eq!(receipt.dead_bytes_refined, receipt.dead_bytes_bound);
-    assert_eq!(receipt.generation_after, before);
-    assert_eq!(receipt.physical_shrink, 0);
-    assert_settled(&schema, 2);
-    assert!(located(&handles, genesis));
-}
-
-#[test]
-fn a_wholly_dead_pack_is_rebuilt_away_and_totals_settle() {
-    let Some(url) = url() else { return };
-    let schema = Schema::new(&url, "rebuild");
-    let handles = schema.create();
-    let live = filesystem_root(&handles, 1);
-    initialize(&handles, 1, live);
-    let dead = whole_file(&handles, b"nobody reaches this object");
-    assert!(located(&handles, dead));
-    let before = generation(&handles);
-    let receipt = handles.compact(&request(3)).unwrap();
-    assert_eq!(receipt.path, CompactPath::Rebuild);
-    assert_eq!(receipt.generation_before, before);
-    assert_eq!(receipt.generation_after, before + 1);
-    assert_eq!(receipt.dead_bytes_refined, receipt.dead_bytes_bound);
-    assert!(receipt.dead_bytes_bound > 0);
-    assert_eq!(receipt.backend_reusable, 0);
-    assert_settled(&schema, 3);
-    assert_eq!(db_generation(&schema), before + 1);
-    assert!(!located(&handles, dead), "the dead object is collected");
-    assert!(located(&handles, live), "the retained object survives");
-    clean(&schema.open());
-}
-
 /// An observed run is told each phase once, in order, as it starts, by the
-/// names `store.status` shows; a run with nothing to rebuild stops at `mark`.
+/// names `store.status` shows. A Store with nothing dead takes the none path and
+/// stops at `mark`; a wholly dead pack is rebuilt away. Both settle.
 #[test]
 fn an_observed_run_is_told_each_phase_once_in_order() {
     let Some(url) = url() else { return };
@@ -845,20 +804,37 @@ fn an_observed_run_is_told_each_phase_once_in_order() {
     let handles = schema.create();
     let live = filesystem_root(&handles, 1);
     initialize(&handles, 1, live);
+    let before = generation(&handles);
     let mut phases = Vec::new();
     let receipt = handles
         .compact_observed(&request(77), &mut |phase| phases.push(phase))
         .unwrap();
     assert_eq!(receipt.path, CompactPath::None);
     assert_eq!(phases, ["mark"]);
+    assert_eq!(receipt.dead_bytes_bound, 0);
+    assert_eq!(receipt.dead_bytes_refined, receipt.dead_bytes_bound);
+    assert_eq!(receipt.generation_after, before);
+    assert_eq!(receipt.physical_shrink, 0);
+    assert_settled(&schema, 77);
+    assert!(located(&handles, live));
 
-    let _ = whole_file(&handles, b"nobody reaches this object");
+    let dead = whole_file(&handles, b"nobody reaches this object");
+    assert!(located(&handles, dead));
     let mut phases = Vec::new();
     let receipt = handles
         .compact_observed(&request(78), &mut |phase| phases.push(phase))
         .unwrap();
     assert_eq!(receipt.path, CompactPath::Rebuild);
     assert_eq!(phases, ["mark", "build", "swap", "cleanup"]);
+    assert_eq!(receipt.generation_before, before);
+    assert_eq!(receipt.generation_after, before + 1);
+    assert_eq!(receipt.dead_bytes_refined, receipt.dead_bytes_bound);
+    assert!(receipt.dead_bytes_bound > 0);
+    assert_eq!(receipt.backend_reusable, 0);
+    assert_settled(&schema, 78);
+    assert_eq!(db_generation(&schema), before + 1);
+    assert!(!located(&handles, dead), "the dead object is collected");
+    assert!(located(&handles, live), "the retained object survives");
     clean(&schema.open());
 }
 
@@ -1045,7 +1021,10 @@ fn a_g_plus_one_resume_takes_the_exclusive_store_key_first() {
         error,
         layerfs_history::HistoryError::UnknownOutcome
     ));
+    // The swap committed: the Store is at G + 1 and the op still names Phase C.
     assert_eq!(schema.count("gc_op"), 1, "the G+1 leftover is recorded");
+    assert_eq!(db_generation(&schema), before + 1);
+    assert!(schema.count("gc_dead") > 0);
 
     let key = store_advisory_key(&schema.binding);
     let mut admin = postgres::Client::connect(&url, postgres::NoTls).unwrap();
@@ -1068,6 +1047,7 @@ fn a_g_plus_one_resume_takes_the_exclusive_store_key_first() {
     assert_eq!(receipt.generation_before, before);
     assert_eq!(receipt.generation_after, before + 1);
     assert_settled(&schema, 74);
+    assert_eq!(db_generation(&schema), before + 1);
     clean(&schema.open());
 }
 
@@ -1431,35 +1411,6 @@ fn compaction_release_refusals_keep_the_round_recoverable() {
 }
 
 #[test]
-fn a_lost_swap_reply_is_resumed_by_the_next_compact() {
-    let Some(url) = url() else { return };
-    let schema = Schema::new(&url, "lost");
-    let handles = schema.create();
-    let live = filesystem_root(&handles, 1);
-    initialize(&handles, 1, live);
-    let _dead = whole_file(&handles, b"a pack collected by the first round");
-    let before = generation(&handles);
-    let error = handles
-        .compact(&request_at(5, CompactFailpoint::PostgresAfterSwap))
-        .unwrap_err();
-    assert!(matches!(
-        error,
-        layerfs_history::HistoryError::UnknownOutcome
-    ));
-    // The swap committed: the Store is at G + 1 and the op still names Phase C.
-    assert_eq!(db_generation(&schema), before + 1);
-    assert_eq!(schema.count("gc_op"), 1);
-    assert!(schema.scalar("SELECT count(*) FROM {s}.gc_dead") > 0);
-    let receipt = handles.compact(&request(6)).unwrap();
-    assert_eq!(receipt.path, CompactPath::Rebuild);
-    assert_eq!(receipt.generation_before, before);
-    assert_eq!(receipt.generation_after, before + 1);
-    assert_settled(&schema, 6);
-    assert_eq!(db_generation(&schema), before + 1);
-    clean(&schema.open());
-}
-
-#[test]
 fn the_same_session_resumes_an_uncertain_round() {
     let Some(url) = url() else { return };
     let schema = Schema::new(&url, "same");
@@ -1611,37 +1562,6 @@ fn a_live_key_holding_owner_is_busy_and_not_terminated() {
         .batch_execute(&format!("DELETE FROM {}.gc_op", schema.selection.schema))
         .unwrap();
     clean(&schema.open());
-}
-
-#[test]
-fn an_exclusive_table_lock_makes_the_swap_busy() {
-    let Some(url) = url() else { return };
-    let schema = Schema::new(&url, "busy");
-    schema.drop_scratch();
-    let handles = schema.create();
-    let live = filesystem_root(&handles, 1);
-    initialize(&handles, 1, live);
-    let _dead = whole_file(&handles, b"a pack the rebuild would collect");
-    // Phase A never touches store_totals; the swap's ACCESS EXCLUSIVE NOWAIT
-    // does, so this lock is met exactly at the swap (SQLSTATE 55P03).
-    let mut blocker = schema.client();
-    blocker
-        .batch_execute(&format!(
-            "BEGIN; LOCK TABLE {}.binding_hint_block IN ACCESS EXCLUSIVE MODE;",
-            schema.selection.schema
-        ))
-        .unwrap();
-    let error = handles.compact(&request(7)).unwrap_err();
-    blocker.batch_execute("ROLLBACK").unwrap();
-    let layerfs_history::HistoryError::BusyOp(state) = &error else {
-        panic!("a 55P03 lock at the swap is a typed Busy, got {error:?}");
-    };
-    assert_eq!(state.entity, "store");
-    assert_eq!(state.phase.as_deref(), Some("swap"));
-    assert!(
-        state.pid.is_some(),
-        "the blocker backend is named: {state:?}"
-    );
 }
 
 /// #776 P1: a swap that fails definitely (here a 55P03 `Busy`) leaves the

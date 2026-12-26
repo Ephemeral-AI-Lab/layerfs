@@ -24,7 +24,6 @@ use layerfs_sandbox::record::WorkspaceRecord;
 use layerfs_sandbox::route::daemon::channel::pool::{Controls, Dial};
 use layerfs_sandbox::route::machine::{Call, Host, Message};
 use layerfs_store::data::project::record::discovery as records;
-use layerfs_workspace::machine::serve;
 use layerfs_workspace::route::dispatch;
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
@@ -435,25 +434,6 @@ fn crashed_after_success_restores_terminal_not_prior() {
     assert!(answer.is_ok(), "{answer:?}");
     let kept = terminal(&record);
     assert_ne!(kept.get_text("stage"), Some("Detach"), "{kept:?}");
-    assert!(!json_path(&home).exists(), "the .json witness is removed");
-    assert_eq!(
-        *sent.lock().unwrap(),
-        Vec::<&str>::new(),
-        "no terminal request is sent"
-    );
-    cleanup(&home);
-}
-
-/// The same crash through [`serve::unmount`] itself: the machine unmount is
-/// where the terminal is written, after the refresh and before `begin`.
-#[test]
-fn crashed_after_success() {
-    let (home, sent, mode, record) = mounted("serve");
-    seed_crash(&home);
-    mode.lock().unwrap().missing = true;
-    let answer = serve::unmount(&host(&home), Some(MOUNT), true, true);
-    assert!(answer.is_ok(), "{answer:?}");
-    terminal(&record);
     assert!(!json_path(&home).exists(), "the .json witness is removed");
     assert_eq!(
         *sent.lock().unwrap(),

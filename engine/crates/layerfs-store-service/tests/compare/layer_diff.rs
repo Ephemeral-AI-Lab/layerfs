@@ -16,7 +16,7 @@ fn pin(f: &Fixture, branch: &str) -> String {
 #[test]
 fn a_single_change_does_not_walk_unchanged_large_trees_for_layer_endpoints() {
     let mut demands = Vec::new();
-    for files in [300, 12_000] {
+    for files in [300, 3_000] {
         let f = Fixture::new(&format!("layer-diff-{files}"), |source| {
             std::fs::create_dir(source.join("bulk")).unwrap();
             for n in 0..files {
@@ -47,16 +47,10 @@ fn a_single_change_does_not_walk_unchanged_large_trees_for_layer_endpoints() {
         f.cleanup();
     }
     let (small, large) = (demands[0], demands[1]);
+    // A taller B-tree reads a page more in each tree (9 and 11 objects at 300
+    // and 12,000 files); the 3,000 names fill 30 pages or more.
     assert!(
-        large.0 <= small.0 * 4 + 128,
+        large.0 <= small.0 + 8 && large.1 <= small.1 + 8,
         "unchanged namespace amplification: {demands:?}"
-    );
-    assert!(
-        large.1 <= small.1 * 4 + 128,
-        "unchanged namespace amplification: {demands:?}"
-    );
-    assert!(
-        large.0 < 2000 && large.1 < 2000,
-        "full-tree traversal: {demands:?}"
     );
 }

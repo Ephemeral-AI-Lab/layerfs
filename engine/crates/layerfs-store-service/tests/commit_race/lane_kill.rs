@@ -10,8 +10,8 @@
 //!   publication transaction (pack bodies, then the lane row); then either
 //!   that waiting writer backend or the Commit's idle lane connection is
 //!   terminated (`pg_terminate_backend`), and the blocker is released.
-//! * Inside the lane: at every writer message between the lane's grant and
-//!   its release, the writer's replies are held and the lane backend is
+//! * Inside the lane: at the writer messages between the lane's grant and
+//!   its release (a run takes its turn of them, `LAYERFS_TEST_TURN`), the writer's replies are held and the lane backend is
 //!   terminated (`support/fault_sweep.rs`, `Fault::HoldKillOther`): finding
 //!   #10's nested write must then not publish without the lane.
 //!

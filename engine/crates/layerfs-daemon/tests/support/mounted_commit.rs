@@ -27,7 +27,7 @@ use layerfs_daemon::{
     workspace::{Failure, Success},
 };
 use layerfs_history::{
-    CommitHistoryRequest, CommitId, CommitOutcome, CommitRecord, PageResult, WorkspaceId,
+    BranchId, CommitHistoryRequest, CommitId, CommitOutcome, CommitRecord, PageResult, WorkspaceId,
 };
 use layerfs_protocol::daemon::{ReadyMount, Reply, Request, WorkspaceToken};
 use layerfs_storage::ReservationBlocks;
@@ -50,7 +50,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Output, Stdio},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// The marker `clock_masked` puts in place of a time the clock chose.
@@ -89,6 +89,22 @@ impl Rig {
         profile: layerfs_overlay::ProfileConfig,
         build: impl Fn(&Path) + 'static,
     ) -> Self {
+        Self::served(label, build, |store, directory, branch| {
+            Harness::with_profile(store, directory, branch, profile)
+        })
+    }
+    /// The standard base tree under a harness whose teardown waits end after
+    /// `drain_wait`.
+    pub fn with_drain_wait(label: &str, drain_wait: Duration) -> Self {
+        Self::served(label, base_tree, |store, directory, branch| {
+            Harness::with_drain_wait(store, directory, branch, drain_wait)
+        })
+    }
+    fn served(
+        label: &str,
+        build: impl Fn(&Path) + 'static,
+        harness: impl FnOnce(Arc<Store>, &Path, BranchId) -> Harness,
+    ) -> Self {
         let started = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -110,8 +126,7 @@ impl Rig {
             ReservationBlocks::default(),
         )
         .unwrap();
-        let harness =
-            Harness::with_profile(store.clone(), &fixture.directory, fixture.branch, profile);
+        let harness = harness(store.clone(), &fixture.directory, fixture.branch);
         Self {
             fixture,
             store,

@@ -196,7 +196,7 @@ fn a_stop_before_commit_changes_nothing_and_at_commit_the_upgrade_completes() {
 }
 
 /// B6: a stopped upgrade settles its `op` though another holder keeps the
-/// Store's lock for a second as the stop lands. Settling a stop waits the
+/// Store's lock for 400 ms as the stop lands. Settling a stop waits the
 /// lock's normal bounded time, as any record write does, instead of giving
 /// up after 50 ms: the record every other process reads holds no `op` once
 /// the call has answered, and its `last_op` says stopped. (This process
@@ -231,7 +231,7 @@ fn a_stop_settles_its_op_while_another_holder_keeps_the_store_lock() {
                 .unwrap();
                 stop.request();
                 holder = Some(std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_secs(1));
+                    std::thread::sleep(Duration::from_millis(400));
                     drop(held);
                 }));
             }

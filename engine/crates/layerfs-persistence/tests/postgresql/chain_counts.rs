@@ -1,10 +1,17 @@
 //! The counts of one writer (`layerfs-storage/tests/support/chain_counts.rs`,
 //! #1477) on real SQLite and PostgreSQL. On PostgreSQL also with ancestor lists
 //! that are gone, or say that a delta is whole.
+//!
+//! A Save reads otherwise where the provider answers many chains at once
+//! (`PackPersistence::batched_chain_reads`), and what it counted it may have
+//! read there: PostgreSQL has the whole script. SQLite does not, as the Store in
+//! memory of the core's `tests/save/chain_counts.rs`, which has all of it too,
+//! so SQLite has the random histories alone.
 use crate::chain_count_script::{
-    climb, each, emptied, evicted, made_again, none, random, randoms, Alone, DEEP, KINDS, TABLED,
+    climb, emptied, evicted, made_again, none, random, randoms, Alone, DEEP, KINDS, TABLED,
 };
-use crate::chains::{url, Store};
+use crate::chains::{empty, url, Store};
+use crate::turn::this_turn;
 use layerfs_history::HistoryCatalogConfig;
 use layerfs_persistence::{
     PersistenceConfig, SqliteAcquisitionSchema, SqliteHandles, SqlitePersistenceProfile,
@@ -35,8 +42,14 @@ fn on_sqlite(run: impl FnOnce(Alone) -> Vec<String>) -> Vec<String> {
     let _ = std::fs::remove_dir_all(&dir);
     broken
 }
-/// `run` gets what makes the lists of some rows wrong.
-fn on_postgresql(tag: &str, run: impl FnOnce(Alone, &dyn Fn(u64)) -> Vec<String>) -> Vec<String> {
+/// Every one of `runs` on a Store of its own, by its tag: the same one, emptied
+/// before each, on a session that knows nothing of the others. `run` gets what
+/// makes the lists of some rows wrong.
+fn on_postgresql<T: Copy>(
+    tag: &str,
+    runs: impl IntoIterator<Item = T>,
+    run: impl Fn(Alone, T, &dyn Fn(u64)) -> Vec<String>,
+) -> Vec<String> {
     let Some(url) = url() else {
         return Vec::new();
     };
@@ -50,75 +63,54 @@ fn on_postgresql(tag: &str, run: impl FnOnce(Alone, &dyn Fn(u64)) -> Vec<String>
         );
         admin.lock().unwrap().batch_execute(&sql).unwrap();
     };
-    run(Alone::new(store.handles.storage.clone(), false), &disturb)
+    let one = |this: T| {
+        empty(&mut admin.lock().unwrap());
+        let session = store.open();
+        run(Alone::new(session.storage.clone(), false), this, &disturb)
+    };
+    runs.into_iter().flat_map(one).collect()
 }
 
-/// Those of `kinds` that can be at the cap.
-fn deep(kinds: std::ops::Range<usize>) -> std::ops::Range<usize> {
-    kinds.start..kinds.end.min(DEEP)
-}
-macro_rules! by_kind { ($($name:ident: $kinds:expr;)*) => { $(mod $name {
-    use super::*;
-    #[test]
-    fn sqlite_a_chain_past_its_cap_is_counted_as_stored() {
-        none(each($kinds, |kind, captured| on_sqlite(|alone| climb(alone, kind, captured))));
-    }
-    #[test]
-    fn sqlite_a_save_made_again_counts_as_stored() {
-        let again = |kind, captured| on_sqlite(|alone| made_again(alone, kind, captured));
-        none(each(deep($kinds), again));
-    }
-    #[test]
-    fn postgresql_a_chain_past_its_cap_is_counted_as_stored() {
-        none(each($kinds, |kind, captured| {
-            let tag = format!("climb_{kind}_{captured}");
-            on_postgresql(&tag, |alone, _| climb(alone, kind, captured))
-        }));
-    }
-    #[test]
-    fn postgresql_a_save_made_again_counts_as_stored() {
-        none(each(deep($kinds), |kind, captured| {
-            let tag = format!("again_{kind}_{captured}");
-            on_postgresql(&tag, |alone, _| made_again(alone, kind, captured))
-        }));
-    }
-})* } }
-by_kind! { files: 0..2; chunks: 2..4; directories: 4..7; extents: 7..9; inodes: 9..KINDS; }
-
-/// The kinds whose chains the memo test makes: one of each length of page.
-const HELD: [usize; 4] = [4, 8, 9, 10];
-
-/// Every place of a walk, in two halves for each role: these are the longest.
-macro_rules! emptied_at { ($($name:ident: $role:expr, $places:expr;)*) => { $(mod $name {
-    use super::*;
-    #[test]
-    fn sqlite_a_table_emptied_within_a_walk() {
-        none(on_sqlite(|alone| emptied(alone, TABLED[$role], $places)));
-    }
-    #[test]
-    fn postgresql_a_table_emptied_within_a_walk() {
-        let run = |alone, _: &dyn Fn(u64)| emptied(alone, TABLED[$role], $places);
-        none(on_postgresql(concat!("emptied_", stringify!($name)), run));
-    }
-})* } }
-emptied_at! {
-    files_1: 0, 0..9;
-    files_2: 0, 9..18;
-    chunks_1: 1, 0..9;
-    chunks_2: 1, 9..18;
-    leaves_1: 2, 0..9;
-    leaves_2: 2, 9..18;
+/// Each of `kinds` by a plain Save and a captured one.
+fn both(kinds: usize) -> impl Iterator<Item = (usize, bool)> {
+    (0..kinds).flat_map(|kind| [(kind, false), (kind, true)])
 }
 #[test]
-fn sqlite_a_memo_smaller_than_the_chains_counts_as_stored() {
-    let run = |kind| on_sqlite(|alone| evicted(alone, kind));
-    none(HELD.into_iter().flat_map(run).collect());
+fn postgresql_a_chain_past_its_cap_is_counted_as_stored() {
+    let run = |alone, (kind, captured), _: &dyn Fn(u64)| climb(alone, kind, captured);
+    none(on_postgresql("climb", this_turn("climb", both(KINDS)), run));
 }
+#[test]
+fn postgresql_a_save_made_again_counts_as_stored() {
+    let run = |alone, (kind, captured), _: &dyn Fn(u64)| made_again(alone, kind, captured);
+    none(on_postgresql("again", this_turn("again", both(DEEP)), run));
+}
+/// Every place of a walk. Plain Saves and captured ones take turns, so that
+/// chunks and leaves, whose walks have nine places, have each both ways.
+fn emptied_everywhere(role: usize) {
+    let run = |alone, role: usize, _: &dyn Fn(u64)| emptied(alone, TABLED[role], 0..18);
+    none(on_postgresql(&format!("emptied_{role}"), [role], run));
+}
+#[test]
+fn postgresql_a_table_emptied_within_a_walk_of_files() {
+    emptied_everywhere(0);
+}
+#[test]
+fn postgresql_a_table_emptied_within_a_walk_of_chunks() {
+    emptied_everywhere(1);
+}
+#[test]
+fn postgresql_a_table_emptied_within_a_walk_of_leaves() {
+    emptied_everywhere(2);
+}
+/// One kind of each length of page, and a leaf.
 #[test]
 fn postgresql_a_memo_smaller_than_the_chains_counts_as_stored() {
-    let run = |kind| on_postgresql(&format!("evicted_{kind}"), |alone, _| evicted(alone, kind));
-    none(HELD.into_iter().flat_map(run).collect());
+    let run = |alone, kind, _: &dyn Fn(u64)| evicted(alone, kind);
+    let kinds = this_turn("evicted", [4, 8, 9, 10]);
+    none(on_postgresql("evicted", kinds, run));
 }
+/// All the kinds, Saves refused and made again, and handles kept and new.
 #[test]
 fn sqlite_random_histories_count_as_stored() {
     let run = |seed| on_sqlite(|alone| random(alone, seed, None));
@@ -126,8 +118,11 @@ fn sqlite_random_histories_count_as_stored() {
 }
 #[test]
 fn postgresql_random_histories_count_as_stored() {
+    if url().is_none() {
+        return;
+    }
+    let run = |alone, seed, disturb: &dyn Fn(u64)| random(alone, seed, Some(disturb));
     randoms("postgresql", 0..12, |seed| {
-        let run = |alone: Alone, disturb: &dyn Fn(u64)| random(alone, seed, Some(disturb));
-        on_postgresql(&format!("random_{seed}"), run)
+        on_postgresql("random", [seed], run)
     });
 }

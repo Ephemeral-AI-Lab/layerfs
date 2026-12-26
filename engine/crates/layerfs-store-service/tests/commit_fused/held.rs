@@ -8,7 +8,7 @@
 //! fused (one fused Commit, no fallback, `Store::fused_counts`), and a fresh
 //! Store service reads the Branch back with every file's bytes.
 //!
-//! * A new directory of 8,000 small files and a later directory: more held
+//! * A new directory of 4,200 small files and a later directory: more held
 //!   locations than the locator cache keeps (`READ_OBJECT_LIMIT`, 4,096).
 //!   The binding hints also cross the 4,096-row transaction boundary.
 //! * A 20,000-file seed, then 400 files rewritten across it: held inode
@@ -146,7 +146,8 @@ fn assert_bindings(store: &TestStore, branch: layerfs_history::BranchId, paths: 
 
 #[test]
 fn a_new_directory_of_many_small_files_commits_fused() {
-    const FILES: usize = 8_000;
+    // Past the 4,096 rows one statement takes.
+    const FILES: usize = 4_200;
     for store in TestStore::both("held-many", &[("/seed", b"seed\n")]) {
         let mut ops = vec![Op::Mkdir("/d0".into()), Op::Mkdir("/d1".into())];
         ops.extend((0..FILES).map(|n| Op::Write(format!("/d0/f{n:05}"), small(n, 1))));
@@ -172,7 +173,7 @@ fn a_new_directory_of_many_small_files_commits_fused() {
                 "/d0/f04093",
                 "/d0/f04094",
                 "/d0/f04095",
-                "/d0/f07999",
+                "/d0/f04199",
                 "/d1/later",
             ],
         );

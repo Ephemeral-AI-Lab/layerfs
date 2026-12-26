@@ -1,24 +1,38 @@
-//! layerfs-project#275: `file.edit` on files of several MiB, which it reads
-//! window by window: a match or a character across a window's edge is
-//! found and checked whole, a NUL or invalid UTF-8 anywhere is `Binary`,
-//! every match is counted, the tail shifts right and left exactly, and two
-//! edits of one file in one call see each other. Each result is checked by
-//! writing the expected bytes, which must change nothing (`UpToDate`).
+//! layerfs-project#275: `file.edit` on files of several read windows
+//! (128 KiB each), which it reads window by window: a match or a character
+//! across a window's edge is found and checked whole, a NUL or invalid UTF-8
+//! anywhere is `Binary`, every match is counted, the tail shifts right and left
+//! exactly, and two edits of one file in one call see each other. Each result
+//! is checked by writing the expected bytes, which must change nothing
+//! (`UpToDate`).
 use crate::support;
 
 use layerfs_protocol::sdk::SdkValue;
 use std::fs;
 use support::Fixture;
 
-/// About `mib` MiB of numbered lines with two- and three-byte characters,
-/// so characters and matches fall across window edges.
-fn text(mib: usize) -> String {
-    let (mut text, mut n) = (String::with_capacity((mib << 20) + 64), 0u64);
-    while text.len() < mib << 20 {
+/// Past five read windows of numbered lines with two- and three-byte
+/// characters. The first line's length is chosen so that a window's edge
+/// falls inside a character and inside a match of each text the tests
+/// replace, before and after the shifts ([`cut`] checks it).
+fn text() -> String {
+    const FIRST: usize = 12;
+    let bytes = FIRST + 5 * layerfs_overlay::READ_WINDOW + 1000;
+    let (mut text, mut n) = ("x".repeat(FIRST), 0u64);
+    while text.len() < bytes {
         text.push_str(&format!("ligne {n} — café 漢字 token{}\n", n % 7));
         n += 1;
     }
     text
+}
+
+/// Whether a read window's edge falls inside one of `text`'s matches of
+/// `pattern`.
+fn cut(text: &str, pattern: &str) -> bool {
+    text.match_indices(pattern).any(|(at, _)| {
+        let edge = at.next_multiple_of(layerfs_overlay::READ_WINDOW);
+        at < edge && edge < at + pattern.len()
+    })
 }
 
 fn t(text: &str) -> SdkValue {
@@ -56,7 +70,7 @@ fn holds(fixture: &Fixture, path: &str, expected: &str) {
 
 #[test]
 fn large_edits_replace_exactly_across_windows() {
-    let original = text(3);
+    let original = text();
     let fixture = Fixture::new("edit-large-text", |source| {
         fs::write(source.join("a.txt"), &original).unwrap();
         fs::write(source.join("b.txt"), &original).unwrap();
@@ -67,6 +81,7 @@ fn large_edits_replace_exactly_across_windows() {
 
     // Every occurrence, longer: matches all through the file, the tail
     // shifted after each, from the back.
+    assert!(cut(&a, "token3"));
     let count = a.matches("token3").count() as i64;
     assert_eq!(
         edit(&fixture, "/a.txt", "token3", "TOKEN-three", true),
@@ -76,6 +91,7 @@ fn large_edits_replace_exactly_across_windows() {
     holds(&fixture, "/a.txt", &a);
 
     // Every occurrence, shorter, with a multi-byte pattern.
+    assert!(cut(&a, "café 漢字"));
     let count = a.matches("café 漢字").count() as i64;
     assert_eq!(edit(&fixture, "/a.txt", "café 漢字", "字", true), Ok(count));
     a = a.replace("café 漢字", "字");
@@ -102,6 +118,7 @@ fn large_edits_replace_exactly_across_windows() {
     holds(&fixture, "/a.txt", &a);
 
     // Refusals on a large file: no match, and every match counted.
+    assert!(cut(&a, "token5"));
     assert_eq!(
         edit(&fixture, "/a.txt", "absent text", "x", false),
         Err("NoMatch".to_owned())
@@ -245,7 +262,8 @@ fn a_dense_first_window_does_not_hide_a_later_match_or_a_binary_tail() {
 
 #[test]
 fn large_files_that_are_not_text_are_binary() {
-    let body = text(3);
+    let body = text();
+    assert!(cut(&body, "漢") || cut(&body, "字") || cut(&body, "é"));
     let at = |fraction: usize| {
         let mut i = body.len() * fraction / 4;
         while !body.is_char_boundary(i) {

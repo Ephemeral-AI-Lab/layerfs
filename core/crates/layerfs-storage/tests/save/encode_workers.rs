@@ -11,9 +11,8 @@ use std::sync::Arc;
 const FILE_BYTES: usize = 128 * 1024 - 1;
 
 fn payloads(count: usize, seed: usize) -> Vec<FinalizedObject> {
-    support::noise(FILE_BYTES * (count + seed))
+    support::noise_at(FILE_BYTES * seed, FILE_BYTES * count)
         .chunks_exact(FILE_BYTES)
-        .skip(seed)
         .map(|bytes| {
             FinalizedObject::new(
                 ObjectRole::WholeFile,

@@ -22,7 +22,7 @@ pub(crate) mod error;
 pub(crate) mod host;
 pub(crate) mod lima;
 pub use super::setup::find_tool;
-pub use super::setup::probe::{native_missing, probe, Probe};
+pub use super::setup::probe::{native_missing, probe, Probe, ANSWER as PROBE_ANSWER};
 pub use super::setup::spec::{
     parse_size, search_path, tool_fallbacks, Bundle, Endpoint, Forward, Lasting, NameLimit,
     Running, Spec, Tools, Volume, BUNDLE, DATA, IMAGE, STATE, WORKER_LOG, WORKER_PORT,

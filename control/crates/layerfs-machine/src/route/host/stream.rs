@@ -39,6 +39,7 @@ pub const STREAM_PIECE: usize = 4 * layerfs_protocol::duplex::MAX_PLAINTEXT_BYTE
 /// blocked on the input counts, never its own Store work, and a `wait`
 /// frame is no progress, so neither a stalled nor a trickling input holds
 /// a write thread past it: it is refused, nothing committed.
+/// `LAYERFS_TEST_STREAM_WAIT_MS` (hidden, for tests only) shortens it.
 pub const STREAM_WAIT: Duration = Duration::from_secs(30);
 /// Input bytes, frame headers included, that renew [`STREAM_WAIT`].
 pub const STREAM_PROGRESS: usize = STREAM_PIECE;
@@ -78,16 +79,18 @@ pub struct StreamReader<'a> {
     waited: Duration,
     /// Input bytes since the last renewal.
     progressed: usize,
+    /// [`STREAM_WAIT`], or what a test shortens it to.
+    wait: Duration,
 }
 
-fn lost(error: io::Error) -> SdkRefusal {
+fn lost(error: io::Error, wait: Duration) -> SdkRefusal {
     if error.kind() == io::ErrorKind::TimedOut {
         return refused(
             "Unavailable",
             format!(
                 "the streamed input delivered less than {} bytes (four engine records) in {} s of waiting; nothing was committed",
                 STREAM_PROGRESS,
-                STREAM_WAIT.as_secs()
+                wait.as_secs()
             ),
         );
     }
@@ -105,6 +108,7 @@ impl<'a> StreamReader<'a> {
             piece: Vec::new(),
             waited: Duration::ZERO,
             progressed: 0,
+            wait: crate::test_wait("LAYERFS_TEST_STREAM_WAIT_MS", STREAM_WAIT),
         }
     }
 
@@ -112,10 +116,10 @@ impl<'a> StreamReader<'a> {
         let mut at = 0;
         while at < output.len() {
             match socket::read_before(self.stream, &mut output[at..], Some(end)) {
-                Ok(0) => return Err(lost(io::ErrorKind::UnexpectedEof.into())),
+                Ok(0) => return Err(lost(io::ErrorKind::UnexpectedEof.into(), self.wait)),
                 Ok(read) => at += read,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(lost(error)),
+                Err(error) => return Err(lost(error, self.wait)),
             }
         }
         Ok(())
@@ -125,7 +129,7 @@ impl<'a> StreamReader<'a> {
     /// Sizes are checked from the header before any body is read.
     pub fn next_frame(&mut self) -> Result<StreamFrame, SdkRefusal> {
         let began = Instant::now();
-        let end = began + STREAM_WAIT.saturating_sub(self.waited);
+        let end = began + self.wait.saturating_sub(self.waited);
         let frame = self.frame(end);
         self.waited += began.elapsed();
         frame

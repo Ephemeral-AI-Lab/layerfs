@@ -10,7 +10,7 @@ use crate::fault_proxy;
 use crate::testerwr;
 
 use adversary::{assert_linear, commit, verdict, wait_until, write, Gate, Node, Verdict};
-use fault_proxy::Fault;
+use fault_proxy::{assert_reached, steps, this_turn, Fault};
 use layerfs_history::CommitOutcome;
 use std::time::Duration;
 use testerwr::*;
@@ -63,8 +63,9 @@ fn rows_refuse_while_quarantined_and_key_levels_survive_the_reopen() {
 }
 
 /// The mount admission session's reopen (it holds the mount keys, #862)
-/// paused at every server message of its own settle steps (and the first
-/// messages of the mount snapshot after them): meanwhile a removal
+/// paused at the server messages of its own settle steps (and the first
+/// messages of the mount snapshot after them), a run's turn of them
+/// (`LAYERFS_TEST_TURN`): meanwhile a removal
 /// and a compaction from other sessions are refused, and the keys are
 /// either none or all of them, never a partial set.
 #[test]
@@ -115,9 +116,13 @@ fn a_reopen_paused_at_every_message_never_admits_a_removal_or_compaction() {
     kill_all("calibration");
     rig.proxy.arm(None);
     assert_eq!(admission_call(&rig, b), Ok(true), "calibration");
-    let n = rig.proxy.disarm().seen.min(56);
+    let clean = rig.proxy.disarm().log;
+    let mut selected = steps(&clean, Fault::Drop);
+    selected.retain(|step| *step < 56);
+    let selected = this_turn("pause", selected);
+    let n = selected.len() as u64;
     let mut answers = std::collections::BTreeMap::<String, u64>::new();
-    for step in 0..n {
+    for step in selected {
         let label = format!("pause {step}");
         kill_all(&label);
         rig.proxy.arm(Some((step, Fault::Pause)));
@@ -137,7 +142,8 @@ fn a_reopen_paused_at_every_message_never_admits_a_removal_or_compaction() {
             rig.proxy.release();
             committer.join().unwrap()
         });
-        rig.proxy.disarm();
+        let reached = rig.proxy.disarm().log;
+        assert_reached(&clean, &reached, step, &label);
         assert_eq!(first, Ok(true), "{label}");
     }
     println!("TESTERWR_PAUSE N={n} {answers:?}");

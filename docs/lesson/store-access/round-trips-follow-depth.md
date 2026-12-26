@@ -183,7 +183,7 @@ cut pack inserts into statements of about one pack (`PACK_LIMIT`, 256 KiB), same
   `commit_batched_reads.rs`, `commit_batched_base_files.rs`,
   `commit_batched_directories.rs`, `commit_similar_tiny_files.rs` and
   `mount_round_trips.rs`. Their PostgreSQL halves need `LAYERFS_TEST_POSTGRES_URL`.
-  Every new flight needs drop and kill sweeps, as in `commit_fault_wide_*`,
+  Every new flight needs drop and kill sweeps, as in `commit_fault_wide`,
   `commit_fault_directories.rs` and `layerfs-persistence`'s
   `postgresql_captured_save_fault.rs`.
 - Report peak RSS beside time. A batch-sized statement grows the connection's buffers.

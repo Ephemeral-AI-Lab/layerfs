@@ -118,7 +118,7 @@
 | AC-27 | both | E2 | covered | project_delete.rs#paging_skips_a_hidden_project; visibility_guard.rs#every_statement_reading_branch_or_layer_stack_is_filtered_or_allow_listed | Stale home entries stay out of list/lookup. |
 | AC-28 | PG | E2 | deferred (T12.3b) | - | PostgreSQL Phase C cleanup and its failpoints: T12.3b. |
 | AC-29 | both | E2 | covered | admission.rs#a_live_operation_is_busy_and_an_uncertain_owner_is_unresolved; admission.rs#a_mount_blocks_all_three_removals_until_released | Owner liveness and Unresolved settlement; machine_stopped and the other-home intent are partial. |
-| AC-30 | both | E2 | partial | branch_removal.rs#a_live_holder_is_reported_for_branch_and_project_names; gc.rs#wrong_kinds_and_unknown_options_are_refused_before_any_effect | Holder detail and refusal codes are named; the full exact-message matrix (AC-55) is partial. |
+| AC-30 | both | E2 | partial | branch_removal.rs#a_live_holder_is_reported_for_branch_and_project_names; table.rs#unknown_calls_and_arguments_are_refused_before_any_effect | Holder detail and refusal codes are named; the full exact-message matrix (AC-55) is partial. |
 | AC-31 | both | E2 | covered | log_redaction.rs#path_arguments_are_byte_counts_in_the_call_log; log_redaction.rs#the_trace_key_is_salted_by_the_store_policy_salt | Byte-count path arguments and the keyed trace hash are asserted. |
 | AC-32 | both | E2 | partial | admission.rs#a_live_operation_is_busy_and_an_uncertain_owner_is_unresolved | Live/uncertain ownership is named; live-but-unreachable, machine_stopped and another home's intent are partial. |
 | AC-33 | SQLite | E2 | executed | this runner #arm_checkpoint_busy; this runner #arm_sidecar_at_install | A live reader makes wal_checkpoint(TRUNCATE) Busy with no artifact and no op; a -mj* super-journal at install is Conflict with no writes. |
@@ -270,9 +270,9 @@ AC-51 does not depend on the projection alone.
   `sdk_path_merge_removal` (7), `sdk_mount_bind_failure` (1),
   `sdk_path_whiteouts` (8), `sdk_path_hidden_semantics` (4),
   `sdk_path_removal` (5); and the `layerfs-control
-  project_delete_worker` (14), the `layerfs-store
-  project_delete` (22), `compact_report_status` (6) and the
-  PostgreSQL AC-44 suite `postgresql_compact` (42 tests; AC-44's nine are
+  project_delete_worker` (13), the `layerfs-store
+  project_delete` (21), `compact_report_status` (6) and the
+  PostgreSQL AC-44 suite `postgresql_compact` (38 tests; AC-44's nine are
   `a_fully_privileged_role_compacts`,
   `a_role_without_create_on_the_database_is_refused_as_unsupported`,
   `a_role_without_create_on_the_store_schema_is_refused_as_unsupported`,

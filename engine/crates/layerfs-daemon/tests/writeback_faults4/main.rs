@@ -445,8 +445,6 @@ pub fn bytes_seeded(seed: u32, length: usize) -> Vec<u8> {
         .collect()
 }
 
-/// Files of the published-not-installed race.
-pub const RACE: usize = 110;
 /// The race files' base bytes: three lines, so a change to the first line
 /// and an append at the end merge as text.
 pub const RACE_BASE: &[u8] = b"l1\nl2\nl3\n";
@@ -461,30 +459,48 @@ pub struct Deferred {
     pub round: usize,
 }
 
-/// The first published-not-installed round, made deterministic (#925,
-/// #970): a fresh writeback Workspace A makes `prepare(A's root, 0)`, the
-/// default Workspace `b` changes `race/f000` with `change(path)` and
-/// publishes, then A commits. When that Commit's `install` phase starts,
-/// its publication is complete; the phase observer opens A's `race/f000`
-/// (read-write, append) there and keeps the descriptor through the
-/// install's second check of live references, so the Commit is published
-/// but not installed every time. Returned with the late descriptor open.
+/// The first published-not-installed round, on a fresh writeback Workspace A.
+/// See [`defer_on`]. Returned with the late descriptor open.
 pub fn defer(
     rig: &rig::Rig,
     b: &layerfs_protocol::daemon::ReadyMount,
     prepare: &dyn Fn(&Path, usize),
     change: &dyn Fn(&Path),
 ) -> Deferred {
-    use layerfs_protocol::daemon::CommitControl;
-    use layerfs_store_service::telemetry::{mark_phases, Recording};
     let round = 0;
     let a = rig.mount_writeback(10);
     prepare(rig::root(&a), round);
+    let fd = defer_on(rig, &a, b, round, change);
+    let name = format!("race/f{round:03}");
+    Deferred {
+        target: rig::root(&a).join(&name),
+        a,
+        fd,
+        name,
+        round,
+    }
+}
+/// One published-not-installed round of the writeback Workspace `a`, made
+/// deterministic (#925, #970): the default Workspace `b` changes
+/// `race/f<round>` with `change(path)` and publishes, then `a` commits. When
+/// that Commit's `install` phase starts, its publication is complete; the
+/// phase observer opens `a`'s `race/f<round>` (read-write, append) there and
+/// keeps the descriptor through the install's second check of live
+/// references, so the Commit is published but not installed every time.
+/// Returns the late descriptor.
+pub fn defer_on(
+    rig: &rig::Rig,
+    a: &layerfs_protocol::daemon::ReadyMount,
+    b: &layerfs_protocol::daemon::ReadyMount,
+    round: usize,
+    change: &dyn Fn(&Path),
+) -> File {
+    use layerfs_protocol::daemon::CommitControl;
+    use layerfs_store_service::telemetry::{mark_phases, Recording};
     let name = format!("race/f{round:03}");
     change(&rig::root(b).join(&name));
     commit_ok(rig, b.token, "B publishes the change");
-    let target = rig::root(&a).join(&name);
-    let late_target = target.clone();
+    let late_target = rig::root(a).join(&name);
     let service = rig.harness.service.clone();
     let token = a.token;
     let (opened, descriptor) = mpsc::channel();
@@ -530,13 +546,7 @@ pub fn defer(
         outcome(&first)
     );
     println!("WB4 defer: round {round} published, not installed");
-    Deferred {
-        a,
-        fd,
-        target,
-        name,
-        round,
-    }
+    fd
 }
 /// Commits up to `attempts` times until one answers other than
 /// `LiveConflict`; every answer is returned, the last one decides.
@@ -567,9 +577,9 @@ pub fn refusal_text(done: &Result<Success, Failure>) -> String {
 
 // ---- Round 4 helpers ----------------------------------------------------
 
-/// Race files of the base: more than [`RACE`] rounds of fresh Workspaces,
-/// for the single-Workspace race ([`defer_same`]).
-pub const RACE_FILES: usize = 1500;
+/// Race files and deletable files of the base: one for each deferral a test
+/// makes, and one that stays as it was.
+pub const RACE_FILES: usize = 3;
 /// Line 1 of a race file as the other side changes it.
 pub const B_LINE1: &[u8] = b"L1-B\nl2\nl3\n";
 /// A race file after the other side's append.
@@ -577,8 +587,8 @@ pub const B_APPEND: &[u8] = b"l1\nl2\nl3\nB-append\n";
 /// The deferred file after the merge's line 1 and the late append.
 pub const MERGED_LATE: &[u8] = b"L1-B\nl2\nl3\nA-late\n";
 
-/// The round-4 base: the race files, a few kept files, one deletable file
-/// per round (`gone/dNNN`), `.lww` rules for `*.cfg` and two such files.
+/// The round-4 base: the race files, a few kept files, the deletable
+/// files (`gone/dNNN`), `.lww` rules for `*.cfg` and two such files.
 pub fn base(source: &Path) {
     for directory in ["race", "keep", "own", "cdir", "gone", "cfg"] {
         std::fs::create_dir(source.join(directory)).unwrap();
@@ -586,7 +596,7 @@ pub fn base(source: &Path) {
     for n in 0..RACE_FILES {
         std::fs::write(source.join(format!("race/f{n:03}")), RACE_BASE).unwrap();
     }
-    for n in 0..RACE {
+    for n in 0..RACE_FILES {
         std::fs::write(source.join(format!("gone/d{n:03}")), format!("d{n}\n")).unwrap();
     }
     std::fs::write(source.join("keep/del.txt"), b"del\n").unwrap();
@@ -702,136 +712,4 @@ pub fn force_commit(rig: &rig::Rig, token: WorkspaceToken, what: &str) -> Result
 /// A clean (not conflicted) successful Commit.
 pub fn clean(done: &Result<Success, Failure>) -> bool {
     done.is_ok() && conflict_of(done).is_none()
-}
-/// One round of the second-stage race on an existing writeback Workspace
-/// `a`: B changes `race/fK` with `change` and publishes; `a` commits while
-/// a thread opens `a`'s `race/fK` (read, append) after `delay`. Returns the
-/// answer, its wall time and the descriptor.
-pub fn race_round(
-    rig: &rig::Rig,
-    a: &layerfs_protocol::daemon::ReadyMount,
-    b: &layerfs_protocol::daemon::ReadyMount,
-    k: usize,
-    delay: Duration,
-    change: &dyn Fn(&Path),
-) -> (Result<Success, Failure>, Duration, File) {
-    use std::sync::{Arc, Barrier};
-    let name = format!("race/f{k:03}");
-    change(&rig::root(b).join(&name));
-    let (pushed, _) = timed_commit(rig, b.token, "B");
-    assert!(pushed.is_ok(), "B stage-2 {k}: {}", outcome(&pushed));
-    let target = rig::root(a).join(&name);
-    let go = Arc::new(Barrier::new(2));
-    let (send, seen) = mpsc::channel();
-    let opener = {
-        let go = go.clone();
-        std::thread::spawn(move || {
-            go.wait();
-            std::thread::sleep(delay);
-            let _ = send.send(
-                OpenOptions::new()
-                    .read(true)
-                    .append(true)
-                    .open(&target)
-                    .unwrap(),
-            );
-        })
-    };
-    go.wait();
-    let (done, took) = timed_commit(rig, a.token, "A stage-2");
-    opener.join().unwrap();
-    let fd = seen.recv_timeout(Duration::from_secs(5)).unwrap();
-    (done, took, fd)
-}
-
-/// An adaptive delay window for the single-Workspace race: the last delay
-/// refused (opened before the held check) and the last merged (opened after
-/// the install), tracking a boundary that drifts as the Workspace grows.
-#[derive(Default)]
-pub struct Window {
-    early: Duration,
-    late: Option<Duration>,
-    span: Option<Duration>,
-}
-impl Window {
-    pub fn delay(&self, k: usize) -> Duration {
-        let Some(span) = self.span else {
-            return Duration::ZERO;
-        };
-        let jitter = ((k * 37) % 41) as f64 / 40.0;
-        match self.late {
-            Some(late) => {
-                let gap = late
-                    .saturating_sub(self.early)
-                    .max(Duration::from_micros(400));
-                self.early + gap.mul_f64(0.2 + 0.6 * jitter)
-            }
-            None => self.early + span.mul_f64(0.1 * (1.0 + jitter)),
-        }
-    }
-    pub fn took(&mut self, took: Duration) {
-        if self.span.is_none() {
-            self.span = Some(took.max(Duration::from_millis(5)));
-        }
-    }
-    pub fn refused(&mut self, delay: Duration) {
-        self.early = delay;
-        if self
-            .late
-            .is_some_and(|late| late <= delay + Duration::from_micros(300))
-        {
-            self.late = Some(delay + Duration::from_micros(1500));
-        }
-    }
-    pub fn merged(&mut self, delay: Duration) {
-        self.late = Some(delay);
-        if self.early + Duration::from_micros(300) >= delay {
-            self.early = delay.saturating_sub(Duration::from_micros(1500));
-        }
-    }
-}
-/// The first published-not-installed round of the existing writeback
-/// Workspace `a`, one race file per attempt from `*next` (advanced), each
-/// attempt preceded by `before(k)`. Returns the late descriptor and `k`.
-pub fn defer_same(
-    rig: &rig::Rig,
-    a: &layerfs_protocol::daemon::ReadyMount,
-    b: &layerfs_protocol::daemon::ReadyMount,
-    window: &mut Window,
-    next: &mut usize,
-    deadline: Instant,
-    before: &dyn Fn(usize),
-) -> Option<(File, usize)> {
-    let (mut merged, mut refused) = (0, 0);
-    while *next < RACE_FILES && Instant::now() < deadline {
-        let k = *next;
-        *next += 1;
-        before(k);
-        let delay = window.delay(k);
-        let (done, took, fd) = race_round(rig, a, b, k, delay, &line1);
-        window.took(took);
-        match live_conflict(&done) {
-            Some(true) => {
-                println!(
-                    "WB4 defer_same: {k} published, not installed (delay {delay:?}) after {merged} merged, {refused} refused"
-                );
-                return Some((fd, k));
-            }
-            Some(false) => {
-                refused += 1;
-                window.refused(delay);
-            }
-            None => {
-                assert!(
-                    done.is_ok() && conflict_of(&done).is_none(),
-                    "defer_same {k}: {}",
-                    outcome(&done)
-                );
-                merged += 1;
-                window.merged(delay);
-            }
-        }
-    }
-    println!("WB4 defer_same: NOT_REACHED after {merged} merged, {refused} refused");
-    None
 }

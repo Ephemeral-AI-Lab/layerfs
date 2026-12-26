@@ -85,7 +85,7 @@ fn commit_list_pages_to_the_end_and_an_absent_commit_or_branch_is_not_found() {
         &[p(), ("name", t("fix")), ("from", t("main"))],
     );
     let mut oldest = String::new();
-    for n in 0..60 {
+    for n in 0..12 {
         ok(
             &home,
             "file.write",
@@ -103,11 +103,11 @@ fn commit_list_pages_to_the_end_and_an_absent_commit_or_branch_is_not_found() {
         }
     }
     assert_eq!(oldest.len(), 66, "a full id");
-    // pages of 25 by the cursor: 25, 25, 10, newest first, the last with no
+    // pages of 5 by the cursor: 5, 5, 2, newest first, the last with no
     // next; writes after the first page do not move what the later ones list
     let (mut pages, mut cursor) = (Vec::<Vec<String>>::new(), None::<String>);
     loop {
-        let mut args = vec![p(), ("branch", t("fix")), ("limit", SdkValue::Int(25))];
+        let mut args = vec![p(), ("branch", t("fix")), ("limit", SdkValue::Int(5))];
         if let Some(cursor) = &cursor {
             args.push(("cursor", t(cursor)));
         }
@@ -136,7 +136,7 @@ fn commit_list_pages_to_the_end_and_an_absent_commit_or_branch_is_not_found() {
         }
         assert!(pages.len() < 10, "a list that never ends");
     }
-    assert_eq!(pages.iter().map(Vec::len).collect::<Vec<_>>(), [25, 25, 10]);
+    assert_eq!(pages.iter().map(Vec::len).collect::<Vec<_>>(), [5, 5, 2]);
     assert_eq!(pages[2].last(), Some(&oldest));
     // the cursor is this Branch's: another Branch with it is refused, and
     // so is another `--at`

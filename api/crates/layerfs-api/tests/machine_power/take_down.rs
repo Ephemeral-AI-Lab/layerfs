@@ -276,13 +276,13 @@ fn a_remove_waits_for_the_start_lock_and_restores_a_refused_record() {
         .unwrap();
     nix::fcntl::flock(lock.as_raw_fd(), nix::fcntl::FlockArg::LockExclusive).unwrap();
     let release = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(700));
+        std::thread::sleep(Duration::from_millis(400));
         nix::fcntl::flock(lock.as_raw_fd(), nix::fcntl::FlockArg::Unlock).unwrap();
     });
     let started = Instant::now();
     let removed = call(&home, "machine.remove", &[("machine", t("dev"))]);
     assert!(
-        started.elapsed() >= Duration::from_millis(600),
+        started.elapsed() >= Duration::from_millis(300),
         "the remove waited for the start lock"
     );
     release.join().unwrap();

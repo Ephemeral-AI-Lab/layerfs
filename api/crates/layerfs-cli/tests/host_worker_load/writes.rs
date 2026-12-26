@@ -124,7 +124,11 @@ fn writes_queued_past_the_write_threads_wait_for_go_and_leave_reads_free() {
 
 #[test]
 fn a_stalled_input_is_refused_after_its_waiting_bound_despite_keepalives() {
-    let home = prepare(&["work"]);
+    // this worker's 30 s minimum-progress bound is shortened to 3 s
+    let home = fixture::Fixture::new();
+    let worker = home.start_with("LAYERFS_TEST_STREAM_WAIT_MS", 3_000);
+    home.ping();
+    let home = prepare_in(home, &["work"]);
     let path = &home.paths.home;
     ok(
         path,
@@ -133,7 +137,8 @@ fn a_stalled_input_is_refused_after_its_waiting_bound_despite_keepalives() {
     );
     let before = commits(path, "shop/api", "work");
     // after `go`, a little input, then only keepalives: they do not renew
-    // the worker's 30 s minimum-progress bound
+    // the worker's minimum-progress bound
+    assert_eq!(home.ping().get_int("pid"), Some(worker.pid()));
     let exchange = home.dial_writes();
     let id = "000000000000000000000000057a11ed";
     let mut socket: &UnixStream = exchange.socket();
@@ -147,7 +152,7 @@ fn a_stalled_input_is_refused_after_its_waiting_bound_despite_keepalives() {
     std::thread::spawn(move || {
         let mut socket = &keepalive;
         while socket.write_all(&frame(br#"{"wait":true}"#, false)).is_ok() {
-            std::thread::sleep(Duration::from_secs(10));
+            std::thread::sleep(Duration::from_secs(1));
         }
     });
     let answer = raw_answer(exchange.socket());
@@ -156,11 +161,13 @@ fn a_stalled_input_is_refused_after_its_waiting_bound_despite_keepalives() {
     assert_eq!(error.get_text("code"), Some("Unavailable"), "{answer:?}");
     let message = error.get_text("message").unwrap();
     assert!(
-        message.contains("less than") && message.contains("nothing was committed"),
+        message.contains("less than")
+            && message.contains("in 3 s of waiting")
+            && message.contains("nothing was committed"),
         "{answer:?}"
     );
     assert!(
-        waited >= Duration::from_secs(29) && waited < Duration::from_secs(50),
+        waited >= Duration::from_millis(2_900) && waited < Duration::from_secs(13),
         "{waited:?}"
     );
     drop(exchange);

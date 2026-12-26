@@ -562,7 +562,7 @@ fn a_traced_commit_reports_its_save_and_handoff_walls() {
     let guard = MountGuard(ready.directory.clone());
     let written = Command::new("bash")
         .arg("-c")
-        .arg("printf 'observed commit bytes\\n%.0s' {1..20000} > made.bin")
+        .arg("printf 'observed commit bytes\\n%.0s' {1..2000} > made.bin")
         .current_dir(&ready.directory)
         .uid(65534)
         .gid(65534)
@@ -571,7 +571,7 @@ fn a_traced_commit_reports_its_save_and_handoff_walls() {
         .unwrap();
     assert!(written.status.success(), "{:?}", written.status);
     let made = fs::symlink_metadata(Path::new(&ready.directory).join("made.bin")).unwrap();
-    assert!(made.len() == 22 * 20_000 && made.uid() == 65534, "{made:?}");
+    assert!(made.len() == 22 * 2_000 && made.uid() == 65534, "{made:?}");
     // Sent and read on the wire of a second connection: what the daemon
     // answers, before any facade takes it apart.
     let call = Call {

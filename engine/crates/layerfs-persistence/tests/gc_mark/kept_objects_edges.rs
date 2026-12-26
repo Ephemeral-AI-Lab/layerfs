@@ -19,7 +19,7 @@ use layerfs_storage::{
 };
 use std::collections::BTreeSet;
 use support::doctor::Fixture;
-use support::marks::{leaf, left_beside, publish_files, retain, small_file};
+use support::marks::{leaf, left_beside, publish_files, retain, small_file, LEAST_BUDGET};
 
 /// Located objects of a Store: one, around one block, around one read of
 /// blocks and around two.
@@ -153,9 +153,10 @@ fn an_object_reached_twice_is_kept_once() {
 /// The same across waves when the sorters write runs to files.
 #[test]
 fn an_object_reached_twice_across_waves_with_sort_files() {
-    const LEAVES: usize = 920;
+    const LEAVES: usize = 100;
     const EXTENTS: usize = 120;
     let f = Fixture::new();
+    f.handles.history.set_mark_budget(LEAST_BUDGET);
     let files: Vec<_> = (0..(LEAVES * EXTENTS) as u64).map(small_file).collect();
     publish_files(&f, &files);
     let ids: Vec<ObjectId> = files.iter().map(FinalizedObject::id).collect();
@@ -164,7 +165,7 @@ fn an_object_reached_twice_across_waves_with_sort_files() {
         .enumerate()
         .map(|(index, group)| {
             let mut group = group.to_vec();
-            // Every page also names ids[0]: reached 920 times in one wave.
+            // Every page also names ids[0]: reached 100 times in one wave.
             if index > 0 {
                 group.push(ids[0]);
             }
@@ -173,7 +174,7 @@ fn an_object_reached_twice_across_waves_with_sort_files() {
         .collect();
     let leaves = roots.clone();
     // Payload objects that are roots too: located in wave 1, named again in wave 2.
-    roots.extend([ids[7], ids[LEAVES * EXTENTS - 1], ids[50_000]]);
+    roots.extend([ids[7], ids[LEAVES * EXTENTS - 1], ids[LEAVES * EXTENTS / 2]]);
     retain(&f.handles, &roots);
     let mut expected: BTreeSet<ObjectId> = ids.iter().copied().collect();
     expected.extend(leaves.iter().copied());

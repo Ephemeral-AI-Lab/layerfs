@@ -16,7 +16,7 @@
 //! * while the transaction is open, an ordinary flight, a prepare and a
 //!   statement that was not prepared are refused with nothing sent; a turn
 //!   that ends with the transaction open rolls it back, never commits;
-//! * a dropped connection and a killed backend at every server message of
+//! * a dropped connection and a killed backend at every reply ([`steps`]) of
 //!   the unit: atomic (both rows or neither), a lost reply answered
 //!   `Unknown`, no reconnect or replay inside the unit.
 //!
@@ -29,7 +29,9 @@ use layerfs_persistence::internals::{
 };
 use layerfs_persistence::{PostgresHandles, PostgresSelection, SqlWork};
 use std::time::{Duration, Instant};
-use support::pg::fault_proxy::{Fault, FaultProxy};
+use support::pg::fault_proxy::{
+    assert_reached, flight, steps, this_turn, Fault, FaultProxy, Window,
+};
 use support::pg::{url, Schema};
 
 const BINDING: &[u8] = b"session-unit";
@@ -336,15 +338,17 @@ fn unit_commits_rolls_back_and_guards() {
     teardown(&schema);
 }
 
-/// One unit through the proxy with `damage`; the rows it left and its
-/// answer.
+/// One unit through the proxy on the emptied table, with `damage`; the rows
+/// it left, its answer and what the proxy saw. The Store itself has no row of
+/// the unit, so all samples share it.
 fn sample(
     schema: &Schema,
     proxy: &FaultProxy,
     proxied: &str,
     damage: Option<(u64, Fault)>,
-) -> (Vec<(i64, i64)>, Result<i64, BackendError>, u64) {
-    setup(schema);
+) -> (Vec<(i64, i64)>, Result<i64, BackendError>, Window) {
+    let empty = format!("TRUNCATE {}_unit.rows", schema.name);
+    schema.admin().batch_execute(&empty).unwrap();
     let texts = texts(schema);
     let handles = PostgresHandles::open_writable(
         &PostgresSelection::new(proxied, &schema.name),
@@ -370,7 +374,7 @@ fn sample(
         }
     }
     drop(handles);
-    (rows(schema), answer, window.seen)
+    (rows(schema), answer, window)
 }
 
 fn wait_gone(schema: &Schema, pid: i32) {
@@ -396,12 +400,14 @@ fn sweep(tag: &str, fault: Fault) {
     let Some(url) = url() else { return };
     let (proxy, proxied) = FaultProxy::start(&url);
     let schema = Schema::new(url, tag);
-    let (clean, answer, seen) = sample(&schema, &proxy, &proxied, None);
+    setup(&schema);
+    let (clean, answer, window) = sample(&schema, &proxy, &proxied, None);
     assert_eq!(answer, Ok(1));
     assert_eq!(clean, vec![(1, 10), (2, 1)]);
-    eprintln!("unit_clean_messages {seen}");
-    for at in 0..seen {
-        let (left, answer, _) = sample(&schema, &proxy, &proxied, Some((at, fault)));
+    eprintln!("unit_clean_messages {}", flight(&window.log));
+    for at in this_turn(tag, steps(&window.log, fault)) {
+        let (left, answer, run) = sample(&schema, &proxy, &proxied, Some((at, fault)));
+        assert_reached(&window.log, &run.log, at, "the unit");
         eprintln!("unit {fault:?} at {at}: {answer:?}, rows {left:?}");
         if left == clean {
             assert!(

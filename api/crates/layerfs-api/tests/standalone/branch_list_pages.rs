@@ -132,15 +132,24 @@ fn project() -> (PathBuf, PathBuf) {
     (home, folder)
 }
 
+/// One project serves the three checks, which only read it.
 #[test]
-fn a_list_pages_past_the_old_64_and_the_default_100() {
+fn branch_lists_page_past_64_and_100_plain_and_scoped_and_refuse_a_bad_page() {
     let (home, folder) = project();
+    a_list_pages_past_the_old_64_and_the_default_100(&home);
+    a_scoped_list_pages_its_namespace_across_the_others(&home);
+    a_bad_limit_or_cursor_is_refused_and_a_cursor_past_the_end_is_empty(&home);
+    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+fn a_list_pages_past_the_old_64_and_the_default_100(home: &Path) {
     // the whole list at the largest page: main and 173 Branches (the reply
     // budget may still cut a page short, so the pages are joined)
-    let every = walk(&home, None, Some(1000)).concat();
+    let every = walk(home, None, Some(1000)).concat();
     assert_eq!(every.len(), 174, "{every:?}");
     // the default page is 100, and paging by it reaches every Branch once
-    let by_default = walk(&home, None, None);
+    let by_default = walk(home, None, None);
     assert_eq!(
         by_default.iter().map(Vec::len).collect::<Vec<_>>(),
         [100, 74]
@@ -148,7 +157,7 @@ fn a_list_pages_past_the_old_64_and_the_default_100() {
     assert_eq!(by_default.concat(), every, "same items, same order");
     // sizes around the old 64 window and the default 100
     for size in [1, 49, 50, 51, 63, 64, 65, 99, 100, 101, 173, 174, 175] {
-        let pages = walk(&home, None, Some(size));
+        let pages = walk(home, None, Some(size));
         assert_eq!(pages.concat(), every, "limit {size}");
         assert!(pages
             .iter()
@@ -159,13 +168,17 @@ fn a_list_pages_past_the_old_64_and_the_default_100() {
             assert!(pages[..full].iter().all(|page| page.len() as i64 == size));
         }
     }
-    std::fs::remove_dir_all(home).unwrap();
-    std::fs::remove_dir_all(folder).unwrap();
 }
 
-#[test]
-fn a_scoped_list_pages_its_namespace_across_the_others() {
-    let (home, folder) = project();
+/// A scoped caller lists its own namespace, whole, though the first default
+/// page of the project holds none of it.
+fn a_scoped_list_pages_its_namespace_across_the_others(home: &Path) {
+    let first = ok(home, "branch.list", &[p()]);
+    assert_eq!(names(&first).len(), 100);
+    assert!(
+        !names(&first).iter().any(|name| name.starts_with("agent.")),
+        "the namespace is past the first page"
+    );
     let scoped = Scope::parse(&map(&[
         ("project", t("shop/api")),
         ("folder", t("/web")),
@@ -174,10 +187,10 @@ fn a_scoped_list_pages_its_namespace_across_the_others() {
     .unwrap();
     let expected: Vec<String> = (0..70).map(|n| format!("{n:03}")).collect();
     // one default page; the namespace's names are relative
-    let by_default = walk(&home, Some(&scoped), None);
+    let by_default = walk(home, Some(&scoped), None);
     assert_eq!(by_default, [expected.clone()]);
     for size in [1, 49, 50, 51, 63, 64, 65, 69, 70, 71, 1000] {
-        let pages = walk(&home, Some(&scoped), Some(size));
+        let pages = walk(home, Some(&scoped), Some(size));
         assert_eq!(pages.concat(), expected, "limit {size}");
         let full = pages.len() - 1;
         assert!(pages[..full].iter().all(|page| page.len() as i64 == size));
@@ -189,30 +202,26 @@ fn a_scoped_list_pages_its_namespace_across_the_others() {
         ("branch", t("nothing")),
     ]))
     .unwrap();
-    assert_eq!(walk(&home, Some(&none), None), [Vec::<String>::new()]);
+    assert_eq!(walk(home, Some(&none), None), [Vec::<String>::new()]);
     // a prefix narrows a page; the cursor carries it
     let page = ok(
-        &home,
+        home,
         "branch.list",
         &[p(), ("prefix", t("z.")), ("limit", SdkValue::Int(2))],
     );
     assert_eq!(names(&page), ["z.000", "z.001"]);
     let cursor = page.get_text("next_cursor").unwrap().to_owned();
-    let rest = ok(&home, "branch.list", &[p(), ("cursor", t(&cursor))]);
+    let rest = ok(home, "branch.list", &[p(), ("cursor", t(&cursor))]);
     assert_eq!(names(&rest), ["z.002"]);
     let kept = ok(
-        &home,
+        home,
         "branch.list",
         &[p(), ("exclude_prefix", t("a")), ("limit", SdkValue::Int(3))],
     );
     assert_eq!(names(&kept), ["main", "z.000", "z.001"]);
-    std::fs::remove_dir_all(home).unwrap();
-    std::fs::remove_dir_all(folder).unwrap();
 }
 
-#[test]
-fn a_bad_limit_or_cursor_is_refused_and_a_cursor_past_the_end_is_empty() {
-    let (home, folder) = project();
+fn a_bad_limit_or_cursor_is_refused_and_a_cursor_past_the_end_is_empty(home: &Path) {
     let scoped = Scope::parse(&map(&[
         ("project", t("shop/api")),
         ("folder", t("/web")),
@@ -220,7 +229,7 @@ fn a_bad_limit_or_cursor_is_refused_and_a_cursor_past_the_end_is_empty() {
     ]))
     .unwrap();
     let first = ok(
-        &home,
+        home,
         "branch.list",
         &[p(), ("prefix", t("a.")), ("limit", SdkValue::Int(1))],
     );
@@ -241,18 +250,18 @@ fn a_bad_limit_or_cursor_is_refused_and_a_cursor_past_the_end_is_empty() {
         ] {
             let mut given = vec![p()];
             given.extend(args);
-            let refused = call(&home, scope, "branch.list", &given).unwrap_err();
+            let refused = call(home, scope, "branch.list", &given).unwrap_err();
             assert_eq!(refused.0, "InvalidInput", "{what}: {refused:?}");
         }
         // past the end: an empty last page, not an error
         let past = layerfs_home::reply::cursor::make("branch.list", t("zzz"), &[]);
-        let past = call(&home, scope, "branch.list", &[p(), ("cursor", t(&past))]).unwrap();
+        let past = call(home, scope, "branch.list", &[p(), ("cursor", t(&past))]).unwrap();
         assert!(names(&past).is_empty(), "{past:?}");
         assert_eq!(past.get_text("next_cursor"), None, "{past:?}");
     }
     // the same filter given again is accepted
     let again = ok(
-        &home,
+        home,
         "branch.list",
         &[
             p(),
@@ -262,6 +271,4 @@ fn a_bad_limit_or_cursor_is_refused_and_a_cursor_past_the_end_is_empty() {
         ],
     );
     assert_eq!(names(&again), ["a.001"]);
-    std::fs::remove_dir_all(home).unwrap();
-    std::fs::remove_dir_all(folder).unwrap();
 }

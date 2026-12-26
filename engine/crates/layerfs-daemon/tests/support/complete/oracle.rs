@@ -1,6 +1,7 @@
 //! Independent expected names, portable metadata and every logical byte.
 use super::{bytes, fixture};
 use layerfs_content::{
+    file::mapping::decode_file_state,
     filesystem::{
         tree::attribute::read::{read_portable, AttributeReadWork},
         FilesystemRead, LogicalPath, PathName,
@@ -43,6 +44,12 @@ pub fn run(f: &fixture::Fixture, operation: &StoreOperation) {
             let stat = base.stat(file.serial).unwrap();
             assert_eq!(stat.logical_len, len);
             assert_eq!(stat.metadata, f.file_metadata);
+            let root = operation
+                .client()
+                .read_canonical(file.value.content_root)
+                .unwrap();
+            let state = decode_file_state(&root).unwrap();
+            assert_eq!(state.tree_level, 2, "two branch levels: {state:?}");
             let mut sink = bytes::Oracle::new(pattern);
             while sink.position < len {
                 let n = (len - sink.position).min(bytes::WINDOW as u64) as u32;

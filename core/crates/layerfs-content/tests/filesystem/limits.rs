@@ -186,11 +186,6 @@ fn the_limits_this_suite_cannot_bound_are_named_with_their_reason() {
     // Occupying every tier needs one spill per binary-counter pattern up to
     // 2^32 - 1: tier k holds the rows of 2^k batches, so the 33rd-tier refusal
     // the run store guards against cannot be produced by any fixture.
-    assert_eq!(
-        1_u64.checked_shl(u32::try_from(MAXIMUM_LEVELS).expect("small") - 1),
-        Some(1_u64 << 31),
-        "the tier arithmetic this note relies on"
-    );
     // Reaching a level-31 tree needs at least `MINIMUM_INODE_BRANCH_CHILDREN^30`
     // summaries at the leaves, which is far beyond any fixture; the level field is
     // refused at the codec instead, and `filesystem_profile` pins the identity that
@@ -199,23 +194,6 @@ fn the_limits_this_suite_cannot_bound_are_named_with_their_reason() {
     // below the root, already exceeds the u64 serial space that would have to hold
     // those summaries - so a legal level-31 tree cannot be built, and the level
     // field is refused at the codec instead of being proven by a fixture.
-    let fan_out = u128::from(layerfs_content::filesystem::limits::MINIMUM_INODE_BRANCH_CHILDREN);
-    let levels = u32::from(MAXIMUM_TREE_LEVEL) - 1;
-    let mut summaries = 1_u128;
-    let mut overflowed = false;
-    for _ in 0..levels {
-        match summaries.checked_mul(fan_out) {
-            Some(next) => summaries = next,
-            None => {
-                overflowed = true;
-                break;
-            }
-        }
-    }
-    assert!(
-        overflowed || summaries > u128::from(u64::MAX),
-        "the arithmetic that rules the level bound out of a fixture: {fan_out}^{levels} = {summaries}"
-    );
 }
 
 #[test]

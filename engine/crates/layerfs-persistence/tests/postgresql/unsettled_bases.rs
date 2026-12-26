@@ -3,9 +3,11 @@
 //! chain, on a real Store. The Save succeeds, so every object it stored must
 //! read back.
 //!
-//! `Raced` only holds the first wave back until the next one was sent (or a
-//! bound passed), as a slow server would, and then lets the other session
-//! save: every call goes to the real PostgreSQL handle.
+//! `Raced` only holds the first wave back until the next one was sent (or the
+//! Save stands still, waiting for the first), as a slow server would, and then
+//! lets the other session save: every call goes to the real PostgreSQL handle.
+//! It names a smaller publication than PostgreSQL's, so that a race needs a
+//! quarter of the files to fill its waves; one race has the provider's own.
 //!
 //! The tests `backstop_alone_…` run with selection's own checks off
 //! (`Storage::set_save_settles`): a record on a base in flight that nobody
@@ -21,7 +23,7 @@ use layerfs_content::{
 };
 use layerfs_storage::{
     location::{InodeValueRow, LocatedChains, LocatedObject, SignatureRow},
-    policy::StoragePolicy,
+    policy::{StoragePolicy, TRANSACTION_CANONICAL_BYTES_LIMIT},
     port::*,
     Storage, StorageError, WriteOutcome,
 };
@@ -40,6 +42,9 @@ type Done = Result<(), PersistenceError>;
 pub(crate) struct Race {
     /// The policy the Save is told instead of the Store's.
     policy: Option<StoragePolicy>,
+    /// The Save publishes as much at once as the provider takes, 16 MiB; else
+    /// the least there is, 4 MiB.
+    wide: bool,
     /// Runs on the first wave's peer, before that wave reaches the server.
     pub(crate) before: Mutex<Option<Step>>,
     /// Waves handed to a peer so far.
@@ -50,6 +55,8 @@ pub(crate) struct Race {
     /// Objects handed to the Save, now and when the first wave was let go.
     given: AtomicUsize,
     given_at_release: AtomicUsize,
+    /// The place of the object the first wave is held for ([`Self::until`]).
+    later: AtomicUsize,
     /// The other session saves as soon as the first wave is sent, and the
     /// Save under test goes on once it did; else just before that wave is
     /// let go.
@@ -61,12 +68,46 @@ pub(crate) struct Race {
 }
 
 impl Race {
+    /// Notes that the Save is handed one more object.
+    pub(crate) fn gives(&self) {
+        self.given.fetch_add(1, Ordering::SeqCst);
+    }
+    /// Holds the first wave until the Save was handed the object at `later`,
+    /// however slow it is.
+    pub(crate) fn until(&self, later: usize) {
+        self.later.store(later, Ordering::SeqCst);
+    }
+    /// Waits until the Save was handed the object at `later`, and then until a
+    /// second wave is sent, or the Save takes no more: it waits for the first
+    /// one. Five seconds at most; [`Self::assert_reached`] tells.
+    fn wait_for_the_next(&self) {
+        const STILL: Duration = Duration::from_millis(400);
+        let limit = Instant::now() + Duration::from_secs(5);
+        let later = self.later.load(Ordering::SeqCst);
+        let (mut given, mut since) = (0, Instant::now());
+        while Instant::now() < limit {
+            let now = self.given.load(Ordering::SeqCst);
+            if now != given {
+                (given, since) = (now, Instant::now());
+            }
+            let taken = given > later;
+            if taken && (self.sent.load(Ordering::SeqCst) > 1 || since.elapsed() > STILL) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
     /// The race happened: the first wave was held until the Save had been
     /// handed the object at `later`. Then either the Save went on and sent
-    /// its next wave, or it was waiting for the first one.
-    fn assert_reached(&self, later: usize) {
-        let given = self.given_at_release.load(Ordering::SeqCst);
-        assert!(given > later, "let go after {given} objects");
+    /// its next wave, or it was waiting for the first one; or it was refused
+    /// while that one is still held.
+    pub(crate) fn assert_reached(&self, later: usize) {
+        assert!(self.sent.load(Ordering::SeqCst) > 0, "no wave was sent");
+        let given = match self.given_at_release.load(Ordering::SeqCst) {
+            0 => self.given.load(Ordering::SeqCst),
+            at_release => at_release,
+        };
+        assert!(given > later, "{given} objects while it was in flight");
     }
     /// Each object the Save did not insert was one it made and sent, which
     /// lost: none was found stored before the Save handled it.
@@ -121,7 +162,6 @@ impl PackPersistence for Raced {
         fn whole_pack_bytes(&self) -> usize;
         fn batched_chain_reads(&self) -> bool;
         fn captured_locator_generation(&self) -> Option<u64>;
-        fn publication_bytes(&self) -> u64;
         fn publication_pack_cost(&self, pack: &PublishedPack) -> Result<(usize, u64), PersistenceError>;
     }
     fn publish(&self, batch: &Publication) -> Result<Published, PersistenceError> {
@@ -132,6 +172,12 @@ impl PackPersistence for Raced {
     }
     fn publish_captured_tail(&self, batch: &Publication) -> Result<Published, PersistenceError> {
         self.noted(self.inner.publish_captured_tail(batch))
+    }
+    fn publication_bytes(&self) -> u64 {
+        match self.race.wide {
+            true => self.inner.publication_bytes(),
+            false => TRANSACTION_CANONICAL_BYTES_LIMIT,
+        }
     }
     fn policy(&self) -> Result<StoragePolicy, PersistenceError> {
         self.race.policy.map_or_else(|| self.inner.policy(), Ok)
@@ -149,10 +195,7 @@ impl PackPersistence for Raced {
                 other = Box::new(|| ());
                 self.race.stored.store(true, Ordering::SeqCst);
             }
-            let limit = Instant::now() + Duration::from_secs(5);
-            while self.race.sent.load(Ordering::SeqCst) < 2 && Instant::now() < limit {
-                std::thread::sleep(Duration::from_millis(2));
-            }
+            self.race.wait_for_the_next();
             let sent = self.race.sent.load(Ordering::SeqCst);
             self.race.sent_at_release.store(sent, Ordering::SeqCst);
             let given = self.race.given.load(Ordering::SeqCst);
@@ -227,8 +270,16 @@ enum Named {
 }
 
 /// The place of the later object: with unlike files of 128 KiB before it,
-/// past the first wave's 16 MiB and inside the second.
-const LATER: usize = 160;
+/// past the first wave's 4 MiB and inside the second.
+pub(crate) const LATER: usize = 40;
+
+/// Unlike files of 128 KiB, enough for three waves of 4 MiB.
+pub(crate) fn unlike() -> impl Iterator<Item = FinalizedObject> {
+    unlike_files(0..100)
+}
+pub(crate) fn unlike_files(seeds: std::ops::Range<u64>) -> impl Iterator<Item = FinalizedObject> {
+    seeds.map(|seed| whole(&noise(seed + 31, 128 * 1024 - 1)))
+}
 
 /// Versions of 120 KiB: four are all the bytes one chain may rebuild.
 fn large(at: usize) -> FinalizedObject {
@@ -255,10 +306,14 @@ fn a_base_in_flight_loses_at(tag: &str, depth: usize, named: Named, refusal: Opt
     let store = Store::with_policy(&url, tag, StoragePolicy::default());
     let other = store.open();
     let forget = tag.ends_with("no_list").then(|| store.admin());
+    let wide = tag.starts_with("wide");
     let race = Arc::new(Race {
         early: tag.starts_with("early"),
+        wide,
         ..Race::default()
     });
+    // A wide wave has four times the bytes.
+    let (later_at, files) = if wide { (4 * LATER, 400) } else { (LATER, 100) };
     *race.before.lock().unwrap() = Some(Box::new(move || {
         let theirs = storage(&other);
         let mut last: Option<FinalizedObject> = None;
@@ -287,15 +342,16 @@ fn a_base_in_flight_loses_at(tag: &str, depth: usize, named: Named, refusal: Opt
         later = hinted(later, &base);
     }
     let mut objects = vec![base.clone()];
-    objects.extend((0..400).map(|seed| whole(&noise(seed + 31, 128 * 1024 - 1))));
-    objects.insert(LATER, later.clone());
+    objects.extend(unlike_files(0..files));
+    objects.insert(later_at, later.clone());
     if tag.starts_with("large") {
         // A reader charges a file's bases, not the file: two are too many.
-        objects.insert(LATER + 1, hinted(version(depth + 2), &later));
+        objects.insert(later_at + 1, hinted(version(depth + 2), &later));
     }
+    race.until(later_at);
     let ended = saved(&mine, &race, &objects, |_| ());
     if refused(&store, &mine, &objects, ended, refusal) {
-        return race.assert_reached(LATER);
+        return race.assert_reached(later_at);
     }
     let depth_of = |object: &FinalizedObject| depth_of(&store, object);
     eprintln!(
@@ -305,7 +361,7 @@ fn a_base_in_flight_loses_at(tag: &str, depth: usize, named: Named, refusal: Opt
         depth_of(&base),
         depth_of(&later),
     );
-    race.assert_reached(LATER);
+    race.assert_reached(later_at);
     match tag.ends_with("no_list") {
         // Its list was forgotten; this Save's own whole record has one.
         true => assert!(row(&store, base.id()).ancestors.is_none(), "not theirs"),
@@ -377,9 +433,10 @@ fn a_chunk_on_one_whose_base_in_flight_loses(tag: &str, refusal: Option<&str>) {
         let bytes = encode_chunk_object(&noise(seed + 900, 32 * 1024)).unwrap();
         FinalizedObject::new(ObjectRole::Chunk, bytes).unwrap()
     }));
-    objects.extend((0..400).map(|seed| whole(&noise(seed + 31, 128 * 1024 - 1))));
+    objects.extend(unlike());
     let later = hinted(chunk_version(5), &chunk_version(4));
     objects.insert(41 + LATER, later);
+    race.until(41 + LATER);
     let ended = saved(&mine, &race, &objects, |at| {
         // The first wave is sent by now; go on once the other session saved.
         let limit = Instant::now() + Duration::from_secs(20);
@@ -424,7 +481,7 @@ fn saved(
     let mut sink = save.captured_sink();
     for (at, object) in objects.iter().enumerate() {
         before(at);
-        race.given.fetch_add(1, Ordering::SeqCst);
+        race.gives();
         if sink.accept(object.clone()).is_err() {
             return Err(save.take_failure().expect("the failure of the Save"));
         }
@@ -549,8 +606,9 @@ fn a_late_read_index_proposes(tag: &str, edited: usize, last: usize, refusal: Op
     };
     let (base, later) = (hinted(version(edited), &version(0)), version(last + 1));
     let mut objects = vec![base.clone()];
-    objects.extend((0..1600).map(chunk));
+    objects.extend((0..400).map(chunk));
     objects.insert(4 * LATER, later.clone());
+    race.until(4 * LATER);
     let ended = saved(&mine, &race, &objects, |at| {
         // The first wave is sent by now; go on once the other session saved.
         let limit = Instant::now() + Duration::from_secs(20);
@@ -604,7 +662,8 @@ pub(crate) fn cap() -> usize {
 
 #[test]
 fn a_declared_base_in_flight_loses_to_a_full_chain() {
-    a_base_in_flight_loses_at("race_declared", cap(), Named::Declared, None);
+    // This one with waves of 16 MiB, as PostgreSQL has them.
+    a_base_in_flight_loses_at("wide_declared", cap(), Named::Declared, None);
 }
 
 /// The other session has the base before the later object is chosen; this
@@ -890,8 +949,9 @@ fn the_statement_refuses_a_chain_past_the_cap_below_a_base_that_lost() {
     .unwrap();
     let late = hinted(version(cap() + 1), &version(cap()));
     let mut objects = vec![version(cap())];
-    objects.extend((0..400).map(|seed| whole(&noise(seed + 31, 128 * 1024 - 1))));
+    objects.extend(unlike());
     objects.insert(LATER, late.clone());
+    race.until(LATER);
     let ended = saved(&mine, &race, &objects, |_| ());
     race.assert_reached(LATER);
     assert_eq!(depth_of(&store, &version(cap())), cap(), "fixture");

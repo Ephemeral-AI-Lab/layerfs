@@ -326,9 +326,9 @@ fn a_tail_moved_from_the_end_backward_is_claimed_across_requests() {
 #[test]
 fn an_aligned_delete_leaves_no_stored_cell_between_claims() {
     const CELL: usize = 4096;
-    let committed = noise(96 * MIB, 41);
+    let committed = noise(16 * MIB, 41);
     let base = base(committed.clone());
-    let p = 16 * MIB;
+    let p = 4 * MIB;
     let mut content = committed.clone();
     content.drain(p..p + CELL);
     let request = 64 * KIB;
@@ -377,7 +377,7 @@ fn an_aligned_delete_leaves_no_stored_cell_between_claims() {
             .collect();
         println!("RECOGNIZE stored cell at {at} ({}): {near:?}", at % request);
     }
-    assert!(cells.len() <= 12, "{}", cells.len());
+    assert!(cells.len() <= 1, "{}", cells.len());
 }
 
 #[test]

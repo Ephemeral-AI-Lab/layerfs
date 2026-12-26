@@ -9,8 +9,8 @@
 //!   disposal to the release with another operation live and then of the
 //!   last one, and released, missing and foreign owners (`Stale`).
 //! - **One flight.** A warm unit is one round trip and one transaction.
-//! - **Sweeps.** A drop or a kill at every server message of each unit kind
-//!   (its prepares included) leaves the unit atomic: the working rows are
+//! - **Sweeps.** A drop or a kill at every reply of each unit kind (its
+//!   prepares included; [`steps`]) leaves the unit atomic: the working rows are
 //!   exactly as before or exactly as the clean unit left them; a dropped
 //!   reply is never a success; a success always matches the clean answer;
 //!   the session never reconnects or replays.
@@ -28,7 +28,7 @@ use layerfs_storage::{
     StoragePolicy,
 };
 use std::time::{Duration, Instant};
-use support::pg::fault_proxy::{Fault, FaultProxy};
+use support::pg::fault_proxy::{assert_reached, flight, steps, this_turn, Fault, FaultProxy};
 use support::{pg, Temp};
 
 const BINDING: &[u8] = b"acquisition-flights-818";
@@ -469,15 +469,23 @@ fn unit(
     }
 }
 
+/// Empties the working tables, as a new Store has them: the points of a sweep
+/// share one Store, and `before` shows that each starts from the same rows.
+fn clear(admin: &mut postgres::Client) {
+    admin
+        .batch_execute("TRUNCATE init_operation, init_entry, init_host_file RESTART IDENTITY")
+        .unwrap();
+}
+
 struct Sample {
-    seen: u64,
+    log: Vec<(usize, char)>,
     answer: String,
     before: Vec<String>,
     after: Vec<String>,
 }
 
-/// One unit kind on a fresh Store and session (so its prepares are among
-/// the messages), with `damage` armed.
+/// One unit kind on emptied tables and a fresh session (so its prepares are
+/// among the messages), with `damage` armed.
 fn sample(
     schema: &pg::Schema,
     proxy: &FaultProxy,
@@ -486,8 +494,8 @@ fn sample(
     damage: Option<(u64, Fault)>,
     clean: Option<&Sample>,
 ) -> Sample {
-    schema.drop_schema();
-    drop(schema.create(BINDING, CURSOR));
+    let mut admin = schema.admin();
+    clear(&mut admin);
     let writer = PostgresHandles::open_writable(
         &PostgresSelection::new(proxied_url, &schema.name),
         BINDING,
@@ -497,7 +505,6 @@ fn sample(
     let port = &writer.acquisition;
     let owner = begun(port);
     let files = fill(port, owner, 2, 6);
-    let mut admin = schema.admin();
     let before = state(&mut admin);
     let connections = proxy.pids().len();
     let before_work = writer.diagnostics().unwrap();
@@ -521,6 +528,7 @@ fn sample(
             let fired = messages.fired.as_ref().expect("the armed fault fired");
             let clean = clean.unwrap();
             assert_eq!(fired.at, at);
+            assert_reached(&clean.log, &messages.log, at, name);
             if fault == Fault::HoldKill {
                 assert_eq!(fired.killed, Some(true), "the target backend died");
             }
@@ -554,13 +562,14 @@ fn sample(
             } else {
                 assert_eq!(after, before, "{name}: a refusal changed nothing: {at}");
             }
-            eprintln!("flight_fault {name} {fault:?} at {at} {answer}");
+            let stored = after != before;
+            eprintln!("flight_fault {name} {fault:?} at {at} {answer}, stored {stored}");
         }
     }
     drop(writer);
     let after = state(&mut admin);
     Sample {
-        seen: messages.seen,
+        log: messages.log,
         answer,
         before,
         after,
@@ -571,14 +580,16 @@ fn sweep(tag: &str, fault: Fault) {
     let Some(url) = pg::url() else { return };
     let (proxy, proxied_url) = FaultProxy::start(&url);
     let schema = pg::Schema::new(url, tag);
+    drop(schema.create(BINDING, CURSOR));
     for kind in 0..KINDS {
         let clean = sample(&schema, &proxy, &proxied_url, kind, None, None);
-        assert!(clean.seen > 0);
+        assert!(!clean.log.is_empty());
         eprintln!(
             "flight_clean {kind} messages {} {}",
-            clean.seen, clean.answer
+            flight(&clean.log),
+            clean.answer
         );
-        for at in 0..clean.seen {
+        for at in this_turn(tag, steps(&clean.log, fault)) {
             sample(
                 &schema,
                 &proxy,

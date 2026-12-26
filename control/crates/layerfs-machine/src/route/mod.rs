@@ -36,7 +36,7 @@ pub use guest::hello::{is_mismatch, other_build, replace_with, Hello, PROTOCOL};
 pub use guest::observation::{ReadCause, ReadFailure};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use host::client::HOST_HELD_WRITES;
+pub use host::client::{CALL_HELLO_WAIT, HOST_HELD_WRITES, READY_WAIT};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use host::diagnostic::{HostObservation, HostProbe};
 #[cfg(any(target_os = "macos", target_os = "linux"))]

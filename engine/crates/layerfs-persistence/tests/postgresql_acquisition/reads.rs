@@ -10,8 +10,8 @@
 //!   `Stale` for every read; a corrupt owner row (an unknown phase, a
 //!   negative count) refuses every read and write unit `Integrity`, as the
 //!   owner select did.
-//! - **Sweeps.** A drop or a kill at every server message of each read
-//!   kind (its prepare included) is answered `Uncertain` or a definite
+//! - **Sweeps.** A drop or a kill at every reply of each read kind (its
+//!   prepare included; [`steps`]) is answered `Uncertain` or a definite
 //!   refusal, never a read; the rows are unchanged and the session never
 //!   reconnects or replays.
 //!
@@ -28,7 +28,9 @@ use layerfs_storage::{
     StoragePolicy,
 };
 use std::time::{Duration, Instant};
-use support::pg::fault_proxy::{Fault, FaultProxy};
+use support::pg::fault_proxy::{
+    assert_reached, flight, steps, this_turn, Fault, FaultProxy, Window,
+};
 use support::{pg, Temp};
 
 const BINDING: &[u8] = b"acquisition-reads-818";
@@ -498,9 +500,9 @@ fn wait_backend_gone(admin: &mut postgres::Client, pid: i32) {
 fn state(admin: &mut postgres::Client) -> Vec<String> {
     let mut rows = Vec::new();
     for sql in [
-        "SELECT concat_ws('|',parent_position,encode(name,'hex'),coalesce(position,-9),kind,coalesce(encode(content_root,'hex'),'-')) FROM init_entry ORDER BY parent_position,name",
-        "SELECT concat_ws('|',canonical_position,aliases,coalesce(encode(file_root,'hex'),'-')) FROM init_host_file ORDER BY canonical_position",
-        "SELECT concat_ws('|',owner_epoch,phase,held_rows,held_bytes,peak_rows,peak_bytes) FROM init_operation",
+        "SELECT concat_ws('|',parent_position,encode(name,'hex'),coalesce(position,-9),kind,coalesce(encode(content_root,'hex'),'-')) FROM init_entry ORDER BY operation_id,parent_position,name",
+        "SELECT concat_ws('|',canonical_position,aliases,coalesce(encode(file_root,'hex'),'-')) FROM init_host_file ORDER BY operation_id,canonical_position",
+        "SELECT concat_ws('|',owner_epoch,phase,held_rows,held_bytes,peak_rows,peak_bytes) FROM init_operation ORDER BY operation_id",
     ] {
         let found = admin.query(sql, &[]).unwrap();
         rows.extend(found.iter().map(|row| row.get::<_, String>(0)));
@@ -516,8 +518,8 @@ fn sample(
     proxied_url: &str,
     kind: usize,
     damage: Option<(u64, Fault)>,
-    clean: Option<&str>,
-) -> (u64, String) {
+    clean: Option<&(Window, String)>,
+) -> (Window, String) {
     let writer = PostgresHandles::open_writable(
         &PostgresSelection::new(proxied_url, &schema.name),
         BINDING,
@@ -548,6 +550,8 @@ fn sample(
         Some((at, fault)) => {
             let fired = messages.fired.as_ref().expect("the armed fault fired");
             assert_eq!(fired.at, at);
+            let (clean, clean_answer) = clean.unwrap();
+            assert_reached(&clean.log, &messages.log, at, name);
             if fault == Fault::HoldKill {
                 assert_eq!(fired.killed, Some(true), "the target backend died");
             }
@@ -561,7 +565,7 @@ fn sample(
             // A kill may come after the whole reply was held and passed on:
             // then the read is answered, exactly as the clean read was.
             assert!(
-                answer.starts_with("Err(") || Some(answer.as_str()) == clean,
+                answer.starts_with("Err(") || &answer == clean_answer,
                 "{name} {fault:?} at {at}: {answer}"
             );
             let pid = proxy.pids()[fired.connection].expect("the writer's backend pid");
@@ -570,22 +574,21 @@ fn sample(
         }
     }
     drop(writer);
-    (messages.seen, answer)
+    (messages, answer)
 }
 
 fn sweep(tag: &str, fault: Fault) {
     let Some(url) = pg::url() else { return };
     let (proxy, proxied_url) = FaultProxy::start(&url);
     let schema = pg::Schema::new(url, tag);
+    // One Store for all: each sample reads an operation of its own, and shows
+    // that the read changed no row of any.
+    drop(schema.create(BINDING, CURSOR));
     for kind in 0..KINDS {
-        schema.drop_schema();
-        drop(schema.create(BINDING, CURSOR));
-        let (seen, clean) = sample(&schema, &proxy, &proxied_url, kind, None, None);
-        assert!(seen > 0);
-        eprintln!("read_clean {kind} messages {seen}");
-        for at in 0..seen {
-            schema.drop_schema();
-            drop(schema.create(BINDING, CURSOR));
+        let clean = sample(&schema, &proxy, &proxied_url, kind, None, None);
+        assert!(clean.0.seen > 0);
+        eprintln!("read_clean {kind} messages {}", flight(&clean.0.log));
+        for at in this_turn(tag, steps(&clean.0.log, fault)) {
             sample(
                 &schema,
                 &proxy,

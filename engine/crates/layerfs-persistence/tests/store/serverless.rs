@@ -238,6 +238,7 @@ fn second_process_busy_has_no_effect_and_readers_keep_progressing() {
     );
     let after = handles.diagnostics().unwrap();
     assert_eq!(after.statements - before.statements, 1);
+    assert_eq!(after.transactions, before.transactions);
     assert_eq!(after.write_transactions, before.write_transactions);
     assert_eq!(after.rollbacks, before.rollbacks);
     assert!(matches!(

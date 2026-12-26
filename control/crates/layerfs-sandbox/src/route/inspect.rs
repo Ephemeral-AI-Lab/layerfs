@@ -107,9 +107,12 @@ pub fn run_folder(side: &Side<'_>, name: &str) -> Result<PathBuf, SdkRefusal> {
 
 /// How many inspect requests run at once in one process.
 pub const PERMITS: usize = 2;
-/// After this long a request answers what it has so far.
+/// After this long a request answers what it has so far: 4 s.
+/// `LAYERFS_TEST_INSPECT_SOFT_MS` (hidden, for tests only) shortens it, and
+/// [`HARD`] with it.
 pub const SOFT: Duration = Duration::from_secs(4);
-/// After this long a request's caller is answered `Unavailable`.
+/// After this long a request's caller is answered `Unavailable`: 6 s, half
+/// as long again as [`SOFT`].
 pub const HARD: Duration = Duration::from_secs(6);
 
 /// The most of a panic's message a refusal holds.
@@ -147,6 +150,8 @@ pub fn running() -> usize {
 #[derive(Clone, Copy, Debug)]
 pub struct Budget {
     started: Instant,
+    /// [`SOFT`], or what a test shortens it to.
+    soft: Duration,
 }
 
 impl Budget {
@@ -154,7 +159,7 @@ impl Budget {
     /// walk's entries) asks between them and, once it is, answers the
     /// units so far with `has_more: true` and `reason: "deadline"`.
     pub fn spent(&self) -> bool {
-        self.started.elapsed() >= SOFT
+        self.started.elapsed() >= self.soft
     }
 }
 
@@ -181,7 +186,9 @@ pub fn admit(work: impl FnOnce(&Budget) -> Outcome + Send + 'static) -> Outcome 
     };
     let budget = Budget {
         started: Instant::now(),
+        soft: layerfs_machine::test_wait("LAYERFS_TEST_INSPECT_SOFT_MS", SOFT),
     };
+    let hard = HARD.min(budget.soft * 3 / 2);
     let (answer, answered) = mpsc::sync_channel(1);
     let helper = move || {
         let outcome = catch_unwind(AssertUnwindSafe(|| work(&budget)));
@@ -198,7 +205,7 @@ pub fn admit(work: impl FnOnce(&Budget) -> Outcome + Send + 'static) -> Outcome 
             format!("no thread for an inspect request ({error})"),
         ));
     }
-    match answered.recv_timeout(HARD.saturating_sub(budget.started.elapsed())) {
+    match answered.recv_timeout(hard.saturating_sub(budget.started.elapsed())) {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(panic)) => {
             let message = (panic.downcast_ref::<&str>().copied())
@@ -216,7 +223,7 @@ pub fn admit(work: impl FnOnce(&Budget) -> Outcome + Send + 'static) -> Outcome 
             "Unavailable",
             format!(
                 "an inspect request did not finish in {} s and was abandoned; it changes nothing",
-                HARD.as_secs()
+                hard.as_secs_f64()
             ),
         )),
     }

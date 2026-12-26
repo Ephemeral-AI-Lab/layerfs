@@ -42,7 +42,8 @@ mod a_table_emptied_within_a_walk {
 #[test]
 fn a_memo_smaller_than_the_chains_counts_as_stored() {
     none(
-        (4..DEEP)
+        crate::turn::this_turn("evicted", 4..DEEP)
+            .into_iter()
             .flat_map(|kind| evicted(alone(true), kind))
             .collect(),
     );
