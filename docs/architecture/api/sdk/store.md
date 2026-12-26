@@ -1,6 +1,6 @@
 # store family
 
-> **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
+> **Status:** Current architecture guide for LayerFS 2.0.1; maintained with the source.
 
 The `store` calls: list and read Stores, create a sqlite Store, connect a PostgreSQL database as a Store with its login, attach machines to it, move, remove, compact, upgrade and check a Store, within the [SDK](README.md). `store.doctor` is one of [the doctors](../../control/doctor/README.md).
 
@@ -71,7 +71,7 @@ operation clears `last_op` while preserving any `last_op` of another operation. 
 upgrade, restore) refuses `Busy` for reads; a live compaction or backup does
 not refuse reads. This is the one records-only derivation `store list`,
 `store get` and the Store nodes of `home get --with tree` use
-([`tree.rs`](../../../../control/crates/layerfs-inspect/src/home/tree.rs)).
+([`children.rs`](../../../../control/crates/layerfs-inspect/src/node/children.rs)).
 
 ### store.list
 
@@ -951,6 +951,33 @@ const report = await layerfs.store.verify("shop", {
   signal: controller.signal,
 });
 ```
+
+**Reading a lineage finding.** Run `layerfs store verify shop --json` and
+check the report's `status`. The [CLI](../../../../api/crates/layerfs-cli/src/run.rs)
+can exit 0 even when the report says `error`. Check `layers` and
+`problems_count` too. The [report](../../../../control/crates/layerfs-store/src/admin/verify/layers.rs)
+lists only the first 64 problems.
+
+After a merge and publish, look for these [fields](../../../../control/crates/layerfs-store/src/admin/verify/reach.rs)
+together in one `problems` entry.
+
+| Field | Value |
+| --- | --- |
+| `layer` | `structural` |
+| `check` | `store.history.lineage` |
+| `message` | `absorption differs from independent authoritative-graph reconstruction` |
+
+In the 2.0.1 release this can be a false positive. For example, fork
+`piece` from `task` at a Commit, commit on `piece` first, then on `task`,
+merge `piece` into `task` and publish `task`. The [publication walk](../../../../engine/crates/layerfs-persistence/src/history/lineage/records.rs)
+can save a redundant absorption row. The [lineage check](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/lineage.rs)
+in that release reports the same message for this row and for a missing
+row. A clean [`store doctor`](../../control/doctor/checks.md#what-is-not-a-doctor-check)
+does not rule out a history problem.
+
+Keep the JSON report, the output of `layerfs --version` and the order
+of the fork, Commits, merge and publish. Investigate other findings
+separately. Do not edit Store records based on this message alone.
 
 The result and cancellation rules are in [data verification](../../../versioned/2.0.0/calls.md#data-verification).
 Source: [`store.verify`](../../../../api/crates/layerfs-api/src/families/store/status/verify.rs).
