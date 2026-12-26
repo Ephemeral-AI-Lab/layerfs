@@ -72,11 +72,12 @@ fn send(
     let check = format!(
         "SELECT 1/(current_setting('layerfs.attempt',true) IS NOT DISTINCT FROM '{nonce}')::int"
     );
-    let pack_sql = PACK.replace("{s}", schema);
-    let row_sql = ROWS.replace("{s}", schema);
+    let hybrid = session.settings.blobs.is_some();
+    let pack_sql = pack_sql(hybrid).replace("{s}", schema);
+    let row_sql = super::publish::rows_sql(ROWS, Some(schema), hybrid).replace("{s}", schema);
     // One pack statement per run of at most one ordinary pack's bytes, all
     // in this flight's round trip and transaction (`pack_statements`).
-    let built = pack_statements(&batch.packs).map_err(|_| BackendError::Integrity)?;
+    let built = pack_statements(&batch.packs, hybrid).map_err(|_| BackendError::Integrity)?;
     let pack_params: Vec<Vec<&(dyn ToSql + Sync)>> = built
         .iter()
         .map(|(values, _)| {
@@ -180,9 +181,10 @@ pub(crate) fn run_ordered(
     let check = format!(
         "SELECT 1/(current_setting('layerfs.attempt',true) IS NOT DISTINCT FROM '{nonce}')::int"
     );
-    let pack_sql = PACK.replace("{s}", schema);
-    let row_sql = ROWS.replace("{s}", schema);
-    let built = pack_statements(&batch.packs).map_err(|_| BackendError::Integrity)?;
+    let hybrid = session.settings.blobs.is_some();
+    let pack_sql = pack_sql(hybrid).replace("{s}", schema);
+    let row_sql = super::publish::rows_sql(ROWS, Some(schema), hybrid).replace("{s}", schema);
+    let built = pack_statements(&batch.packs, hybrid).map_err(|_| BackendError::Integrity)?;
     let pack_params: Vec<Vec<&(dyn ToSql + Sync)>> = built
         .iter()
         .map(|(values, _)| {
@@ -316,6 +318,13 @@ fn decide(
     Ok(Published { lost })
 }
 
+pub(crate) fn pack_sql(hybrid: bool) -> &'static str {
+    if hybrid {
+        include_str!("../../../../sql/postgresql/fused/hybrid_pack.sql")
+    } else {
+        PACK
+    }
+}
 pub(crate) const PACK: &str = include_str!("../../../../sql/postgresql/fused/pack.sql");
 pub(crate) const ROWS: &str = include_str!("../../../../sql/postgresql/fused/rows.sql");
 
@@ -347,25 +356,27 @@ const STATEMENT_PACK_BYTES: usize = layerfs_storage::policy::PACK_LIMIT;
 /// holding at least one pack, in order. None for no packs.
 pub(crate) fn pack_statements(
     packs: &[PublishedPack],
+    hybrid: bool,
 ) -> Result<Vec<(Vec<Value<'_>>, u64)>, Fused> {
     let mut statements = Vec::new();
     let (mut start, mut bytes) = (0, 0);
     for (index, pack) in packs.iter().enumerate() {
         let length = pack.body().len();
         if index > start && bytes + length > STATEMENT_PACK_BYTES {
-            statements.push(pack_values(&packs[start..index])?);
+            statements.push(pack_values(&packs[start..index], hybrid)?);
             (start, bytes) = (index, 0);
         }
         bytes += length;
     }
     if start < packs.len() {
-        statements.push(pack_values(&packs[start..])?);
+        statements.push(pack_values(&packs[start..], hybrid)?);
     }
     Ok(statements)
 }
 
 /// The pack rows of `packs`, as `objects::publish::packs` writes them.
-fn pack_values(packs: &[PublishedPack]) -> Result<(Vec<Value<'_>>, u64), Fused> {
+fn pack_values(packs: &[PublishedPack], hybrid: bool) -> Result<(Vec<Value<'_>>, u64), Fused> {
+    let mut indexes = Vec::new();
     let mut columns = (
         Vec::new(),
         Vec::new(),
@@ -389,21 +400,32 @@ fn pack_values(packs: &[PublishedPack]) -> Result<(Vec<Value<'_>>, u64), Fused> 
             .push(i64::from(info.domain == PackDomain::Payload));
         columns.2.push(info.key.as_bytes().to_vec());
         columns.3.push(info.length as i64);
-        columns.4.push(body.as_slice());
+        let external = hybrid && info.domain == PackDomain::Payload;
+        columns.4.push((!external).then_some(body.as_slice()));
+        if hybrid {
+            let index = super::super::blob_index::encode(body)
+                .map_err(|_| HistoryError::Integrity("pack index"))?;
+            bound += index.as_ref().map_or(0, |bytes| bytes.len() as u64);
+            indexes.push(index);
+        }
         columns.5.push(directory);
-        bound += 56 + body.len() as u64 + directory.len() as u64;
+        bound += 56 + directory.len() as u64;
+        if !external {
+            bound += body.len() as u64;
+        }
     }
-    Ok((
-        vec![
-            Box::new(columns.0),
-            Box::new(columns.1),
-            Box::new(columns.2),
-            Box::new(columns.3),
-            Box::new(columns.4),
-            Box::new(columns.5),
-        ],
-        bound,
-    ))
+    let mut values: Vec<Value<'_>> = vec![
+        Box::new(columns.0),
+        Box::new(columns.1),
+        Box::new(columns.2),
+        Box::new(columns.3),
+        Box::new(columns.4),
+        Box::new(columns.5),
+    ];
+    if hybrid {
+        values.push(Box::new(indexes));
+    }
+    Ok((values, bound))
 }
 
 /// The 23 columns of `publish_rows`, as `objects::publish::rows` binds them.

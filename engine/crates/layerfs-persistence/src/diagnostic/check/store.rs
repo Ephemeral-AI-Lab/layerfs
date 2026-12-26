@@ -225,7 +225,11 @@ fn inspect(
         if let Err(error) = checked {
             result.pack_problems.push(Observation::new(
                 "store.packs",
-                classify(&error),
+                if matches!(pack, Err(layerfs_storage::port::PersistenceError::Missing)) {
+                    Outcome::Fail
+                } else {
+                    classify(&error)
+                },
                 format!("pack {id}: {error}"),
             ));
         }

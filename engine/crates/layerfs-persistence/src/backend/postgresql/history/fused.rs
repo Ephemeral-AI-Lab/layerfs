@@ -199,6 +199,12 @@ pub(crate) fn commit(
     // hit the same daemon, `upload_pool` runs them in parallel outside the FIFO turn.
     // Keep same-Branch Commits inside one daemon strictly ordered so two
     // Workspaces on the same Branch never race each other on `upload_pool`.
+    let hybrid = session.settings.blobs.is_some();
+    if let (Some(store), Some(batch)) = (&session.settings.blobs, tail) {
+        store
+            .stage(batch, false)
+            .map_err(|_| HistoryError::ContinuityUnavailable)?;
+    }
     let branch_turn = session.branch_turns.turn(request.branch.as_slice());
     let mut branch_guard = branch_turn.lock().unwrap_or_else(|p| p.into_inner());
     // Decided under the turn. A peer when the writer is busy, so Commits of
@@ -213,8 +219,13 @@ pub(crate) fn commit(
         && !crate::backend::postgresql::session::publication::BranchTurns::hot(&branch_guard);
     message.simple(Step::Begin);
     if let Some(batch) = tail {
-        for (values, bound) in pack_statements(&batch.packs)? {
-            message.statement(Step::Packs, qualified(PACK), with(values, &nonce), bound);
+        for (values, bound) in pack_statements(&batch.packs, hybrid)? {
+            message.statement(
+                Step::Packs,
+                qualified(crate::backend::postgresql::objects::publish_flight::pack_sql(hybrid)),
+                with(values, &nonce),
+                bound,
+            );
         }
     }
     if !blocks.is_empty() {
@@ -257,7 +268,16 @@ pub(crate) fn commit(
         let (values, bound) = row_values(batch)?;
         let mut values = with(values, &nonce);
         values.push(Box::new(false));
-        message.statement(Step::Rows, qualified(ROWS), values, bound);
+        message.statement(
+            Step::Rows,
+            qualified(&crate::backend::postgresql::objects::publish::rows_sql(
+                ROWS,
+                Some(schema),
+                hybrid,
+            )),
+            values,
+            bound,
+        );
     }
     // The 17 row values, then the attempt (#776 R1) and the author
     // (#1104): the serial is the statement's own `next_history_serial`.

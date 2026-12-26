@@ -104,11 +104,7 @@ fn open_refusal(refusal: OpenRefusal) -> SdkRefusal {
 /// The binding key the schema of a call's `postgresql { url, schema,
 /// synchronousCommit }` records, read once.
 pub fn read_binding(postgresql: &PgSelection) -> Result<Vec<u8>, SdkRefusal> {
-    binding(
-        postgresql.url()?,
-        &postgresql.schema()?,
-        &postgresql.setting()?,
-    )
+    binding(&postgresql.persistence()?)
 }
 
 /// The refusal for a PostgreSQL call that got no session, `None` for any
@@ -219,15 +215,14 @@ pub fn not_connected(message: &str) -> bool {
 }
 
 /// The binding key the LayerFS schema `schema` records.
-fn binding(url: &str, schema: &str, sync: &str) -> Result<Vec<u8>, SdkRefusal> {
-    (layerfs_persistence::PostgresHandles::binding(&selection(url, schema, sync))).map_err(
-        |error| {
-            no_session(&error).unwrap_or_else(|| {
-                let said = crate::words::persistence(&error);
-                refused("Failed", format!("reading schema {schema}: {said}"))
-            })
-        },
-    )
+fn binding(selection: &layerfs_persistence::PostgresSelection) -> Result<Vec<u8>, SdkRefusal> {
+    let schema = &selection.schema;
+    (layerfs_persistence::PostgresHandles::binding(selection)).map_err(|error| {
+        no_session(&error).unwrap_or_else(|| {
+            let said = crate::words::persistence(&error);
+            refused("Failed", format!("reading schema {schema}: {said}"))
+        })
+    })
 }
 
 /// The PostgreSQL Store a mount's daemon opens (#506), or None when the
@@ -251,6 +246,10 @@ pub fn sandbox_store(open: &OpenArgs) -> Result<Option<layerfs_protocol::DaemonS
     let url = url_of(open.postgresql.as_ref().and_then(|p| p.url.as_deref()))?.to_owned();
     Ok(Some(layerfs_protocol::DaemonStore::Postgres {
         url,
+        blob_config: open
+            .postgresql
+            .as_ref()
+            .and_then(|pg| pg.blob_config.clone()),
         schema,
         synchronous_commit,
         authority: layerfs_protocol::StoreAuthority {
@@ -322,8 +321,7 @@ pub fn open_postgres(
     identity: &Identity,
     template: &Path,
 ) -> Result<StoreService, SdkRefusal> {
-    let (url, schema, sync) = resolve_postgres(postgresql, identity)?;
-    open(url, schema, sync, identity, template)
+    open_postgres_held(postgresql, identity, template)
 }
 
 /// A host worker's held writable service (#819 P-B writes): opened as
@@ -336,6 +334,9 @@ pub(crate) fn open_postgres_held(
 ) -> Result<StoreService, SdkRefusal> {
     let (url, schema, sync) = resolve_postgres(postgresql, identity)?;
     let mut chosen = selection(url, schema, sync);
+    if let Some(pg) = postgresql {
+        pg.configure(&mut chosen)?;
+    }
     let opened =
         StoreService::open_postgres(&chosen, &identity.binding, identity.cursor_key, template);
     layerfs_home::secret::wipe::text(std::mem::take(&mut chosen.url));
@@ -350,6 +351,9 @@ pub(crate) fn open_read_only(
 ) -> Result<StoreService, SdkRefusal> {
     let (url, schema, sync) = resolve_postgres(postgresql, identity)?;
     let mut chosen = selection(url, schema, sync);
+    if let Some(pg) = postgresql {
+        pg.configure(&mut chosen)?;
+    }
     let opened = StoreService::open_postgres_read_only(
         &chosen,
         &identity.binding,

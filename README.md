@@ -155,6 +155,7 @@ answers, then Sandboxes, and the same flow in JavaScript. The same calls are in 
 | --- | --- |
 | SQLite | One file on one machine, no database server |
 | PostgreSQL | One shared database for every attached machine |
+| [Hybrid PostgreSQL](docs/architecture/engine/store/hybrid.md) (opt-in) | PostgreSQL metadata and immutable payload packs in S3-compatible storage |
 
 <sub>On Windows, LayerFS runs inside WSL2 as a Linux host; there is no native Windows build yet.
 Details: [Machines and Stores](docs/versioned/2.0.0/machines-and-stores.md) ·

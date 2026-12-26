@@ -242,7 +242,16 @@ fn walk_rows(
             }
             // The base identity lives in the record header. An encoded group
             // has no header to read on its own, so its edge borrows the group.
-            let edge = match headers.remove(&id) {
+            // A base in this pack may join the frontier after the batched lookup.
+            let mut edge = headers.remove(&id);
+            if edge.is_none() && !role.has_references() {
+                edge = source
+                    .mechanics
+                    .indexed_edges(std::slice::from_ref(&location))?
+                    .pop()
+                    .map(|(_, edge)| edge);
+            }
+            let edge = match edge {
                 Some(edge) => edge,
                 // The walk's own decoded-group cache: a compressed group is
                 // decompressed once, not once more for each record's edge.

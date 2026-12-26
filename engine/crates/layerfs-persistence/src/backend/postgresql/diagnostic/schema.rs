@@ -217,7 +217,7 @@ use super::{
 use crate::backend::{error::BackendError, postgresql::session::connection::Session};
 use postgres::SimpleQueryRow;
 
-fn projection() -> String {
+fn projection(hybrid: bool) -> String {
     let base = TABLES.join(",");
     let mut base_columns = String::new();
     for line in COLUMNS.lines().filter(|line| !line.starts_with("init_")) {
@@ -237,11 +237,23 @@ fn projection() -> String {
     let base_upgraded = upgraded(&base_columns);
     let full_upgraded = upgraded(COLUMNS);
     let mut full = [TABLES.as_slice(), ACQUISITION_TABLES.as_slice()].concat();
+    if hybrid {
+        full.extend(super::HYBRID_TABLES);
+    }
     full.sort_unstable();
     let full = full.join(",");
     let tables="SELECT string_agg(c.relname,',' ORDER BY c.relname) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=current_schema() AND c.relkind IN ('r','p')";
     let columns="SELECT string_agg(c.relname||' '||a.attname||' '||pg_catalog.format_type(a.atttypid,a.atttypmod)||' '||CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END||chr(10),'' ORDER BY c.relname,a.attnum) FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid=a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=current_schema() AND c.relkind IN ('r','p') AND a.attnum>0 AND NOT a.attisdropped";
     let meta=meta_columns("").replace("encode(h.catalog_id,'hex')","encode(CASE WHEN octet_length(h.catalog_id)=32 THEN h.catalog_id END,'hex')").replace("encode(h.binding_key,'hex')","encode(CASE WHEN octet_length(h.binding_key) BETWEEN 1 AND 128 THEN h.binding_key END,'hex')");
+    if hybrid {
+        let source = super::hybrid_source();
+        let required=COLUMNS.replace("pack body bytea NO","pack body bytea YES")
+            .replace("pack directory bytea NO","pack directory bytea NO\npack record_index bytea YES")
+            .replace("store_policy trace_salt bytea NO","store_policy trace_salt bytea NO\nstore_policy storage_mode smallint NO\nstore_policy blob_namespace text NO\nstore_policy store_instance_id bytea NO\nstore_policy blob_retention_seconds bigint NO\nstore_policy clone_guard text NO")
+            .replace("gc_dead kind text NO","gc_blob_retirement_batch op_id bytea NO\ngc_blob_retirement_batch retired_generation bigint YES\ngc_blob_retirement_batch state smallint NO\ngc_blob_retirement_batch retired_at timestamp with time zone YES\ngc_blob_retirement_item op_id bytea NO\ngc_blob_retirement_item pack_id bigint NO\ngc_blob_retirement_item digest bytea NO\ngc_blob_retirement_item replacement_digest bytea YES\ngc_dead kind text NO")
+            .replace("object_location pack_id bigint NO","object_delta_base object_id bytea NO\nobject_delta_base base_object_id bytea NO\nobject_location pack_id bigint NO");
+        return format!("SELECT 1,1,{meta} AND ({tables})='{full}' AND h.schema_source=$doctor_source${source}$doctor_source$ AND h.schema_definition=$doctor_columns${required}$doctor_columns$ AND h.schema_definition=({columns})");
+    }
     format!("SELECT CASE WHEN ({tables})='{base}' THEN 0 WHEN ({tables})='{full}' THEN 1 ELSE -1 END,CASE WHEN (({tables})='{base}' AND h.schema_source=$doctor_source${SCHEMA}$doctor_source$ AND h.schema_definition IN ($doctor_columns${base_columns}$doctor_columns$,$doctor_columns${base_upgraded}$doctor_columns$)) OR (({tables})='{full}' AND h.schema_source=$doctor_source${SCHEMA}{ACQUISITION}$doctor_source$ AND h.schema_definition IN ($doctor_columns${COLUMNS}$doctor_columns$,$doctor_columns${full_upgraded}$doctor_columns$)) THEN CASE WHEN h.schema_definition=({columns}) THEN 1 ELSE 0 END ELSE 0 END,{meta} AND ((({tables})='{base}' AND ({columns}) IN ($doctor_columns${base_columns}$doctor_columns$,$doctor_columns${base_upgraded}$doctor_columns$)) OR (({tables})='{full}' AND ({columns}) IN ($doctor_columns${COLUMNS}$doctor_columns$,$doctor_columns${full_upgraded}$doctor_columns$)))")
 }
 
@@ -249,7 +261,7 @@ pub(super) fn row(session: &Session) -> Result<(SimpleQueryRow, bool), BackendEr
     let sql = format!(
         "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL search_path TO {}; {}; COMMIT",
         session.settings.schema,
-        projection()
+        projection(session.settings.blobs.is_some())
     );
     let mut groups = session.simple(&sql, true, Default::default())?;
     if groups.len() != 4 {
@@ -271,7 +283,7 @@ pub(super) fn row(session: &Session) -> Result<(SimpleQueryRow, bool), BackendEr
 pub(super) fn guard(
     tx: &crate::backend::postgresql::session::transaction::Transaction<'_>,
 ) -> Result<(), BackendError> {
-    let rows = tx.query(&projection(), vec![])?;
+    let rows = tx.query(&projection(tx.blobs.is_some()), vec![])?;
     let row = rows
         .first()
         .filter(|_| rows.len() == 1)

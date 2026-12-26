@@ -39,6 +39,8 @@ pub enum DaemonStore {
     Postgres {
         /// libpq-style connection string or URL, as the daemon dials it.
         url: String,
+        /// Private credentials and namespace for external payloads.
+        blob_config: Option<String>,
         /// Schema holding the Store: `[a-z_][a-z0-9_]*`, at most 63 bytes.
         schema: String,
         /// `off`, `local`, `remote_write`, `on` or `remote_apply`.
@@ -82,6 +84,7 @@ impl DaemonStore {
             }
             Self::Postgres {
                 url,
+                blob_config,
                 schema,
                 synchronous_commit,
                 authority,
@@ -89,6 +92,9 @@ impl DaemonStore {
                 let schema = schema.as_bytes();
                 let valid = !url.is_empty()
                     && url.len() <= 4096
+                    && blob_config.as_ref().is_none_or(|s| {
+                        !s.is_empty() && s.len() <= 4096 && synchronous_commit != "off"
+                    })
                     && !schema.is_empty()
                     && schema.len() <= 63
                     && !schema[0].is_ascii_digit()
@@ -121,11 +127,15 @@ impl DaemonStore {
             }
             Self::Postgres {
                 url,
+                blob_config,
                 schema,
                 synchronous_commit,
                 authority,
             } => {
-                out.byte(1)?;
+                out.byte(if blob_config.is_some() { 2 } else { 1 })?;
+                if let Some(config) = blob_config {
+                    out.blob(config.as_bytes())?;
+                }
                 for v in [url, schema, synchronous_commit] {
                     out.blob(v.as_bytes())?;
                 }
@@ -146,7 +156,12 @@ impl DaemonStore {
                     _ => return Err(ControlError("daemon config boolean")),
                 },
             }),
-            1 => Ok(Self::Postgres {
+            tag @ (1 | 2) => Ok(Self::Postgres {
+                blob_config: if tag == 2 {
+                    Some(input.text(4096)?)
+                } else {
+                    None
+                },
                 url: input.text(4096)?,
                 schema: input.text(63)?,
                 synchronous_commit: input.text(16)?,

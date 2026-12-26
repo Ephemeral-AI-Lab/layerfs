@@ -11,7 +11,9 @@ The PostgreSQL backend of the [Store](README.md): one schema in a PostgreSQL dat
 The backend is always compiled beside SQLite; it adds the `postgres`,
 `postgres-native-tls` and `native-tls` dependencies
 ([`Cargo.toml`](../../../../engine/crates/layerfs-persistence/Cargo.toml)).
-There is no `postgresql` cargo feature: every build serves both Store kinds.
+Every build serves SQLite and inline PostgreSQL. The optional
+[`hybrid` feature](hybrid.md) adds a create-only PostgreSQL mode with
+external payloads. The schema below describes the inline variant.
 
 ## Schema
 

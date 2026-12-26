@@ -38,7 +38,7 @@ layerfs-os = { path = "../../../engine/crates/layerfs-os" }
 [features]
 default = ["local_folder", "cloud"]
 local_folder = []
-cloud = ["s3", "gcs", "azblob"]
+cloud = ["layerfs-persistence/hybrid", "s3", "gcs", "azblob"]
 s3 = ["dep:opendal-core", "dep:opendal-service-s3", "dep:opendal-http-transport-reqwest", "dep:reqwest", "dep:tokio", "dep:futures-util", "dep:http"]
 gcs = ["s3", "dep:opendal-service-gcs"]
 azblob = ["s3", "dep:opendal-service-azblob"]

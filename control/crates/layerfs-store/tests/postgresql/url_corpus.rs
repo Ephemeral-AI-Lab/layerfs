@@ -869,6 +869,7 @@ fn a_connect_never_rewrites_an_older_url_to_another_host() {
 /// listens, and no new login.
 fn connect_again(home: &Path) -> Result<SdkValue, layerfs_protocol::sdk::SdkRefusal> {
     let request = layerfs_store::backend::postgresql::connect::StoreConnect {
+        blob_config: None,
         store: StoreName::parse("pg").unwrap(),
         url: "postgres://127.0.0.1:1/app?connect_timeout=5".to_owned(),
         user: None,
@@ -1022,6 +1023,7 @@ fn the_57d0aea5ad_review_rows_are_hidden_refused_and_named() {
         "postgres://h/db#password=Zq7",
     ] {
         let request = layerfs_store::backend::postgresql::connect::StoreConnect {
+            blob_config: None,
             store: StoreName::parse("pg").unwrap(),
             url: given.to_owned(),
             user: Some("alice".to_owned()),

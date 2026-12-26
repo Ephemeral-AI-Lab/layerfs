@@ -261,6 +261,9 @@ pub(super) fn group_directories(
     pack_id: i64,
     groups: &[GroupView],
 ) -> HistoryResult<Vec<RecordDirectory>> {
+    if let Some(index) = source.mechanics.indexed_directories(pack_id, groups)? {
+        return Ok(index);
+    }
     let mut held = Pieces::default();
     // The head, then a directory wider than the head: no group needs more.
     for _ in 0..3 {
@@ -423,9 +426,10 @@ pub(super) fn wave_edges(
     source: &ClosureSource<'_>,
     wave: &[ObjectLocation],
 ) -> HistoryResult<IdMap<ChainEdge>> {
+    let mut edges: IdMap<_> = source.mechanics.indexed_edges(wave)?.into_iter().collect();
     let mut packs: Vec<(i64, Vec<ObjectLocation>)> = Vec::new();
     for location in wave.iter().copied() {
-        if location.role.has_references() {
+        if location.role.has_references() || edges.contains_key(&location.object_id) {
             continue;
         }
         match packs.last_mut() {
@@ -434,7 +438,6 @@ pub(super) fn wave_edges(
         }
     }
     let fill = source.mechanics.pack_range_fill();
-    let mut edges = IdMap::default();
     for batch in packs.chunks(HEAD_PACKS) {
         let ids: Vec<i64> = batch.iter().map(|(pack_id, _)| *pack_id).collect();
         let mut heads = Vec::with_capacity(ids.len());

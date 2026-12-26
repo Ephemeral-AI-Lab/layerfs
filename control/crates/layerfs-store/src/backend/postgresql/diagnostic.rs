@@ -14,11 +14,7 @@ pub fn postgresql(
     observer: &mut dyn FnMut(Observation),
 ) -> Result<(), SdkRefusal> {
     let selected = crate::backend::postgresql::connect::selection(record)?;
-    let selection = crate::backend::postgresql::open::selection(
-        selected.url()?,
-        &selected.schema()?,
-        &selected.setting()?,
-    );
+    let selection = selected.persistence()?;
     if connection_only {
         return layerfs_persistence::diagnostic::postgresql_connection(
             &selection,
@@ -39,6 +35,20 @@ pub fn postgresql(
         .map_err(|_| refused("Unavailable", "PostgreSQL Store integrity diagnosis did not complete; credentials and driver error text omitted"))
 }
 
+/// Authenticate Hybrid payloads against the pinned PostgreSQL catalog.
+pub fn verify_payloads(
+    record: &StoreRecord,
+    deadline: std::time::Instant,
+) -> Result<(), SdkRefusal> {
+    use layerfs_storage::port::PersistenceError;
+    let handles = catalog_before(record, deadline)?;
+    handles.verify_payloads(Options{quick:false,deadline:Some(deadline),cancelled:None})
+        .map_err(|error|match error{
+            PersistenceError::Malformed=>refused("Integrity","Hybrid payload digest, length or PostgreSQL directory mismatch"),
+            PersistenceError::Missing=>refused("Integrity","Hybrid payload is missing from object storage"),
+            _=>refused("Unavailable","Hybrid payload verification could not reach object storage or complete the catalog scan")
+        })
+}
 /// Opens and validates a read-only Store with an absolute deadline that
 /// stays in effect for the catalog reads made through its handles.
 pub fn catalog_before(
@@ -47,8 +57,7 @@ pub fn catalog_before(
 ) -> Result<layerfs_persistence::PostgresHandles, SdkRefusal> {
     let identity = crate::admin::record::identity::identity_in(record)?;
     let pg = crate::backend::postgresql::connect::selection(record)?;
-    let selection =
-        crate::backend::postgresql::open::selection(pg.url()?, &pg.schema()?, &pg.setting()?);
+    let selection = pg.persistence()?;
     layerfs_persistence::PostgresHandles::open_diagnostic(
         &selection,
         &identity.binding,
@@ -140,11 +149,7 @@ pub fn verify(
     observer: &mut dyn FnMut(Observation),
 ) -> Result<bool, SdkRefusal> {
     let selected = crate::backend::postgresql::connect::selection(record)?;
-    let selection = crate::backend::postgresql::open::selection(
-        selected.url()?,
-        &selected.schema()?,
-        &selected.setting()?,
-    );
+    let selection = selected.persistence()?;
     open_admitted(&selection, identity, options, observer)?
         .verify(project, options, observer)
         .map_err(|_| refused("Unavailable", "PostgreSQL audit did not complete"))

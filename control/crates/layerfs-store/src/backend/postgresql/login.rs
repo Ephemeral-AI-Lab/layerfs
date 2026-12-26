@@ -20,6 +20,7 @@ pub const KIND: &str = "login";
 /// A Store's saved password. No `Debug`: it holds the password.
 pub struct Saved {
     password: String,
+    pub(crate) blob_config: Option<String>,
     /// When it was last saved, ms since 1970.
     pub changed_ms: Option<i64>,
 }
@@ -27,6 +28,9 @@ pub struct Saved {
 impl Drop for Saved {
     fn drop(&mut self) {
         layerfs_home::secret::wipe::text(std::mem::take(&mut self.password));
+        if let Some(v) = self.blob_config.take() {
+            layerfs_home::secret::wipe::text(v)
+        }
     }
 }
 
@@ -46,6 +50,7 @@ pub fn read(home: &Path, store: &str) -> Result<Option<Saved>> {
     let password = saved.get_text("password").filter(|p| !p.is_empty());
     Ok(password.map(|password| Saved {
         password: password.to_owned(),
+        blob_config: saved.get_text("blob_config").map(str::to_owned),
         changed_ms: saved.get_int("changed"),
     }))
 }
@@ -53,10 +58,21 @@ pub fn read(home: &Path, store: &str) -> Result<Option<Saved>> {
 /// Saves `password` as Store `store`'s, replacing the one there, the
 /// caller holding the home lock.
 pub fn save(home: &Path, store: &str, password: &str) -> Result<()> {
-    let value = SdkValue::map([
+    save_with_blobs(home, store, password, None)
+}
+pub(crate) fn save_with_blobs(
+    home: &Path,
+    store: &str,
+    password: &str,
+    config: Option<&str>,
+) -> Result<()> {
+    let mut value = SdkValue::map([
         ("password", SdkValue::text(password)),
         ("changed", SdkValue::Int(layerfs_home::disk::now_ms())),
     ]);
+    if let Some(config) = config {
+        value = layerfs_home::disk::with_field(value, "blob_config", SdkValue::text(config));
+    }
     let saved = save_secret(home, KIND, store, &value);
     layerfs_home::secret::wipe::value(value);
     saved

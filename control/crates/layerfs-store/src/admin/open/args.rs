@@ -48,6 +48,8 @@ pub struct OpenArgs {
 /// schema, synchronousCommit }`). No `Debug`: the URL holds the password.
 #[derive(Clone, Default)]
 pub struct PgSelection {
+    /// Private Hybrid payload setup. Never part of a Store record.
+    pub blob_config: Option<String>,
     /// `url`, password included.
     pub url: Option<String>,
     /// `schema`.
@@ -124,10 +126,40 @@ impl OpenArgs {
 }
 
 impl PgSelection {
+    /// Resolve both planes with the same PostgreSQL identity and write policy.
+    pub fn persistence(&self) -> Result<layerfs_persistence::PostgresSelection> {
+        let mut selection = crate::backend::postgresql::open::selection(
+            self.url()?,
+            &self.schema()?,
+            &self.setting()?,
+        );
+        self.configure(&mut selection)?;
+        Ok(selection)
+    }
+    pub(crate) fn configure(
+        &self,
+        selected: &mut layerfs_persistence::PostgresSelection,
+    ) -> Result<()> {
+        if let Some(record) = &self.blob_config {
+            if selected.synchronous_commit == layerfs_persistence::SynchronousCommit::Off {
+                return Err(refused(
+                    "InvalidInput",
+                    "Hybrid requires synchronous_commit at least local",
+                ));
+            }
+            selected.blobs = Some(
+                layerfs_persistence::HybridBlobConfig::from_private_record(record)
+                    .map_err(|_| refused("InvalidInput", "invalid private blob configuration"))?,
+            );
+        }
+        Ok(())
+    }
+
     /// The selection a `postgresql` value holds.
     pub fn read(value: &SdkValue) -> Self {
         let text = |name: &str| value.get_text(name).map(str::to_owned);
         Self {
+            blob_config: text("blobConfig"),
             url: text("url"),
             schema: text("schema"),
             synchronous_commit: text("synchronousCommit"),
@@ -139,6 +171,7 @@ impl PgSelection {
     /// one encoder, used only where a frame or args map carries it.
     pub fn encode(&self) -> SdkValue {
         let fields = [
+            ("blobConfig", &self.blob_config),
             ("url", &self.url),
             ("schema", &self.schema),
             ("synchronousCommit", &self.synchronous_commit),

@@ -385,6 +385,11 @@ fn parse_with(
                     }
                 }
                 match call.options.iter().find(|a| a.name == name) {
+                    Some(arg) if arg.name == "blob_config" => {
+                        return Err(usage(
+                            "read private credentials with --blob-config-from <file>",
+                        ))
+                    }
                     Some(arg) if arg.shell.is_some() => {
                         return Err(usage(format!(
                             "{}: `{}` is read from stdin only; pass {}",

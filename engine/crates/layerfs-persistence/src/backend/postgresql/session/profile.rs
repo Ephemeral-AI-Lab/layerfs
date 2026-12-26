@@ -10,6 +10,7 @@ use crate::{PostgresSelection, SynchronousCommit};
 #[derive(Clone, Debug)]
 pub(crate) struct Settings {
     pub(crate) schema: String,
+    pub(crate) blobs: Option<super::super::blobs::Blobs>,
     pub(crate) synchronous_commit: SynchronousCommit,
     pub(crate) lock_timeout_ms: u32,
     pub(crate) reader_idle_check_ms: u32,
@@ -25,11 +26,18 @@ impl Settings {
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
             && !schema.as_bytes()[0].is_ascii_digit()
             && !schema.starts_with("pg_");
-        if !valid {
+        if !valid
+            || (selection.blobs.is_some() && selection.synchronous_commit == SynchronousCommit::Off)
+        {
             return Err(BackendError::Integrity);
         }
         Ok(Self {
             schema: schema.clone(),
+            blobs: selection
+                .blobs
+                .as_ref()
+                .map(super::super::blobs::Blobs::connect)
+                .transpose()?,
             synchronous_commit: selection.synchronous_commit,
             lock_timeout_ms: selection.lock_timeout_ms,
             reader_idle_check_ms: selection.reader_idle_check_ms,

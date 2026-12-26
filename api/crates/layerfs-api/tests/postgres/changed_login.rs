@@ -77,6 +77,9 @@ impl Drop for Fixture {
 impl Fixture {
     /// `None` where no server is given or the daemon cannot run.
     pub(crate) fn new(tag: &str) -> Option<Self> {
+        Self::connected(tag, None)
+    }
+    fn connected(tag: &str, blob_config: Option<&str>) -> Option<Self> {
         let Ok(url) = std::env::var("LAYERFS_TEST_POSTGRES_URL") else {
             eprintln!("NOT_RUN: LAYERFS_TEST_POSTGRES_URL is unset");
             return None;
@@ -107,7 +110,23 @@ impl Fixture {
             role,
             database,
         };
-        fixture.first_login();
+        if let Some(config) = blob_config {
+            let pg = &fixture.database.pg;
+            cli(
+                &fixture.home,
+                "store.connect",
+                SdkValue::map([
+                    ("store", t("shop")),
+                    ("url", t(&pg.address)),
+                    ("user", t(&pg.user)),
+                    ("password", t(&pg.password)),
+                    ("blob_store", t("minio://layerfs-packs/sandbox")),
+                    ("blob_config", t(config)),
+                ]),
+            );
+        } else {
+            fixture.first_login();
+        }
         let folder = ("folder", t(source.to_str().unwrap()));
         let init = SdkValue::map([("project", t("shop/api")), folder]);
         cli(&fixture.home, "project.init", init);
@@ -265,6 +284,33 @@ fn daemon() -> PathBuf {
     let binary = binary.join("layerfs-daemon");
     assert!(binary.is_file(), "build layerfs-daemon first");
     binary
+}
+
+#[cfg(feature = "tls")]
+#[test]
+fn hybrid_daemon_opens_the_same_store_and_recognizes_blob_credentials() {
+    let Ok(endpoint) = std::env::var("LAYERFS_TEST_MINIO") else {
+        eprintln!("NOT_RUN: LAYERFS_TEST_MINIO is unset");
+        return;
+    };
+    let access = std::env::var("MINIO_ROOT_USER").unwrap();
+    let secret = std::env::var("MINIO_ROOT_PASSWORD").unwrap();
+    let config = format!("{endpoint}\nus-east-1\n{access}\n{secret}");
+    let Some(fixture) = Fixture::connected("hybriddial", Some(&config)) else {
+        return;
+    };
+    fixture.environment();
+    let (started, first) = fixture.place(&fixture.host(), false).unwrap();
+    assert!(started && first.alive());
+    let (started, same) = fixture.place(&fixture.host(), false).unwrap();
+    assert!(!started && first == same);
+    let mut rotated = fixture.host();
+    let pg = rotated.postgresql.as_mut().unwrap();
+    let blob = pg.blob_config.as_mut().expect("private Hybrid setup");
+    assert!(blob.ends_with(&secret));
+    blob.push('x');
+    let (started, next) = fixture.place(&rotated, false).unwrap();
+    assert!(started && next.alive() && !first.alive());
 }
 
 #[test]

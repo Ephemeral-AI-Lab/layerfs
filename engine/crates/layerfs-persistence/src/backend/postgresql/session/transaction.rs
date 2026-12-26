@@ -98,6 +98,7 @@ pub(crate) struct Transaction<'a> {
     pub(super) fence: Option<u64>,
     /// The Store's checked schema, for statements that name it.
     pub(crate) schema: &'a str,
+    pub(crate) blobs: Option<&'a super::super::blobs::Blobs>,
     /// Pack rows held for the scoped reads a caller announced
     /// (`objects::read::expect`).
     pub(crate) packs: RefCell<super::super::objects::read::HeldPacks>,
@@ -111,6 +112,31 @@ pub(crate) struct Transaction<'a> {
     pub(super) ahead: RefCell<super::ahead::Ahead>,
 }
 
+impl<'a> Transaction<'a> {
+    fn new(
+        state: &'a mut State,
+        schema: &'a str,
+        blobs: Option<&'a super::super::blobs::Blobs>,
+        single: Option<Cell<bool>>,
+        fence: Option<u64>,
+    ) -> Self {
+        Self {
+            diagnostic: matches!(state.client, super::driver::Driver::Diagnostic(_)),
+            state: RefCell::new(state),
+            uncertain: Cell::new(false),
+            refused: Cell::new(None),
+            single,
+            blobs,
+            fence,
+            schema,
+            packs: RefCell::default(),
+            values: RefCell::default(),
+            located: RefCell::default(),
+            ahead: RefCell::default(),
+        }
+    }
+}
+
 impl Transaction<'_> {
     pub(crate) fn diagnostic_peer(&self) -> Option<super::driver::PeerDial> {
         self.state.borrow().client.diagnostic_peer()
@@ -120,6 +146,7 @@ impl Transaction<'_> {
     /// first data snapshot is imported from the parent audit transaction.
     pub(crate) fn imported<T>(
         client: super::driver::Driver,
+        blobs: Option<&super::super::blobs::Blobs>,
         schema: &str,
         begin: &str,
         body: impl FnOnce(&Transaction<'_>) -> Result<T, BackendError>,
@@ -130,19 +157,7 @@ impl Transaction<'_> {
             .batch_execute(begin)
             .map_err(|error| error.backend());
         let result = begin.and_then(|()| {
-            let tx = Transaction {
-                diagnostic: true,
-                state: RefCell::new(&mut state),
-                uncertain: Cell::new(false),
-                refused: Cell::new(None),
-                single: None,
-                fence: None,
-                schema,
-                packs: RefCell::default(),
-                values: RefCell::default(),
-                located: RefCell::default(),
-                ahead: RefCell::default(),
-            };
+            let tx = Transaction::new(&mut state, schema, blobs, None, None);
             body(&tx)
         });
         // The diagnostic driver already attempted and recorded rollback on
@@ -686,7 +701,14 @@ impl Session {
             Mode::Admit => self.settings.publish_begin(),
             Mode::Immutable | Mode::Statement | Mode::Bare => {
                 let single = matches!(mode, Mode::Statement | Mode::Bare).then(|| Cell::new(false));
-                let result = immutable(state, &self.settings.schema, single, autocommit, body);
+                let result = immutable(
+                    state,
+                    self.settings.blobs.as_ref(),
+                    &self.settings.schema,
+                    single,
+                    autocommit,
+                    body,
+                );
                 state.work.transaction_ns += start.elapsed().as_nanos() as u64;
                 return result;
             }
@@ -764,19 +786,7 @@ impl Session {
                 state.work.write_transactions += 1;
             }
             let (result, uncertain, refused) = {
-                let tx = Transaction {
-                    diagnostic: matches!(state.client, super::driver::Driver::Diagnostic(_)),
-                    state: RefCell::new(&mut *state),
-                    uncertain: Cell::new(false),
-                    refused: Cell::new(None),
-                    single: None,
-                    fence: None,
-                    schema,
-                    packs: RefCell::default(),
-                    values: RefCell::default(),
-                    located: RefCell::default(),
-                    ahead: RefCell::default(),
-                };
+                let tx = Transaction::new(state, schema, self.settings.blobs.as_ref(), None, None);
                 let result = body(&tx)
                     .and_then(|value| tx.ahead.borrow_mut().end().map(|()| value).map_err(E::from));
                 let uncertain = tx.uncertain.get()
@@ -929,25 +939,14 @@ pub(super) fn check_typed_fence(rows: &[Row], fence: Option<u64>) -> Result<(), 
 /// A body of autocommit statements; a lost reply still quarantines.
 pub(super) fn immutable<T, E: From<BackendError> + OutcomeError>(
     state: &mut State,
+    blobs: Option<&super::super::blobs::Blobs>,
     schema: &str,
     single: Option<Cell<bool>>,
     fence: Option<u64>,
     body: impl FnOnce(&Transaction<'_>) -> Result<T, E>,
 ) -> Result<T, E> {
     let (result, uncertain) = {
-        let tx = Transaction {
-            diagnostic: matches!(state.client, super::driver::Driver::Diagnostic(_)),
-            state: RefCell::new(&mut *state),
-            uncertain: Cell::new(false),
-            refused: Cell::new(None),
-            single,
-            fence,
-            schema,
-            packs: RefCell::default(),
-            values: RefCell::default(),
-            located: RefCell::default(),
-            ahead: RefCell::default(),
-        };
+        let tx = Transaction::new(state, schema, blobs, single, fence);
         let result = body(&tx);
         let uncertain = tx.uncertain.get();
         (result, uncertain)

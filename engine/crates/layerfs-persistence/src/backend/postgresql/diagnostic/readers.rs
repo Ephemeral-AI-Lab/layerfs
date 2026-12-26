@@ -60,12 +60,13 @@ pub(crate) fn with_readers(
             let stopped = stopped.clone();
             let begin = &begin;
             let schema = tx.schema;
+            let blobs = tx.blobs;
             let worker = std::thread::Builder::new()
                 .name(format!("verify-pg-{index}"))
                 .spawn_scoped(scope, move || {
                     options.check()?;
                     let client = Driver::connect_peer(dial, options.deadline, stopped)?;
-                    Transaction::imported(client, schema, begin, |reader| {
+                    Transaction::imported(client, blobs, schema, begin, |reader| {
                         pipeline::worker(reader.content(), policy, ceiling, options, jobs, || {})
                     })
                 })

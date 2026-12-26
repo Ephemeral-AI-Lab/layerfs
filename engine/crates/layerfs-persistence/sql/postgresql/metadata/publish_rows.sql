@@ -18,6 +18,7 @@ LATERAL (SELECT CASE WHEN s.r=2 THEN (SELECT chunk_delta_max_depth FROM store_po
 WHERE NOT s.lost ORDER BY s.i 
 ON CONFLICT (object_id) DO NOTHING 
 RETURNING object_id,canonical_length), 
+/*hybrid_edges*/
 added AS (SELECT coalesce(sum(canonical_length),0)::bigint AS n FROM ins), 
 totals AS (UPDATE store_totals SET canonical=store_totals.canonical+added.n,stored=store_totals.stored+$7::bigint,metadata=store_totals.metadata+$8::bigint 
 FROM added WHERE store_totals.id=1+(abs(pg_backend_pid())%64) AND (added.n<>0 OR $7::bigint<>0 OR $8::bigint<>0)), 

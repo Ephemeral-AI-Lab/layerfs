@@ -799,7 +799,8 @@ fn compact_postgresql(
             format!("Store {store} is not a PostgreSQL Store"),
         ));
     };
-    let selection = postgresql::open::selection(&url, schema, synchronous_commit);
+    let mut selection = postgresql::open::selection(&url, schema, synchronous_commit);
+    postgresql::connect::saved_selection(record, url.clone())?.configure(&mut selection)?;
     let mut marker = Marker::begin(home, store);
     if events.stopped() {
         let refusal = stopped(Some("mark"), false, None);

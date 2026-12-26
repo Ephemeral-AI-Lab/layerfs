@@ -284,6 +284,7 @@ fn a_frame_carries_the_postgresql_selection() {
         Message::Absent,
     );
     with.postgresql = Some(layerfs_store::admin::open::args::PgSelection {
+        blob_config: None,
         url: Some("postgresql://u:pw@h/d".to_owned()),
         schema: Some("layerfs".to_owned()),
         synchronous_commit: Some("off".to_owned()),
@@ -319,6 +320,7 @@ fn an_older_host_frame_with_a_machine_field_still_decodes() {
         Message::Absent,
     );
     with.postgresql = Some(layerfs_store::admin::open::args::PgSelection {
+        blob_config: None,
         url: Some("postgresql://u:pw@h/d".to_owned()),
         schema: Some("layerfs".to_owned()),
         synchronous_commit: Some("off".to_owned()),

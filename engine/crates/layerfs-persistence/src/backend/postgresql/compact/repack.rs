@@ -80,15 +80,38 @@ pub(crate) fn repack_scratch_packs(
     let mut stats = RepackStats::default();
 
     for (pack_id, domain, old_len, stored_digest) in candidates {
+        let external = session.settings.blobs.as_ref().filter(|_| domain == 1);
+        let loaded = if let Some(store) = external {
+            let info = crate::backend::seam::pack_info(pack_id, domain, &stored_digest, old_len)?;
+            Some(
+                store
+                    .whole(info)
+                    .map_err(|e| match e {
+                        layerfs_storage::port::PersistenceError::BackendUnavailable => {
+                            HistoryError::ContinuityUnavailable
+                        }
+                        _ => HistoryError::Integrity("repack external pack"),
+                    })?
+                    .into_parts()
+                    .1,
+            )
+        } else {
+            None
+        };
         let (body, live_rows): (Vec<u8>, Vec<LiveRow>) = stage(session, |tx| {
-            let prows = tx.query(
-                &format!("SELECT body FROM {scratch}.pack WHERE pack_id = $1"),
-                vec![Param::I64(pack_id)],
-            )?;
-            let body: Vec<u8> = prows
-                .first()
-                .ok_or(HistoryError::Integrity("repack missing pack"))?
-                .get(0)?;
+            let body = if let Some(body) = loaded {
+                body
+            } else {
+                let prows = tx.query(
+                    &format!("SELECT body FROM {scratch}.pack WHERE pack_id = $1"),
+                    vec![Param::I64(pack_id)],
+                )?;
+                let body: Vec<u8> = prows
+                    .first()
+                    .ok_or(HistoryError::Integrity("repack missing pack"))?
+                    .get(0)?;
+                body
+            };
             let lrows = tx.query(
                 &format!(
                     "SELECT object_id, group_number::bigint, record_number::bigint \
@@ -184,17 +207,43 @@ pub(crate) fn repack_scratch_packs(
             return Err(HistoryError::Integrity("repack locator count mismatch"));
         }
 
+        if let Some(store) = external {
+            stage(session, |tx| {
+                let staged = tx.query(
+                    "INSERT INTO gc_blob_retirement_item(op_id,pack_id,digest,replacement_digest)
+                     SELECT op_id,$1,$2,$3 FROM gc_op WHERE id=1 RETURNING 1",
+                    vec![
+                        Param::I64(pack_id),
+                        Param::Bytes(stored_digest.clone()),
+                        Param::Bytes(new_digest.clone()),
+                    ],
+                )?;
+                if staged.len() != 1 {
+                    return Err(HistoryError::Integrity("missing repack operation"));
+                }
+                Ok(())
+            })?;
+            store
+                .repack(pack_id, &new_digest, &repacked.body)
+                .map_err(|_| HistoryError::ContinuityUnavailable)?;
+        }
         stage(session, |tx| {
+            let (column, bytes) = if external.is_some() {
+                let index = super::super::blob_index::encode(&repacked.body)?
+                    .ok_or(HistoryError::Integrity("repack index"))?;
+                ("record_index", index)
+            } else {
+                ("body", repacked.body)
+            };
             let p_upd = tx.query(
                 &format!(
-                    "UPDATE {scratch}.pack \
-                     SET digest = $1, length = $2, body = $3, directory = $4 \
-                     WHERE pack_id = $5 RETURNING 1"
+                    "UPDATE {scratch}.pack SET digest=$1, length=$2, {column}=$3, directory=$4
+                     WHERE pack_id=$5 RETURNING 1"
                 ),
                 vec![
                     Param::Bytes(new_digest),
                     Param::I64(new_len),
-                    Param::Bytes(repacked.body),
+                    Param::Bytes(bytes),
                     Param::Bytes(new_dir),
                     Param::I64(pack_id),
                 ],

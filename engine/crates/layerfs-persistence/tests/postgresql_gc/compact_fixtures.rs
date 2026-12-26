@@ -21,6 +21,10 @@
 //! sslmode=disable`). Without it each test reports NOT_RUN.
 use crate::support;
 
+#[cfg(feature = "hybrid")]
+#[path = "hybrid.rs"]
+mod hybrid;
+
 use layerfs_content::{
     encode_whole_file_payload,
     file::mapping::{self, ExtentNode, ExtentSlice, FileState},
@@ -259,7 +263,7 @@ impl Fixture {
     ) {
         let body =
             assemble(lane, &[build_group(lane, &[record], None).expect("group")]).expect("body");
-        self.body(object, lane, body, values);
+        self.body(object, lane, body, values, None);
     }
     fn body(
         &self,
@@ -267,6 +271,7 @@ impl Fixture {
         lane: PackLane,
         body: Vec<u8>,
         values: Vec<InodeValueRow>,
+        base: Option<ObjectId>,
     ) {
         let reserved = self
             .handles
@@ -291,8 +296,9 @@ impl Fixture {
                     pack_id: reserved.first_pack_id,
                     group_number: 0,
                     record_number: 0,
-                    base: None,
+                    base,
                 }],
+                bases: vec![base.map(|id| (pack_of(&self.schema, id).unwrap(), 0, 0))],
                 inode_values: values,
                 ..Publication::default()
             })
@@ -547,7 +553,12 @@ fn prefix_record(f: &Fixture, target: &FinalizedObject, base: &FinalizedObject, 
         Some(base_id),
         "the fixture needs a PREFIX record, not a full one"
     );
-    f.record(target, record.lane, record.record, Vec::new());
+    let body = assemble(
+        record.lane,
+        &[build_group(record.lane, &[record.record], None).unwrap()],
+    )
+    .unwrap();
+    f.body(target, record.lane, body, Vec::new(), record.base);
 }
 
 // ---- fixture history ------------------------------------------------------

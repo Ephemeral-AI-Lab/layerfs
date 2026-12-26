@@ -73,6 +73,7 @@ fn a_daemon_that_made_no_connection_carries_the_caller_s_hint() {
     ] {
         host.reach_hint = hint.map(str::to_owned);
         let store = OpenedStore::Postgres(Box::new(DaemonStore::Postgres {
+            blob_config: None,
             url: url.to_owned(),
             schema: "layerfs".to_owned(),
             synchronous_commit: "local".to_owned(),

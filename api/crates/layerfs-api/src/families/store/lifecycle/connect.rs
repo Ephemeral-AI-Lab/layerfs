@@ -80,6 +80,8 @@ pub(crate) const CALL: Call = call(
     &[a("store", Name), a("url", Text).redact()],
     &[
         opt("user", Text),
+        opt("blob_store", Text).redact(),
+        opt("blob_config", Text).redact(),
         opt("password", Content).from_stdin("--password-stdin"),
         opt("synchronous_commit", Text),
         opt("dry_run", Bool),
@@ -99,7 +101,20 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         ),
         _ => text("password"),
     };
+    let blob_config = match (text("blob_store"), text("blob_config")) {
+        (None, None) => None,
+        (Some(url), Some(config)) if !url.contains(['\r', '\n']) => {
+            Some(format!("{url}\n{config}"))
+        }
+        _ => {
+            return Err(refused(
+                "InvalidInput",
+                "give --blob-store and --blob-config-from together",
+            ))
+        }
+    };
     let request = StoreConnect {
+        blob_config,
         store: StoreName::parse(args.get_text("store").unwrap_or(""))?,
         url: text("url").unwrap_or_default(),
         user: text("user"),

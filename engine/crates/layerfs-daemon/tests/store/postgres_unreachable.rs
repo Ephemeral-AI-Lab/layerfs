@@ -64,6 +64,7 @@ fn daemon_reports_unreachable_postgres_store_without_pack_persistence_debug_text
             serial_low_water: 256,
         },
         store: DaemonStore::Postgres {
+            blob_config: None,
             url: format!("postgres://app:{SECRET}@127.0.0.1:{closed_port}/shop?sslmode=disable"),
             schema: "layerfs".to_owned(),
             synchronous_commit: "local".to_owned(),

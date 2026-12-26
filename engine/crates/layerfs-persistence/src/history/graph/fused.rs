@@ -67,6 +67,14 @@ impl HistoryProvider {
 }
 
 impl Committer {
+    /// Share immutable upload confirmations with this synchronous Commit's
+    /// tail publication on a definite race or overflow. Drop before returning.
+    pub fn publication_scope(&self) -> impl Sized {
+        match &self.engine {
+            Engine::Postgres(session) => session.settings.blobs.as_ref().map(|b| b.receipt()),
+            Engine::Sqlite(_) => None,
+        }
+    }
     /// Publishes `tail` (a Save's held last publication, if any), records
     /// `hints` and makes the Commit `request` describes over its unmoved
     /// expected head, in one transaction. `stack` is the Branch's

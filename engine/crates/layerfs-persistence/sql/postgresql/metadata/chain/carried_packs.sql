@@ -43,6 +43,7 @@ FROM (
         ) v
         WHERE y.pack_id <> ALL($2::bigint[])
           AND y.length <= $3::bigint
+          AND y.body IS NOT NULL
           AND CASE WHEN v.chunks THEN wanted.run AND octet_length(y.directory) >= 40 + 16 * wanted.high
               ELSE substring(y.directory FROM 1 FOR 12) IN (
                   decode('4c465041434b000018000000', 'hex'),

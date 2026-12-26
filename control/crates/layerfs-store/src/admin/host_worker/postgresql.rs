@@ -260,7 +260,7 @@ fn prepared<'a>(
         }
         let record = admitted(home, &store, revision)?;
         let dial = crate::backend::postgresql::login::dial_sent(&record, password)?;
-        let selection = crate::backend::postgresql::connect::selection_at(&record, dial);
+        let selection = crate::backend::postgresql::connect::saved_selection(&record, dial)?;
         let mut open = OpenArgs::dialled(home, &store, &record, selection);
         open.home = Some(home.to_path_buf());
         return Ok((store, revision, open, SdkValue::Map(fields.clone())));
@@ -272,7 +272,7 @@ fn prepared<'a>(
     crate::admin::record::settle::settle_dead(home, &store)?;
     let record = admitted(home, &store, revision)?;
     let dial = crate::backend::postgresql::login::dial_sent(&record, password)?;
-    let selection = crate::backend::postgresql::connect::selection_at(&record, dial);
+    let selection = crate::backend::postgresql::connect::saved_selection(&record, dial)?;
     let mut open = OpenArgs::dialled(home, &store, &record, selection).with_project(&project);
     open.home = Some(home.to_path_buf());
     let mut fields = fields.clone();
@@ -283,6 +283,9 @@ fn prepared<'a>(
 
 /// Overwrites the address in `open`, which holds the password.
 fn wipe_dial(open: &mut OpenArgs) {
+    if let Some(config) = open.postgresql.as_mut().and_then(|p| p.blob_config.take()) {
+        layerfs_home::secret::wipe::text(config);
+    }
     if let Some(url) = open
         .postgresql
         .as_mut()

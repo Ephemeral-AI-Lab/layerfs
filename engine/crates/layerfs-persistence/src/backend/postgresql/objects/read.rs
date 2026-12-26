@@ -76,6 +76,13 @@ pub(crate) fn read(
     }
     for (info, row) in infos.into_iter().zip(found) {
         let body: Option<Vec<u8>> = row.try_get(4).map_err(|e| rows::error(&e))?;
+        if let Some(blobs) = tx
+            .blobs
+            .filter(|_| info.domain == layerfs_storage::location::PackDomain::Payload)
+        {
+            out.push(blobs.whole(info)?);
+            continue;
+        }
         out.push(PersistedPack::authenticate(
             info,
             body.ok_or(PersistenceError::Malformed)?,
@@ -89,7 +96,7 @@ pub(crate) fn selection(
     id: i64,
     plan: &mut dyn PackReadPlan,
 ) -> Result<PersistedPackRead, PersistenceError> {
-    read_with(tx, id, |descriptor, read_at| {
+    read_with(tx, id, true, |descriptor, read_at| {
         PersistedPackRead::acquire(descriptor, plan, read_at)
     })
 }
@@ -99,7 +106,7 @@ pub(crate) fn scoped(
     id: i64,
     plan: &mut dyn PackReadPlan,
 ) -> Result<AcquiredPackRead, PersistenceError> {
-    read_with(tx, id, |descriptor, read_at| {
+    read_with(tx, id, false, |descriptor, read_at| {
         AcquiredPackRead::acquire(descriptor, plan, read_at)
     })
 }
@@ -263,6 +270,7 @@ pub(crate) fn head_sql(schema: &str) -> String {
 fn read_with<T>(
     tx: &Transaction<'_>,
     id: i64,
+    authenticate: bool,
     acquire: impl FnOnce(PackInfo, &mut OffsetRead<'_>) -> Result<T, PersistenceError>,
 ) -> Result<T, PersistenceError> {
     if id <= 0 {
@@ -278,6 +286,27 @@ fn read_with<T>(
                 return Err(PersistenceError::Malformed);
             }
             let row = found.pop().ok_or(PersistenceError::Missing)?;
+            if let Some(store) = tx.blobs {
+                let info = info(&rows::record_first(&row, 4)?)?;
+                if info.domain == layerfs_storage::location::PackDomain::Payload {
+                    let whole = authenticate.then(|| store.whole(info)).transpose()?;
+                    return acquire(info, &mut |start, bytes| {
+                        if bytes.is_empty() {
+                            return Ok(());
+                        }
+                        if let Some(pack) = &whole {
+                            bytes.copy_from_slice(
+                                pack.body()
+                                    .get(start..start.saturating_add(bytes.len()))
+                                    .ok_or(PersistenceError::Malformed)?,
+                            );
+                        } else {
+                            bytes.copy_from_slice(&store.range(info, start, bytes.len(), false)?);
+                        }
+                        Ok(())
+                    });
+                }
+            }
             let pack = Rc::new(HeldPack::from_row(&row)?);
             let mut held = tx.packs.borrow_mut();
             if held.walk {
@@ -357,7 +386,7 @@ pub(crate) fn prefix(
 pub(crate) fn prefixes_sql(schema: &str) -> String {
     let pack = pack_by(schema, "i.pack_id");
     format!(
-        "SELECT p.length,substring(p.body FROM 1 FOR $2) \
+        "SELECT p.length,substring(COALESCE(p.body,p.directory) FROM 1 FOR $2) \
          FROM unnest((SELECT $1::bigint[])) WITH ORDINALITY AS i(pack_id,n) \
          CROSS JOIN LATERAL {pack} p ORDER BY i.n"
     )
@@ -391,7 +420,7 @@ pub(crate) fn prefixes(
         let length: i64 = row.try_get(0).map_err(|e| rows::error(&e))?;
         let body: Vec<u8> = row.try_get(1).map_err(|e| rows::error(&e))?;
         let length = usize::try_from(length).map_err(|_| PersistenceError::Malformed)?;
-        if body.len() != length.min(limit as usize) {
+        if body.len() != length.min(limit as usize) && (tx.blobs.is_none() || body.len() < 24) {
             return Err(PersistenceError::Malformed);
         }
         out.push((length, body));
