@@ -44,7 +44,7 @@ whatever layer it sits in. When in doubt, use the higher tier.
 | Tier | Paths | What review protects |
 | --- | --- | --- |
 | **P0** | `core/crates/**` except `layerfs-telemetry`; the `risk:format` set in core and engine | canonical identity, content correctness, encoding and packing, history, the cost of the algorithms, the Store bytes a later release must read |
-| **P1** | `engine/crates/**`, `core/crates/layerfs-telemetry/**` (its call-log encoding is in `risk:format`); the `risk:format` set in control and tools (records, migration); the `risk:store`, `risk:wire`, `risk:kernel`, `risk:delete`, `risk:security` and `risk:deps` sets; the guard tools | Store integrity and custody, Commit capture, overlay custody, FUSE/NFS ownership and caches, record and wire compatibility, deletion, secrets and isolation |
+| **P1** | `engine/crates/**`, `core/crates/layerfs-telemetry/**` (its call-log encoding is in `risk:format`); the `risk:format` set in control and tools (records, migration); the `risk:store`, `risk:wire`, `risk:kernel`, `risk:delete`, `risk:security` and `risk:deps` sets; what breaks or adds something in the `risk:public` set; the guard tools | Store integrity and custody, Commit capture, overlay custody, FUSE/NFS ownership and caches, record and wire compatibility, deletion, secrets and isolation |
 | **P2** | `control/crates/**`, `control/SUPPORT.json`, `.github/**`, `.config/**`, release tools (`tools/linux_bundle.py`, `tools/machine_image*`); owner-only documents; the contract docs set | machines and workers, Sandbox launch, CI, the rules agents follow and documents they treat as instructions |
 | **P3** | `api/**`, `plugins/**`, `.agents/**` (except skills), `perf/**`, other `docs/**` and `tools/**`, `README.md` | the call table, argument checks, front ends, packaging, text |
 
@@ -71,12 +71,38 @@ The owner approves a PR, at any tier, in the following cases.
 - adds a loop around a fallible call, a busy handler, a resend or an
   error-driven fallback (normally refused as a retry);
 - weakens a guard, an allowlist, a pin or a test lane;
-- removes or renames a released call, argument, result, refusal kind, CLI
-  flag or MCP profile.
+- breaks or adds something in the `risk:public` set
+  ([Public surface](#public-surface)); the author asks for this approval on
+  the issue, before code.
 
 Path sets find most gate risks. A gate risk that the paths miss, such as a
 control change that alters who holds a Store, is added by hand by the author
 or the reviewer on the `Tier:` line (`gate: yes: <risk>`).
+
+### Public surface
+
+`risk:public` is what a user, a script or an agent can see and call: a CLI
+command or option and its default, a call or argument of the SDK, the Node
+package or MCP, an MCP profile, a field of an answer, a refusal kind (the
+error code), an exit code, or a setting a user can set. **What changes puts a PR in the set, not
+its path.** Take the first class that fits:
+
+| Class | What changes | Tier and approval |
+| --- | --- | --- |
+| **breaks** | something released is removed or renamed; its default or its meaning changes; input that worked as the docs say is refused | at least P1; the owner, before code |
+| **adds** | a new command, call, tool, option, answer field, refusal kind or setting | at least P1; the owner, before code |
+| **differs** | the same names, but another output, exit code or moment of refusal | the tier of its paths; the approver of that tier, with the old and the new output in the PR; for a `change`, the owner, before code |
+
+Refusing input that lost data or gave a wrong answer is **differs**, not
+**breaks**: it did not work. What no release has yet may be renamed or removed
+within what was approved, and a change to the words of a help line or a
+message alone is not in the set.
+The `Tier:` line names the class: `risks: risk:public (adds)`.
+
+A PR in the set also takes `risk:security` when it lets someone do one of
+these that they could not do before: delete or overwrite something, skip a
+check, pass in a secret or a URL, reach a path outside the project, run a
+command, open a port, or give a Sandbox more access.
 
 ### De-escalation
 
@@ -172,6 +198,7 @@ again.
 | `python3 -B tools/check_product_boundary.py` and the tool tests | R | R | R | C: Rust or tools changed |
 | Linux mount proof: the affected `ci_tests.py` mount targets in a fresh container with `/dev/fuse` | C: reachable from a mount | R for fuse, nfs, daemon, vfs, overlay | C: Sandbox backend, daemon channel | — |
 | [Performance measurement and explanation](#performance-review) | C: any condition below fails or is uncertain | C: same | C: same | C: same |
+| [Public change block](#public-surface-evidence) | C: `risk:public` | C: same | C: same | C: same |
 | Compatibility (below) | C: `risk:format` | C: `risk:format`, `risk:wire` | C: same | — |
 | `Docs:` topics updated, or `Docs: no architecture impact (<reason>)` | R | R | R | R |
 | `Durable: NOT_RUN — disabled by owner until explicit reauthorization`; every Store selects Normal explicitly | C: `risk:store` | C: `risk:store` | C: `risk:store` | — |
@@ -249,6 +276,24 @@ A change in the `risk:format` or `risk:wire` set:
   cleanly (a macOS or Windows host talks to a Linux worker of its own build);
 - for a change that refuses old Stores without a migration, links the owner's
   decision.
+
+### Public surface evidence
+
+A change in the `risk:public` set shows these, in the block the
+[contribution skill](../../skills/contribute-to-layerfs/guides/public-changes.md#what-it-brings)
+gives:
+
+- why nothing of today can do it, and the owner's approval (breaks, adds);
+- each name with its form, default, answer and refusals, before and after
+  (every class);
+- the CLI, SDK, Node and MCP: changed, or left out on purpose (breaks, adds);
+- what an older `layerfs` does with a newer daemon or worker, and the reverse
+  (breaks, adds);
+- that nothing changes without the new option (adds), and that the old form
+  is refused with the new one named, if there is one (breaks);
+- the differences between `layerfs help --json` of the base and of the
+  change (every class). The reviewer makes this comparison again: a public change that the
+  PR does not name is a finding that holds it.
 
 ### Reviewable size
 
@@ -333,7 +378,7 @@ commit that did it), so one can be restored from its tip:
 ## Issue intake and planning
 
 [LayerFS Issues](https://github.com/Ephemeral-AI-Lab/layerfs/issues) accepts
-public product bugs and feature requests, filed as
+public product bugs, feature requests and change requests, filed as
 [contribute-to-layerfs](../../skills/contribute-to-layerfs/contribute/issue.md)
 says (owner, 2026-12-12; blank issues are off).
 
@@ -354,15 +399,18 @@ never runs contributed code; it gates nothing.
 | --- | --- |
 | `needs-evidence` | `evidence.py check` fails: no evidence (or a damaged one, or another issue's), a malformed `Cannot run LayerFS` report, or a wrong `Proposed labels:` line. One comment lists the failures and is edited in place |
 | `cannot-run` | the issue is a `Cannot run LayerFS` report |
-| `awaiting-approval` | a feature request has no `Implementation approval` comment from a maintainer, or from an owner (`LAYERFS_P0_OWNERS`, counted by login since a private member reads as `CONTRIBUTOR` to the workflow) |
+| `awaiting-approval` | a feature request has no `Implementation approval` comment from a maintainer, or from an owner (`LAYERFS_P0_OWNERS`, counted by login since a private member reads as `CONTRIBUTOR` to the workflow); a `change` waits for an owner's. The label does not know about `risk:public`: for any other type the reviewer looks for the owner's approval on the issue |
 
 It applies the proposed labels that exist: the priority, the type and the
 topics, each only while the item has none of that kind, so a maintainer's
 correction is never replaced (owner, 2026-12-13: no separate triage step).
+The check reads the type from the `Proposed labels:` line, not from the
+label: a maintainer who corrects a type to or from `feat` or `change` edits
+that line too.
 A proposed `P0` is never applied to an issue. An issue still labelled `needs-evidence`
 7 days after the comment is closed as not planned by a triager; a pull
 request labelled `needs-evidence` is not reviewed. A maintainer can run it
-by hand (`python3 tools/triage.py --repo <repo> --number <n> --dry-run`, or
+by hand (`LAYERFS_P0_OWNERS=<owners> python3 tools/triage.py --repo <repo> --number <n> --dry-run`, or
 the workflow's manual run, which defaults to a dry run). Maintainers file internal
 implementation, verification and planning work in
 [layerfs-project](https://github.com/Ephemeral-AI-Lab/layerfs-project/issues).
@@ -476,6 +524,7 @@ commit that adds it to the topic table.
 | --- | --- | --- |
 | `correctness` | `#D73A4A` | Something LayerFS does wrong, or its fix |
 | `feat` | `#1F883D` | A new user-facing capability |
+| `change` | `#BF8700` | Works as intended, and should work differently |
 | `perf` | `#8250DF` | Faster or smaller, same behaviour |
 | `refactor` | `#C2E0C6` | Structure changes, same behaviour and speed |
 | `docs` | `#0075CA` | Documentation only |
@@ -502,6 +551,7 @@ and their new path.
 | `risk:kernel` | `engine/crates/layerfs-{fuse,nfs}/**`, `engine/crates/layerfs-vfs/src/ports/**`; the fuser source pin in `Cargo.lock` |
 | `risk:delete` | `tools/cleanup*`, `control/crates/layerfs-store/src/data/project/delete/run.rs`, `control/crates/layerfs-machine/src/lifecycle/remove.rs`, `control/crates/layerfs-store/src/backup/bucket/**`, `engine/crates/layerfs-overlay/src/reclaim/{garbage,orphan}.rs`, `engine/crates/layerfs-daemon/src/workspace/status/cleanup.rs`, `core/crates/layerfs-telemetry/src/output/retention.rs` |
 | `risk:security` | `control/crates/layerfs-home/src/secret/keys.rs`, `control/crates/layerfs-store/src/backup/{bucket/auth.rs,s3_api/sign.rs}`, `control/crates/layerfs-machine/src/table/postgresql_url.rs`, `control/crates/layerfs-sandbox/src/backend/namespaces/**`, `control/crates/layerfs-inspect/src/{worker_server.rs,worker_server/**}`, `control/crates/layerfs-machine/src/route/{hello,client}.rs`, `engine/crates/layerfs-protocol/src/duplex/handshake.rs`, `engine/crates/layerfs-os/src/process/**`, `engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/file_control.rs`, `core/crates/layerfs-storage/src/encoding/codec.rs`; new `unsafe` or FFI anywhere (found by the boundary guard and the risky-lines scan, not by path) |
+| `risk:public` | no globs: [what changes](#public-surface) decides. Look first in `api/crates/layerfs-api/src/{dispatch,families}/**`, `api/crates/layerfs-cli/src/{parse,help,run,output}.rs`, `api/{node,mcp}/src/**` |
 | `risk:deps` | `Cargo.lock`, `**/package-lock.json`, `.cargo/**`; and dependency, feature or build-flag hunks in any `Cargo.toml`, `package.json` or `pyproject.toml` |
 | `perf` | `core/crates/layerfs-content/src/file/construction/**`, `core/crates/layerfs-storage/src/{encoding,save,pack}/**`, `engine/crates/layerfs-store-service/src/store/commit*.rs`, `engine/crates/layerfs-persistence/src/backend/*/lane/**`, `engine/crates/layerfs-vfs/src/construction/**`, `engine/crates/layerfs-fuse/src/dispatch/**`, `engine/crates/layerfs-overlay/src/payload/**` |
 | contract docs | `docs/architecture/**/README.md`, `docs/develop/{cluster_one_handbook,cas_cdc_deltaencoding_handbook}.md`, `skills/**` and its mirrors `.agents/skills/**`, `.claude/skills/**` |

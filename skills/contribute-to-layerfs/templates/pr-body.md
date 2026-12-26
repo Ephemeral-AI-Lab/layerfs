@@ -8,6 +8,8 @@ Proposed labels: <priority>, <type>, <topics>
 
 <Put the block for your type here, from templates/pr-block/<type>.md.>
 
+<If users can see or call something new or different: templates/pr-block/public.md too. Otherwise delete this line.>
+
 ## Changes
 
 - `<path>`: <what and why>
@@ -40,10 +42,12 @@ Test time added: <+a s quick, +b s slow for one turn, c new test files; or none>
 - **Head:** `<the full 40-character head commit>`
 - **Reviewer:** <harness and model>, a fresh session that never saw the author's work
 - **Read:** <the diff from `<base>`; the callers; the review policy; the AGENTS.md files>
+- **Touches:** <the rows of the review's tests that apply>
+- **Places:** <for a fix: each place the same failure can start, and covered, not covered or cannot happen; or: not a fix>
 - **Tried:**
   1. <what was tried>: <what happened>
 - **Findings:**
-  1. <finding> (<must fix, already on main, or optional>): <fixed in `<commit>`, or not changed: why>
+  1. <finding> (<S1–S4, this change or already on main, seen, read or suspected>): <fixed in `<commit>`, or not changed: why>
 
   or: none.
 - **Tier:** <the tier found from the paths, and whether the `Tier:` line agrees>

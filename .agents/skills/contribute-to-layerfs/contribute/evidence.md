@@ -54,7 +54,7 @@ For a pull request it answers `PASS` only when:
   all existing labels.
 
 An issue passes on the routes of [the triage check](issue.md#the-triage-check):
-its own issue block, `Cannot run LayerFS`, or a `{feat}`, with a
+its own issue block, `Cannot run LayerFS`, a `{feat}` or a `{change}`, with a
 correct `Proposed labels:` line.
 
 A pull request with no block whose changed files are all documentation

@@ -24,7 +24,7 @@ What it does (docs/policy/code-review.md#issue-intake-and-planning):
   what fails, edited in place on every later run.
 - `cannot-run` for a `Cannot run LayerFS` issue; `awaiting-approval` for a
   feature request until a maintainer or an owner (LAYERFS_P0_OWNERS)
-  comments `Implementation approval`.
+  comments `Implementation approval`, and for a `change` until an owner does.
 - The labels on the body's `Proposed labels:` line that exist: the priority
   when the item has none, the type when it has none, the topics when it has
   none. A proposed `P0` is never applied to an issue (the owner sets it).
@@ -88,7 +88,7 @@ def last_labeller(repo, number, name):
 
 
 def approved(comments, owners):
-    """Whether a maintainer or an owner has answered the feature request.
+    """Whether a maintainer or an owner has answered the request.
 
     An owner counts by login: a private member of the organization is
     `CONTRIBUTOR` to the workflow's token, so its association alone would
@@ -168,8 +168,12 @@ def plan(repo, number, item, existing, comments, p0_labeller, owners):
         after.add("needs-evidence")
     if route == "cannot-run":
         after.add("cannot-run")
-    feature = route == "feature" or "feat" in (evidence.proposed_labels(item.get("body") or "") or [])
-    if feature and not is_pr and not approved(comments, owners):
+    proposed = set(evidence.proposed_labels(item.get("body") or "") or [])
+    # A `change`, by its label or its body, waits for an owner; a maintainer's yes does not count.
+    change = "change" in labels | proposed
+    waits = route == "feature" or change or "feat" in proposed
+    counted = [c for c in comments if (c.get("user") or {}).get("login") in owners] if change else comments
+    if waits and not is_pr and not approved(counted, owners):
         after.add("awaiting-approval")
     after |= from_proposal(item.get("body") or "", existing, after, is_pr)
     mine = next((c for c in comments if (c.get("body") or "").startswith(MARKER)), None)

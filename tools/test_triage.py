@@ -11,7 +11,7 @@ import triage
 
 evidence = triage.evidence
 REPO = "Ephemeral-AI-Lab/layerfs"
-EXISTING = {"P0", "P1", "P2", "P3", "correctness", "feat", "docs", "setting", "api/sdk", "enhancement", "postgresql"}
+EXISTING = {"P0", "P1", "P2", "P3", "correctness", "feat", "change", "docs", "setting", "api/sdk", "enhancement", "postgresql"}
 
 
 def issue_block(tag, kind="issue"):
@@ -105,6 +105,15 @@ class IssueRouteTests(unittest.TestCase):
 
     def test_feature_request_needs_no_block(self):
         self.assertEqual(self.judge("### Problem\n\nx\n\nProposed labels: P3, feat, api/sdk\n"), ("feature", []))
+
+    def test_every_report_placeholder_can_match_the_template(self):
+        template = (triage.EVIDENCE.parent.parent / "templates" / "pr-body.md").read_text().lower()
+        for placeholder in evidence.PLACEHOLDERS:
+            with self.subTest(placeholder=placeholder):
+                self.assertIn(placeholder, template)
+
+    def test_change_request_needs_no_block(self):
+        self.assertEqual(self.judge("### Today\n\nx\n\nProposed labels: P3, change, api/sdk\n"), ("feature", []))
 
 
 HEAD = "89ce17bb31deb4f964886d1533dd0c9b2b6e44f6"
@@ -317,6 +326,25 @@ class PlanTests(unittest.TestCase):
         maintainer = {"id": 2, "author_association": "MEMBER", "body": "Implementation approval: approved"}
         steps = self.plan(item(body, ["awaiting-approval", "P3", "feat"]), comments=[maintainer])
         self.assertEqual(steps["remove"], ["awaiting-approval"])
+
+    def test_a_change_waits_for_an_owners_approval(self):
+        body = "### Today\n\nx\n\nProposed labels: P3, change\n"
+        self.assertIn("awaiting-approval", self.plan(item(body))["add"])
+        maintainer = {
+            "id": 2,
+            "author_association": "MEMBER",
+            "user": {"login": "someone"},
+            "body": "Implementation approval: approved",
+        }
+        owner = dict(maintainer, user={"login": "owner"})
+        waiting = ["awaiting-approval", "P3", "change"]
+        self.assertEqual(self.plan(item(body, waiting), comments=[maintainer])["remove"], [])
+        self.assertEqual(self.plan(item(body, waiting), comments=[owner])["remove"], ["awaiting-approval"])
+        # the label and the body name different types: one `change` is enough
+        feature = body.replace("change", "feat")
+        self.assertEqual(self.plan(item(feature, waiting), comments=[maintainer])["remove"], [])
+        from_feature_form = ["awaiting-approval", "P3", "feat"]
+        self.assertEqual(self.plan(item(body, from_feature_form), comments=[maintainer])["remove"], [])
 
     def test_a_feature_with_evidence_still_waits_for_approval(self):
         body = issue_block("gh:layerfs:7") + "\nProposed labels: P3, feat\n"

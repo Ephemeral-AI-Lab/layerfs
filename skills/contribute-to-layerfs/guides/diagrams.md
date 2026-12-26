@@ -16,6 +16,7 @@ its [scenario](perf-scenarios.md), which has the diagram ready.
 | less memory, or a new buffer | and memory ([scenario 5](perf-scenarios.md#5-less-memory)) |
 | `{correctness}`, where two things clash | [order](#order-and-waiting), showing the moment it goes wrong |
 | `{refactor}` | architecture, or the file layout |
+| `{change}` | none; the output before and after. Architecture when parts move |
 | `{docs}`, `{setting}`, a one-line fix | none |
 
 ## Architecture
@@ -76,7 +77,7 @@ writer B             [read v1]              [write v3]
 3. **Put a number on each arrow that matters:** calls, trips or MB. It
    matches the benchmark, or a count from the code.
 4. **Show the limit of every new buffer, cache or queue.** One without a
-   limit is a must-fix finding.
+   limit holds the change.
 5. **Plain characters, at most 80 wide,** in a `text` block.
 6. **A one-line title** says what the diagram shows. More than three
    diagrams usually means the pull request should be split.

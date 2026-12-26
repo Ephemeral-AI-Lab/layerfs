@@ -15,7 +15,3 @@
 ## What it refuses
 
 - <input or state>: <the refusal>
-
-## New commands, options or calls
-
-- `<name>`: <what it does>, or none

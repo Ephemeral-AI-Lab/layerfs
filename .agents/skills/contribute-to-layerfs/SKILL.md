@@ -30,13 +30,14 @@ Read only the pages your task names.
    +-- a security or privacy problem --> private report, never an issue
    +-- a question or an early idea ----> ask on Discord
    +-- LayerFS will not start ---------> issue: "Cannot run LayerFS"
-   +-- only text to correct -----------> {docs}: open the pull request. Done
+   +-- only a document to correct -----> {docs}: open the pull request. Done
    |
    v
  Pick the type: the first one that fits
    |
    +-- wrong, lost, crash or hang -----> {correctness}
    +-- LayerFS cannot do it yet -------> {feat}
+   +-- works, but should differ -------> {change}
    +-- right, but slow or heavy -------> {perf}
    +-- cleaner code, same behaviour ---> {refactor}
    +-- build, tests or tools ----------> {setting}
@@ -48,6 +49,9 @@ Read only the pages your task names.
  Does it need a yes first?
    |
    +-- {feat} -------------------------> wait for a maintainer
+   +-- {change} -----------------------> wait for the owner
+   +-- adds or breaks a command, ------> wait for the owner, at any type
+   |   option, field or error code
    +-- a new dependency ---------------> wait for the owner too
    +-- stored format or concurrency ---> wait for the owner
    |
@@ -70,6 +74,8 @@ Read only the pages your task names.
    |                                                                 |
    +-- merge, Commit, publish, ---> random-input tests, and all      |
    |   storage, upgrade, removal    five turns of the slow tests     |
+   +-- what users see or call ---> public change block, and the      |
+   |                                command table before and after   |
    +-- {perf}, or a path where ---> mini benchmark                   |
    |   speed matters                  different results? ----------->+
    |                                  over a maintainer's limit? --->+
@@ -110,6 +116,7 @@ line that fits:
 | --- | --- | --- |
 | `{correctness}` | a wrong result, lost data, a crash, a hang, memory that grows without limit, a wrong refusal or message | [correctness](types/correctness.md) |
 | `{feat}` | LayerFS cannot do this yet | [feat](types/feat.md) |
+| `{change}` | it works as intended, and should work differently: a renamed option, a new default, a command that goes away | [change](types/change.md) |
 | `{perf}` | the result is right, but it is slow or uses too much CPU, memory or disk | [perf](types/perf.md) |
 | `{docs}` | the code is right and the text is wrong or missing | [docs](types/docs.md) |
 | `{refactor}` | cleaner code, with the same behaviour and speed | [refactor](types/refactor.md) |
@@ -120,6 +127,9 @@ line that fits:
 - **An issue title starts with its type in curly brackets:**
   `{perf} file search is slow with many hidden folders`. Quote the title
   with single quotes in a shell.
+- **`{correctness}` or `{change}`?** If the docs promise it and LayerFS does
+  not do it, `{correctness}`. If LayerFS does what the docs promise and you
+  want something else, `{change}`.
 - **A slowdown LayerFS caused is `{perf}`.** Its priority says it got
   worse.
 - **Docs that promise what the code does not do** are `{correctness}`.
@@ -132,6 +142,7 @@ line that fits:
 | --- | --- |
 | always | tests inside the [test time](guides/tests.md) |
 | it touches merge, Commit, publish, storage, upgrade or removal | random-input tests, and all five turns of the slow tests, once ([test speed](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/develop/test-speed.md)) |
+| it changes what users see or call: a command, option, answer or error code | what its class of [public change](guides/public-changes.md) asks |
 | it touches a speed-sensitive path, or adds work for each file, line or request | a [mini benchmark](guides/mini-bench.md#when-to-run-one) |
 
 ## Before you start
@@ -182,9 +193,11 @@ call, and `layerfs home log --tag gh:layerfs:1234` reads them back.
    pull request.
 2. **Some work waits for a yes.** A `{feat}` waits for a maintainer's
    `Implementation approval` on its issue. A new capability, public call,
-   CLI option, backend, platform or dependency is a `{feat}`, whatever its
-   title says, and a new dependency needs the owner's yes too. A change to a stored format or to the concurrency model
-   waits for the owner, at any type.
+   CLI option, user setting, backend, platform or dependency is a `{feat}`, whatever its
+   title says; a new name or default for a released one is a `{change}`,
+   also with the option that brings the old default back. These wait for the owner, at any type: a `{change}`; a
+   [public change](guides/public-changes.md) that adds or breaks something; a
+   new dependency; a change to a stored format or to the concurrency model.
 3. **Work only inside LayerFS,** with develop-in-layerfs, under the tag.
    Nothing done outside it is evidence.
 4. **Never edit the evidence block.** `evidence.py check` finds any change
@@ -231,7 +244,7 @@ A report without a change is steps 1 to 3 and 5, then
 ## Done when
 
 - The issue or pull request body holds an evidence block (or the issue is
-  a `Cannot run LayerFS` report or a `{feat}`), its `Proposed labels:` line
+  a `Cannot run LayerFS` report, a `{feat}` or a `{change}`), its `Proposed labels:` line
   names one priority and one type, and
   `python3 skills/contribute-to-layerfs/scripts/evidence.py check --pr <number>`
   (or `--issue <n>`) answers `PASS`. The repository's triage workflow runs
@@ -249,9 +262,9 @@ A report without a change is steps 1 to 3 and 5, then
 
 | Folder | Pages |
 | --- | --- |
-| `types/` | [correctness](types/correctness.md), [feat](types/feat.md), [perf](types/perf.md), [docs](types/docs.md), [refactor](types/refactor.md), [setting](types/setting.md): what each type needs |
+| `types/` | [correctness](types/correctness.md), [feat](types/feat.md), [change](types/change.md), [perf](types/perf.md), [docs](types/docs.md), [refactor](types/refactor.md), [setting](types/setting.md): what each type needs |
 | `contribute/` | [issue](contribute/issue.md), [pull request](contribute/pull-request.md), [evidence](contribute/evidence.md): the author's steps |
 | `maintain/` | [weekly](maintain/weekly.md): the weekly benchmark run |
-| `guides/` | [test time](guides/tests.md), [mini benchmark](guides/mini-bench.md), [perf scenarios](guides/perf-scenarios.md), [trade-offs](guides/trade-offs.md), [diagrams](guides/diagrams.md): how to test, measure and draw |
-| `templates/` | [pr-body.md](templates/pr-body.md), one [issue](templates/issue/) body and one [pull request block](templates/pr-block/) per type |
+| `guides/` | [public changes](guides/public-changes.md), [test time](guides/tests.md), [mini benchmark](guides/mini-bench.md), [perf scenarios](guides/perf-scenarios.md), [trade-offs](guides/trade-offs.md), [diagrams](guides/diagrams.md): how to classify, test, measure and draw |
+| `templates/` | [pr-body.md](templates/pr-body.md), one [issue](templates/issue/) body and one [pull request block](templates/pr-block/) per type, and one for a public change |
 | `scripts/` | [evidence.py](scripts/evidence.py): `make` and `check`; `--help` lists every option |

@@ -84,8 +84,8 @@ lands after the merge in its own pull request instead.
 
 ## Merge
 
-Merge when the review record names the current head, no must-fix finding is
-open, the price is accepted, and a mount proof the tier asks for has run
+Merge when the review record names the current head, no finding that
+[holds the change](classify.md#a-finding) is open, every S1 to S3 problem already on `main` has its issue, the price is accepted, and a mount proof the tier asks for has run
 ([maintainer review](maintainer-review.md)). If `main` moved since the checks,
 merge it in, build, and rerun the tests it reaches: a clean git merge can
 still not compile.
@@ -119,7 +119,8 @@ request's author.
 
 **A problem found later** that review should have caught gets an issue of
 its own type, a test or a mini benchmark that would have caught it, and one
-row in [what to try](find-problems.md#what-to-try) if no row covers it.
+row in [tests you must run](tests.md#by-what-the-change-touches) if no row
+covers it.
 
 ## Documentation only
 

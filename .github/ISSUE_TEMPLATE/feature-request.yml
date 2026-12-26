@@ -1,5 +1,5 @@
 name: Feature request
-description: Propose a capability; nothing is built before a maintainer's Implementation approval.
+description: Propose a capability; nothing is built before an Implementation approval.
 title: "{feat} "
 labels:
   - feat
@@ -9,7 +9,8 @@ body:
       value: |
         Follow [contribute-to-layerfs › issue](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/skills/contribute-to-layerfs/contribute/issue.md#a-feature).
         A new capability, public call, CLI option, backend, platform or dependency is a feature. Build nothing
-        until a maintainer comments `Implementation approval` on the issue.
+        until a maintainer comments `Implementation approval` on the issue; the owner does when it adds something
+        public, such as a call or a CLI option.
   - type: textarea
     id: problem
     attributes:

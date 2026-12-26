@@ -4,7 +4,7 @@ Every pull request starts with an issue. Add `--caller <caller>` to every
 `layerfs` call, and begin every Bash tool call with
 `export LAYERFS_LOGS_TAG=gh:<repo>:<n>` once the issue has a number.
 
-**Contents:** [Which kind](#which-kind) · [Open an issue](#open-an-issue) · [A feature](#a-feature) · [LayerFS cannot run](#layerfs-cannot-run) · [Labels](#labels) · [The triage check](#the-triage-check)
+**Contents:** [Which kind](#which-kind) · [Open an issue](#open-an-issue) · [A feature](#a-feature) · [A change](#a-change) · [LayerFS cannot run](#layerfs-cannot-run) · [Labels](#labels) · [The triage check](#the-triage-check)
 
 ## Which kind
 
@@ -13,8 +13,9 @@ Every pull request starts with an issue. Add `--caller <caller>` to every
 | a vulnerability, or a leak of credentials or personal data | the repository's private vulnerability report, never an issue |
 | a question or an early idea | ask on the Discord in the README's Community section |
 | LayerFS will not install or start | [LayerFS cannot run](#layerfs-cannot-run) |
-| a text to correct | a pull request straight away: [docs](../types/docs.md) |
+| a document to correct | a pull request straight away: [docs](../types/docs.md) |
 | something LayerFS cannot do yet | [a feature](#a-feature) |
+| something that works, and should work differently | [a change](#a-change) |
 | anything else | [open an issue](#open-an-issue) of its [type](../SKILL.md#pick-the-type) |
 
 Search the open and closed issues first; add to an existing one rather
@@ -72,8 +73,9 @@ comes first, so the proof can carry its tag.
 
 ## A feature
 
-A `{feat}` needs a maintainer's approval before any code
-([rule 2](../SKILL.md#rules)). Open it with
+A `{feat}` needs a maintainer's approval before any code, and the owner's
+when it adds something [public](../guides/public-changes.md#the-class), such
+as a command or an option ([rule 2](../SKILL.md#rules)). Open it with
 [templates/issue/feat.md](../templates/issue/feat.md) and a title that
 starts with `{feat}`, and fill in every heading.
 
@@ -81,10 +83,23 @@ The LayerFS usage behind it is welcome as evidence: work under the tag
 that ran into the limit, then `evidence.py make --kind issue` and
 `check --issue` as for [any issue](#open-an-issue).
 
-Then wait. A maintainer answers on the issue with an
+Then wait. A maintainer, or the owner, answers on the issue with an
 `Implementation approval` comment: approved, changes requested or
 declined, with the approved scope. Only after an approval, start the
 [pull request](pull-request.md), within that scope.
+
+## A change
+
+A `{change}` needs the owner's approval before any code
+([rule 2](../SKILL.md#rules)). Open it with
+[templates/issue/change.md](../templates/issue/change.md) and a title that
+starts with `{change}`, and fill in every heading. It needs no evidence.
+
+Then wait for the owner's `Implementation approval`, as for
+[a feature](#a-feature). A maintainer's yes is not enough here.
+
+A fix or a feature that [adds or breaks something public](../guides/public-changes.md#the-class)
+asks for the owner's approval on its own issue in the same way.
 
 ## LayerFS cannot run
 
@@ -124,7 +139,7 @@ and also checks its `Proposed labels:` line:
 | --- | --- |
 | evidence | the body holds an unedited issue block tagged `gh:<repo>:<n>` with this issue's own number |
 | LayerFS cannot run | the first line is `Cannot run LayerFS` and the body shows output in a code block |
-| feature | the proposed type is `feat`; no evidence is needed |
+| feature or change | the proposed type is `feat` or `change`; no evidence is needed |
 
 The repository's triage workflow runs the same check on every new or
 edited issue, and on every opened, edited, reopened or pushed pull request
@@ -132,7 +147,7 @@ edited issue, and on every opened, edited, reopened or pushed pull request
 approval), and labels it: `needs-evidence` with one
 comment saying what fails while it fails, `cannot-run` or
 `awaiting-approval` for those routes (until a maintainer's
-`Implementation approval` comment), and the proposed labels that exist:
+`Implementation approval` comment, for a `change` the owner's), and the proposed labels that exist:
 the priority, the type and the topics, each only while the item has none of
 that kind, so a maintainer's correction stays. `P0` on an issue is the
 owner's alone: a proposed `P0` is not applied, and the workflow removes a

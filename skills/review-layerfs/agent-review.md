@@ -41,7 +41,8 @@ In this order. Finding problems comes first; paperwork comes last.
    the diff touches, and the page of the change's
    [type](../contribute-to-layerfs/SKILL.md#pick-the-type). You may read
    the whole tree.
-2. **[Find problems](find-problems.md),** and run at least three attempts.
+2. **[Find problems](find-problems.md):** look for them, run the
+   [tests the change asks for](tests.md), and [classify each finding](classify.md#a-finding).
 3. **Check the costs.** With a mini benchmark: read how its script measures,
    run a copy of it when you can, then compare `result.json` with
    [costs](costs.md). Is each new buffer, cache
@@ -53,8 +54,9 @@ In this order. Finding problems comes first; paperwork comes last.
    number or a claim that differs is a finding.
 6. **Write the report** and give it to the author.
 
-The author gives every finding a disposition: fixed (name the commit), or
-not changed and why. A fix is a change: the final checks run again, the
+The author answers every finding: fixed (name the commit), or not changed
+and why. The [class](classify.md#what-happens-to-it) decides whether "not
+changed" is possible, and the reviewer keeps the class. A fix is a change: the final checks run again, the
 evidence is made again, and the new commit is reviewed.
 
 ## The report
@@ -65,8 +67,14 @@ It goes under `## Agent review report` in the pull request body, in the
 - **`Head` names the full head commit.** The check takes that commit as the
   one reviewed, so a report for another commit is stale even if it names
   the head further down.
-- **`Tried` lists each attempt and what happened.**
-- **`Findings` is never left out.** Write "none" when there are none.
+- **`Touches` names the rows** of [tests](tests.md#by-what-the-change-touches)
+  that apply, and `Tried` has a line for each test they ask for: what ran,
+  how often, what happened; or `NOT RUN`, why, and what the code showed.
+- **`Places` lists, for a fix, every place the same failure can start**
+  ([how](find-problems.md#how-to-look)). A place that is not covered is a
+  finding.
+- **`Findings` is never left out.** Each has its
+  [class](classify.md#a-finding); write "none" when there are none.
 - **A second reviewer** adds a `### Second review` below the first, with
   the same lines.
 - With an older report kept above the current one, the body is read from
