@@ -285,13 +285,25 @@ impl<'a> Mutation<'a> {
             .map_err(read_failure)?;
         Ok(bytes)
     }
-    pub fn write_at(&mut self, serial: u64, offset: u64, bytes: &[u8]) -> Result<()> {
-        self.apply(Operation::Write {
-            serial,
-            position: layerfs_vfs::Position::At(offset),
-            data: bytes.into(),
-        })?;
-        Ok(())
+    /// Writes `bytes` at `offset` one write window at a time, as one write
+    /// takes no more; an empty write still checks the file.
+    pub fn write_at(&mut self, serial: u64, mut offset: u64, bytes: &[u8]) -> Result<()> {
+        let mut rest = bytes;
+        loop {
+            let (piece, tail) = rest.split_at(rest.len().min(layerfs_overlay::WRITE_WINDOW));
+            self.apply(Operation::Write {
+                serial,
+                position: layerfs_vfs::Position::At(offset),
+                data: piece.into(),
+            })?;
+            if tail.is_empty() {
+                return Ok(());
+            }
+            offset = offset
+                .checked_add(piece.len() as u64)
+                .ok_or_else(|| args::invalid("the write ends past the largest offset"))?;
+            rest = tail;
+        }
     }
     pub fn write(&mut self, path: &str, bytes: &[u8], mode: Option<u32>) -> Result<()> {
         let (serial, existing) = self.target(path, mode)?;
