@@ -1,7 +1,11 @@
 mod ancestor_lists;
+mod carried_groups;
 mod chain_property;
 #[path = "../support/pg/chains.rs"]
 mod chains;
+#[allow(dead_code)]
+#[path = "../support/pg/fault_proxy.rs"]
+mod fault_proxy;
 mod group_directory;
 mod joined_metadata;
 mod narrow_locations;

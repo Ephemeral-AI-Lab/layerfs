@@ -130,6 +130,22 @@ pub const SPILL_FREE_FLOOR_BYTES: u64 = 1024 * 1024 * 1024;
 pub const SAVE_ABSENT_MARKS: usize = 16 * READ_OBJECT_LIMIT;
 /// Total returned canonical bytes in one read wave, counting repeated demands.
 pub const READ_CANONICAL_BYTES_LIMIT: usize = 32 * 1024 * 1024;
+/// Encoded bytes of chunk groups a read's locate reply may carry at most
+/// ([`crate::port::LocatedGroups`]): what one group read returns.
+pub const LOCATED_GROUP_BYTES: usize = DEPENDENCY_PACK_CACHE_BYTES;
+/// The most objects a locate names whose reply carries groups: those of a
+/// random read, or of a sequential read's steps up to about 1 MiB.
+pub const LOCATED_GROUP_OBJECTS: usize = 32;
+/// Encoded bytes of chunk groups that the reply to a locate of `objects` may
+/// carry. A longer step of a sequential read brings none: its statement would
+/// be open for longer than any before, and in a daemon's heap the buffers of
+/// its reply would lie among the chunks, which stay for long.
+pub const fn located_group_bytes(objects: usize) -> usize {
+    match objects <= LOCATED_GROUP_OBJECTS {
+        true => LOCATED_GROUP_BYTES,
+        false => 0,
+    }
+}
 /// Canonical bytes a whole-file object adds over its raw payload: the 13-byte
 /// bytes-role envelope and the 10-byte whole-file value header. The chunk lane's
 /// equivalent is 21 bytes, because a chunk value carries only its eight-byte

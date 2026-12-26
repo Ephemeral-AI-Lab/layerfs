@@ -10,6 +10,14 @@
 //!    of the member packs statement 1 did not return. It is skipped when there
 //!    are none, so a wave without chains costs one statement.
 //!
+//! An ordinary read's statement 1 ([`WHOLE_PACKS_ALL`]) also returns bytes the
+//! read needs next, so it needs no second round trip for them: small metadata
+//! packs whole. A mount's reader that locates at most 32 objects asks with
+//! [`CARRIED_PACKS`] instead, which adds of each chunk pack the groups the
+//! located FULL chunks lie in ([`located_group_bytes`]).
+//! Its rows are taken as they arrive ([`Transaction::typed_each`]), so that a
+//! long reply is held once, not in the connection's buffers as well.
+//!
 //! The session keeps the pack rows both statements returned ([`ChainPacks`]),
 //! so statement 2 reads only member packs it has not seen. A chain is left out (the reader then locates its bases level by
 //! level, counted as an unhinted root) when its list is NULL (unrecorded),
@@ -25,11 +33,14 @@ use layerfs_storage::{
         ChainMember, LocatedChain, LocatedChains, LocatedObject, ObjectLocation, PackDirectory,
         PackInfo,
     },
-    policy::{CANONICAL_LIMIT, DEPENDENCY_PACK_CACHE_BYTES, GROUP_COUNT_LIMIT, RECORD_COUNT_LIMIT},
-    port::{PersistedPack, PersistenceError},
+    policy::{
+        located_group_bytes, CANONICAL_LIMIT, DEPENDENCY_PACK_CACHE_BYTES, GROUP_COUNT_LIMIT,
+        PACK_LIMIT, RECORD_COUNT_LIMIT,
+    },
+    port::{GroupTaker, LocatedGroups, PersistedPack, PersistenceError},
     StoragePolicy,
 };
-use postgres::Row;
+use postgres::{types::ToSql, Row};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Statement 1, `{schema}` substituted; `$1` root ids. Rows of kind 0 are located rows (`object_id, role,
@@ -39,11 +50,25 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) const ROOTS: &str = include_str!("../../../../sql/postgresql/metadata/chain/roots.sql");
 /// Statement 2, `{schema}` substituted; `$1` member pack ids.
 pub(crate) const PACKS: &str = include_str!("../../../../sql/postgresql/metadata/chain/packs.sql");
-/// Bounded whole-pack candidates in the same root flight as the locators.
+/// Bounded whole-pack candidates in the same root flight as the locators: a
+/// Save's, and those of a read that takes no chunk groups.
 pub(crate) const WHOLE_PACKS: &str =
     include_str!("../../../../sql/postgresql/metadata/chain/whole_packs.sql");
 pub(crate) const WHOLE_PACKS_ALL: &str =
     include_str!("../../../../sql/postgresql/metadata/chain/whole_packs_all.sql");
+/// What a locate that may bring chunk groups carries beside the locators; `$2`
+/// packs the reader holds, `$3` the bytes of whole packs and `$4` those of
+/// chunk groups it takes at most, `$5` the chunk groups it holds,
+/// `(pack_id << 16) + group_number`. A new connection's first executions take
+/// half as long again as those of [`WHOLE_PACKS_ALL`], so no other locate sends
+/// it. Only a pack whose located rows are all FULL (`ancestors = ''`) is
+/// carried. Rows of kind 2 are whole metadata packs (`pack_id`, the body); rows
+/// of kind 3, after them, the run of groups from the first to the last a chunk
+/// pack's rows name, when they name every group between (`pack_id`, the groups,
+/// their offset in `length`): an exact range, computed from the pack's
+/// directory copy.
+pub(crate) const CARRIED_PACKS: &str =
+    include_str!("../../../../sql/postgresql/metadata/chain/carried_packs.sql");
 
 /// Pack rows (descriptor and directory copy) chain locates returned, kept by
 /// one session so statement 2 reads only member packs it has not seen: rows
@@ -76,10 +101,48 @@ impl ChainPacks {
     }
 }
 
-/// One located row's role and raw list, kept until the packs are known.
-struct Located {
-    object: LocatedObject,
-    list: Option<Vec<u8>>,
+/// What a locate may answer beside rows and chains.
+pub(crate) struct Joined<'a, 'b> {
+    /// Packs the reader holds, sorted: none of them is returned.
+    pub(crate) resident: &'a [i64],
+    /// Whole metadata packs.
+    pub(crate) bodies: &'a mut Vec<PersistedPack>,
+    /// An ordinary read, not a Save's.
+    pub(crate) read: bool,
+    /// Where the chunk groups go; none are asked for without.
+    pub(crate) groups: Option<GroupTaker<'b>>,
+}
+
+/// Statement 1's rows as they arrive: located rows until their packs are
+/// known, the packs, and whole bodies.
+#[derive(Default)]
+struct Reply {
+    located: Vec<(ObjectLocation, Option<Vec<u8>>)>,
+    packs: BTreeMap<i64, (PackInfo, Vec<u8>)>,
+    whole: Vec<(i64, Vec<u8>)>,
+}
+impl Reply {
+    /// Moves the located rows to `rows`, each with its pack's descriptor as
+    /// `locate` joins it, and their raw lists to `lists`.
+    fn bind(
+        &mut self,
+        rows: &mut Vec<LocatedObject>,
+        lists: &mut Vec<Option<Vec<u8>>>,
+        mut unpacked: Option<&mut Vec<ObjectId>>,
+    ) -> Result<(), BackendError> {
+        for (location, list) in self.located.drain(..) {
+            match (self.packs.get(&location.pack_id), unpacked.as_deref_mut()) {
+                (Some((pack, _)), _) => {
+                    let pack = *pack;
+                    rows.push(LocatedObject { location, pack });
+                    lists.push(list);
+                }
+                (None, Some(unpacked)) => unpacked.push(location.object_id),
+                (None, None) => return Err(BackendError::Integrity),
+            }
+        }
+        Ok(())
+    }
 }
 
 /// One decoded list entry: pack id, group, record and canonical length.
@@ -149,9 +212,29 @@ fn depth(policy: &StoragePolicy, role: ObjectRole) -> usize {
     })
 }
 
+fn get<'a, T: postgres::types::FromSql<'a>>(row: &'a Row, index: usize) -> Result<T, BackendError> {
+    row.try_get(index).map_err(|_| BackendError::Integrity)
+}
+
 fn number(row: &Row, index: usize) -> Result<usize, BackendError> {
-    let value: i64 = row.try_get(index).map_err(|_| BackendError::Integrity)?;
-    usize::try_from(value).map_err(|_| BackendError::Integrity)
+    usize::try_from(get::<i64>(row, index)?).map_err(|_| BackendError::Integrity)
+}
+
+/// One located row (kind 0) and its raw list.
+fn located_row(row: &Row) -> Result<(ObjectLocation, Option<Vec<u8>>), BackendError> {
+    let object_id =
+        ObjectId::from_bytes(get::<&[u8]>(row, 1)?).map_err(|_| BackendError::Integrity)?;
+    let code = u8::try_from(number(row, 2)?).map_err(|_| BackendError::Integrity)?;
+    let location = ObjectLocation {
+        object_id,
+        role: ObjectRole::from_code(code).map_err(|_| BackendError::Integrity)?,
+        canonical_length: number(row, 3)?,
+        pack_id: get(row, 6)?,
+        group_number: number(row, 4)?,
+        record_number: number(row, 5)?,
+        base: None,
+    };
+    Ok((location, get(row, 7)?))
 }
 
 /// One pack row (`pack_id, directory, domain, digest, length` from column
@@ -178,8 +261,8 @@ pub(crate) fn locate_chains(
     roots: &[ObjectId],
     rows: &mut Vec<LocatedObject>,
     chains: &mut LocatedChains,
-    joined: Option<(&[i64], &mut Vec<PersistedPack>, bool)>,
-    mut unpacked: Option<&mut Vec<ObjectId>>,
+    joined: Option<Joined<'_, '_>>,
+    unpacked: Option<&mut Vec<ObjectId>>,
 ) -> Result<(), PersistenceError> {
     let ids: Vec<Vec<u8>> = roots
         .iter()
@@ -189,95 +272,79 @@ pub(crate) fn locate_chains(
         .map(|id| id.as_bytes().to_vec())
         .collect();
     let bound = ids.len() as u64 * 40;
-    let budget = layerfs_storage::policy::PACK_LIMIT as i64;
-    let result = if let Some((resident, _, all_domains)) = &joined {
-        let tail = if *all_domains {
-            WHOLE_PACKS_ALL
-        } else {
-            WHOLE_PACKS
-        };
-        let sql = format!("{ROOTS}\n{tail}").replace("{schema}", tx.schema);
-        tx.typed(
-            &sql,
-            &[&ids, resident, &budget],
-            bound + resident.len() as u64 * 8 + 8,
-        )?
-    } else {
-        tx.typed(&ROOTS.replace("{schema}", tx.schema), &[&ids], bound)?
+    let text = |tail| format!("{ROOTS}\n{tail}").replace("{schema}", tx.schema);
+    // The bytes of chunk groups the reply may bring.
+    let limit = match &joined {
+        Some(joined) if joined.groups.is_some() => located_group_bytes(ids.len()),
+        _ => 0,
     };
-    let mut physical = Vec::new();
-    let mut located = Vec::new();
-    let mut packs: BTreeMap<i64, (PackInfo, Vec<u8>)> = BTreeMap::new();
-    for row in result {
-        let kind: i32 = row.try_get(0).map_err(|_| BackendError::Integrity)?;
-        if kind == 1 {
-            let (info, directory) = pack_row(&row, 6)?;
-            packs.insert(info.pack_id, (info, directory));
-            continue;
+    // The statement and how many parameters it takes.
+    let (sql, count) = match &joined {
+        None => (ROOTS.replace("{schema}", tx.schema), 1),
+        Some(_) if limit > 0 => (text(CARRIED_PACKS), 5),
+        Some(joined) if joined.read => (text(WHOLE_PACKS_ALL), 3),
+        Some(_) => (text(WHOLE_PACKS), 3),
+    };
+    let (resident, bodies, mut groups) = match joined {
+        Some(joined) => (joined.resident, Some(joined.bodies), joined.groups),
+        None => (Default::default(), None, None),
+    };
+    // `$5` names a chunk group the read holds by its pack and number.
+    let held: Vec<i64> = (groups.iter().flat_map(|groups| groups.held))
+        .map(|(pack, group)| (pack << 16) + *group as i64)
+        .collect();
+    let (whole, limit) = (PACK_LIMIT as i64, limit as i64);
+    let every: [&(dyn ToSql + Sync); 5] = [&ids, &resident, &whole, &limit, &held];
+    let params = &every[..count];
+    let bound = bound
+        + 8 * match count {
+            1 => 0,
+            3 => resident.len() + 1,
+            _ => resident.len() + held.len() + 2,
+        } as u64;
+    let (mut reply, mut lists) = (Reply::default(), Vec::new());
+    tx.typed_each(&sql, params, bound, |row| -> Result<(), PersistenceError> {
+        match get::<i32>(row, 0)? {
+            0 => reply.located.push(located_row(row)?),
+            1 => {
+                let (info, directory) = pack_row(row, 6)?;
+                reply.packs.insert(info.pack_id, (info, directory));
+            }
+            2 if bodies.is_some() => reply.whole.push((get(row, 6)?, get(row, 7)?)),
+            3 => {
+                let taker = groups.as_mut().ok_or(BackendError::Integrity)?;
+                // The statement returns every pack before the first groups.
+                let id: i64 = get(row, 6)?;
+                let (pack, directory) = reply.packs.get(&id).ok_or(BackendError::Integrity)?;
+                taker.groups.push(LocatedGroups {
+                    pack: *pack,
+                    directory: directory.clone(),
+                    offset: number(row, 10)?,
+                    bytes: get(row, 7)?,
+                });
+            }
+            _ => return Err(BackendError::Integrity.into()),
         }
-        if kind == 2 && joined.is_some() {
-            physical.push((
-                row.try_get::<_, i64>(6)
-                    .map_err(|_| BackendError::Integrity)?,
-                row.try_get::<_, Vec<u8>>(7)
-                    .map_err(|_| BackendError::Integrity)?,
-            ));
-            continue;
-        }
-        if kind != 0 {
-            return Err(BackendError::Integrity.into());
-        }
-        let id: Vec<u8> = row.try_get(1).map_err(|_| BackendError::Integrity)?;
-        let object_id = ObjectId::from_bytes(&id).map_err(|_| BackendError::Integrity)?;
-        let code = u8::try_from(number(&row, 2)?).map_err(|_| BackendError::Integrity)?;
-        let role = ObjectRole::from_code(code).map_err(|_| BackendError::Integrity)?;
-        let pack_id: i64 = row.try_get(6).map_err(|_| BackendError::Integrity)?;
-        let list: Option<Vec<u8>> = row.try_get(7).map_err(|_| BackendError::Integrity)?;
-        located.push((
-            ObjectLocation {
-                object_id,
-                role,
-                canonical_length: number(&row, 3)?,
-                pack_id,
-                group_number: number(&row, 4)?,
-                record_number: number(&row, 5)?,
-                base: None,
-            },
-            list,
-        ));
-    }
-    if let Some((_, bodies, _)) = joined {
-        for (id, body) in physical {
-            let (info, _) = packs.get(&id).ok_or(BackendError::Integrity)?;
+        Ok(())
+    })?;
+    if let Some(bodies) = bodies {
+        for (id, body) in std::mem::take(&mut reply.whole) {
+            let (info, _) = reply.packs.get(&id).ok_or(BackendError::Integrity)?;
             bodies.push(PersistedPack::authenticate(*info, body)?);
         }
     }
     // Every located row's pack came back with it, as `locate` joins it.
-    let mut kept = Vec::with_capacity(located.len());
-    for (location, list) in located {
-        let pack = match (packs.get(&location.pack_id), unpacked.as_deref_mut()) {
-            (Some(pack), _) => pack.0,
-            (None, Some(unpacked)) => {
-                unpacked.push(location.object_id);
-                continue;
-            }
-            (None, None) => return Err(BackendError::Integrity.into()),
-        };
-        kept.push(Located {
-            object: LocatedObject { location, pack },
-            list,
-        });
-    }
+    reply.bind(rows, &mut lists, unpacked)?;
+    let mut packs = reply.packs;
     // Decode every recorded list; a chain that cannot be served is dropped.
-    let mut decoded: Vec<Option<Vec<Entry>>> = Vec::with_capacity(kept.len());
+    let mut decoded: Vec<Option<Vec<Entry>>> = Vec::with_capacity(rows.len());
     let mut missing = BTreeSet::new();
-    for row in &kept {
-        let entries = row
-            .list
+    for (row, list) in rows.iter().zip(&lists) {
+        let entries = list
             .as_deref()
             .filter(|list| !list.is_empty())
-            .and_then(|list| decode(row.object.location.pack_id, list))
-            .filter(|entries| entries.len() <= depth(policy, row.object.location.role));
+            .and_then(|list| decode(row.location.pack_id, list))
+            .filter(|entries| entries.len() <= depth(policy, row.location.role));
         if let Some(entries) = &entries {
             missing.extend(
                 entries
@@ -313,31 +380,32 @@ pub(crate) fn locate_chains(
         .map_err(|_| BackendError::Integrity)?
         .keep(incarnation, &packs);
     let (mut named, mut chained) = (BTreeSet::new(), BTreeSet::new());
-    for (row, entries) in kept.iter().zip(decoded) {
-        named.insert(row.object.location.pack_id);
+    for (row, entries) in rows.iter().zip(decoded) {
+        named.insert(row.location.pack_id);
         let Some(entries) = entries else { continue };
         // One chain per root, as the port allows; a second row of an id
         // (refused by the doctor) adds none.
-        if !chained.insert(row.object.location.object_id) {
+        if !chained.insert(row.location.object_id) {
             continue;
         }
-        let members: Option<Vec<ChainMember>> = entries
-            .iter()
-            .map(|entry| {
-                packs.get(&entry.pack_id).map(|(pack, _)| ChainMember {
-                    object_id: None,
-                    pack: *pack,
-                    group_number: entry.group_number,
-                    record_number: entry.record_number,
-                    canonical_length: entry.canonical_length,
-                })
+        // A reader keeps thousands of chains: each has the room it needs.
+        let mut members = Vec::with_capacity(entries.len());
+        members.extend(entries.iter().map_while(|entry| {
+            packs.get(&entry.pack_id).map(|(pack, _)| ChainMember {
+                object_id: None,
+                pack: *pack,
+                group_number: entry.group_number,
+                record_number: entry.record_number,
+                canonical_length: entry.canonical_length,
             })
-            .collect();
+        }));
         // A pack no longer stored leaves its chain out.
-        let Some(members) = members else { continue };
+        if members.len() < entries.len() {
+            continue;
+        }
         named.extend(members.iter().map(|member| member.pack.pack_id));
         chains.chains.push(LocatedChain {
-            root: row.object.location.object_id,
+            root: row.location.object_id,
             members,
         });
     }
@@ -348,6 +416,5 @@ pub(crate) fn locate_chains(
                 .remove(&id)
                 .map(|(pack, prefix)| PackDirectory { pack, prefix })
         }));
-    rows.extend(kept.into_iter().map(|row| row.object));
     Ok(())
 }

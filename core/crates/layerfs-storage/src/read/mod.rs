@@ -15,3 +15,4 @@ pub(crate) use source::captured::LocatorMode;
 pub use source::counters::Diagnostics;
 pub(crate) use source::fetch::Fetch;
 pub(crate) use source::hints::hint_failure;
+pub use source::places::SharedPlaces;

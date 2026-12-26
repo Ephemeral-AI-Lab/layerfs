@@ -486,6 +486,51 @@ fn a_hinted_locator_serves_only_the_demand_that_bound_it() {
     }
 }
 
+/// A demand of several files with long chains binds more bases than are noted
+/// one by one. They are gone at the next demand all the same.
+#[test]
+fn the_hinted_locators_of_a_wide_demand_serve_no_other() {
+    let shape = Shape {
+        files: 48,
+        versions: 9,
+        size: 3_000,
+        rewrite: false,
+        reopen: None,
+    };
+    let (memory, roots, _) = history(shape, |m| m);
+    let mut bases = Vec::new();
+    {
+        let state = memory.state.lock().unwrap();
+        for root in &roots {
+            let mut at = state.objects[root].base;
+            while let Some(base) = at {
+                bases.push(base);
+                at = state.objects[&base].base;
+            }
+        }
+    }
+    bases.sort();
+    assert!(bases.len() > 256, "{} bases", bases.len());
+    let plain = Storage::new(copy(&memory)).unwrap();
+    let bytes = plain.reader().unwrap().read_objects(&bases).unwrap();
+    let provider = Arc::new(chain_port(&memory));
+    let storage = Storage::new(provider.clone()).unwrap();
+    storage.set_strict_hints(true);
+    let reader = storage.reader().unwrap();
+    reader.read_objects(&roots).unwrap();
+    let bound = storage.diagnostics();
+    assert!(
+        bound.chain_hinted_bases > 256,
+        "the first demand bound them"
+    );
+    provider.asked.lock().unwrap().clear();
+    assert_eq!(reader.read_objects(&bases).unwrap(), bytes);
+    let mut asked = provider.asked.lock().unwrap().concat();
+    asked.sort();
+    assert!(asked == bases, "{} of {} located", asked.len(), bases.len());
+    assert_eq!(storage.diagnostics().chain_hint_stale, 0);
+}
+
 #[derive(Default)]
 struct Emitted(Vec<FinalizedObject>);
 impl FinalizedConsumer for Emitted {

@@ -178,7 +178,14 @@ pub fn postgresql_kept_texts(handles: &crate::PostgresHandles) -> KeptTexts {
     let settings = &handles.storage.session.settings;
     let schema = &settings.schema;
     let alone = |sql: &str| fenced(&sql.replace("{schema}", schema), schema);
-    let names = ["chains", "chains and packs", "ranges", "values", "packs"];
+    let names = [
+        "chains",
+        "chains and packs",
+        "ranges",
+        "values",
+        "packs",
+        "chains and groups",
+    ];
     let mut reads: Vec<_> = names
         .into_iter()
         .zip(history::mount::reader_texts(schema))

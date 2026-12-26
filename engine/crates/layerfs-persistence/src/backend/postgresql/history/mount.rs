@@ -194,10 +194,19 @@ pub(crate) fn with_roots(packs: &str, schema: &str) -> String {
     fenced(&joined.replace("{schema}", schema), schema)
 }
 
+/// What the demands of a mount's reader send for objects: those of a call's
+/// session, and the locate that brings chunk groups. A Workspace's snapshot
+/// and markers are the writer's.
+pub(crate) fn reader_texts(schema: &str) -> Vec<String> {
+    let mut texts = call_texts(schema);
+    texts.push(with_roots(chains::CARRIED_PACKS, schema));
+    texts
+}
+
 /// What a session's demands for objects send, each a fenced autocommit read:
 /// the chain locates, the pack ranges, the inode value blocks and the pack
-/// directories. A Workspace's snapshot and markers are the writer's.
-pub(crate) fn reader_texts(schema: &str) -> Vec<String> {
+/// directories.
+pub(crate) fn call_texts(schema: &str) -> Vec<String> {
     vec![
         fenced(&chains::ROOTS.replace("{schema}", schema), schema),
         with_roots(chains::WHOLE_PACKS_ALL, schema),

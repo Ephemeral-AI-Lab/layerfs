@@ -99,9 +99,11 @@ impl PostgresHandles {
 
     /// [`Self::open_read_only`] for a session that reads objects next: the
     /// statements such a read sends are prepared in the message of the open's
-    /// check. With `first`, what a call reads before its objects comes with
-    /// it; a call that reads its project first asks for few objects or none,
-    /// and those statements are left to their first use.
+    /// check. With `first` it is a call's own session, and what the call
+    /// reads before its objects comes with it; a call that reads its project
+    /// first asks for few objects or none, and those statements are left to
+    /// their first use. Without, it is a mount's reader, whose locates also
+    /// take chunk groups.
     pub fn open_reader(
         selection: &PostgresSelection,
         binding: &[u8],
@@ -111,7 +113,8 @@ impl PostgresHandles {
         let schema = &selection.schema;
         let mut ahead = match first {
             Some(FirstRead::Project(_)) => Ahead::default(),
-            _ => Ahead::prepares(mount::reader_texts(schema)),
+            Some(FirstRead::Context(..)) => Ahead::prepares(mount::call_texts(schema)),
+            None => Ahead::prepares(mount::reader_texts(schema)),
         };
         if let Some(first) = first {
             ahead = ahead.reading(schema, first.statement());

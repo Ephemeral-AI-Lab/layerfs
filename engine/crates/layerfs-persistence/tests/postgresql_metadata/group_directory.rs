@@ -100,6 +100,8 @@ fn the_chain_locate_returns_the_directories_of_root_and_member_packs() {
             stored.ancestors.as_deref().unwrap(),
         );
         assert_eq!(chain.members.len(), entries.len());
+        // A reader keeps thousands of chains: none has room to spare.
+        assert_eq!(chain.members.capacity(), entries.len());
         for (member, entry) in chain.members.iter().zip(&entries) {
             assert_eq!(member.object_id, None, "a physical list carries no ids");
             assert_eq!(
@@ -147,6 +149,7 @@ fn classified_group_reads_bind_missing_width_and_digest_to_each_pack() {
     let good = GroupRead {
         pack,
         ranges: Vec::new(),
+        short: false,
     };
     let mut missing = good.clone();
     missing.pack.pack_id += 1_000_000;
@@ -215,6 +218,79 @@ fn classified_group_reads_bind_missing_width_and_digest_to_each_pack() {
     assert!(out.is_empty());
 }
 
+/// A read that also asks for groups it does not need takes what is there
+/// ([`GroupRead::short`]): the one statement returns each range of a cut pack
+/// as far as the body goes. A read that does not say so fails, and so does
+/// every read of a pack that is gone and, in a classified reply, of the cut one.
+#[test]
+fn a_cut_pack_answers_a_read_that_takes_what_is_there() {
+    let Some(url) = url() else { return };
+    let store = Store::new(&url, "short_ranges");
+    let objects: Vec<_> = (0..2).map(|n| whole(&noise(70 + n, 90_000))).collect();
+    let ids: Vec<_> = objects.iter().map(|object| object.id()).collect();
+    save(&storage(&store.handles), objects);
+    let handles = store.open();
+    let mut rows = Vec::new();
+    handles.storage.locate(&ids, &mut rows).unwrap();
+    let pack = rows[0].pack;
+    let mut admin = store.admin();
+    let sql = "SELECT body FROM pack WHERE pack_id=$1";
+    let body: Vec<u8> = admin.query_one(sql, &[&pack.pack_id]).unwrap().get(0);
+    // The table's CHECK forbids such a body; a damaged disk does not ask it.
+    let cut = 60_500;
+    let shorten =
+        "ALTER TABLE pack DROP CONSTRAINT pack_check; ALTER TABLE pack DISABLE TRIGGER ALL; \
+                   UPDATE pack SET body=substring(body FOR";
+    (admin.batch_execute(&format!("{shorten} {cut}) WHERE pack_id={}", pack.pack_id))).unwrap();
+    // Near each other and far apart, across the end and behind it.
+    let ranges = [
+        (100, 50),
+        (400, 1_000),
+        (30_000, 2_000),
+        (60_000, 800),
+        (61_000, 10),
+        (80_000, 900),
+    ];
+    let expected = ranges.map(|(at, length)| body[cut.min(at)..cut.min(at + length)].to_vec());
+    let taking = GroupRead {
+        pack,
+        ranges: (ranges.iter())
+            .map(|&(offset, length)| PackRange { offset, length })
+            .collect(),
+        short: true,
+    };
+    let mut strict = taking.clone();
+    strict.short = false;
+    let mut before_the_end = strict.clone();
+    before_the_end.ranges.truncate(3);
+    let mut gone = taking.clone();
+    gone.pack.pack_id += 1_000_000;
+    let mut out = Vec::new();
+    let mut read = |reads: &[GroupRead]| {
+        let before = handles.diagnostics().unwrap().statements;
+        let answer = handles.storage.read_groups(reads, &mut out);
+        assert_eq!(handles.diagnostics().unwrap().statements, before + 1);
+        answer.map(|()| std::mem::take(&mut out))
+    };
+    let whole = GroupReadAnswer::Ranges(expected[..3].to_vec());
+    let short = GroupReadAnswer::Ranges(expected.to_vec());
+    let both = [before_the_end.clone(), taking.clone()];
+    assert_eq!(read(&both), Ok(vec![whole, short]));
+    let malformed = Err(PersistenceError::Malformed);
+    assert_eq!(read(&[taking.clone(), strict.clone()]), malformed);
+    assert_eq!(read(&[strict.clone(), taking.clone()]), malformed);
+    assert_eq!(
+        read(&[taking.clone(), gone]),
+        Err(PersistenceError::Missing)
+    );
+    let mut each = Vec::new();
+    let reads = [before_the_end, strict, taking];
+    (handles.storage.read_groups_classified(&reads, &mut each)).unwrap();
+    assert!(each
+        .iter()
+        .all(|answer| *answer == Err(PersistenceError::Malformed)));
+}
+
 /// Two pages of a Save's base reads go in one classified call (#433): more
 /// than 2 MiB is one statement, and a pack both name answers each.
 #[test]
@@ -236,6 +312,7 @@ fn a_classified_read_of_two_pages_is_one_statement() {
         .map(|&pack| GroupRead {
             pack,
             ranges: Vec::new(),
+            short: false,
         })
         .collect();
     let shared = reads[0].pack;
@@ -245,6 +322,7 @@ fn a_classified_read_of_two_pages_is_one_statement() {
             offset: 1,
             length: 5,
         }],
+        short: false,
     });
     let bytes: usize = packs.values().map(|pack| pack.length).sum();
     assert!(

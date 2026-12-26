@@ -880,6 +880,7 @@ name = "layerfs-persistence"
 version = "2.0.0"
 dependencies = [
  "blake3",
+ "futures-core",
  "layerfs-content",
  "layerfs-history",
  "layerfs-storage",

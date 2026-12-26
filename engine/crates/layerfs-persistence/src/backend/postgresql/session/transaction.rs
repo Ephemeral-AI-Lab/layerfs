@@ -95,7 +95,7 @@ pub(crate) struct Transaction<'a> {
     /// one statement joins it as a trailing column, so the check costs no extra
     /// round trip. `None` inside a transaction (its `BEGIN` batch checks) and on
     /// a session whose open has not set a generation yet (the open check).
-    fence: Option<u64>,
+    pub(super) fence: Option<u64>,
     /// The Store's checked schema, for statements that name it.
     pub(crate) schema: &'a str,
     /// Pack rows held for the scoped reads a caller announced
@@ -253,7 +253,7 @@ impl Transaction<'_> {
 
     /// [`Self::admit`] for a statement that [`Self::query`] does not send:
     /// no reply sent ahead is used after it.
-    fn apart(&self) -> Result<(), BackendError> {
+    pub(super) fn apart(&self) -> Result<(), BackendError> {
         self.ahead.borrow_mut().end()?;
         self.admit()
     }
@@ -879,7 +879,7 @@ impl Transaction<'_> {
     /// reads no rows returns no rows: the swap retains exactly the live set
     /// (`live_heads_digest` is unchanged), so an absence at `G` is an absence
     /// at `G + 1` and needs no generation to be answered.
-    fn fenced<'a>(&self, sql: &'a str) -> std::borrow::Cow<'a, str> {
+    pub(super) fn fenced<'a>(&self, sql: &'a str) -> std::borrow::Cow<'a, str> {
         match self.fence {
             None => std::borrow::Cow::Borrowed(sql),
             Some(_) => std::borrow::Cow::Owned(super::prepare::fenced(sql, self.schema)),
@@ -908,7 +908,7 @@ impl Transaction<'_> {
 
 /// The same check for a fenced `typed` read, whose raw rows keep the trailing
 /// column (its callers read the leading ones by index).
-fn check_typed_fence(rows: &[Row], fence: Option<u64>) -> Result<(), BackendError> {
+pub(super) fn check_typed_fence(rows: &[Row], fence: Option<u64>) -> Result<(), BackendError> {
     let Some(expected) = fence else {
         return Ok(());
     };
