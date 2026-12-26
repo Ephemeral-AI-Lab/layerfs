@@ -27,13 +27,13 @@ mod trim;
 #[cfg(target_os = "macos")]
 pub use super::mount_table::mount_table;
 #[cfg(target_os = "macos")]
-pub use darwin::{boot, processes, stat, sync_volume_wait};
+pub use darwin::{boot, boots_comparable, processes, stat, sync_volume_wait};
 #[cfg(unix)]
 pub use exit_on::exit_on;
 pub use identity::{pid, LocalProcess, Stat};
 #[cfg(unix)]
 pub use inherit::close_inherited;
 #[cfg(target_os = "linux")]
-pub use linux::{boot, processes, stat};
+pub use linux::{boot, boots_comparable, processes, stat};
 pub use retained::Retained;
 pub use trim::{trim, TRIMS};

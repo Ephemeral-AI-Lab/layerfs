@@ -559,10 +559,10 @@ fn an_intent_round_trips_its_place_authority() {
     history.gc_release(&op(30)).unwrap();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 macro_rules! require_pid_namespace {
     () => {
-        if std::fs::read_link("/proc/self/ns/pid").is_err() {
+        if cfg!(target_os = "linux") && std::fs::read_link("/proc/self/ns/pid").is_err() {
             eprintln!("NOT_RUN: /proc/self/ns/pid is unavailable on this host");
             return;
         }
@@ -572,21 +572,22 @@ macro_rules! require_pid_namespace {
 /// A mount whose owner is provably dead (the same boot and PID namespace, a
 /// pid that does not run) no longer blocks a removal: the removal adopts the
 /// row, while a live owner still reports a holder.
-/// A `pid`/start/namespace token no process runs under: pid `u32::MAX` is not
-/// assigned on this boot, and the namespace is this process's, so
-/// `OwnerView::dead` can prove the owner gone.
-#[cfg(target_os = "linux")]
+/// A `pid`/start/namespace token no process runs under: pid `i32::MAX` is
+/// above every kernel's pid limit, and the namespace is this process's (none
+/// on macOS, as its writers record it), so `OwnerView::dead` can prove the
+/// owner gone.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn dead_runtime() -> String {
-    format!("pid:4294967295@0@ns:{}", this_namespace())
+    runtime(i32::MAX.unsigned_abs(), 0, this_namespace())
 }
 
 /// This boot's id with a unique suffix for one operation.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn dead_boot(tag: u8) -> String {
     format!("boot:{:032x}:ws:{tag}", this_boot())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn dead_mount(stack: LayerStackId, branch: BranchId, tag: u8) -> GcIntent {
     GcIntent::shared(
         op(tag),
@@ -600,7 +601,7 @@ fn dead_mount(stack: LayerStackId, branch: BranchId, tag: u8) -> GcIntent {
     .owned(Some(&dead_runtime()), Some(&dead_boot(tag)))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn refused_sqlite_compaction_releases_only_the_dead_holder() {
     use layerfs_persistence::CompactRequest;
@@ -636,7 +637,7 @@ fn refused_sqlite_compaction_releases_only_the_dead_holder() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_dead_mount_owner_is_settled_and_does_not_hold_the_scope() {
     require_pid_namespace!();
@@ -670,7 +671,7 @@ fn a_dead_mount_owner_is_settled_and_does_not_hold_the_scope() {
 /// Place evidence only adds proofs of death: an owner the namespace/boot
 /// evidence proves gone is dead even when its recorded place is still
 /// current, exactly as admission decided before place evidence existed.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_dead_owner_with_a_current_place_is_still_settled() {
     require_pid_namespace!();
@@ -700,35 +701,49 @@ fn a_dead_owner_with_a_current_place_is_still_settled() {
         .is_empty());
 }
 
-/// This boot's id, as `current_boot` reads it.
-#[cfg(target_os = "linux")]
+/// This boot's id, as the writers record it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn this_boot() -> u128 {
-    let text = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
-    u128::from_str_radix(text.trim().replace('-', "").as_str(), 16).unwrap()
+    layerfs_os::process::boot().unwrap()
 }
 
-/// This process's PID namespace inode.
-#[cfg(target_os = "linux")]
-fn this_namespace() -> u64 {
-    let target = std::fs::read_link("/proc/self/ns/pid").unwrap();
-    target
-        .to_str()
-        .unwrap()
-        .strip_prefix("pid:[")
-        .unwrap()
-        .strip_suffix(']')
-        .unwrap()
-        .parse()
-        .unwrap()
+/// This process's PID namespace inode; macOS names none.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn this_namespace() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let target = std::fs::read_link("/proc/self/ns/pid").unwrap();
+        let text = target.to_str().unwrap();
+        Some(
+            text.strip_prefix("pid:[")?
+                .strip_suffix(']')?
+                .parse()
+                .unwrap(),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// An `owner_runtime` token as the writers record it: `@ns:` only where the
+/// platform names a PID namespace.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn runtime(pid: u32, start: u64, namespace: Option<u64>) -> String {
+    match namespace {
+        Some(namespace) => format!("pid:{pid}@{start}@ns:{namespace}"),
+        None => format!("pid:{pid}@{start}"),
+    }
 }
 
 /// A mount whose recorded owner ran in `namespace` on `boot`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn placed_mount(
     stack: LayerStackId,
     branch: BranchId,
     tag: u8,
-    namespace: u64,
+    namespace: Option<u64>,
     boot: u128,
 ) -> GcIntent {
     GcIntent::shared(
@@ -741,7 +756,7 @@ fn placed_mount(
     .named(Some("proj"), Some("work"))
     .placed(Some([tag; 32]), Some("sandbox"), Some("machine"))
     .owned(
-        Some(&format!("pid:1@1@ns:{namespace}")),
+        Some(&runtime(1, 1, namespace)),
         Some(&format!("boot:{boot:032x}:test:{tag}")),
     )
 }
@@ -752,7 +767,7 @@ fn placed_mount(
 /// live — reported as a holder naming its Sandbox and machine, never adopted
 /// — and the settlement path is the owner's release, or an operator's
 /// `gc_mark_uncertain` followed by `gc_release`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_cross_namespace_owner_stays_conservatively_live() {
     let temp = Temp::new("admission-cross-namespace");
@@ -764,7 +779,7 @@ fn a_cross_namespace_owner_stays_conservatively_live() {
             project_id,
             branch,
             31,
-            4_000_000_000,
+            Some(4_000_000_000),
             this_boot(),
         ))
         .unwrap();
@@ -798,7 +813,7 @@ fn a_cross_namespace_owner_stays_conservatively_live() {
 /// A SQLite Store is admitted only by processes on the machine that holds the
 /// file, so an owner recorded on an earlier boot cannot still be running: its
 /// intent is adopted rather than reported as a live holder forever.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn an_earlier_boot_is_settled_on_a_local_store() {
     require_pid_namespace!();
@@ -824,17 +839,40 @@ fn an_earlier_boot_is_settled_on_a_local_store() {
         .is_empty());
 }
 
+/// A Linux record names the pid's PID namespace. One without it (an older
+/// writer's) proves nothing, not even from an earlier boot of a local Store,
+/// so its owner keeps holding the Branch.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_linux_owner_without_a_namespace_is_not_proof_of_death() {
+    let temp = Temp::new("admission-no-namespace");
+    let history = catalog(&temp);
+    let (project_id, branch) = project(&history);
+    let earlier = this_boot().wrapping_add(1);
+    history
+        .gc_register(&placed_mount(project_id, branch, 44, None, earlier))
+        .unwrap();
+    let refusal = history
+        .gc_remove_branch(branch, 1_000, &removal(project_id, 45))
+        .expect_err("an owner without a namespace holds");
+    assert!(
+        matches!(refusal, HistoryError::MountsActive(_)),
+        "{refusal:?}"
+    );
+    history.gc_release(&op(44)).unwrap();
+}
+
 /// #776 G2: a writer that could not read its start time recorded 0. A process
 /// running under the recorded pid is then no proof of death, so the live
 /// owner (this test process) keeps holding the Branch.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_zero_start_with_a_running_pid_is_not_proof_of_death() {
     require_pid_namespace!();
     let temp = Temp::new("admission-zero-start");
     let history = catalog(&temp);
     let (project_id, branch) = project(&history);
-    let runtime = format!("pid:{}@0@ns:{}", std::process::id(), this_namespace());
+    let runtime = runtime(std::process::id(), 0, this_namespace());
     let boot = format!("boot:{:032x}:test:35", this_boot());
     let mount = placed_mount(project_id, branch, 35, this_namespace(), this_boot())
         .owned(Some(&runtime), Some(&boot));
@@ -849,9 +887,68 @@ fn a_zero_start_with_a_running_pid_is_not_proof_of_death() {
     history.gc_release(&op(35)).unwrap();
 }
 
+/// macOS names a boot by `kern.bootsessionuuid`, or by `kern.boottime` when
+/// that cannot be read: an owner recorded in the other form may run on this
+/// boot, so a local Store does not adopt it as an earlier boot's.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_boot_id_of_the_other_form_is_not_an_earlier_boot() {
+    let temp = Temp::new("admission-boot-form");
+    let history = catalog(&temp);
+    let (project_id, branch) = project(&history);
+    let here = this_boot();
+    let other_form = if here >> 64 == 0 { u128::MAX } else { 1 };
+    history
+        .gc_register(&placed_mount(project_id, branch, 42, None, other_form))
+        .unwrap();
+    let refusal = history
+        .gc_remove_branch(branch, 1_000, &removal(project_id, 43))
+        .expect_err("an owner of another boot-id form holds");
+    assert!(
+        matches!(refusal, HistoryError::MountsActive(_)),
+        "{refusal:?}"
+    );
+    history.gc_release(&op(42)).unwrap();
+}
+
+/// A process this one may not read (another user's on macOS, or Linux under
+/// `hidepid`) is no proof of death: the refusal says it exists, so its owner
+/// keeps holding the Branch.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn an_unreadable_owner_is_not_proof_of_death() {
+    require_pid_namespace!();
+    if !layerfs_os::process::stat(1)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+    {
+        eprintln!("NOT_RUN: pid 1 is readable on this host");
+        return;
+    }
+    let temp = Temp::new("admission-unreadable-owner");
+    let history = catalog(&temp);
+    let (project_id, branch) = project(&history);
+    history
+        .gc_register(&placed_mount(
+            project_id,
+            branch,
+            40,
+            this_namespace(),
+            this_boot(),
+        ))
+        .unwrap();
+    let refusal = history
+        .gc_remove_branch(branch, 1_000, &removal(project_id, 41))
+        .expect_err("an unreadable owner holds");
+    assert!(
+        matches!(refusal, HistoryError::MountsActive(_)),
+        "{refusal:?}"
+    );
+    history.gc_release(&op(40)).unwrap();
+}
+
 /// #776 G2: a zero (or `unknown`) recorded boot is missing evidence, not an
 /// earlier boot: a local SQLite Store does not adopt it.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn an_unread_boot_is_not_an_earlier_boot() {
     require_pid_namespace!();
@@ -863,7 +960,7 @@ fn an_unread_boot_is_not_an_earlier_boot() {
         .unwrap();
     // pid 1 runs here under another start time, so either row would be
     // adopted if its boot were taken as this one or an earlier one.
-    let runtime = format!("pid:1@1@ns:{}", this_namespace());
+    let runtime = runtime(1, 1, this_namespace());
     let unknown = placed_mount(project_id, branch, 38, this_namespace(), 1)
         .owned(Some(&runtime), Some("boot:unknown:test:38"));
     history.gc_register(&unknown).unwrap();
@@ -880,7 +977,7 @@ fn an_unread_boot_is_not_an_earlier_boot() {
 
 /// A provably dead owner does not let an observer delete an uncertain row: the
 /// row stays `Unresolved` until the owning call (or an operator) releases it.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_dead_uncertain_owner_stays_unresolved_until_released() {
     require_pid_namespace!();
@@ -924,7 +1021,7 @@ fn a_dead_uncertain_owner_stays_unresolved_until_released() {
 /// A retry reuses the operation id with fresh owner evidence. The stored row
 /// must carry the retry's evidence: otherwise a concurrent GC call would
 /// settle the retried, live operation as dead instead of reporting `Busy`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_retried_live_op_replaces_its_dead_predecessors_evidence() {
     require_pid_namespace!();
@@ -1378,7 +1475,7 @@ fn bounded_scan_sqlite() {
             project_id,
             branch,
             200,
-            4_000_000_000,
+            Some(4_000_000_000),
             this_boot(),
         ))
         .unwrap();
@@ -1449,7 +1546,7 @@ fn debt_metric_sqlite() {
             project_id,
             branch,
             200,
-            4_000_000_000,
+            Some(4_000_000_000),
             this_boot(),
         ))
         .unwrap();
@@ -1485,7 +1582,7 @@ fn debt_metric_sqlite() {
             project_id,
             branch,
             200,
-            4_000_000_000,
+            Some(4_000_000_000),
             this_boot(),
         ))
         .unwrap();

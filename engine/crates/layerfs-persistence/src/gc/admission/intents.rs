@@ -258,37 +258,52 @@ pub(crate) fn current_namespace() -> Option<u64> {
     }
 }
 
-/// This boot's id, parsed from the kernel's textual form.
+/// This boot's id, read as the intent writers read it.
 fn current_boot() -> Option<u128> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        let text = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
-        u128::from_str_radix(text.trim().replace('-', "").as_str(), 16).ok()
+        layerfs_os::process::boot().ok()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         None
     }
 }
 
-/// The state letter and start time `/proc/<pid>/stat` names, when it exists.
-fn process_stat(pid: u32) -> Option<(u8, u64)> {
-    #[cfg(target_os = "linux")]
+/// Whether the recorded boot and this one, which differ, are ids of one form
+/// (macOS may name one boot two ways), so another boot is proven.
+fn another_boot(recorded: u128, here: u128) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let rest = text.rsplit_once(')')?.1.trim_start();
-        let mut fields = rest.split_whitespace();
-        let state = fields.next()?.as_bytes().first().copied()?;
-        // The fields after `state` are ppid, pgrp, session, tty_nr, tpgid,
-        // flags, minflt, cminflt, majflt, cmajflt, utime, stime, cutime,
-        // cstime, priority, nice, num_threads, itrealvalue, starttime.
-        let start = fields.nth(18)?.parse().ok()?;
-        Some((state, start))
+        layerfs_os::process::boots_comparable(recorded, here)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = pid;
-        None
+        let _ = (recorded, here);
+        false
+    }
+}
+
+/// Whether this kernel proves the process recorded as `pid` and `start` (on
+/// this boot) gone, in one read. Only an answer that no such process exists,
+/// or one that runs another or nothing, proves it; a refused read (another
+/// user's process, `hidepid`) or a failed one proves nothing. A start of 0 is
+/// one the writer could not read: a running process under the pid is then no
+/// proof either way (#776 G2), while an absent or ended pid still is.
+fn process_gone(pid: u32, start: u64) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        layerfs_os::process::LocalProcess {
+            pid,
+            start,
+            boot: None,
+        }
+        .gone()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (pid, start);
+        false
     }
 }
 
@@ -310,7 +325,7 @@ fn parse_boot(text: &str) -> Option<u128> {
 
 /// This machine's owner evidence, captured once per admission: this boot and
 /// this process's PID namespace. Read once and compared per intent, so the
-/// check is bounded (one small read per admission, one `/proc` stat per
+/// check is bounded (one small read per admission, one process lookup per
 /// same-namespace owner) and never scans the process table.
 pub(crate) struct OwnerView {
     boot: Option<u128>,
@@ -363,9 +378,16 @@ impl OwnerView {
         let (Some(runtime), Some(boot)) = (runtime, boot) else {
             return false;
         };
-        let Some((pid, start, Some(namespace))) = parse_runtime(runtime) else {
+        let Some((pid, start, namespace)) = parse_runtime(runtime) else {
             return false;
         };
+        // A pid means something only in its PID namespace. Linux names one,
+        // so a record without it (an older writer's, or one that could not
+        // read its own) proves nothing, not even from another boot. macOS
+        // names none.
+        if namespace.is_none() && cfg!(target_os = "linux") {
+            return false;
+        }
         // A writer that could not read its boot id records `boot:unknown`
         // (earlier builds wrote a zero id): no boot evidence, so no proof.
         let Some(recorded_boot) = parse_boot(boot).filter(|boot| *boot != 0) else {
@@ -375,24 +397,19 @@ impl OwnerView {
             return false;
         };
         if recorded_boot != here {
-            return !shared_store;
+            return !shared_store && another_boot(recorded_boot, here);
         }
         // Another namespace is not probed: this `/proc` may be one namespace's
         // view and another user's processes may be unreadable, so absence
         // there is not proof of death. Conservative and bounded: only this
-        // process's own namespace is checked.
-        if self.namespace != Some(namespace) {
-            return false;
-        }
-        // A start of 0 is one the writer could not read: a running process
-        // under the pid is then no proof either way (#776 G2). An absent or
-        // ended pid still proves the owner gone, whatever its start.
-        match process_stat(pid) {
-            Some((state, observed)) => {
-                matches!(state, b'Z' | b'X' | b'x') || (start != 0 && observed != start)
-            }
-            None => true,
-        }
+        // process's own namespace is checked. Linux names it on both sides;
+        // macOS has one per kernel, so neither side records one.
+        let same_namespace = match (namespace, self.namespace) {
+            (Some(recorded), Some(here)) => recorded == here,
+            (None, None) => true,
+            _ => false,
+        };
+        same_namespace && process_gone(pid, start)
     }
 }
 

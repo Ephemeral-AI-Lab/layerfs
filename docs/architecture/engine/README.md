@@ -26,11 +26,11 @@ call table.
     +---------------+      |    |    v               |
     |   Workspace   |<-----+    |  +--------------+  |
     +---------------+      |    |  | Project Init |--+
-            |              |    |  +--------------+
-            v              v    v         |
-    +---------------+    +---------+      |
-    |    Overlay    |    |  Store  |<-----+
-    +---------------+    +---------+
+            |              |    |  +--------------+ |
+            v              v    v         |          |
+    +---------------+    +---------+      |          |
+    |    Overlay    |    |  Store  |<-----+          |
+    +---------------+    +---------+-----------------+
                               |
                               v
              core: objects, files, physical storage, history
@@ -40,7 +40,8 @@ Arrows follow the `[dependencies]` of each crate's `Cargo.toml` (test-only
 dependencies left out). Store calls also reach the Overlay for the Workspace
 roster. Commit spans two crates: construction in `layerfs-vfs`,
 publication in `layerfs-store-service`. The daemon depends on every engine
-crate except `layerfs-project`.
+crate except `layerfs-project`. The Store reads the process identity of GC intent
+owners through the Bridge's `layerfs-os` (Linux and macOS).
 
 ## Topics
 

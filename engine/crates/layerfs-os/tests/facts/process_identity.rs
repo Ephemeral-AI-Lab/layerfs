@@ -58,6 +58,30 @@ fn a_process_is_gone_only_on_proof() {
         ..me
     }
     .gone());
+    // a start of 0 is unknown: a running process under the id proves
+    // nothing, an absent one still proves it gone
+    assert!(!LocalProcess { start: 0, ..me }.gone());
+    assert!(LocalProcess {
+        pid: 999_999_999,
+        start: 0,
+        ..me
+    }
+    .gone());
+}
+
+/// macOS names one boot by `kern.bootsessionuuid`, fixed for the boot, or,
+/// when that cannot be read, by `kern.boottime`, which moves when the clock
+/// is set: only two session ids are compared. Linux has one form, its boot
+/// id.
+#[test]
+fn only_fixed_boot_ids_are_compared() {
+    let (session, other_session) = (u128::MAX, u128::MAX - 1);
+    let boottime = 1_798_000_000_000_000;
+    assert!(process::boots_comparable(session, other_session));
+    let linux = cfg!(target_os = "linux");
+    assert_eq!(process::boots_comparable(session, boottime), linux);
+    assert_eq!(process::boots_comparable(boottime, session), linux);
+    assert_eq!(process::boots_comparable(boottime, boottime + 1), linux);
 }
 
 /// After a reboot the recorded id may belong to another user's process,
