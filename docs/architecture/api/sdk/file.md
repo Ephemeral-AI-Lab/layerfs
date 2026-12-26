@@ -1,6 +1,6 @@
 # file family
 
-> **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
+> **Status:** Current architecture guide for LayerFS 2.0.1; maintained with the source.
 
 The `file` calls: read a Branch's files at its head or at a Commit without a mount, and change a Branch one Commit per call, within the [SDK](README.md).
 
@@ -473,6 +473,37 @@ shows it only when more than one match was replaced. The file is
 scanned and its tail shifted in 128 KiB windows. Replace-all keeps
 the byte offsets it needs to shift the tail ([`change/edit.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/edit.rs)).
 
+**Large replacements.** The editor currently sends each replacement to the
+VFS in [one write](../../../../engine/crates/layerfs-store-service/src/filesystem/change/mutation.rs).
+If a single `new_string` exceeds the [256 KiB write window](../../../../engine/crates/layerfs-overlay/src/contract/types.rs)
+(262,144 UTF-8 bytes), the [VFS refuses the write](../../../../engine/crates/layerfs-vfs/src/operations/file/write.rs)
+and the call returns `InvalidInput` (`the change is not valid here`). Exactly 256 KiB fits.
+The file and the total across `--replace-all` matches can both be larger.
+
+For a larger replacement, check the match locally and pass the **whole**
+updated file to [`file.write`](#filewrite). This example checks that
+[`file.read`](#fileread) returned the complete two-line file, replaces
+`two` with 300 KiB of text and preserves both newlines. At the start of
+the write, [`unchanged_since`](#calls) checks that the path still matches
+the version at the Commit returned by the read.
+
+```js
+import { file } from "@layerfs/node";
+
+const path = "/docs/a.txt";
+const { text, size, commit } = await file.read("shop/api", "agent", path, {
+  detail: true,
+});
+if (typeof commit !== "string" || text !== "one\ntwo\n" ||
+    Buffer.byteLength(text) !== size) {
+  throw new Error("Expected the complete two-line file at a known Commit");
+}
+const content = text.replace("two", "x".repeat(300 * 1024));
+await file.write("shop/api", "agent", path, content, {
+  unchanged_since: commit,
+});
+```
+
 A refused edit can help locate the intended text. For multiple matches the
 message lists the first eight distinct starting lines (1-based), with
 `...` for more. `matches` counts non-overlapping occurrences, including
@@ -723,6 +754,11 @@ same bounded numbered preview as `file.edit` for text edits and patches.
 
 Any other field is refused `InvalidInput`, so a folder scope sees every path
 ([`file/apply.rs`](../../../../api/crates/layerfs-api/src/families/file/apply.rs)).
+
+An `edit` has the same [per-replacement limit](#fileedit) as `file.edit`.
+For a larger replacement, use `op: "write"` in the same list to keep the
+batch atomic. Set `content` to the complete file at that step, including
+earlier changes in the list. Pass `unchanged_since` to `file.apply` itself.
 
 Run (content shown as in the [2.0.0 manual](../../../versioned/2.0.0/calls.md#file-14); not run for this page):
 
