@@ -42,6 +42,9 @@ pub enum Rule {
     /// arguments is beneath the folder, and its Branch and Commit
     /// references are composed.
     File(&'static [&'static str]),
+    /// `file.cp`: a `file` call whose `path` and `to` are beneath the folder
+    /// and whose optional `from` reference is composed into the namespace.
+    FileCopy,
     /// `file.apply`: a `file` call whose paths are in its `changes`.
     FileChanges,
     /// The Branches of the scope's namespace.
@@ -198,6 +201,39 @@ impl Scope {
         }
     }
 
+    /// Checks one change record of `file.apply` in place: every path is
+    /// beneath the scope's folder, and a `cp` change's optional `from`
+    /// reference is composed into the namespace.
+    fn scope_change(&self, change: &mut SdkValue) -> Result<(), SdkRefusal> {
+        let SdkValue::Map(fields) = change else {
+            return Ok(());
+        };
+        let copy = fields
+            .iter()
+            .any(|(name, value)| name == "op" && *value == SdkValue::text("cp"));
+        let path_fields: &[&str] = if copy {
+            &["path", "to"]
+        } else {
+            &["path", "from", "to"]
+        };
+        for (name, value) in fields {
+            if path_fields.contains(&name.as_str()) {
+                if let SdkValue::Text(path) = value {
+                    if !self.inside(path) {
+                        return Err(out("path"));
+                    }
+                }
+            } else if copy && name == "from" {
+                match value {
+                    SdkValue::Null => {}
+                    SdkValue::Text(given) => *given = self.reference(given)?,
+                    _ => return Err(out("branch")),
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The arguments of `call` under this scope, or its refusal.
     pub fn apply(&self, call: &Call, args: SdkValue) -> Result<SdkValue, SdkRefusal> {
         let mut args = args;
@@ -212,10 +248,11 @@ impl Scope {
         match call.scope {
             Rule::History => return Err(out("history")),
             Rule::Outside => return Err(out(&call.name())),
-            Rule::File(_) | Rule::FileChanges => {
+            Rule::File(_) | Rule::FileCopy | Rule::FileChanges => {
                 bound(&args)?;
-                let paths = match call.scope {
+                let paths: &[&str] = match call.scope {
                     Rule::File(paths) => paths,
+                    Rule::FileCopy => &["path", "to"],
                     _ => &[],
                 };
                 let extra = match args.get("paths").filter(|_| paths.contains(&"paths")) {
@@ -246,23 +283,32 @@ impl Scope {
                         return Err(out("path"));
                     }
                 }
+                if call.scope == Rule::FileCopy {
+                    if let Some(given) = args.get_text("from").map(str::to_owned) {
+                        set(&mut args, "from", self.reference(&given)?);
+                    }
+                }
                 if call.scope == Rule::FileChanges {
                     if let Some(patch) = args.get_text("changes") {
                         let changes =
                             layerfs_store_service::filesystem::change::patch::changes(patch)?;
                         args = with_field(args, "changes", changes);
                     }
-                    let Some(SdkValue::List(changes)) = args.get("changes") else {
+                    let changes = match &mut args {
+                        SdkValue::Map(fields) => fields
+                            .iter_mut()
+                            .find(|(name, _)| name == "changes")
+                            .and_then(|(_, value)| match value {
+                                SdkValue::List(list) => Some(list),
+                                _ => None,
+                            }),
+                        _ => None,
+                    };
+                    let Some(changes) = changes else {
                         return Err(out("path"));
                     };
                     for change in changes {
-                        for field in ["path", "from", "to"] {
-                            if let Some(path) = change.get_text(field) {
-                                if !self.inside(path) {
-                                    return Err(out("path"));
-                                }
-                            }
-                        }
+                        self.scope_change(change)?;
                     }
                 }
                 if self.folder != "/" {

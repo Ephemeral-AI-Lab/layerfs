@@ -327,3 +327,273 @@ fn the_json_form_refuses_like_the_table_call() {
     assert!(!branches(&home).iter().any(|n| n == "agent.x"));
     cleanup(home, folder);
 }
+
+#[test]
+fn file_cp_and_apply_cp_confine_from_references_to_the_namespace() {
+    let (home, folder) = project();
+    let scoped = scope();
+    // put files inside `/web` on `main` (via publish), `other` (outside),
+    // and `agent.sibling` (inside the namespace)
+    ok(
+        &home,
+        "branch.fork",
+        &[p(), ("name", t("agent.sibling")), ("from", t("main"))],
+    );
+    ok(
+        &home,
+        "file.write",
+        &[
+            p(),
+            ("branch", t("other")),
+            ("path", t("/web/secret.txt")),
+            ("content", t("secret\n")),
+        ],
+    );
+    ok(
+        &home,
+        "file.write",
+        &[
+            p(),
+            ("branch", t("agent.sibling")),
+            ("path", t("/web/sib.txt")),
+            ("content", t("sibling\n")),
+        ],
+    );
+    ok(
+        &home,
+        "file.write",
+        &[
+            p(),
+            ("branch", t("agent.work")),
+            ("path", t("/web/local.txt")),
+            ("content", t("local\n")),
+        ],
+    );
+    let other_commit = ok(&home, "branch.get", &[p(), ("branch", t("other"))])
+        .get_text("commit")
+        .unwrap()
+        .to_owned();
+    let sib_commit = ok(&home, "branch.get", &[p(), ("branch", t("agent.sibling"))])
+        .get_text("commit")
+        .unwrap()
+        .to_owned();
+
+    // `file.cp` refuses outside Branches, root `main`, short prefixes, and
+    // malformed names before copying anything
+    for (what, from, expected_code, expected_msg) in [
+        ("outside branch", "other", "NotFound", "agent.other"),
+        ("root main", "main", "NotFound", "agent.main"),
+        (
+            "short commit prefix",
+            &other_commit[..12],
+            "NotFound",
+            "agent.",
+        ),
+        (
+            "grammar escape",
+            "../other",
+            "InvalidInput",
+            "out of scope: branch",
+        ),
+    ] {
+        let refused = call(
+            &home,
+            Some(&scoped),
+            "file.cp",
+            &[
+                p(),
+                ("branch", t("work")),
+                ("path", t("/web/secret.txt")),
+                ("to", t("/web/leaked.txt")),
+                ("from", t(from)),
+            ],
+        )
+        .expect_err(what);
+        assert_eq!(refused.0, expected_code, "{what}: {refused:?}");
+        if !expected_msg.is_empty() {
+            assert!(refused.1.contains(expected_msg), "{what}: {refused:?}");
+        }
+    }
+    assert!(call(
+        &home,
+        None,
+        "file.stat",
+        &[
+            p(),
+            ("branch", t("agent.work")),
+            ("path", t("/web/leaked.txt"))
+        ]
+    )
+    .is_err());
+
+    // `file.cp` composes in-namespace Branches and preserves full Commit ids
+    call(
+        &home,
+        Some(&scoped),
+        "file.cp",
+        &[
+            p(),
+            ("branch", t("work")),
+            ("path", t("/web/sib.txt")),
+            ("to", t("/web/from_sib.txt")),
+            ("from", t("sibling")),
+        ],
+    )
+    .unwrap();
+    let read = ok(
+        &home,
+        "file.read",
+        &[
+            p(),
+            ("branch", t("agent.work")),
+            ("path", t("/web/from_sib.txt")),
+        ],
+    );
+    assert_eq!(read.get_text("text"), Some("sibling\n"));
+
+    call(
+        &home,
+        Some(&scoped),
+        "file.cp",
+        &[
+            p(),
+            ("branch", t("work")),
+            ("path", t("/web/sib.txt")),
+            ("to", t("/web/from_commit.txt")),
+            ("from", t(&sib_commit)),
+        ],
+    )
+    .unwrap();
+    let read = ok(
+        &home,
+        "file.read",
+        &[
+            p(),
+            ("branch", t("agent.work")),
+            ("path", t("/web/from_commit.txt")),
+        ],
+    );
+    assert_eq!(read.get_text("text"), Some("sibling\n"));
+
+    // `file.apply` `cp` treats `from` as a Branch/Commit reference, not a path
+    let apply = |changes: SdkValue| {
+        call(
+            &home,
+            Some(&scoped),
+            "file.apply",
+            &[p(), ("branch", t("work")), ("changes", changes)],
+        )
+    };
+    apply(SdkValue::List(vec![
+        map(&[
+            ("op", t("cp")),
+            ("path", t("/web/sib.txt")),
+            ("to", t("/web/apply_sib.txt")),
+            ("from", t("sibling")),
+        ]),
+        map(&[
+            ("op", t("cp")),
+            ("path", t("/web/local.txt")),
+            ("to", t("/web/apply_local.txt")),
+            ("from", SdkValue::Null),
+        ]),
+    ]))
+    .unwrap();
+    let read = ok(
+        &home,
+        "file.read",
+        &[
+            p(),
+            ("branch", t("agent.work")),
+            ("path", t("/web/apply_sib.txt")),
+        ],
+    );
+    assert_eq!(read.get_text("text"), Some("sibling\n"));
+    let read = ok(
+        &home,
+        "file.read",
+        &[
+            p(),
+            ("branch", t("agent.work")),
+            ("path", t("/web/apply_local.txt")),
+        ],
+    );
+    assert_eq!(read.get_text("text"), Some("local\n"));
+
+    // `file.apply` `cp` refuses outside Branches, malformed/non-text `from`,
+    // and out-of-scope paths; `mv` still treats `from` as a path
+    for (what, change, expected_code, expected_msg) in [
+        (
+            "apply cp outside branch",
+            map(&[
+                ("op", t("cp")),
+                ("path", t("/web/secret.txt")),
+                ("to", t("/web/leaked2.txt")),
+                ("from", t("other")),
+            ]),
+            "NotFound",
+            "agent.other",
+        ),
+        (
+            "apply cp root main",
+            map(&[
+                ("op", t("cp")),
+                ("path", t("/web/secret.txt")),
+                ("to", t("/web/leaked2.txt")),
+                ("from", t("main")),
+            ]),
+            "NotFound",
+            "agent.main",
+        ),
+        (
+            "apply cp grammar escape",
+            map(&[
+                ("op", t("cp")),
+                ("path", t("/web/secret.txt")),
+                ("to", t("/web/leaked2.txt")),
+                ("from", t("../other")),
+            ]),
+            "InvalidInput",
+            "out of scope: branch",
+        ),
+        (
+            "apply cp non-text from",
+            map(&[
+                ("op", t("cp")),
+                ("path", t("/web/sib.txt")),
+                ("to", t("/web/leaked2.txt")),
+                ("from", SdkValue::Int(7)),
+            ]),
+            "InvalidInput",
+            "out of scope: branch",
+        ),
+        (
+            "apply cp path outside folder",
+            map(&[
+                ("op", t("cp")),
+                ("path", t("/outside/a.txt")),
+                ("to", t("/web/leaked2.txt")),
+                ("from", t("sibling")),
+            ]),
+            "InvalidInput",
+            "out of scope: path",
+        ),
+        (
+            "apply mv from outside folder",
+            map(&[
+                ("op", t("mv")),
+                ("from", t("/outside/a.txt")),
+                ("to", t("/web/leaked2.txt")),
+            ]),
+            "InvalidInput",
+            "out of scope: path",
+        ),
+    ] {
+        let refused = apply(SdkValue::List(vec![change])).expect_err(what);
+        assert_eq!(refused.0, expected_code, "{what}: {refused:?}");
+        if !expected_msg.is_empty() {
+            assert!(refused.1.contains(expected_msg), "{what}: {refused:?}");
+        }
+    }
+    cleanup(home, folder);
+}
