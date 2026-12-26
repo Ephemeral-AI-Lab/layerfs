@@ -19,7 +19,7 @@ use layerfs_content::AuthenticatedObjects;
 use layerfs_history::error::{RemovedPath, RemovedState};
 use layerfs_history::{HistoryError, LayerStackId, LayerStackRecord, NodeId, PathRemovalRecord};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -300,8 +300,8 @@ impl Visibility {
             return Ok(0);
         }
         let root = path.trim_start_matches('/');
-        let mut found: BTreeSet<String> = BTreeSet::new();
-        let mut walked: Vec<String> = Vec::new();
+        let mut found: HashSet<String> = HashSet::new();
+        let mut walked: HashSet<String> = HashSet::new();
         for marker in &self.markers {
             let Ok(relative) = std::str::from_utf8(&marker.path) else {
                 continue;
@@ -312,9 +312,7 @@ impl Visibility {
             if Self::under(root, relative).is_none() {
                 continue;
             }
-            if walked.iter().any(|hidden| {
-                layerfs_history::catalog::path::governs(hidden.as_bytes(), relative.as_bytes())
-            }) {
+            if Self::walked_governs(&walked, relative) {
                 // Already counted when the governing hidden directory was walked.
                 continue;
             }
@@ -336,7 +334,7 @@ impl Visibility {
                 // governing frontier and are glob results whenever the pattern
                 // reaches them, so walk the hidden subtree and count each
                 // match; `found` deduplicates a marker on a descendant.
-                walked.push(relative.to_owned());
+                walked.insert(relative.to_owned());
                 walk::walk_excluding(
                     Memo::new(pages),
                     snap,
@@ -355,6 +353,18 @@ impl Visibility {
             }
         }
         Ok(found.len() as i64)
+    }
+
+    /// Whether a hidden directory already walked governs `relative`: it is
+    /// the same path or one of its `/`-boundary ancestors.
+    fn walked_governs(walked: &HashSet<String>, relative: &str) -> bool {
+        if walked.is_empty() {
+            return false;
+        }
+        walked.contains(relative)
+            || relative
+                .match_indices('/')
+                .any(|(offset, _)| walked.contains(&relative[..offset]))
     }
 
     /// The path `relative` within the query root `root` (both without a
