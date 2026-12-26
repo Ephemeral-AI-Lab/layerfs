@@ -1,8 +1,8 @@
-//! A kernel request served by owner visits that record no request source.
-//! Each visit is one job that decides over current rows; the job is the
-//! request's whole window in the owner, so nothing is left to release. Base
+//! A kernel request served by visits that record no request source. Eligible
+//! untouched visits use a concurrent view; other visits are one exclusive job
+//! over current rows. Nothing is left to release after either path. Base
 //! facts a visit needs are read from objects already resident in the
-//! canonical cache, inside the job. A fact that is not resident leaves the
+//! canonical cache, inside the visit. A fact that is not resident leaves the
 //! visit undecided and unchanged: the caller reads it outside the owner,
 //! tagged with its base root, and visits again. A later visit uses facts only
 //! of the base the Workspace has at that moment, so an install between two
@@ -366,14 +366,32 @@ impl KernelReadVisit {
                 self.serial,
             )
         };
-        match (&self.operation, self.open) {
+        let outcome = match (&self.operation, self.open) {
             (KernelReadOperation::Open { writable, .. }, Some(request)) => {
                 view.try_open_kernel_visit(self.mount, request, self.serial, *writable, decide)
             }
             _ => {
                 view.try_observe_kernel_visit(self.mount, self.serial, self.handle, lookup, decide)
             }
+        };
+        let outcome = outcome?;
+        // The concurrent evaluator intentionally sees no Overlay rows. If a
+        // LOOKUP misses its empty source rows and asks for a touched inode,
+        // the exclusive evaluator can answer from the local row directly;
+        // acquiring a base reader here would only make an unused Store read.
+        if matches!(&self.operation, KernelReadOperation::Lookup { .. })
+            && matches!(
+                &outcome.decision,
+                Some(KernelReadDecision::Needs(needs))
+                    if needs.iter().any(|need| matches!(
+                        need,
+                        Need::Inode(serial) if view.inode_is_touched(*serial)
+                    ))
+            )
+        {
+            return None;
         }
+        Some(outcome)
     }
 }
 impl KernelMutationVisit {

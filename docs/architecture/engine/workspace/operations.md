@@ -137,7 +137,7 @@ leaves the write unchanged
  kernel request (no source, no lease)
     |
     v
- visit = one owner job over current rows
+ visit = exclusive owner job, or concurrent untouched read-side visit
     |  needs a base fact?
     |   +-- resident in the canonical cache --> a read takes it where its
     |   |   decision asks; a mutation is supplied and decides again
@@ -145,7 +145,7 @@ leaves the write unchanged
     |   +-- not resident --> return Needs; nothing written
     v                           |
  decided                        v
-                 request reads the fact outside the owner
+                 request reads the fact outside the SQLite owner
                  (VisitFacts, tagged with the base root), visits again
 ```
 

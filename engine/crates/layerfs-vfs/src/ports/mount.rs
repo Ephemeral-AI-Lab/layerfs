@@ -253,10 +253,12 @@ pub trait RequestServices: Send + Sync {
     /// any other failure of that step is returned unchanged. No demand is
     /// made here and none is repeated.
     fn failed_base_read(&self, step: ServiceError) -> ServiceError;
-    /// LOOKUP, GETATTR, OPEN of a regular file or OPENDIR as one owner job
-    /// with no request source. An undecided outcome has changed nothing and
-    /// holds nothing. A decided OPEN or OPENDIR recorded its descriptor for
-    /// `request` in that job; no other operation uses `request`.
+    /// LOOKUP, GETATTR, OPEN of a regular file or OPENDIR as one kernel visit
+    /// with no request source. Eligible untouched visits use the concurrent
+    /// view; OPENDIR and other visits use one exclusive owner job. An
+    /// undecided outcome has changed nothing and holds nothing. A decided OPEN
+    /// or OPENDIR recorded its descriptor for `request`; no other operation
+    /// uses `request`.
     fn observe_visit(
         &self,
         mount: KernelMount,

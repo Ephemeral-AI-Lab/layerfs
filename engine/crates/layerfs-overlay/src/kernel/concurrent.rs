@@ -72,6 +72,16 @@ impl ConcurrentView {
         (!revoked && held == mount).then_some(state)
     }
 
+    /// Whether this inode may have local rows and therefore needs the
+    /// exclusive SQLite path. `Touched` has no false negatives; a poisoned
+    /// snapshot is conservatively treated as touched.
+    #[inline]
+    pub fn inode_is_touched(&self, serial: u64) -> bool {
+        integer(serial)
+            .ok()
+            .is_none_or(|key| !self.inode_untouched(key))
+    }
+
     #[inline]
     fn inode_untouched(&self, serial_key: i64) -> bool {
         if self.clean {

@@ -513,6 +513,49 @@ fn an_open_visit_decides_a_regular_file_and_records_its_descriptor_alone() {
 }
 
 #[test]
+fn a_touched_lookup_falls_back_before_an_unused_base_inode_read() {
+    let b = Bench::new("kernel-visit-touched-lookup");
+    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let none = VisitFacts::default();
+    let mut facts = none.clone();
+    facts
+        .supply(
+            &b.workspace.base().unwrap(),
+            &[Need::Inode(1), Need::Name(1, name("local"))],
+            None,
+        )
+        .unwrap();
+    let serial = b.workspace.next_serial(&b.allocator).unwrap();
+    let made = mutate(
+        &b,
+        resident(&b),
+        named(mount, 36, create(1, "local"), Some(serial), T1, &facts),
+    );
+    let Ok(JobOutcome::Applied { publication, .. }) = made.result else {
+        panic!("the local file was not created: {made:?}")
+    };
+    b.overlay.reply_attempted(publication).unwrap();
+
+    let visit = b
+        .workspace
+        .kernel_read_visit(empty(), mount, 1, None, lookup(1, "local"), Arc::new(none))
+        .unwrap();
+    let view = b.overlay.concurrent_view().unwrap();
+    assert!(
+        visit.try_perform_concurrent(&view).is_none(),
+        "a touched child must not ask for a base inode its local row replaces"
+    );
+    let demand = b.demand();
+    let outcome = visit.perform(&b.overlay);
+    let Some(KernelReadDecision::Value(decided)) = outcome.decision else {
+        panic!("the exclusive visit did not use the local row")
+    };
+    assert_eq!(decided.inode.serial, serial);
+    assert_eq!(b.demand(), demand);
+    b.overlay.revoke_kernel_mount(mount).unwrap();
+}
+
+#[test]
 fn writeback_rename_watches_the_inode_until_its_last_writable_handle_closes() {
     let b = Bench::new("kernel-visit-watched-rename");
     let mount = b.overlay.create_kernel_mount_named(1, true).unwrap();
