@@ -8,7 +8,7 @@
 //! the side changed in it and its latest write there. A unit both sides
 //! changed is taken whole from the side with the later write, ours on a tie
 //! ([`decide_units`]); the losing side's changes in it are reverted to the
-//! base before the ordinary merge runs ([`super::revert::revert_units`]),
+//! base before the ordinary merge runs ([`crate::merge::revert_units_with_peer`]),
 //! so inside a decided unit no text merge, conflict or `/.lww` rule applies.
 //! The state is a count and a time per unit and side, never a path list.
 
@@ -114,6 +114,12 @@ impl Units {
             .iter()
             .position(|(_, rules)| rules.matching(path).is_some())
     }
+
+    /// A lost directory's match extends to every descendant unless a
+    /// negation clears it or an earlier unit takes the descendant first.
+    pub(super) fn may_keep_below(&self, unit: usize, lost: &[bool]) -> bool {
+        lost[..unit].contains(&false) || self.units[unit].1.has_negation()
+    }
 }
 
 /// One side's changes in one unit.
@@ -159,9 +165,31 @@ pub fn unit_changes(
     side: FilesystemRootId,
     units: &Units,
 ) -> ContentResult<Vec<UnitChange>> {
+    classify_units(reader, hints, base, side, units).map(|(counts, _)| counts)
+}
+
+/// Facts about the side's directories collected by the same change walk.
+/// A directory created outside every unit can still contain a unit member.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DirectoryChanges {
+    pub(super) created: bool,
+    pub(super) removed: bool,
+    pub(super) replaced_file: bool,
+}
+
+/// Like [`unit_changes`], also recording whether any new directory could
+/// meet a file or a file deletion on the opposite side.
+pub fn classify_units(
+    reader: &dyn AuthenticatedObjects,
+    hints: Option<&dyn BindingHints>,
+    base: FilesystemRootId,
+    side: FilesystemRootId,
+    units: &Units,
+) -> ContentResult<(Vec<UnitChange>, DirectoryChanges)> {
     let mut counts = vec![UnitChange::default(); units.len()];
+    let mut directories = DirectoryChanges::default();
     if units.is_empty() || base == side {
-        return Ok(counts);
+        return Ok((counts, directories));
     }
     let left = TreeTable::open(reader, base)?;
     let right = TreeTable::open(reader, side)?;
@@ -186,6 +214,11 @@ pub fn unit_changes(
         while frames.len() > 1 && !below(path, &frames[frames.len() - 1].0) {
             frames.pop();
         }
+        if b.map(|e| e.serial) != s.map(|e| e.serial) {
+            directories.removed |= is_directory(*b);
+            directories.created |= is_directory(*s);
+            directories.replaced_file |= is_directory(*s) && b.is_some() && !is_directory(*b);
+        }
         if let Some(unit) = units.unit_of(path) {
             if changed(reader, *b, *s, &mut work)? {
                 let entry = match s {
@@ -205,7 +238,7 @@ pub fn unit_changes(
             walk.enter(&pair as &Pair)?;
         }
     }
-    Ok(counts)
+    Ok((counts, directories))
 }
 
 /// The units both sides changed, each kept from the side with the later
@@ -246,7 +279,7 @@ pub(super) fn is_directory(entry: Option<EntryFacts>) -> bool {
 
 /// True when the entry was added, deleted or changed in kind, content or
 /// metadata; a directory's content is its children, which count themselves.
-fn changed(
+pub(super) fn changed(
     reader: &dyn AuthenticatedObjects,
     b: Option<EntryFacts>,
     s: Option<EntryFacts>,
@@ -281,7 +314,7 @@ fn changed(
     )?)
 }
 
-fn mtime(
+pub(super) fn mtime(
     reader: &dyn AuthenticatedObjects,
     entry: EntryFacts,
     work: &mut AttributeReadWork,

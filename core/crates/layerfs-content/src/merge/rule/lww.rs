@@ -81,6 +81,11 @@ impl Rules {
         self.rules.is_empty()
     }
 
+    /// A negation can exclude descendants of a matched directory.
+    pub(super) fn has_negation(&self) -> bool {
+        self.rules.iter().any(|rule| rule.negated)
+    }
+
     /// The patterns that hold a `#` after whitespace, in rule order. As in
     /// gitignore, only a whole line starting with `#` is a comment, so a
     /// trailing `# note` is part of its pattern and such a rule most likely

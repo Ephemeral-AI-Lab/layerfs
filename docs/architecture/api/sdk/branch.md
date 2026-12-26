@@ -217,7 +217,8 @@ alone, and `commit diff` between the two results lists each such path as
 writes the result to a new Branch and changes neither side. `main` takes
 changes through `publish`. Merging into it without `--into` is `InvalidInput`.
 
-The `/.lww` rules of `branch` decide paths both sides changed:
+The ordinary merge uses the `/.lww` rules of `branch` for matching paths
+both sides changed.
 `overwritten` lists the paths a newer-write-wins rule took (the first 20,
 then `overwritten_count`). `--units` groups paths into units; a unit both
 sides changed comes whole from the side with the later write, and
@@ -225,13 +226,24 @@ overlapping units belong to the first listed, and a `workspace commit` that
 took in the other Commits counts as a write of what it took in
 ([merge times](../../core/compare-and-merge/merge.md#workspace-commit-merge-times))
 ([`history/merge_units.rs`](../../../../engine/crates/layerfs-store-service/src/history/merge_units.rs)).
+With `--units '["/pkg/inner.txt","/pkg"]'`, the first rule decides
+`inner.txt` separately, even when both sides just created `/pkg`.
+The directory and its other files can come from the opposite side.
+If that side deletes the directory, a separately retained `inner.txt`
+keeps the directory it needs. Other deleted files stay deleted. A file
+or symlink blocking that child causes a `Conflict` at the blocking path
+before `/.lww` is read. No result Branch is created. A path excluded
+by `!` and in no other unit still follows the ordinary merge rules.
+An excluded addition cannot replace a file selected by a unit. If
+different units require different values for two names of the same
+hard-linked file, the merge also returns `Conflict`.
 The long form's `units` reports each unit's decision (the first 20, then
 `units_count`). All merge work happens before the publication lane; only
 the final publish holds it.
 
 | Refusal | When | Next |
 | --- | --- | --- |
-| `Conflict` | conflicting paths: nothing is changed, and `conflicts` lists them (a `/.lww` rule holding a `#` after whitespace, whose note is then part of its pattern, is named in the message and in `lwwComments`); or `branch`'s head is not `--expected`, with `commit` naming the head | merge again from the head |
+| `Conflict` | No changes are published. `conflicts` lists conflicting paths. After loading `/.lww`, the message and `lwwComments` also name rules with a `#` after whitespace. A mismatched `--expected` returns `commit` naming the current head. | merge again from the head |
 | `Exists` | the `--into` name is taken | `fix`: the same merge with `--into <into>-2` |
 | `InvalidInput` | merging into `main` without `--into`; the sides share no history (raised `NoMergeBase`); a bad `--units`; an ambiguous prefix (`matches`) | |
 | `NotFound` | `branch` or `from` is missing | |

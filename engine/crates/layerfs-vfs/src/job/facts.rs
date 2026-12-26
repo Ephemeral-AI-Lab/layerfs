@@ -238,7 +238,9 @@ impl BaseView {
                             {
                                 self.provide_sibling_lengths(parent, &name, child)?;
                             }
-                            BaseKind::Directory if !self.client().lists_nothing(root) => {
+                            BaseKind::Directory
+                                if !self.client().lists_nothing(self.count_key(root)) =>
+                            {
                                 self.walk_to(parent, &name, current);
                             }
                             _ => {}

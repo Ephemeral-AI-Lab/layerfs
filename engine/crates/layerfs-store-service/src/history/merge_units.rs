@@ -4,12 +4,14 @@
 //! that lost a unit both sides changed has its changes there reverted to
 //! the base, in the merge's Save and its own merge records. The ordinary
 //! merge then runs on the reverted roots, so a decided unit comes whole from
-//! the side with the later write and nothing inside it conflicts.
+//! the side with the later write. Incompatible parent and child decisions
+//! conflict before ordinary merge.
 use crate::lookup::{self as args, history};
 use crate::store::{CatalogHints, Store};
 use layerfs_content::filesystem::FilesystemRootId;
 use layerfs_content::merge::{
-    decide_units, revert_units, unit_changes, RevertInput, Side, UnitReport, Units,
+    classify_units, decide_units, revert_units_with_peer, Conflict, RevertInput, RevertPeer, Side,
+    UnitReport, Units,
 };
 use layerfs_content::{ConstructionCapacities, ConstructionPolicy, ContentResult};
 use layerfs_protocol::sdk::SdkRefusal;
@@ -21,6 +23,7 @@ pub(crate) struct Decided {
     pub(crate) ours: FilesystemRootId,
     pub(crate) theirs: FilesystemRootId,
     pub(crate) reports: Vec<UnitReport>,
+    pub(crate) conflicts: Vec<Conflict>,
 }
 
 /// One merge's inputs to its units.
@@ -32,7 +35,7 @@ pub(crate) struct Sides<'a> {
     pub(crate) capacities: &'a ConstructionCapacities,
 }
 
-/// Classifies and decides the units, then reverts each losing side.
+/// Classifies and decides the units, then prepares both roots for ordinary merge.
 pub(crate) fn decide(
     store: &Store,
     save: &Save<'_>,
@@ -48,24 +51,37 @@ pub(crate) fn decide(
     };
     // Ours first: when ours changed no unit, no unit can be two-sided, so
     // theirs is not classified at all.
-    let (ours, theirs) = timing.child("units.classify").run(|_| {
+    let ((ours, ours_dirs), (theirs, theirs_dirs)) = timing.child("units.classify").run(|_| {
         let ours =
-            unit_changes(save, Some(hints), sides.base, sides.ours, units).map_err(content)?;
-        let theirs = if ours.iter().any(|unit| unit.changed > 0) {
-            unit_changes(save, Some(hints), sides.base, sides.theirs, units).map_err(content)?
+            classify_units(save, Some(hints), sides.base, sides.ours, units).map_err(content)?;
+        let theirs = if ours.0.iter().any(|unit| unit.changed > 0) {
+            classify_units(save, Some(hints), sides.base, sides.theirs, units).map_err(content)?
         } else {
-            vec![Default::default(); units.len()]
+            (vec![Default::default(); units.len()], Default::default())
         };
         Ok::<_, SdkRefusal>((ours, theirs))
     })?;
     let mut reports = decide_units(units, &ours, &theirs);
+    let mut conflicts = Vec::new();
     let mut roots = [sides.ours, sides.theirs];
-    for (index, this) in [Side::Ours, Side::Theirs].into_iter().enumerate() {
+    let peers = [
+        (Side::Ours, sides.theirs, ours_dirs, theirs_dirs),
+        (Side::Theirs, sides.ours, theirs_dirs, ours_dirs),
+    ];
+    for (index, (this, peer, side_dirs, directories)) in peers.into_iter().enumerate() {
         let mut lost = vec![false; units.len()];
+        let mut peer_lost = vec![false; units.len()];
         for report in &reports {
             lost[report.unit] = report.kept != this;
+            peer_lost[report.unit] = report.kept == this;
         }
-        if !lost.contains(&true) {
+        let peer = RevertPeer {
+            root: peer,
+            local: side_dirs,
+            directories,
+            lost: &peer_lost,
+        };
+        if !lost.contains(&true) && !peer.may_need_directory(units) {
             continue;
         }
         let input = RevertInput {
@@ -81,23 +97,37 @@ pub(crate) fn decide(
             .child("units.revert")
             .run(|timing| {
                 store.merge_records(|records| {
-                    revert_units(save, &mut save.sink(), &input, fresh, Some(records), timing)
+                    revert_units_with_peer(
+                        save,
+                        &mut save.sink(),
+                        &input,
+                        peer,
+                        fresh,
+                        Some(records),
+                        timing,
+                    )
                 })
             })
             .map_err(args::failed)?;
-        let reverted = reverted.map_err(|error| match (hints.failure.take(), scratch) {
-            (Some(failure), _) => history(failure),
-            (None, Some(failure)) => args::merge_failure(failure),
-            (None, None) => args::content(error),
-        })?;
+        let (reverted, incompatible) =
+            reverted.map_err(|error| match (hints.failure.take(), scratch) {
+                (Some(failure), _) => history(failure),
+                (None, Some(failure)) => args::merge_failure(failure),
+                (None, None) => args::content(error),
+            })?;
+        conflicts.extend(incompatible);
         for report in &mut reports {
             report.cross_links += reverted.cross_links[report.unit];
         }
         roots[index] = reverted.root;
     }
+    conflicts.sort_by(|a, b| a.path.cmp(&b.path));
+    // A changed child and its deletion can expose the same blocked path.
+    conflicts.dedup();
     Ok(Decided {
         ours: roots[0],
         theirs: roots[1],
         reports,
+        conflicts,
     })
 }
