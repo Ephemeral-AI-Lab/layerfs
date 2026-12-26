@@ -145,7 +145,7 @@ come from one side: `RulesFrom::Ours` for `branch.merge`,
 | pattern containing `/` | anchored at the root |
 | `*`, `?` | within one name |
 | `**` | spans names; `**/` at a name boundary is zero or more directories |
-| `%include <file>` | applies another file of the same tree in place at each occurrence. An include back to an active file is skipped. The loader admits at most 16 distinct paths in forward order, including `/.lww` and any absent or non-text paths it reads. |
+| `%include <file>` | applies another file of the same tree in place at each occurrence. The path is read from the root with empty and `.` names dropped, so `./.gitignore`, `/.gitignore` and `.gitignore` are one file and `dir/` reads `/dir` (a directory contributes no rules). A path with no name left, or with a name no tree can hold (`..`, `\`, over 255 bytes), leaves the line an ordinary rule rather than fail the merge; as a lookup does, the check is per name, with no limit on the whole path. An include back to an active file is skipped. The loader admits at most 16 distinct paths in forward order, including `/.lww` and any absent or non-text paths it reads. |
 
 The last matching rule decides. A path both sides changed that a rule matches
 takes the side whose entry has the newer modification time, ours on a tie: the
