@@ -104,12 +104,10 @@ pub fn logical_size_and_directories(
             if let Some(directories) = directories.as_mut() {
                 directories.note(*serial, before, after);
             }
-            for (value, sign) in [(after, 1), (before, -1)] {
-                if let Some(value) = value.filter(|value| value.kind == InodeKind::RegularFile) {
-                    window.push(value, sign);
-                    if window.roots.len() == LENGTH_WINDOW {
-                        sum = add_bytes(sum, window.drain(lengths)?)?;
-                    }
+            for (root, weight) in file_weights(before, after) {
+                window.push(root, weight);
+                if window.roots.len() == LENGTH_WINDOW {
+                    sum = add_bytes(sum, window.drain(lengths)?)?;
                 }
             }
             Ok(())
@@ -195,23 +193,21 @@ impl LogicalTransitions {
         }
         self.directories
             .note(serial, before.as_ref(), after.as_ref());
-        for (value, sign) in [(after, 1), (before, -1)] {
-            if let Some(value) = value.filter(|value| value.kind == InodeKind::RegularFile) {
-                self.partial.push(&value, sign);
-                if self.partial.roots.len() == LENGTH_WINDOW {
-                    let serial = self
-                        .full_windows
-                        .checked_add(1)
-                        .ok_or(ContentError::LengthOverflow)?;
-                    state.apply(vec![serial_state::change(
-                        serial_state::LOGICAL_LENGTHS,
-                        serial,
-                        None,
-                        self.partial.encode(),
-                    )])?;
-                    self.full_windows = serial;
-                    self.partial.clear();
-                }
+        for (root, weight) in file_weights(before.as_ref(), after.as_ref()) {
+            self.partial.push(root, weight);
+            if self.partial.roots.len() == LENGTH_WINDOW {
+                let serial = self
+                    .full_windows
+                    .checked_add(1)
+                    .ok_or(ContentError::LengthOverflow)?;
+                state.apply(vec![serial_state::change(
+                    serial_state::LOGICAL_LENGTHS,
+                    serial,
+                    None,
+                    self.partial.encode(),
+                )])?;
+                self.full_windows = serial;
+                self.partial.clear();
             }
         }
         Ok(())
@@ -228,6 +224,29 @@ impl LogicalTransitions {
             partial: self.partial,
         }
     }
+}
+
+/// Both count paths need one authoritative length check even if only metadata
+/// changed. The two equal, opposite link counts then occupy one slot. Keep
+/// both checked products for counts large enough to overflow i128 with a
+/// u64 length. Changed content and hardlink deltas keep their original order.
+fn file_weights(
+    before: Option<&InodeValue>,
+    after: Option<&InodeValue>,
+) -> impl Iterator<Item = (ObjectId, i128)> {
+    let file = |value: &InodeValue| {
+        (value.kind == InodeKind::RegularFile)
+            .then_some((value.content_root, i128::from(value.namespace_ref_count)))
+    };
+    let old = before.and_then(file);
+    let new = after.and_then(file);
+    let terms = match new {
+        Some((root, count)) if new == old && count <= i128::from(i64::MAX) => {
+            [Some((root, 0)), None]
+        }
+        _ => [new, old.map(|(root, count)| (root, -count))],
+    };
+    terms.into_iter().flatten()
 }
 
 fn logical_overflow() -> ContentError {
@@ -250,10 +269,9 @@ struct Window {
     weights: Vec<i128>,
 }
 impl Window {
-    fn push(&mut self, value: &InodeValue, sign: i128) {
-        self.roots.push(value.content_root);
-        self.weights
-            .push(sign * i128::from(value.namespace_ref_count));
+    fn push(&mut self, root: ObjectId, weight: i128) {
+        self.roots.push(root);
+        self.weights.push(weight);
     }
     fn encode(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(WINDOW_BYTES);

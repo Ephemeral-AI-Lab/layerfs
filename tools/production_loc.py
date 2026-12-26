@@ -7,7 +7,8 @@ the product under core/crates/*/src, engine/crates/*/src, control/crates/*/src
 (layerfs-api and the layerfs-node binding were api/layerfs-api and api/binding
 before the api/ regrouping, then engine/crates, and are counted there too), and
 the reference product under crates/*/src, plus shipped runtime SQL under
-<crate>/sql/. Tests, examples, benches, fixtures, benchmark harnesses,
+<crate>/sql/. The Windows crates also ship a C bridge and control scripts
+under src/. Tests, examples, benches, fixtures, benchmark harnesses,
 development tools, docs, manifests and generated artifacts are excluded. Legacy
 inline #[cfg(test)] items are removed before counting, because the reference tree
 keeps tests inside src/.
@@ -76,6 +77,10 @@ SKIP_DIRS = {"target", "tests", "examples", "benches", "node_modules"}
 DSH_SKIP_DIRS = SKIP_DIRS | {"dist", "assets"}
 JS_SUFFIXES = (".js", ".ts", ".tsx")
 CODE_SUFFIXES = (".rs",)
+WINDOWS_RUNTIME = {
+    "layerfs-winfsp": (".c", ".h"),
+    "layerfs-windows": (".cs", ".ps1", ".sh", ".py", ".conf"),
+}
 
 
 def blank_rust(source: str) -> str:
@@ -391,8 +396,12 @@ def counted_lines(path: Path) -> int:
         text = blank_inline_tests(blank_rust(text))
     elif path.suffix == ".sql":
         text = blank_sql(text)
-    elif path.suffix in JS_SUFFIXES:
+    elif path.suffix in JS_SUFFIXES + (".c", ".h", ".cs"):
         text = blank_js(text)
+    elif path.suffix in {".sh", ".ps1", ".conf"}:
+        # The shipped scripts and Samba configuration use whole-line comments.
+        comments = ("#", ";") if path.suffix == ".conf" else ("#",)
+        return sum(1 for line in text.splitlines() if line.strip() and not line.lstrip().startswith(comments))
     elif path.suffix in {".py", ".pyi"}:
         text = blank_python(text)
     return sum(1 for line in text.splitlines() if line.strip())
@@ -400,6 +409,8 @@ def counted_lines(path: Path) -> int:
 
 SCOPES = ("core", "engine", "control", "reference", "api", "dsh")
 ENGINE_CRATES = {
+    "layerfs-win32",
+    "layerfs-winfsp",
     "layerfs-protocol",
     "layerfs-os",
     "layerfs-vfs",
@@ -421,6 +432,7 @@ ENGINE_CRATES = {
 # every layout, so a pre-move tree counts them under control too and
 # per-layer comparisons stay honest on both sides of a move.
 CONTROL_CRATES = {
+    "layerfs-windows",
     "layerfs-home",
     "layerfs-machine",
     "layerfs-store",
@@ -603,7 +615,7 @@ def crate_of(root: Path, scope: str, path: Path) -> str:
 
 
 def rust_files(base: Path) -> list:
-    """Product Rust/runtime SQL under a crate collection, including old API nesting."""
+    """Product source under a crate collection, including old API nesting."""
     files = []
     for path in sorted(base.rglob("*")):
         if not path.is_file():
@@ -617,12 +629,12 @@ def rust_files(base: Path) -> list:
         sql = (len(parts) > 2 and parts[1] == "sql") or (
             len(parts) > 3 and parts[0] == "layerfs-api" and parts[1] in ("core", "sdk") and parts[2] == "sql"
         )
-        if source and path.suffix in CODE_SUFFIXES:
+        if source and path.suffix in CODE_SUFFIXES + WINDOWS_RUNTIME.get(parts[0], ()):
             files.append(path)
         elif sql and path.suffix == ".sql":
             # Runtime SQL is shipped implementation for either product scope.
             files.append(path)
-    excluded = test_only_files(files)
+    excluded = test_only_files([path for path in files if path.suffix == ".rs"])
     return [path for path in files if path not in excluded]
 
 

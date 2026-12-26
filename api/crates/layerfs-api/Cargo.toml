@@ -8,6 +8,10 @@ license.workspace = true
 
 [dependencies]
 layerfs-protocol = { path = "../../../engine/crates/layerfs-protocol" }
+[target.'cfg(windows)'.dependencies]
+layerfs-windows = { path = "../../../control/crates/layerfs-windows" }
+
+[target.'cfg(unix)'.dependencies]
 # The management library every call runs in (#536).
 layerfs-inspect = { path = "../../../control/crates/layerfs-inspect" }
 layerfs-home = { path = "../../../control/crates/layerfs-home" }
@@ -38,7 +42,7 @@ tls = ["layerfs-inspect/tls"]
 # without it, so no machine adapter runs inside a machine.
 machine = ["layerfs-inspect/machine", "layerfs-machine/machine", "layerfs-sandbox/machine", "layerfs-store/machine", "layerfs-workspace/machine"]
 
-[dev-dependencies]
+[target.'cfg(unix)'.dev-dependencies]
 nix = { version = "=0.31.3", features = ["fs", "user", "process"] }
 # store-service's SDK support (remote_store) binds private Workspaces.
 layerfs-overlay = { path = "../../../engine/crates/layerfs-overlay" }

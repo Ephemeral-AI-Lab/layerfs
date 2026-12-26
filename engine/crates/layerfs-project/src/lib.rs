@@ -4,19 +4,21 @@
 mod import;
 pub mod store;
 pub use error::{ProjectError, ProjectResult, RetainedAcquisition, SourceRefusal};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) use import::backing;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) use import::batch;
 pub(crate) use import::error;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) use import::files;
+#[cfg(windows)]
+pub use import::git_index::CommandUser;
 #[cfg(unix)]
 pub use import::git_index::{evidence, evidence_time, CommandUser};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) use import::namespace;
 pub use import::observe::{InitCounters, InitCounts, InitStep, NamespaceWork};
 pub(crate) use import::run as init;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) use import::scan;
 pub use init::{init, init_observed, InitRequest, Initialized};

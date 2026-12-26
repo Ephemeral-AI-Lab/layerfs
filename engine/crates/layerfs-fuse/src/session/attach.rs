@@ -59,6 +59,8 @@ impl KernelSession {
                 ))
             }
         };
+        #[cfg(all(target_os = "linux", feature = "smb-acl"))]
+        let filesystem = filesystem.with_smb_attributes(config.mounting, config.allow_other);
         if owned {
             if let Err(cause) = mount::create_directory(&config.directory) {
                 return Err(unmounted(AttachPhase::Directory, cause, false, &queue));

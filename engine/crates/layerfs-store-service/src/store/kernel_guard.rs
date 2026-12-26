@@ -1,11 +1,10 @@
 //! Whether this process may open the global Store directly (#352 F-020).
 //!
-//! Every opener of one Store must share one Linux kernel and the local
-//! filesystem that holds it: SQLite's WAL locks and the writers' admission
-//! lane (a `flock` on the Store's directory) coordinate only within one
-//! kernel. The guard checks what this process can verify before it opens any
-//! file: the platform, the Store's own directory (a real `0700` directory
-//! owned by this user) and the type of the filesystem holding it, from an
+//! Every opener of one Store must share one kernel and the local filesystem
+//! holding it. SQLite's WAL locks and writer admission are kernel-local.
+//! Unix uses a directory flock and owner-only mode. The experimental Windows
+//! host uses a byte lock in a protected NTFS directory. The guard checks the
+//! platform, the private directory and the filesystem type against an
 //! allowlist of local filesystems ([`layerfs_persistence::local_filesystem`],
 //! the check a merge's spill folder passes too). Anything else is
 //! `Unsupported` with its reason; there is no other route to fall back to.
@@ -108,7 +107,16 @@ pub fn check(store: &Path) -> Result<&'static str, Unsupported> {
         check_private_directory(directory)?;
         local(directory)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        let dir = store
+            .parent()
+            .ok_or_else(|| Unsupported("missing Store folder".into()))?;
+        layerfs_win32::private::check(dir)
+            .map_err(|e| Unsupported(format!("expected private NTFS Store: {e}")))?;
+        Ok("ntfs")
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = store;
         Err(Unsupported(

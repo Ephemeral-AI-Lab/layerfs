@@ -1,0 +1,35 @@
+[ZS]
+BINARY A8399D0A4E8FCDCF172BAB4603913423F626E8E1D09808811D8A973EA343C6CF
+HOST share 2026-12-26T07:25:59.4246101Z load=9 freeKiB=6101504 QPC=10000000
+MINCORE store.sqlite 811 0
+DATABASE 3321856 [('store.sqlite', 3321856)]
+PUBLISH 125cf956da44fd763ea9673f4ef4708e20ad1dddd6c57cf73c68264cf0b8c912b6
+SAMPLE mode=share total=3537295900 mount=2765070900 edit=201446900 publish=570778100 ws=7806976 peak=7860224
+DAEMON 35491840 40267776
+OVERLAY 4345856 TEMPLATE 81920
+DATABASE 9310208 [('store.sqlite', 5980160), ('store.sqlite-shm', 32768), ('store.sqlite-wal', 3296032)]
+DETACHED Perf
+WALL action=Perf ns=5647868700 exit=0
+AFTER DATABASE 6029312 [('store.sqlite', 5980160), ('store.sqlite-shm', 32768), ('store.sqlite-wal', 12392)]
+LINKS identity=equal linuxLinks=2 nativeLinks=1
+PROOF mode=share files=257 probes=64 rewritten=4194441 truncated=3145787
+DETACHED Verify
+WALL action=Verify ns=6652832500 exit=0
+
+[ZF]
+BINARY A8399D0A4E8FCDCF172BAB4603913423F626E8E1D09808811D8A973EA343C6CF
+HOST nt 2026-12-26T07:26:15.5639542Z load=13 freeKiB=6105104 QPC=10000000
+MINCORE store.sqlite 811 0
+DATABASE 3321856 [('store.sqlite', 3321856)]
+PUBLISH 12e31a990d5cfae4af4287b32ca726ec6cc1bd176b373636e00c0a498b43f1d75a
+SAMPLE mode=nt total=3469833700 mount=2615707700 edit=288883400 publish=565242600 ws=7819264 peak=7872512
+DAEMON 35971072 40325120
+OVERLAY 4345856 TEMPLATE 81920
+DATABASE 9318400 [('store.sqlite', 5980160), ('store.sqlite-shm', 32768), ('store.sqlite-wal', 3304272)]
+DETACHED Perf
+WALL action=Perf ns=5475165200 exit=0
+AFTER DATABASE 6029312 [('store.sqlite', 5980160), ('store.sqlite-shm', 32768), ('store.sqlite-wal', 12392)]
+LINKS identity=equal linuxLinks=2 nativeLinks=1
+PROOF mode=nt files=257 probes=64 rewritten=4194441 truncated=3145787
+DETACHED Verify
+WALL action=Verify ns=6702517400 exit=0

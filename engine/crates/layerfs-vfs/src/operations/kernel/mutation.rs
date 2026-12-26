@@ -28,6 +28,20 @@ pub(crate) fn effect(
         directory,
     };
     match (operation, fresh) {
+        #[cfg(windows)]
+        (
+            Operation::WindowsCreate {
+                parent, directory, ..
+            },
+            Some(serial),
+        ) => match open {
+            Some(writable) => KernelEffect::Open {
+                serial,
+                parent: *parent,
+                writable,
+            },
+            None => entry(serial, *parent, *directory),
+        },
         (Operation::Create { parent, .. }, Some(serial)) => match open {
             Some(writable) => KernelEffect::Open {
                 serial,
@@ -38,6 +52,10 @@ pub(crate) fn effect(
         },
         (Operation::Mkdir { parent, .. }, Some(serial)) => entry(serial, *parent, true),
         (Operation::Symlink { parent, .. }, Some(serial)) => entry(serial, *parent, false),
+        #[cfg(windows)]
+        (Operation::ReplacePlaceholder { parent, .. }, Some(serial)) => {
+            entry(serial, *parent, false)
+        }
         (Operation::Link { serial, parent, .. }, _) => entry(*serial, *parent, false),
         _ => KernelEffect::None,
     }

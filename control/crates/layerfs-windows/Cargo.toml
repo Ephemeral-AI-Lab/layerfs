@@ -1,0 +1,25 @@
+[package]
+name = "layerfs-windows"
+description = "Experimental Windows host control for native LayerFS Workspaces"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+layerfs-daemon = { path = "../../../engine/crates/layerfs-daemon" }
+layerfs-overlay = { path = "../../../engine/crates/layerfs-overlay" }
+layerfs-persistence = { path = "../../../engine/crates/layerfs-persistence" }
+layerfs-project = { path = "../../../engine/crates/layerfs-project" }
+layerfs-store-service = { path = "../../../engine/crates/layerfs-store-service" }
+layerfs-win32 = { path = "../../../engine/crates/layerfs-win32" }
+layerfs-winfsp = { path = "../../../engine/crates/layerfs-winfsp" }
+layerfs-history = { path = "../../../core/crates/layerfs-history" }
+layerfs-storage = { path = "../../../core/crates/layerfs-storage" }
+layerfs-telemetry = { path = "../../../core/crates/layerfs-telemetry" }
+getrandom = "=0.4.3"
+mio = { version = "=1.2.4", default-features = false, features = ["net", "os-poll"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+layerfs-vfs = { path = "../../../engine/crates/layerfs-vfs" }

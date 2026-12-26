@@ -36,6 +36,14 @@ pub(super) struct Shared {
     pub room: DirectoryRoom,
 }
 impl Shared {
+    #[cfg(all(target_os = "linux", feature = "smb-acl"))]
+    pub(super) fn smb_value(
+        &self,
+        serial: u64,
+        dos: bool,
+    ) -> Result<Option<Vec<u8>>, ServiceError> {
+        self.services.smb_value(serial, dos)
+    }
     /// One request's own services.
     pub fn request(&self) -> Result<Arc<dyn RequestServices>, ServiceError> {
         self.services.request(&self.fence)
@@ -56,6 +64,9 @@ pub struct KernelFilesystem {
     /// The mount negotiates the kernel writeback cache: every WRITE is a
     /// write-out of cached pages at the kernel's offset.
     pub(super) writeback: bool,
+    /// Only the daemon's private host mount can expose the SMB metadata keys.
+    #[cfg(all(target_os = "linux", feature = "smb-acl"))]
+    pub(super) smb_attributes: bool,
     /// Write-out WRITEs this mount refused, by serial; writeback only.
     pub(super) writeouts: Writeouts,
 }
@@ -88,8 +99,19 @@ impl KernelFilesystem {
             accounting,
             deferred: Deferred::default(),
             writeback,
+            #[cfg(all(target_os = "linux", feature = "smb-acl"))]
+            smb_attributes: false,
             writeouts: Writeouts::default(),
         })
+    }
+    #[cfg(all(target_os = "linux", feature = "smb-acl"))]
+    pub(crate) fn with_smb_attributes(
+        mut self,
+        mounting: crate::mount::Mounting,
+        allow_other: bool,
+    ) -> Self {
+        self.smb_attributes = mounting == crate::mount::Mounting::User && !allow_other;
+        self
     }
     pub fn negotiation(&self) -> Arc<OnceLock<Negotiation>> {
         self.negotiation.clone()

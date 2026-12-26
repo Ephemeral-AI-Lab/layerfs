@@ -45,6 +45,36 @@ impl OwnerClient {
 }
 
 impl OverlayCapturedNamespace for OwnerClient {
+    #[cfg(all(target_os = "linux", feature = "smb-acl"))]
+    fn captured_smb_metadata(
+        &self,
+        reader: CapturedReader,
+        serial: u64,
+    ) -> WorkspaceResult<[Option<Vec<u8>>; 2]> {
+        self.captured_namespace_job(|client, route| {
+            client.call(route, crate::ServiceClass::General, None, move |db| {
+                Ok([
+                    db.smb_value(serial, false, Some(reader))?,
+                    db.smb_value(serial, true, Some(reader))?,
+                ])
+            })
+        })
+    }
+    #[cfg(windows)]
+    fn captured_windows_metadata(
+        &self,
+        reader: CapturedReader,
+        serial: u64,
+    ) -> WorkspaceResult<(Option<Vec<u8>>, Option<u32>)> {
+        self.captured_namespace_job(|client, route| {
+            client.call(route, crate::ServiceClass::General, None, move |db| {
+                Ok((
+                    db.windows_acl(serial, Some(reader))?,
+                    db.windows_flags(serial, Some(reader))?,
+                ))
+            })
+        })
+    }
     fn captured_inode_page(
         &self,
         reader: CapturedReader,

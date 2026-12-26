@@ -42,6 +42,48 @@ fn ready<'a, T: Send + 'a>(answer: Result<T, ServiceError>) -> ServiceFuture<'a,
 /// A bound Workspace as one kernel mount's services.
 pub struct Mounted(pub Arc<BoundWorkspace>);
 impl MountServices for Mounted {
+    #[cfg(all(target_os = "linux", feature = "smb-acl"))]
+    fn smb_value(&self, serial: u64, dos: bool) -> Result<Option<Vec<u8>>, ServiceError> {
+        let op = self.0.operation()?;
+        let local = op.overlay().call(
+            self.0.route(),
+            layerfs_store_service::ServiceClass::General,
+            None,
+            move |db| db.smb_value(serial, dos, None),
+        )?;
+        if local.is_some() {
+            return Ok(local);
+        }
+        Ok(op.workspace().base()?.smb_value(serial, dos)?)
+    }
+    #[cfg(windows)]
+    fn windows_flags(&self, serial: u64) -> Result<u32, ServiceError> {
+        let op = self.0.operation()?;
+        let local = op.overlay().call(
+            self.0.route(),
+            layerfs_store_service::ServiceClass::General,
+            None,
+            move |db| db.windows_flags(serial, None),
+        )?;
+        if let Some(flags) = local {
+            return Ok(flags);
+        }
+        Ok(op.workspace().base()?.windows_flags(serial)?)
+    }
+    #[cfg(windows)]
+    fn windows_acl(&self, serial: u64) -> Result<Option<Vec<u8>>, ServiceError> {
+        let op = self.0.operation()?;
+        let local = op.overlay().call(
+            self.0.route(),
+            layerfs_store_service::ServiceClass::General,
+            None,
+            move |db| db.windows_acl(serial, None),
+        )?;
+        if local.is_some() {
+            return Ok(local);
+        }
+        Ok(op.workspace().base()?.windows_acl(serial)?)
+    }
     fn request(&self, fence: &Fence) -> Result<Arc<dyn RequestServices>, ServiceError> {
         request(&self.0, fence)
     }

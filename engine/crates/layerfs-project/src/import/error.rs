@@ -128,7 +128,7 @@ impl ProjectError {
         }
     }
     /// The failure to read the source entry at `path`.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn unreadable(path: &std::path::Path) -> impl FnOnce(io::Error) -> Self + '_ {
         move |error| Self::Unreadable {
             path: path.to_owned(),
@@ -156,7 +156,7 @@ impl From<io::Error> for ProjectError {
         Self::Io(error)
     }
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl ProjectError {
     /// True when a persistence outcome behind this failure is unknown.
     pub(crate) fn unknown_outcome(&self) -> bool {
@@ -170,7 +170,7 @@ impl ProjectError {
         }
     }
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn storage_unknown(error: &StorageError) -> bool {
     match error {
         StorageError::UnknownOutcome { .. } => true,
@@ -180,20 +180,20 @@ fn storage_unknown(error: &StorageError) -> bool {
         _ => false,
     }
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn content(error: ContentError) -> ProjectError {
     ProjectError::Content(error)
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn storage(error: StorageError) -> ProjectError {
     ProjectError::Storage(error)
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn acquisition(error: AcquisitionError) -> ProjectError {
     ProjectError::Acquisition(error)
 }
 /// A backing answer that contradicts what this operation itself wrote.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn malformed() -> ProjectError {
     ProjectError::Acquisition(AcquisitionError::Persistence(PersistenceError::Malformed))
 }

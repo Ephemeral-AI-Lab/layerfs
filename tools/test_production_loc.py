@@ -22,6 +22,26 @@ class CounterTests(unittest.TestCase):
     def tearDown(self):
         self._temporary.cleanup()
 
+    def test_windows_bridge_and_embedded_control_sources_stay_in_their_layers(self):
+        for crate in ("layerfs-win32", "layerfs-winfsp"):
+            write(self.root, f"engine/crates/{crate}/src/lib.rs", "pub fn probe() {}\n")
+        write(self.root, "engine/crates/layerfs-winfsp/src/native.c", "// bridge\n#include <stddef.h>\n")
+        write(self.root, "engine/crates/layerfs-winfsp/src/security.h", "/* comment */\nint check(void);\n")
+        write(self.root, "engine/crates/layerfs-winfsp/tests/sample.cs", "class Sample {}\n")
+        write(self.root, "control/crates/layerfs-windows/src/lib.rs", "pub fn mount() {}\n")
+        for name, code in {
+            "Relay.cs": "// comment\nclass Relay {}\n",
+            "host.ps1": "# comment\nStart-Service Example\n",
+            "serve.sh": "#!/bin/sh\nexec server\n",
+            "smb.conf": "; comment\n[share]\n",
+            "bridge.py": "# comment\nimport sys\n",
+        }.items():
+            write(self.root, f"control/crates/layerfs-windows/src/smb/{name}", code)
+        scopes = production_loc.scan(self.root)["scopes"]
+        self.assertEqual(scopes["engine"]["crates"], {"layerfs-win32": 1, "layerfs-winfsp": 3})
+        self.assertEqual(scopes["control"]["crates"], {"layerfs-windows": 6})
+        self.assertEqual(scopes["core"]["lines"], 0)
+
     def test_python_package_counts_code_and_handwritten_stubs_only(self):
         write(
             self.root,

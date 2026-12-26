@@ -685,6 +685,8 @@ pub struct Applied {
 /// Everything the producer asked of its provider, in order.
 #[derive(Default)]
 pub struct Log {
+    #[cfg(all(target_os = "linux", feature = "smb-acl"))]
+    pub smb_pairs: Vec<u64>,
     pub counts: BTreeMap<Call, u64>,
     /// The global sequence number of every call, in call order, per kind.
     pub order: BTreeMap<Call, Vec<u64>>,
@@ -906,6 +908,23 @@ impl OverlayCapturedRuns for Recording<'_> {
     }
 }
 impl OverlayCapturedNamespace for Recording<'_> {
+    #[cfg(all(target_os = "linux", feature = "smb-acl"))]
+    fn captured_smb_metadata(
+        &self,
+        reader: CapturedReader,
+        serial: u64,
+    ) -> WorkspaceResult<[Option<Vec<u8>>; 2]> {
+        self.log.borrow_mut().smb_pairs.push(serial);
+        self.overlay.captured_smb_metadata(reader, serial)
+    }
+    #[cfg(windows)]
+    fn captured_windows_metadata(
+        &self,
+        reader: CapturedReader,
+        serial: u64,
+    ) -> WorkspaceResult<(Option<Vec<u8>>, Option<u32>)> {
+        self.overlay.captured_windows_metadata(reader, serial)
+    }
     fn captured_inode_page(
         &self,
         reader: CapturedReader,
@@ -1181,6 +1200,22 @@ impl OverlayCapturedRuns for Perturbed<'_> {
     }
 }
 impl OverlayCapturedNamespace for Perturbed<'_> {
+    #[cfg(all(target_os = "linux", feature = "smb-acl"))]
+    fn captured_smb_metadata(
+        &self,
+        reader: CapturedReader,
+        serial: u64,
+    ) -> WorkspaceResult<[Option<Vec<u8>>; 2]> {
+        self.inner.captured_smb_metadata(reader, serial)
+    }
+    #[cfg(windows)]
+    fn captured_windows_metadata(
+        &self,
+        reader: CapturedReader,
+        serial: u64,
+    ) -> WorkspaceResult<(Option<Vec<u8>>, Option<u32>)> {
+        self.inner.captured_windows_metadata(reader, serial)
+    }
     fn captured_inode_page(
         &self,
         reader: CapturedReader,

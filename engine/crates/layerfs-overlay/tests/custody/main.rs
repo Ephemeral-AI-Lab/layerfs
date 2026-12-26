@@ -15,3 +15,5 @@ mod size_limit;
 mod standings;
 #[path = "../support/mod.rs"]
 mod support;
+#[cfg(windows)]
+mod windows_checkpoint;

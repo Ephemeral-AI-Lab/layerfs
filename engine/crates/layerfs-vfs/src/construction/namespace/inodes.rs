@@ -125,6 +125,77 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Builder<'_,
             mtime_seconds: inode.mtime_seconds,
             mtime_nanoseconds: inode.mtime_nanoseconds,
         };
+        #[cfg(windows)]
+        let (descriptor, flags) = self
+            .provider
+            .captured_windows_metadata(self.facts.reader, inode.serial)
+            .map_err(|original| self.shared.borrow_mut().original(original))?;
+        #[cfg(all(target_os = "linux", feature = "smb-acl"))]
+        let [descriptor, flags] = self
+            .provider
+            .captured_smb_metadata(self.facts.reader, inode.serial)
+            .map_err(|original| self.shared.borrow_mut().original(original))?;
+        #[cfg(any(windows, all(target_os = "linux", feature = "smb-acl")))]
+        if descriptor.is_some() || flags.is_some() {
+            use layerfs_content::filesystem::tree::attribute::{
+                apply_patches, build_attribute_tree, emit_value, AttributeEntry, AttributeKey,
+                AttributePatch,
+            };
+            let mut objects = FilesystemObjects::new(self.objects, consumer);
+            let mut values = vec![
+                (
+                    AttributeKey::new("portable".into(), b"mode".to_vec())?,
+                    live.mode_bytes(kind)?.to_vec(),
+                ),
+                (
+                    AttributeKey::new("portable".into(), b"mtime".to_vec())?,
+                    live.mtime_bytes()?.to_vec(),
+                ),
+            ];
+            #[cfg(windows)]
+            if let Some(bits) = flags {
+                values.push((
+                    AttributeKey::new("windows".into(), b"attributes.v1".to_vec())?,
+                    bits.to_le_bytes().to_vec(),
+                ));
+            }
+            #[cfg(all(target_os = "linux", feature = "smb-acl"))]
+            if let Some(data) = flags {
+                values.push((
+                    AttributeKey::new("windows".into(), b"smb.dos.v1".to_vec())?,
+                    data,
+                ));
+            }
+            if let Some(sd) = descriptor {
+                #[cfg(windows)]
+                let key = b"security.v1";
+                #[cfg(all(target_os = "linux", feature = "smb-acl"))]
+                let key = b"smb.ntacl.v1";
+                values.push((AttributeKey::new("windows".into(), key.to_vec())?, sd));
+            }
+            let metadata = if let Some(old) = stored.and_then(|s| s.metadata_root.root()) {
+                let changes = values
+                    .into_iter()
+                    .map(|(key, value)| AttributePatch::Set { key, value })
+                    .collect::<Vec<_>>();
+                apply_patches(self.objects, &mut objects, old, &changes)?.0
+            } else {
+                let mut entries = Vec::new();
+                for (key, value) in values {
+                    entries.push(AttributeEntry {
+                        key,
+                        value_root: emit_value(&mut objects, &value)?,
+                    });
+                }
+                build_attribute_tree(&mut objects, entries.into_iter().map(Ok))?.0
+            };
+            return Ok(InodeValue {
+                kind,
+                namespace_ref_count: if root { 0 } else { inode.nlink },
+                content_root,
+                metadata_root: InodeMetadata::Root(metadata),
+            });
+        }
         // An inode whose live facts all match its base row keeps the row
         // exactly, form included. Its mtime is one of those facts: a change
         // to the time alone is saved like a mode change (layerfs-project#387),

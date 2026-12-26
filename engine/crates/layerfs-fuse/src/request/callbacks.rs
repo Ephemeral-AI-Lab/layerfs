@@ -36,6 +36,14 @@ fn absent() -> Errno {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "smb-acl"))]
+fn smb_key(name: &OsStr) -> Option<bool> {
+    match name.as_bytes() {
+        b"user.layerfs.smb" => Some(false),
+        b"user.DOSATTRIB" => Some(true),
+        _ => None,
+    }
+}
 impl Filesystem for KernelFilesystem {
     fn init(&mut self, _: &Request, config: &mut KernelConfig) -> io::Result<()> {
         let negotiated = crate::mount::negotiate(config, self.writeback)?;
@@ -297,7 +305,8 @@ impl Filesystem for KernelFilesystem {
         );
     }
 
-    // The extended-attribute family is absent; ENOSYS is sticky per connection.
+    // The ordinary build has no xattrs. ENOSYS is sticky per connection.
+    #[cfg(not(all(target_os = "linux", feature = "smb-acl")))]
     fn setxattr(
         &self,
         _: &Request,
@@ -311,9 +320,104 @@ impl Filesystem for KernelFilesystem {
         let _timed = self.accounting.timed(Opcode::Setxattr);
         self.refuse(Opcode::Setxattr, reply, ReplyEmpty::error, absent());
     }
+    #[cfg(not(all(target_os = "linux", feature = "smb-acl")))]
     fn getxattr(&self, _: &Request, _: INodeNo, _: &OsStr, _: u32, reply: ReplyXattr) {
         let _timed = self.accounting.timed(Opcode::Getxattr);
         self.refuse(Opcode::Getxattr, reply, ReplyXattr::error, absent());
+    }
+    #[cfg(all(target_os = "linux", feature = "smb-acl"))]
+    fn setxattr(
+        &self,
+        req: &Request,
+        inode: INodeNo,
+        name: &OsStr,
+        value: &[u8],
+        flags: i32,
+        position: u32,
+        reply: ReplyEmpty,
+    ) {
+        let _timed = self.accounting.timed(Opcode::Setxattr);
+        if !self.smb_attributes {
+            return self.refuse(Opcode::Setxattr, reply, ReplyEmpty::error, absent());
+        }
+        let Some((permit, reply)) =
+            self.receive_reply(Opcode::Setxattr, value.len(), reply, ReplyEmpty::error)
+        else {
+            return;
+        };
+        let Some((serial, reply)) = self.serial(inode, reply, ReplyEmpty::error) else {
+            return;
+        };
+        let Some(dos) = smb_key(name) else {
+            return self.refused(reply, ReplyEmpty::error, Errno::EOPNOTSUPP);
+        };
+        if req.uid() != self.identity.uid
+            || flags != 0
+            || position != 0
+            || value.is_empty()
+            || value.len() > 65536
+        {
+            return self.refused(reply, ReplyEmpty::error, Errno::EACCES);
+        }
+        let value = value.to_vec();
+        self.mutate(
+            permit,
+            req.unique().0,
+            serial,
+            None,
+            None,
+            MutationReply::Done(reply),
+            Box::new(move |_| {
+                Ok(MutationInput::Named(layerfs_vfs::Operation::SmbSet {
+                    serial,
+                    dos,
+                    value,
+                }))
+            }),
+        );
+    }
+    #[cfg(all(target_os = "linux", feature = "smb-acl"))]
+    fn getxattr(&self, req: &Request, inode: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
+        let _timed = self.accounting.timed(Opcode::Getxattr);
+        if !self.smb_attributes {
+            return self.refuse(Opcode::Getxattr, reply, ReplyXattr::error, absent());
+        }
+        let Some((permit, reply)) =
+            self.receive_reply(Opcode::Getxattr, 0, reply, ReplyXattr::error)
+        else {
+            return;
+        };
+        let Some((serial, reply)) = self.serial(inode, reply, ReplyXattr::error) else {
+            return;
+        };
+        let capability = name.as_bytes() == b"user.layerfs.capability" && inode.0 == 1;
+        let dos = smb_key(name);
+        if !capability && dos.is_none() {
+            // ENOSYS here would also disable reads of supported keys on this connection.
+            return self.refused(reply, ReplyXattr::error, Errno::EOPNOTSUPP);
+        }
+        if req.uid() != self.identity.uid {
+            return self.refused(reply, ReplyXattr::error, Errno::EACCES);
+        }
+        let shared = self.shared.clone();
+        self.serve(
+            permit,
+            Box::pin(async move {
+                let result = if let Some(dos) = dos {
+                    shared.smb_value(serial, dos)
+                } else {
+                    Ok(Some(b"smb-acl-v1".to_vec()))
+                };
+                match result {
+                    Ok(Some(bytes)) if size == 0 => reply.size(bytes.len() as u32),
+                    Ok(Some(bytes)) if bytes.len() <= size as usize => reply.data(&bytes),
+                    Ok(Some(_)) => reply.error(Errno::ERANGE),
+                    Ok(None) => reply.error(Errno::ENODATA),
+                    Err(_) => reply.error(Errno::EIO),
+                }
+                RequestDisposition::Complete
+            }),
+        )
     }
     fn listxattr(&self, _: &Request, _: INodeNo, _: u32, reply: ReplyXattr) {
         let _timed = self.accounting.timed(Opcode::Listxattr);

@@ -11,6 +11,8 @@ use {
 };
 
 pub(crate) struct Writer {
+    #[cfg(windows)]
+    lock: layerfs_win32::writer::Lane,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     lock: Flock<File>,
 }
@@ -40,6 +42,10 @@ impl Writer {
     }
 
     fn lock(path: &Path) -> Result<Self, BackendError> {
+        #[cfg(windows)]
+        {
+            Self::windows(path, true)?.ok_or(BackendError::Integrity)
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             // Never open another FD to SQLite's main/WAL/SHM files here:
@@ -74,7 +80,7 @@ impl Writer {
                 Err(_) => Err(BackendError::Integrity),
             }
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             let _ = path;
             Err(BackendError::Integrity)
@@ -87,6 +93,10 @@ impl Writer {
     /// This is a single attempt, never a retry: no loop, sleep or busy handler
     /// follows it here, and a caller must not wrap it in one.
     pub(crate) fn try_acquire(path: &Path) -> Result<Option<Self>, BackendError> {
+        #[cfg(windows)]
+        {
+            Self::windows(path, false)
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             // The same independent directory description as `acquire`.
@@ -109,14 +119,25 @@ impl Writer {
                 Err(_) => Err(BackendError::Integrity),
             }
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             // As `acquire`: no advisory lane on these platforms.
             Self::lock(path).map(Some)
         }
     }
 
+    #[cfg(windows)]
+    fn windows(path: &Path, wait: bool) -> Result<Option<Self>, BackendError> {
+        let dir = path.parent().ok_or(BackendError::Integrity)?;
+        layerfs_win32::writer::Lane::acquire(dir, wait)
+            .map(|guard| guard.map(|lock| Self { lock }))
+            .map_err(|_| BackendError::Integrity)
+    }
     pub(crate) fn release(self) -> Result<(), Self> {
+        #[cfg(windows)]
+        {
+            self.lock.release().map_err(|lock| Self { lock })
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             match self.lock.unlock() {
@@ -127,7 +148,7 @@ impl Writer {
                 Err((lock, _)) => Err(Self { lock }),
             }
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             Ok(())
         }

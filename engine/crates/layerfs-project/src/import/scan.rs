@@ -11,6 +11,7 @@ use crate::error::content;
 use crate::error::ProjectError as Failure;
 use crate::error::SourceRefusal;
 
+use super::host::Metadata;
 use crate::import::git_index::GitIndexes;
 use crate::namespace::ImportProgress;
 use layerfs_content::filesystem::name::symlink::{emit_symlink, SymlinkTarget};
@@ -19,9 +20,7 @@ use layerfs_content::filesystem::FilesystemObjects;
 use layerfs_content::inode_leaf::InodeKind;
 use layerfs_storage::port::acquisition::{EntryKey, NewEntry, Placed};
 use std::{
-    ffi::{OsStr, OsString},
-    fs::{self, Metadata},
-    os::unix::ffi::{OsStrExt, OsStringExt},
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -37,7 +36,7 @@ pub(crate) struct Scanned {
 
 /// Refuses a source that is not itself one real directory.
 pub(crate) fn check_root(source: &Path) -> Result<Metadata, Failure> {
-    let metadata = fs::symlink_metadata(source).map_err(Failure::unreadable(source))?;
+    let metadata = super::host::symlink_metadata(source).map_err(Failure::unreadable(source))?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
         return Err(Failure::refused(SourceRefusal::NotDirectory, source));
     }
@@ -72,6 +71,7 @@ impl Child {
 /// Attribute and symlink-target construction into the prerequisite save.
 struct Roots<'o, 'p> {
     objects: &'o mut FilesystemObjects<'p>,
+    #[cfg(unix)]
     indexes: &'o mut GitIndexes,
 }
 impl Roots<'_, '_> {
@@ -86,11 +86,11 @@ impl Roots<'_, '_> {
     ) -> Result<NewEntry, Failure> {
         let path = || match parent {
             Some(_) => child_path(directory, &child.name),
-            None => directory.as_os_str().as_bytes().to_vec(),
+            None => directory.as_os_str().as_encoded_bytes().to_vec(),
         };
-        let mode = child.portable_mode().map_err(|reason| {
-            Failure::refused(reason, PathBuf::from(OsString::from_vec(path())))
-        })?;
+        let mode = child
+            .portable_mode()
+            .map_err(|reason| Failure::refused(reason, super::host::display(path())))?;
         let nanos = child.stamp.mtime_nsec as u32;
         let key = (child.kind.code(), mode, child.stamp.mtime, nanos);
         let metadata = PortableMetadata {
@@ -101,6 +101,7 @@ impl Roots<'_, '_> {
         metadata.validate(child.kind).map_err(content)?;
         let target_root = match child.target {
             Some(target) => {
+                #[cfg(unix)]
                 if let Some(position) = position {
                     let link = (directory, child.name.as_slice());
                     self.indexes.link(link, position, &target, &child.stamp)?;
@@ -131,10 +132,21 @@ impl Roots<'_, '_> {
 }
 
 fn child_path(directory: &Path, name: &[u8]) -> Vec<u8> {
-    directory
-        .join(OsStr::from_bytes(name))
-        .into_os_string()
-        .into_vec()
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        directory
+            .join(std::ffi::OsStr::from_bytes(name))
+            .into_os_string()
+            .into_encoded_bytes()
+    }
+    #[cfg(windows)]
+    {
+        // observe() already verified the UTF-8 component.
+        let mut path = directory.join("").into_os_string().into_encoded_bytes();
+        path.extend_from_slice(name);
+        path
+    }
 }
 
 /// Positions being assigned while directories are read.
@@ -165,7 +177,13 @@ pub(crate) fn scan(
     indexes: &mut GitIndexes,
     progress: &mut ImportProgress,
 ) -> Result<Scanned, Failure> {
-    let mut roots = Roots { objects, indexes };
+    #[cfg(windows)]
+    let _ = indexes;
+    let mut roots = Roots {
+        objects,
+        #[cfg(unix)]
+        indexes,
+    };
     progress.counters.entry();
     let mut placement = Placement {
         next: 1,
@@ -198,12 +216,13 @@ pub(crate) fn scan(
         placement.frontier -= 1;
         progress.tick()?;
         let parent = directory.position;
-        let path = PathBuf::from(OsString::from_vec(directory.host_path));
+        let path = PathBuf::from(super::host::owned(directory.host_path)?);
         let (mut count, mut wide) = (0usize, false);
         for child in fs::read_dir(&path).map_err(Failure::unreadable(&path))? {
             progress.tick()?;
             let child = child.map_err(Failure::unreadable(&path))?;
-            let child = observe(&child.path(), child.file_name().as_bytes())?;
+            let child = observe(&child.path(), child.file_name().as_encoded_bytes())?;
+            #[cfg(unix)]
             if child.name == b".git" {
                 let stop = progress.stop().map(|stop| &**stop);
                 let deadline = progress.deadline();
@@ -304,10 +323,33 @@ fn place_wide(
 /// cannot store is refused by its path.
 fn observe(path: &Path, name: &[u8]) -> Result<Child, Failure> {
     SourceRefusal::check_name(name).map_err(|reason| Failure::refused(reason, path))?;
-    let metadata = fs::symlink_metadata(path).map_err(Failure::unreadable(path))?;
+    let metadata = super::host::symlink_metadata(path).map_err(Failure::unreadable(path))?;
     let (kind, target) = if metadata.file_type().is_symlink() {
-        let target = super::source::read_link(path, &metadata)?;
-        (InodeKind::Symlink, Some(target))
+        #[cfg(unix)]
+        {
+            let target = super::source::read_link(path, &metadata)?;
+            (InodeKind::Symlink, Some(target))
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileTypeExt;
+            let raw = fs::read_link(path).map_err(Failure::unreadable(path))?;
+            let target = layerfs_win32::links::relative(
+                raw.to_str().ok_or(Failure::Unsupported)?,
+                metadata.file_type().is_symlink_dir(),
+            )?;
+            let after = super::host::symlink_metadata(path).map_err(Failure::unreadable(path))?;
+            if (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ) != (after.dev(), after.ino(), after.ctime(), after.ctime_nsec())
+            {
+                return Err(Failure::refused(SourceRefusal::Changed, path));
+            }
+            (InodeKind::Symlink, Some(target.into_bytes()))
+        }
     } else if metadata.is_dir() {
         (InodeKind::Directory, None)
     } else if metadata.is_file() {

@@ -373,6 +373,25 @@ the fork's tag `v0.18.0-layerfs.1`.
   [the historical records](https://github.com/Ephemeral-AI-Lab/layerfs/tree/8cfb6e273470d0bb2a4ec5a9256fcf4972441eb5/engine/patches/fuser-0.18.0);
   switching the dependency does not relabel that evidence.
 
+### Proposed Windows boundary for #1217
+
+The following paths in the Windows draft require explicit owner approval
+before merge. They are outside the currently approved list. A passing
+guard or a driver's signature grants no approval.
+
+| Windows x64 crate | Proposed Rust modules under `src/` | Review scope |
+| --- | --- | --- |
+| `layerfs-win32` | `ntfs.rs`, `private.rs`, `writer.rs`, `child.rs` | NTFS identity and write-through checkpoint publication, descriptor ownership and DACL checks, writer exclusion, child handle inheritance |
+| `layerfs-winfsp` | `native.rs` | Dispatcher, C ABI, buffers, callbacks, stop and join |
+
+The C bridge in `layerfs-winfsp/src/native.c` and `src/security.h` is
+part of the same review. The Rust guard cannot audit those files. Keep
+`deny(unsafe_code)` on both Rust crate roots, require a local safety
+argument for each unsafe operation, and forbid unsafe Rust in control,
+CLI and overlay. Check the [review checklist](../docs/architecture/engine/kernel-routes/winfsp-audit.md)
+and the guard tests together for any change to this list. Record the
+owner decision here before treating a module as approved.
+
 ### Audited unsafe files
 
 Each crate below uses `deny(unsafe_code)` with only the listed allowed

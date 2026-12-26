@@ -1,8 +1,8 @@
 //! Scan, construct/save, consume inode identities and publish one genesis stack.
 use crate::import::observe::InitCounters;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::import::observe::InitStep;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::{
     backing::Backing,
     error::{acquisition, storage},
@@ -12,19 +12,19 @@ use crate::{
     scan,
 };
 use crate::{ProjectError, ProjectResult};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use layerfs_content::filesystem::{profile_id, scope_for_seed, FilesystemObjects};
 use layerfs_content::ObjectId;
 use layerfs_history::records::GcScopeKind;
 use layerfs_history::{
     HistoryCatalog, HistoryName, LayerStackId, LayerStackRecord, UnknownOutcomeState,
 };
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use layerfs_history::{ReserveRequest, StackInitialization};
 use layerfs_storage::port::acquisition::Acquisition;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use layerfs_storage::port::acquisition::Begin;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use layerfs_storage::Save;
 use layerfs_storage::{read::Diagnostics, Storage};
 use layerfs_telemetry::timer::{Active, TimingScope};
@@ -100,7 +100,7 @@ pub fn init(
 /// published. A failure of that removal is [`ProjectError::Cleanup`]; an
 /// unknown Store, history or backing outcome is [`ProjectError::Uncertain`]
 /// and leaves the operation untouched for its owner.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn init_observed(
     store: &Storage,
     catalog: &dyn HistoryCatalog,
@@ -114,7 +114,7 @@ pub fn init_observed(
 
 /// [`init_observed`] for mounts that show every file as `user`'s, checking
 /// `stop` between phases and per 8 MiB file chunk.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn init_observed_stoppable(
     store: &Storage,
     catalog: &dyn HistoryCatalog,
@@ -124,6 +124,7 @@ pub fn init_observed_stoppable(
     timer: &TimingScope<'_, Active>,
     counters: Arc<InitCounters>,
 ) -> ProjectResult<Initialized> {
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     if stop
         .as_ref()
@@ -170,9 +171,19 @@ pub fn init_observed_stoppable(
     let source = scan::check_root(request.source)?;
     let placement = request.acquisition.placement();
     if let Some(placement) = &placement {
+        #[cfg(unix)]
         super::source::outside_source(&source, placement)?;
+        #[cfg(windows)]
+        super::windows::outside_source(&source, placement)?;
     }
+    #[cfg(unix)]
     let beside = placement.unwrap_or_else(std::env::temp_dir);
+    #[cfg(windows)]
+    let indexes = {
+        let _ = user;
+        GitIndexes
+    };
+    #[cfg(unix)]
     let indexes = GitIndexes::new(request.source, user, beside);
     let scope = scope_for_seed(request.scope_seed);
     let mut stack = [0; 16];
@@ -267,14 +278,14 @@ pub fn init_observed_stoppable(
 // Nine arguments: the run's op id is already `init_observed`'s, but the
 // `reserve_inodes` failure here needs it for the retained Unknown state
 // (F43R6-1), so it is passed beside the acquisition it names.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[allow(clippy::too_many_arguments)]
 fn acquire<'a>(
     store: &'a Storage,
     catalog: &dyn HistoryCatalog,
     request: &InitRequest<'_>,
     op: [u8; 16],
-    source: &std::fs::Metadata,
+    source: &super::host::Metadata,
     backing: &Backing<'_>,
     mut indexes: GitIndexes,
     progress: &mut ImportProgress,
@@ -347,7 +358,7 @@ fn acquire<'a>(
 }
 
 /// Refuses host Init where the required Unix metadata contract is unavailable.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn init_observed(
     _storage: &Storage,
     _catalog: &dyn HistoryCatalog,
