@@ -88,11 +88,20 @@ impl<'a> GroupPlan<'a> {
                 });
             }
         }
+        // self.groups is already checked strictly increasing and < views.len(),
+        // so equal lengths mean every group of the pack is demanded. For a
+        // chunk pack that leaves no unread sibling to reuse and each returned
+        // object is authenticated by its id, so the density arm is skipped
+        // (singleton and small packs still go whole).
+        let complete_chunk = header.lane == PackLane::Chunk && self.groups.len() == views.len();
         self.whole_reason = if header.lane == PackLane::Singleton {
             Some("singleton")
         } else if info.length <= self.whole_bytes.max(crate::port::PACK_READ_PREFIX_BYTES) {
             Some("small")
-        } else if !self.ranged && (useful >= info.length.div_ceil(2) || ranges.len() > 4) {
+        } else if !self.ranged
+            && !complete_chunk
+            && (useful >= info.length.div_ceil(2) || ranges.len() > 4)
+        {
             Some("density")
         } else if self.whole_for_reuse {
             Some("reuse")
