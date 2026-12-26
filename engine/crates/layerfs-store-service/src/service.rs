@@ -343,6 +343,16 @@ impl StoreService {
             })
     }
 
+    /// Whether the overlay owner has stopped: [`Self::admit`] then refuses
+    /// every later file-changing call of this service.
+    pub fn stopped(&self) -> bool {
+        let overlay = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
+        match &*overlay {
+            Overlay::Started { client, .. } => !matches!(client.maintenance_failure(), Ok(None)),
+            Overlay::ReadOnly | Overlay::Later(_) => false,
+        }
+    }
+
     /// Admits one more private Workspace, before any read: starts the
     /// overlay owner if no call has yet, then refuses while its maintenance
     /// is stopped or the call capacity is full. A start that fails refuses
