@@ -300,6 +300,17 @@ where payload record headers are read a pack at a time
 ([`walk.rs`](../../../../engine/crates/layerfs-persistence/src/gc/mark/walk.rs),
 `reach`).
 
+An object reached only as a delta base keeps its own delta-base chain for
+decoding without walking its logical references, matching
+`diagnostic::verify`; if a logical reference reaches it later (either in
+the same pack or a later wave), it is revisited once as `PROMOTED` to walk
+its logical references without repeating `kept` or its delta base
+([`table.rs`](../../../../engine/crates/layerfs-persistence/src/gc/mark/table.rs),
+[`walk.rs`](../../../../engine/crates/layerfs-persistence/src/gc/mark/walk.rs)).
+Once a compaction rebuild drops logical children of a delta-base-only
+metadata object, a Store retains that base for physical delta reconstruction
+without those dropped logical children.
+
 The walk also meets many versions of the same pages and leaves. Two things
 it has already read are kept for the length of one mark, so that the cost
 follows the number of objects and not the number of times a later version

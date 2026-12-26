@@ -1,3 +1,4 @@
+mod delta_base_children;
 mod kept_node;
 mod kept_node_closure;
 mod kept_objects;

@@ -187,7 +187,21 @@ The first cancellation stops new windows and interrupts the owner's SQL and each
 Scans use actual row keys, not contiguous ids, and include retained rows
 outside current heads ([`store.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/store.rs)).
 Duplicate physical copies, first-wins forward locators, allocator gaps,
-removed projects and retained unreachable data are legitimate. Advisory
+removed projects and retained unreachable data are legitimate. When a
+post-admit object check finds a missing logical child, the audit defers that
+finding into private scratch and walks retained `layer` and `"commit"` roots
+in batched locator lookups and pack order (skipping payload pack reads for
+non-reference roles once located, following logical children only from
+logically reached metadata objects, and delta bases from every reached
+metadata object): missing logical children are excused only for an object
+proven to be reached strictly as a delta base with a complete walk, while
+logically reachable objects and unreferenced orphans still fail
+`store.objects`, deferred objects not proven logically reachable report
+`Unknown` when the closure walk is incomplete, and corrupt objects and
+missing delta bases always fail `store.objects`. Retained roots include
+deleted-but-unpruned projects whose `layer` and `"commit"` rows remain;
+stripping history rows directly via `remove_layerstack` without compaction
+leaves compacted delta-base-only objects unrooted and fails `store.objects`. Advisory
 blocks, signatures and digests are reported apart from authenticated content
 loss. Graph closure and indexed scratch live in a private SQLite temporary
 file outside the Store, removed when its connection closes
