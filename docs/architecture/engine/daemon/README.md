@@ -45,6 +45,7 @@ The Workspace daemon process: it opens the global Store, owns every mounted Work
 
 ```text
 layerfs-daemon --config <file> [--new-session]
+layerfs-daemon --flush-volume <dir>     flush one volume and end (below)
   0 setsid              only with --new-session
   1 secure_process      umask 077; Linux: not dumpable; macOS: RLIMIT_CORE 0
   2 config::read        protected file -> DaemonSetup (Bridge)
@@ -58,7 +59,7 @@ layerfs-daemon --config <file> [--new-session]
 
 | Behaviour | Detail | Source |
 | --- | --- | --- |
-| Takes one argument and one flag | `--config <protected-file>`, then optionally `--new-session` (`layerfs_daemon::application::NEW_SESSION`): one `setsid()` before anything else, so a daemon started from a terminal (host mode) outlives it; a process-group leader is refused `EPERM` and the daemon does not start. Without the flag it stays in its launcher's session. argv and env carry no key and no command ("no launcher or shell command mode") | [`startup/cli.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/cli.rs) |
+| Takes one argument and one flag | `--config <protected-file>`, then optionally `--new-session` (`layerfs_daemon::application::NEW_SESSION`): one `setsid()` before anything else, so a daemon started from a terminal (host mode) outlives it; a process-group leader is refused `EPERM` and the daemon does not start. Without the flag it stays in its launcher's session. argv and env carry no key and no command ("no launcher or shell command mode"). `--flush-volume <dir>` instead starts no daemon: it flushes the volume mounted at `<dir>` and ends. On macOS the daemon runs itself so for the write-back before a status and a normal unmount, since a child can be ended at a deadline ([control calls](control-calls.md)) | [`startup/cli.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/cli.rs) |
 | Checks the config | Opened `O_NOFOLLOW`; regular file owned by the daemon user, no group/other bits, private directory; at most 8 192 bytes; one `DaemonSetup` record | [`startup/config.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/config.rs) |
 | Separates identities and paths | `command_uid` differs from the daemon uid (except on NFS; on `fuse-user` `command_uid`/`command_gid` must equal the daemon's, `fuse-user route: commands must run as the daemon's own identity`); Store, overlay and config sit outside the mount home in private `0700` directories (failing with `private directory ownership/mode/type at <path>: …` and a `chmod 700` hint on mode errors); the Store is not the overlay file; `serial_low_water` below `SERIAL_REFILL` | [`startup/config.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/config.rs) |
 | Chooses the route | `fuse`, `fuse-user` (an ordinary user's FUSE mounts through `fusermount3`, host mode) or `nfs`; macOS accepts only `nfs` | [`startup/serving.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/serving.rs) |

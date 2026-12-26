@@ -73,7 +73,7 @@ only the opened handles differ ([`store/init.rs`](../../../../engine/crates/laye
 | Directory | `mode & 0o7777` | `0o1777` |
 | Regular file | `mode & 0o7777`, with a 44-byte host evidence stamp (length, mode, mtime, ctime) | `0o777` |
 | Symlink | `0o777` | `0o777` |
-| Device, FIFO, socket | refused `Unsupported` | — |
+| Device, FIFO, socket | refused `InvalidInput { Special }` | — |
 
 ### Construction
 
@@ -225,9 +225,11 @@ execution is `NOT_RUN — disabled by owner until explicit reauthorization`.
 | Git indexes | The first 4,096 of a source (`INDEXES`), each at most 256 MiB (`INDEX_BYTES`) and all copies at most 1 GiB (`COPIES_BYTES`): on disk a copy of each, in memory 65,536 chain heads (`CHAINS`, 512 KiB, twice while an index is read) and 64 KiB for each stream; an index past that, or one that would pass either bound, is imported as it is. Stop and the Init deadline are checked at least once per 64 KiB read window of a copy or a construction | [`import/git_index.rs`](../../../../engine/crates/layerfs-project/src/import/git_index.rs) |
 | One object over `CANONICAL_LIMIT` | `ObjectLimitExceeded` | [`import/batch.rs`](../../../../engine/crates/layerfs-project/src/import/batch.rs) |
 | Deadline | `Deadline`; set by the caller | [`import/files.rs`](../../../../engine/crates/layerfs-project/src/import/files.rs), [`init/worker.rs`](../../../../control/crates/layerfs-store/src/data/project/init/worker.rs) |
-| Device, FIFO or socket | `Unsupported` | [`import/scan.rs`](../../../../engine/crates/layerfs-project/src/import/scan.rs) |
+| Device, FIFO or socket | `InvalidInput { Special }`, naming its path | [`import/scan.rs`](../../../../engine/crates/layerfs-project/src/import/scan.rs) |
+| A name over 255 bytes in UTF-8 (macOS can make one: 200 Chinese characters are 600 bytes); a name with a backslash or not UTF-8 | `InvalidInput { NameLength \| Name }`, naming its path | [`import/error.rs`](../../../../engine/crates/layerfs-project/src/import/error.rs) `check_name`, [`import/scan.rs`](../../../../engine/crates/layerfs-project/src/import/scan.rs) |
 | Set-ID or sticky file; mtime nanoseconds out of range | `InvalidInput { Mode \| Mtime }` | [`import/error.rs`](../../../../engine/crates/layerfs-project/src/import/error.rs) |
 | Source changed while read (stamp, length or symlink re-stat) | `InvalidInput { Changed }`, no second read | [`import/files.rs`](../../../../engine/crates/layerfs-project/src/import/files.rs) |
+| A source entry the host cannot read (permission, gone, a failed read) | `Unreadable { path, error }`; a failure of a working file is `Io` | [`import/scan.rs`](../../../../engine/crates/layerfs-project/src/import/scan.rs), [`import/source.rs`](../../../../engine/crates/layerfs-project/src/import/source.rs), [`import/files.rs`](../../../../engine/crates/layerfs-project/src/import/files.rs) |
 | Store inside the source | `BackingInsideSource`, nothing begun | [`import/source.rs`](../../../../engine/crates/layerfs-project/src/import/source.rs) |
 | Worker or channel gone; a constructor thread the OS refused to start | `WorkerUnavailable` | [`import/files.rs`](../../../../engine/crates/layerfs-project/src/import/files.rs) |
 | Position or serial overflow (`i64::MAX`) | `Capacity` | [`import/namespace.rs`](../../../../engine/crates/layerfs-project/src/import/namespace.rs) |
@@ -249,7 +251,7 @@ a fenced owner; no product caller uses them.
 | [`sqlite.rs`](../../../../engine/crates/layerfs-project/tests/init/sqlite.rs) | `cargo +1.85.1 test --locked -p layerfs-project --test init sqlite` | macOS or Linux (elsewhere only the refusal test) | Normal Init matches the in-memory root, passes the namespace oracle, leaves no working rows; refusals for missing acquisition tables and a Store inside the source. |
 | [`complete_root.rs`](../../../../engine/crates/layerfs-project/tests/init/complete_root.rs) | `cargo +1.85.1 test --locked -p layerfs-project --test init complete_root` | Unix; the SQLite-backed case macOS only | `.git`, ignored files, `node_modules`, caches, outputs, hard links and symlink targets imported exactly. |
 | [`git_index.rs`](../../../../engine/crates/layerfs-project/tests/init/git_index.rs) | `cargo +1.85.1 test --locked -p layerfs-project --test init git_index` | Unix | Entries, checksum and time of an imported git index in versions 2 to 4; what is compared and what is taken over; entries that share a chain; submodules and worktrees; a file that is no whole index, or cannot be copied, stays as it is. |
-| [`custody.rs`](../../../../engine/crates/layerfs-project/tests/acquisition/custody.rs) | `cargo +1.85.1 test --locked -p layerfs-project --test acquisition custody` | Unix | Backing placement refusal, cleanup before publish, untouched rows on an unknown outcome, and a git index replaced after the scan. |
+| [`custody.rs`](../../../../engine/crates/layerfs-project/tests/acquisition/custody.rs) | `cargo +1.85.1 test --locked -p layerfs-project --test acquisition custody` | Unix | Backing placement refusal, cleanup before publish, untouched rows on an unknown outcome, a git index replaced after the scan, and source entries that are refused, unreadable or gone, by their path. |
 | [`threads.rs`](../../../../api/crates/layerfs-api/tests/project_init/threads.rs) | `cargo +1.85.1 test --locked -p layerfs-api --test project_init thread_limit` | Linux, non-root (`prlimit`; `NOT_RUN` elsewhere) | An import whose first constructor thread the OS refused to start is refused `Project(WorkerUnavailable)`; the same folder is imported once threads are admitted. |
 | [`namespace_scaling.rs`](../../../../engine/crates/layerfs-project/tests/init/namespace_scaling.rs) | `cargo +1.85.1 test --locked -p layerfs-project --test init namespace_scaling` | Unix | Backed counts grow with the tree while buffers and windows stay fixed. |
 | [`postgresql.rs`](../../../../engine/crates/layerfs-project/tests/init/postgresql.rs) | `cargo +1.85.1 test --locked -p layerfs-project --test init postgresql` | Unix with `LAYERFS_TEST_POSTGRES_URL`; otherwise it reports NOT_RUN | The same folder in SQLite and PostgreSQL gives the same root and no leftover acquisition rows. |

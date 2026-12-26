@@ -1388,8 +1388,9 @@ fn the_doctors_trees_and_fail_on_are_the_specification_s() {
     // 32: `file glob`'s object rows and `--patterns`, `commit get`'s short
     // `root`, `file read --limit` past 2000 and `file grep -i`;
     // 33: `workspace exec` without `--stream` or output functions (#1274);
-    // 34: `workspace.commit --detail` answers `timings` (layerfs-project#343)
-    assert_eq!(spec.get_int("version"), Some(34));
+    // 34: `workspace.commit --detail` answers `timings` (layerfs-project#343);
+    // 35: `workspace commit`'s `displaced` in the short form.
+    assert_eq!(spec.get_int("version"), Some(35));
     assert!(spec.get_text("unfrozen").is_some(), "the unfreeze is said");
     let doctor = at(&spec, "doctor");
     // the doctors and the trees: every one in the table, made by its run

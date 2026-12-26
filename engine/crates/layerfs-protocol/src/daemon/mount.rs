@@ -71,6 +71,12 @@ impl MountReceipt {
     pub const fn writeback(&self) -> bool {
         self.selected & WRITEBACK_CACHE != 0
     }
+    /// The kernel side of this mount can hold a write a program has finished:
+    /// the writeback cache, or an NFS client (whose receipt has no FUSE ABI).
+    /// [`Request::Drain`](super::Request::Drain) brings such writes in.
+    pub const fn holds_writes(&self) -> bool {
+        self.writeback() || self.abi_major == 0
+    }
 }
 /// Original Ready acknowledgement: where the Workspace is mounted and how.
 #[derive(Clone, Debug, Eq, PartialEq)]

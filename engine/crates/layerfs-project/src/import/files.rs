@@ -287,7 +287,8 @@ fn check_aliases(backing: &Backing<'_>, progress: &mut ImportProgress) -> Result
             return Err(malformed());
         };
         let path = directory.join(OsStr::from_bytes(&entry.key.name));
-        if !stamp.matches_file(&fs::symlink_metadata(&path)?) {
+        let found = fs::symlink_metadata(&path).map_err(Failure::unreadable(&path))?;
+        if !stamp.matches_file(&found) {
             return Err(Failure::refused(SourceRefusal::Changed, path));
         }
         logical += u128::from(stamp.len);
@@ -301,13 +302,20 @@ struct StopReader<'a, R> {
     since_check: usize,
     /// git's digest of the content, when an index asks for it.
     blob: Option<Sha1>,
+    /// The last read the host failed; a failed construction does not say
+    /// why. One that went on (an interrupted read) leaves this unused.
+    failed: Option<std::io::Error>,
 }
 
 impl<R: std::io::Read> std::io::Read for StopReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         const CHUNK: usize = 8 << 20;
         let max = buf.len().min(CHUNK);
-        let n = self.inner.read(&mut buf[..max])?;
+        let n = self.inner.read(&mut buf[..max]).map_err(|error| {
+            let kind = error.kind();
+            self.failed = Some(error);
+            kind
+        })?;
         if let Some(blob) = &mut self.blob {
             blob.update(&buf[..n]);
         }
@@ -340,8 +348,9 @@ fn construct_file(
     if Instant::now() >= deadline {
         return Err(Failure::Deadline);
     }
-    let file = File::open(&job.path)?;
-    let metadata = file.metadata()?;
+    let unreadable = || Failure::unreadable(&job.path);
+    let file = File::open(&job.path).map_err(unreadable())?;
+    let metadata = file.metadata().map_err(unreadable())?;
     if !job.stamp.matches_file(&metadata) {
         return Err(Failure::refused(SourceRefusal::Changed, &job.path));
     }
@@ -352,6 +361,7 @@ fn construct_file(
         stop,
         since_check: 0,
         blob: looked_at.map(|_| Sha1::blob(job.stamp.len)),
+        failed: None,
     };
     let (result, _) = Timing::disabled("history.import_file", |scope| {
         construct_stream(
@@ -363,15 +373,25 @@ fn construct_file(
         )
     });
     let StopReader {
-        inner: file, blob, ..
+        inner: file,
+        blob,
+        failed,
+        ..
     } = reader;
     if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
         return Err(Failure::History(layerfs_history::HistoryError::Stopped));
     }
-    let built = result.map_err(content)?;
+    let built = result.map_err(|error| match failed {
+        Some(read) => unreadable()(read),
+        None => content(error),
+    })?;
     if built.logical_len != job.stamp.len
-        || !job.stamp.matches_file(&file.metadata()?)
-        || !job.stamp.matches_file(&fs::symlink_metadata(&job.path)?)
+        || !job
+            .stamp
+            .matches_file(&file.metadata().map_err(unreadable())?)
+        || !job
+            .stamp
+            .matches_file(&fs::symlink_metadata(&job.path).map_err(unreadable())?)
     {
         return Err(Failure::refused(SourceRefusal::Changed, &job.path));
     }

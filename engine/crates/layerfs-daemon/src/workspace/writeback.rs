@@ -167,9 +167,13 @@ impl Service {
         })))
     }
     /// Answers [`layerfs_protocol::daemon::Request::Drain`]: a drain of a
-    /// writeback Workspace, nothing for any other bound one.
+    /// writeback Workspace, the client's write-back of one served over NFS
+    /// ([`Self::flush_client`]), nothing for any other bound one.
     pub(crate) fn drain_request(&self, token: WorkspaceToken) -> Result<Success, Failure> {
-        crate::telemetry::timed("drain", |_| self.drain(token, "drain"))?;
+        crate::telemetry::timed("drain", |_| {
+            self.drain(token, "drain")?;
+            self.flush_client(token, "drain", false)
+        })?;
         Ok(Success::reply(Reply::Drained(token)))
     }
     /// The drain before a Commit, then the write-out failures recorded

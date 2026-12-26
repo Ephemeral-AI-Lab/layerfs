@@ -4,6 +4,7 @@ mod client;
 mod collect;
 mod cookies;
 mod daemon;
+mod held_write;
 mod inode;
 mod mounter;
 mod protocol;

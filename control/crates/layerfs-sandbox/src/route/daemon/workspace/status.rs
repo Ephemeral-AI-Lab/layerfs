@@ -28,8 +28,9 @@ impl WorkspaceApi<'_> {
     }
 
     /// Writes out, once, the pages the kernel holds dirty for a writeback
-    /// Workspace's files open for writing, so a following [`Self::status`]
-    /// sees them; a no-op for a Workspace mounted without writeback. A
+    /// Workspace's files open for writing, or what the NFS client holds of
+    /// one served over NFS, so a following [`Self::status`]
+    /// sees them; a no-op for any other Workspace. A
     /// refusal is the daemon's answer, kept as it came.
     pub fn drain(&mut self, token: WorkspaceToken) -> Result<(), Box<OperationFailure>> {
         let request = Request::Drain(token);
@@ -40,7 +41,8 @@ impl WorkspaceApi<'_> {
     }
 
     /// A status as `workspace.status` reads it: for a Workspace whose Ready
-    /// receipt has the kernel's writeback cache, one [`Self::drain`] first,
+    /// receipt says the kernel can hold finished writes (its writeback cache,
+    /// or the NFS route), one [`Self::drain`] first,
     /// so its changes are what a Commit would take; then one
     /// [`Self::status`]. A Drain the daemon refused does not fail the read:
     /// its refusal is [`Observed::drain`]. Any other Drain failure (a lost
@@ -48,7 +50,7 @@ impl WorkspaceApi<'_> {
     pub fn observe(&mut self, mount: &MountedWorkspace) -> Result<Observed, Box<OperationFailure>> {
         let token = mount.bound.token;
         let mut drain = None;
-        if mount.writeback() {
+        if mount.ready.receipt.holds_writes() {
             match self.drain(token) {
                 Ok(()) => {}
                 Err(failure) => match &failure.cause {

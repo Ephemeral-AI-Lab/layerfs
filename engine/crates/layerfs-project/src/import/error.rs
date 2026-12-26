@@ -1,5 +1,6 @@
 //! Typed construction, storage, history, acquisition and host I/O failures.
-use layerfs_content::ContentError;
+use layerfs_content::filesystem::limits::MAXIMUM_NAME_BYTES;
+use layerfs_content::{ContentError, PathName};
 use layerfs_history::HistoryError;
 use layerfs_storage::port::acquisition::{AcquisitionError, AcquisitionWork, Owner};
 use layerfs_storage::port::PersistenceError;
@@ -17,6 +18,14 @@ pub enum ProjectError {
         reason: SourceRefusal,
         /// Host path of the refused entry.
         path: PathBuf,
+    },
+    /// The host could not read a source entry; every other host I/O failure,
+    /// such as one of a working file, is `Io`.
+    Unreadable {
+        /// Host path of the entry.
+        path: PathBuf,
+        /// What the host answered.
+        error: io::Error,
     },
     /// The source contains a kind the host importer cannot construct.
     Unsupported,
@@ -63,6 +72,12 @@ pub enum ProjectError {
 pub enum SourceRefusal {
     /// The source is a symbolic link or not a directory.
     NotDirectory,
+    /// The entry is a socket, FIFO or device file.
+    Special,
+    /// The entry's name is longer than a stored name may be; its bytes.
+    NameLength(usize),
+    /// The entry's name has a backslash or is not UTF-8 text.
+    Name,
     /// Permission bits portable metadata cannot hold (set-user-ID or
     /// set-group-ID on any entry, the sticky bit on a regular file); the
     /// entry's `0o7777` bits.
@@ -73,10 +88,28 @@ pub enum SourceRefusal {
     /// no longer matches the first.
     Changed,
 }
+impl SourceRefusal {
+    /// Refuses a host entry's name that LayerFS cannot store.
+    pub fn check_name(name: &[u8]) -> Result<(), Self> {
+        match PathName::from_bytes(name) {
+            Ok(_) => Ok(()),
+            Err(ContentError::PathLimitExceeded) => Err(Self::NameLength(name.len())),
+            Err(_) => Err(Self::Name),
+        }
+    }
+}
 impl fmt::Display for SourceRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotDirectory => f.write_str("the source is not a directory"),
+            Self::Special => f.write_str("a socket, FIFO or device file; Init takes regular files, directories and symbolic links"),
+            Self::NameLength(bytes) => write!(
+                f,
+                "the name takes {bytes} bytes; LayerFS stores names of at most {MAXIMUM_NAME_BYTES} bytes of UTF-8"
+            ),
+            Self::Name => f.write_str(
+                "LayerFS cannot store a name with a backslash or one that is not UTF-8 text",
+            ),
             Self::Mode(mode) => write!(
                 f,
                 "mode {mode:04o} has bits LayerFS cannot store (set-user-ID, set-group-ID, or sticky on a file)"
@@ -92,6 +125,14 @@ impl ProjectError {
         Self::InvalidInput {
             reason,
             path: path.into(),
+        }
+    }
+    /// The failure to read the source entry at `path`.
+    #[cfg(unix)]
+    pub(crate) fn unreadable(path: &std::path::Path) -> impl FnOnce(io::Error) -> Self + '_ {
+        move |error| Self::Unreadable {
+            path: path.to_owned(),
+            error,
         }
     }
 }

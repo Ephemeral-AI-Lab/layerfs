@@ -206,6 +206,108 @@ fn a_definite_failure_removes_its_rows_and_its_record() {
     assert!(history.layer_stack(stack()).unwrap().is_none());
 }
 
+/// A named pipe is no kind of entry LayerFS holds: the refusal names it, and
+/// nothing opens it (an open would wait for a writer).
+#[test]
+fn a_special_file_is_refused_by_its_path() {
+    let fixture = Fixture::new(20);
+    let pipe = fixture.source.join("d9/pipe");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    let history = MemoryHistory::default();
+    let acquisition = MemoryAcquisition::default();
+    let error = attempt(&fixture, &acquisition, &history).unwrap_err();
+    let ProjectError::InvalidInput { reason, path } = &error else {
+        panic!("expected a named source refusal, found {error:?}");
+    };
+    assert!(reason.to_string().contains("FIFO"), "{reason}");
+    assert_eq!(*path, pipe);
+    assert!(acquisition.operations().is_empty());
+    assert!(history.layer_stack(stack()).unwrap().is_none());
+}
+
+#[test]
+fn a_name_is_checked_for_its_length_backslashes_and_utf_8() {
+    use layerfs_project::SourceRefusal;
+    let check = SourceRefusal::check_name;
+    assert_eq!(check(&[b'a'; 255]), Ok(()));
+    assert_eq!(check("\u{6587}".repeat(85).as_bytes()), Ok(()));
+    assert_eq!(check(&[b'a'; 256]), Err(SourceRefusal::NameLength(256)));
+    for name in [&b"a\\b"[..], b"a\xff"] {
+        assert_eq!(check(name), Err(SourceRefusal::Name));
+    }
+}
+
+#[test]
+fn a_name_layerfs_cannot_store_is_refused_by_its_path() {
+    let fixture = Fixture::new(20);
+    let odd = fixture.source.join("d9/a\\b");
+    std::fs::write(&odd, "x").unwrap();
+    let history = MemoryHistory::default();
+    let acquisition = MemoryAcquisition::default();
+    let error = attempt(&fixture, &acquisition, &history).unwrap_err();
+    let ProjectError::InvalidInput { reason, path } = &error else {
+        panic!("expected a named source refusal, found {error:?}");
+    };
+    assert!(reason.to_string().contains("backslash"), "{reason}");
+    assert_eq!(*path, odd);
+    assert!(acquisition.operations().is_empty());
+    assert!(history.layer_stack(stack()).unwrap().is_none());
+}
+
+#[test]
+fn an_entry_the_host_cannot_read_is_named_and_leaves_no_rows() {
+    for (name, folder) in [("d9/f0019", false), ("d9/closed", true)] {
+        let fixture = Fixture::new(20);
+        if fs::metadata(&fixture.source).unwrap().uid() == 0 {
+            return; // root reads every file
+        }
+        let odd = fixture.source.join(name);
+        if folder {
+            fs::create_dir(&odd).unwrap();
+        }
+        fs::set_permissions(&odd, fs::Permissions::from_mode(0o000)).unwrap();
+        let history = MemoryHistory::default();
+        let acquisition = MemoryAcquisition::default();
+        let error = attempt(&fixture, &acquisition, &history).unwrap_err();
+        fs::set_permissions(&odd, fs::Permissions::from_mode(0o755)).unwrap();
+        let ProjectError::Unreadable { path, error } = &error else {
+            panic!("expected the unreadable entry, found {error:?}");
+        };
+        assert_eq!(*path, odd);
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(acquisition.operations().is_empty());
+        assert!(history.layer_stack(stack()).unwrap().is_none());
+    }
+}
+
+/// A file gone after the scan, and a hard link's names gone once its content
+/// was built, are named the same way.
+#[test]
+fn an_entry_gone_after_the_scan_is_named_and_leaves_no_rows() {
+    for unit in ["jobs", "complete_files"] {
+        let fixture = Fixture::new(1);
+        let names = [fixture.source.join("d0/f0000"), fixture.source.join("d0/z")];
+        fs::hard_link(&names[0], &names[1]).unwrap();
+        let history = MemoryHistory::default();
+        let acquisition = MemoryAcquisition::default();
+        let gone = names.clone();
+        acquisition.before(unit, 1, move || {
+            for name in gone {
+                fs::remove_file(name).unwrap();
+            }
+        });
+        let error = attempt(&fixture, &acquisition, &history).unwrap_err();
+        let ProjectError::Unreadable { path, error } = &error else {
+            panic!("{unit}: expected the entry that is gone, found {error:?}");
+        };
+        assert!(names.contains(path), "{unit}: {path:?}");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{unit}");
+        assert!(acquisition.operations().is_empty(), "{unit}");
+        assert!(history.layer_stack(stack()).unwrap().is_none(), "{unit}");
+    }
+}
+
 #[test]
 fn a_failed_cleanup_after_a_failure_keeps_both_causes() {
     let fixture = with_refused_entry();

@@ -111,13 +111,13 @@ or removes it against Store truth (without changing any behavior on reads)
 
 | Refusal | When | Source |
 | --- | --- | --- |
-| `InvalidInput` | a relative `folder`, a `timeout` that is not positive, a source entry Init refuses (device, FIFO, socket, set-user-ID or sticky bits), a missing folder | [`init/worker.rs`](../../../../control/crates/layerfs-store/src/data/project/init/worker.rs), [`init/send.rs`](../../../../control/crates/layerfs-store/src/data/project/init/send.rs) |
+| `InvalidInput` | a relative `folder`, a `timeout` that is not positive, a source entry Init refuses, named by its path (device, FIFO, socket, a name over 255 bytes in UTF-8, with a backslash or not UTF-8, set-user-ID or sticky bits), a missing folder | [`init/worker.rs`](../../../../control/crates/layerfs-store/src/data/project/init/worker.rs), [`init/send.rs`](../../../../control/crates/layerfs-store/src/data/project/init/send.rs) |
 | `NotFound` | no Store of that name, or no Store file at its path | [`init/sqlite.rs`](../../../../control/crates/layerfs-store/src/data/project/init/sqlite.rs) |
 | `Exists` | the project's entry or its name in the Store exists (raised `NameTaken`) | same |
 | `Busy` | another project is being added to the same Store | same |
 | `Capacity` | worker route: the machine's free disk is below the copy plus headroom | [`init/send.rs`](../../../../control/crates/layerfs-store/src/data/project/init/send.rs) |
 | `Unsupported` | the kernel guard refuses the Store's directory | [`kernel_guard.rs`](../../../../engine/crates/layerfs-store-service/src/store/kernel_guard.rs) |
-| `Failed` | the deadline passed, a read error, or another engine failure | [`init/sqlite.rs`](../../../../control/crates/layerfs-store/src/data/project/init/sqlite.rs) |
+| `Failed` | a file or folder of the source could not be read: the message is its path and the reason, and no project is left; or the deadline passed, or another engine failure | [`init/sqlite.rs`](../../../../control/crates/layerfs-store/src/data/project/init/sqlite.rs) |
 | `Stopped` | stopped by the caller before `install` commits (`detail { phase, committed: false, where }`, where `where` is the Store's machine for sqlite, `null` for PostgreSQL) | |
 | `Unknown` | worker route: a stage or the answer was lost; the entry stays `broken` `unresolved` until `project delete` | [`guest/client.rs`](../../../../control/crates/layerfs-machine/src/route/guest/client.rs) |
 

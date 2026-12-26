@@ -43,6 +43,21 @@ pub(super) fn check_route(route: KernelRoute) -> std::io::Result<()> {
 pub(super) fn user_route(setup: &DaemonSetup) -> bool {
     setup.route == KernelRoute::FuseUser
 }
+/// This program as the helper that flushes one volume (`cli::FLUSH_VOLUME`):
+/// a child can be ended at the helpers' deadline, a call of this process
+/// cannot. `sync(2)`, the flush elsewhere, runs in this process.
+fn write_back() -> Option<Helper> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let program = std::env::current_exe().ok()?.into_os_string();
+    let words = [
+        program.into_string().ok()?,
+        super::cli::FLUSH_VOLUME.into(),
+        "{dir}".into(),
+    ];
+    Some(Helper(words.into()))
+}
 /// NFS serving for the native route, from the protected setup and the
 /// declared helper overrides. Nothing is mounted until an explicit Attach.
 pub(super) fn assemble_export(setup: &DaemonSetup) -> std::io::Result<Option<Arc<ExportServing>>> {
@@ -81,6 +96,7 @@ pub(super) fn assemble_export(setup: &DaemonSetup) -> std::io::Result<Option<Arc
         setup.command_gid,
         mounter,
     );
+    config.write_back = write_back();
     // The companions' scratch lives in the daemon's own directory, which
     // holds the Overlay's, beside `fusectl` on the FUSE route (D5): the
     // mount home may be shared with other daemons.

@@ -54,6 +54,10 @@ impl Service {
             // A writeback mount's dirty pages are changes too; discard and
             // forced teardown drop them instead.
             self.drain(token, "unmount:drain")?;
+            // NFS route: so are the writes the host's client still holds.
+            if let Some(report) = self.flush_for_unmount(token)? {
+                return Ok(Success::reply(Reply::Dirty(Box::new(report))));
+            }
         }
         // The reclamation a Commit left queued goes with the Workspace's file:
         // neither the reclaim thread nor this unmount's jobs, nor the kernel's

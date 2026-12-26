@@ -16,7 +16,7 @@ use crate::namespace::ImportProgress;
 use layerfs_content::filesystem::name::symlink::{emit_symlink, SymlinkTarget};
 use layerfs_content::filesystem::tree::attribute::PortableMetadata;
 use layerfs_content::filesystem::FilesystemObjects;
-use layerfs_content::{inode_leaf::InodeKind, PathName};
+use layerfs_content::inode_leaf::InodeKind;
 use layerfs_storage::port::acquisition::{EntryKey, NewEntry, Placed};
 use std::{
     ffi::{OsStr, OsString},
@@ -37,7 +37,7 @@ pub(crate) struct Scanned {
 
 /// Refuses a source that is not itself one real directory.
 pub(crate) fn check_root(source: &Path) -> Result<Metadata, Failure> {
-    let metadata = fs::symlink_metadata(source)?;
+    let metadata = fs::symlink_metadata(source).map_err(Failure::unreadable(source))?;
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
         return Err(Failure::refused(SourceRefusal::NotDirectory, source));
     }
@@ -200,9 +200,9 @@ pub(crate) fn scan(
         let parent = directory.position;
         let path = PathBuf::from(OsString::from_vec(directory.host_path));
         let (mut count, mut wide) = (0usize, false);
-        for child in fs::read_dir(&path)? {
+        for child in fs::read_dir(&path).map_err(Failure::unreadable(&path))? {
             progress.tick()?;
-            let child = child?;
+            let child = child.map_err(Failure::unreadable(&path))?;
             let child = observe(&child.path(), child.file_name().as_bytes())?;
             if child.name == b".git" {
                 let stop = progress.stop().map(|stop| &**stop);
@@ -300,10 +300,11 @@ fn place_wide(
     }
 }
 
-/// Observes one child without following it; an unsupported kind is refused.
+/// Observes one child without following it; a name or kind LayerFS
+/// cannot store is refused by its path.
 fn observe(path: &Path, name: &[u8]) -> Result<Child, Failure> {
-    PathName::from_bytes(name).map_err(content)?;
-    let metadata = fs::symlink_metadata(path)?;
+    SourceRefusal::check_name(name).map_err(|reason| Failure::refused(reason, path))?;
+    let metadata = fs::symlink_metadata(path).map_err(Failure::unreadable(path))?;
     let (kind, target) = if metadata.file_type().is_symlink() {
         let target = super::source::read_link(path, &metadata)?;
         (InodeKind::Symlink, Some(target))
@@ -312,7 +313,7 @@ fn observe(path: &Path, name: &[u8]) -> Result<Child, Failure> {
     } else if metadata.is_file() {
         (InodeKind::RegularFile, None)
     } else {
-        return Err(Failure::Unsupported);
+        return Err(Failure::refused(SourceRefusal::Special, path));
     };
     Ok(Child {
         name: name.to_vec(),
