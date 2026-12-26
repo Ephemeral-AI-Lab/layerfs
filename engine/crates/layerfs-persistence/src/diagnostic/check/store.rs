@@ -3,6 +3,7 @@ use super::super::{
     emit,
     pipeline::{Pipeline, Prepared, Ticket},
     reader::{Locations, Reader},
+    scratch::Scratch,
     view::View,
     Observation, Options, Outcome, Phase, Update,
 };
@@ -14,6 +15,7 @@ use layerfs_content::{
 };
 use layerfs_storage::{pack::layout, StorageError, StorageResult};
 use layerfs_telemetry::timer::Timing;
+use rusqlite::params;
 
 pub(crate) fn run(
     view: &dyn View,
@@ -91,6 +93,7 @@ fn content(
     let mut pending = std::collections::VecDeque::new();
     let mut packs = Summary::default();
     let mut objects = Summary::default();
+    let mut deferred: Option<Scratch> = None;
     while let Some((window, candidates)) = inventory.next(options)? {
         emit(
             observer,
@@ -112,11 +115,38 @@ fn content(
             let ticket = pending.pop_front().ok_or(BackendError::Integrity)?;
             // Retire in inventory order so that progress and the capped
             // findings do not depend on which reader ran first.
-            retire(pipeline, ticket, reader, &mut packs, &mut objects, observer)?;
+            retire(
+                pipeline,
+                ticket,
+                reader,
+                &mut packs,
+                &mut objects,
+                &mut deferred,
+                observer,
+            )?;
         }
     }
     for ticket in pending {
-        retire(pipeline, ticket, reader, &mut packs, &mut objects, observer)?;
+        retire(
+            pipeline,
+            ticket,
+            reader,
+            &mut packs,
+            &mut objects,
+            &mut deferred,
+            observer,
+        )?;
+    }
+    if let Some(mut scratch) = deferred {
+        resolve_missing_children(
+            view,
+            reader,
+            policy,
+            options,
+            &mut scratch,
+            &mut objects,
+            observer,
+        )?;
     }
     packs.emit(
         observer,
@@ -134,6 +164,7 @@ fn retire(
     reader: &Reader<'_>,
     packs: &mut Summary,
     objects: &mut Summary,
+    deferred: &mut Option<Scratch>,
     observer: &mut dyn FnMut(Observation),
 ) -> Result<(), BackendError> {
     let WindowResult {
@@ -141,11 +172,15 @@ fn retire(
         object_count,
         pack_problems,
         object_problems,
+        missing_children,
         locations,
     } = pipeline.receive(ticket)?;
     reader.retain_locations(locations);
     packs.record(pack_count, pack_problems, observer);
     objects.record(object_count, object_problems, observer);
+    if !missing_children.is_empty() {
+        record_deferred(deferred, &missing_children)?;
+    }
     Observation::update(observer, Update::Objects(objects.checked), None);
     Ok(())
 }
@@ -199,6 +234,12 @@ struct WindowResult {
     locations: Locations,
     pack_problems: Vec<Observation>,
     object_problems: Vec<Observation>,
+    missing_children: Vec<(ObjectId, String)>,
+}
+
+enum ObjectCheck {
+    Ok,
+    MissingLogicalChild(String),
 }
 
 fn inspect(
@@ -236,16 +277,22 @@ fn inspect(
         let checked = check_object(reader, candidate, policy);
         options.check()?;
         result.object_count += 1;
-        if let Err(error) = checked {
-            let id = candidate.id;
-            result.object_problems.push(
-                Observation::new(
-                    "store.objects",
-                    classify(&error),
-                    format!("object {}: {error}", hex(id.as_bytes())),
-                )
-                .for_object(id.as_bytes(), None),
-            );
+        match checked {
+            Ok(ObjectCheck::Ok) => {}
+            Ok(ObjectCheck::MissingLogicalChild(message)) => {
+                result.missing_children.push((candidate.id, message));
+            }
+            Err(error) => {
+                let id = candidate.id;
+                result.object_problems.push(
+                    Observation::new(
+                        "store.objects",
+                        classify(&error),
+                        format!("object {}: {error}", hex(id.as_bytes())),
+                    )
+                    .for_object(id.as_bytes(), None),
+                );
+            }
         }
     }
     result.locations = reader.take_locations();
@@ -272,7 +319,7 @@ fn check_object(
     reader: &Reader<'_>,
     candidate: &super::inventory::Candidate,
     policy: layerfs_content::ConstructionPolicy,
-) -> StorageResult<()> {
+) -> StorageResult<ObjectCheck> {
     let id = candidate.id;
     let role = ObjectRole::from_code(
         u8::try_from(candidate.role).map_err(|_| StorageError::Integrity("object role"))?,
@@ -286,22 +333,312 @@ fn check_object(
     } else {
         InodeScope::from_object(ObjectId::for_bytes(b"diagnostic-local-grammar"))
     };
-    Timing::disabled("diagnostic.admit", |timing| -> Result<(), StorageError> {
-        let object =
-            FinalizedObject::admit(id, role, canonical, policy, scope, timing.child("admit"))?;
-        reader.locations(object.references());
-        for child in object.references() {
-            if !reader.has_one_location(*child)? {
-                return Err(StorageError::MissingDependency {
-                    object: id,
-                    reference: *child,
-                });
+    Timing::disabled(
+        "diagnostic.admit",
+        |timing| -> Result<ObjectCheck, StorageError> {
+            let object =
+                FinalizedObject::admit(id, role, canonical, policy, scope, timing.child("admit"))?;
+            reader.locations(object.references());
+            for child in object.references() {
+                if !reader.has_one_location(*child)? {
+                    let error = StorageError::MissingDependency {
+                        object: id,
+                        reference: *child,
+                    };
+                    return Ok(ObjectCheck::MissingLogicalChild(format!(
+                        "object {}: {error}",
+                        hex(id.as_bytes())
+                    )));
+                }
+            }
+            object.validate_stored_children(reader, policy, timing.child("context"))?;
+            Ok(ObjectCheck::Ok)
+        },
+    )
+    .0
+}
+
+fn sql(_: rusqlite::Error) -> BackendError {
+    BackendError::Unknown
+}
+
+fn record_deferred(
+    deferred: &mut Option<Scratch>,
+    entries: &[(ObjectId, String)],
+) -> Result<(), BackendError> {
+    let scratch = match deferred {
+        Some(scratch) => scratch,
+        None => {
+            let created = Scratch::new().map_err(|_| BackendError::Capacity)?;
+            created
+                .0
+                .execute_batch(
+                    "CREATE TABLE deferred(id BLOB PRIMARY KEY,message TEXT NOT NULL) WITHOUT ROWID;",
+                )
+                .map_err(sql)?;
+            deferred.insert(created)
+        }
+    };
+    let tx = scratch.0.transaction().map_err(sql)?;
+    for (id, message) in entries {
+        tx.execute(
+            "INSERT OR IGNORE INTO deferred(id,message) VALUES(?1,?2)",
+            params![id.as_bytes().as_slice(), message],
+        )
+        .map_err(sql)?;
+    }
+    tx.commit().map_err(sql)?;
+    Ok(())
+}
+
+/// Resolves objects whose own bytes and delta chain authenticated but whose
+/// logical children are absent: excuses only objects proven to be reached
+/// strictly as a delta base from retained history roots with a complete walk.
+/// Logically reached objects always fail; unproven objects report `Unknown`
+/// when the closure walk could not complete.
+fn resolve_missing_children(
+    view: &dyn View,
+    reader: &Reader<'_>,
+    policy: layerfs_content::ConstructionPolicy,
+    options: Options<'_>,
+    scratch: &mut Scratch,
+    objects: &mut Summary,
+    observer: &mut dyn FnMut(Observation),
+) -> Result<(), BackendError> {
+    let complete = scratch.observe(options, |scratch| {
+        scratch
+            .0
+            .execute_batch(
+                "CREATE TABLE pending(id BLOB NOT NULL,mode INTEGER NOT NULL,done INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(id,mode)) WITHOUT ROWID;
+                 CREATE INDEX pending_order ON pending(done,id,mode);",
+            )
+            .map_err(sql)?;
+        let mut complete = seed_retained_roots(view, options, scratch)?;
+        if !walk_retained_closure(view, reader, policy, options, scratch, observer)? {
+            complete = false;
+        }
+        Ok(complete)
+    })?;
+    let mut after: Vec<u8> = Vec::new();
+    loop {
+        options.check()?;
+        let batch = scratch.observe(options, |scratch| {
+            let mut stmt = scratch
+                .0
+                .prepare(
+                    "SELECT d.id,d.message,
+                            EXISTS(SELECT 1 FROM pending p WHERE p.id=d.id AND p.mode=1),
+                            EXISTS(SELECT 1 FROM pending p WHERE p.id=d.id AND p.mode=0)
+                     FROM deferred d
+                     WHERE d.id>?1
+                     ORDER BY d.id
+                     LIMIT 64",
+                )
+                .map_err(sql)?;
+            let rows = stmt
+                .query_map([after.as_slice()], |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, bool>(2)?,
+                        r.get::<_, bool>(3)?,
+                    ))
+                })
+                .map_err(sql)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(sql)
+        })?;
+        if batch.is_empty() {
+            break;
+        }
+        for (id_bytes, message, has_logical, has_base) in batch {
+            after = id_bytes;
+            if has_logical {
+                objects.failed += 1;
+                observer(
+                    Observation::new("store.objects", Outcome::Fail, message)
+                        .for_object(&after, None),
+                );
+            } else if complete && has_base {
+                continue;
+            } else if complete {
+                objects.failed += 1;
+                observer(
+                    Observation::new("store.objects", Outcome::Fail, message)
+                        .for_object(&after, None),
+                );
+            } else {
+                objects.incomplete = true;
+                observer(
+                    Observation::new(
+                        "store.objects",
+                        Outcome::Unknown,
+                        format!(
+                            "{message}; retained-closure walk incomplete, cannot prove delta-base-only status"
+                        ),
+                    )
+                    .for_object(&after, None),
+                );
             }
         }
-        object.validate_stored_children(reader, policy, timing.child("context"))?;
-        Ok(())
-    })
-    .0
+    }
+    Ok(())
+}
+
+fn seed_retained_roots(
+    view: &dyn View,
+    options: Options<'_>,
+    scratch: &mut Scratch,
+) -> Result<bool, BackendError> {
+    let mut complete = true;
+    for (table, key) in [("layer", "layer_id"), ("\"commit\"", "commit_id")] {
+        let mut after: Vec<u8> = Vec::new();
+        loop {
+            options.check()?;
+            let rows = view.query(
+                &format!(
+                    "SELECT {key},CASE WHEN blob_length(root_id)=32 THEN root_id END FROM {table} WHERE {key}>?1 ORDER BY {key} LIMIT 256"
+                ),
+                vec![Param::Bytes(after.clone())],
+            )?;
+            if rows.is_empty() {
+                break;
+            }
+            let tx = scratch.0.transaction().map_err(sql)?;
+            for row in rows {
+                after = row.get(0)?;
+                match row.get::<Option<Vec<u8>>>(1)? {
+                    Some(root) => {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO pending(id,mode) VALUES(?1,1)",
+                            params![root],
+                        )
+                        .map_err(sql)?;
+                    }
+                    None => complete = false,
+                }
+            }
+            tx.commit().map_err(sql)?;
+        }
+    }
+    Ok(complete)
+}
+
+fn walk_retained_closure(
+    view: &dyn View,
+    reader: &Reader<'_>,
+    policy: layerfs_content::ConstructionPolicy,
+    options: Options<'_>,
+    scratch: &mut Scratch,
+    observer: &mut dyn FnMut(Observation),
+) -> Result<bool, BackendError> {
+    use super::super::reader::OBJECTS;
+    let mut complete = true;
+    loop {
+        options.check()?;
+        let batch = {
+            let mut stmt = scratch
+                .0
+                .prepare("SELECT id,mode FROM pending WHERE done=0 ORDER BY id,mode LIMIT ?1")
+                .map_err(sql)?;
+            let rows = stmt
+                .query_map([OBJECTS as i64], |r| {
+                    Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?))
+                })
+                .map_err(sql)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(sql)?
+        };
+        if batch.is_empty() {
+            return Ok(complete);
+        }
+        emit(
+            observer,
+            "store.objects.progress",
+            Outcome::Pass,
+            "classifying deferred missing dependencies against retained closure",
+        );
+        let mut parsed = Vec::with_capacity(batch.len());
+        let mut ids = Vec::with_capacity(batch.len());
+        for (parent, mode) in &batch {
+            let id = ObjectId::from_bytes(parent).map_err(|_| BackendError::Integrity)?;
+            parsed.push((id, *mode));
+            ids.push(id);
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        let mut located = std::collections::HashMap::with_capacity(ids.len());
+        match view.content().locate_rows(&ids) {
+            Ok(rows) => {
+                for (id, row) in rows {
+                    match row {
+                        Ok(found) => {
+                            located.entry(id).or_insert(Ok(found.location));
+                        }
+                        Err(_) => {
+                            located.insert(id, Err(()));
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                complete = false;
+            }
+        }
+        let mut work = Vec::new();
+        for (id, mode) in parsed {
+            match located.get(&id) {
+                Some(Ok(location)) => {
+                    // Only reference-bearing roles can have logical children or
+                    // appear in `deferred`; delta chains stay within one role,
+                    // so payload objects (WholeFile, Chunk, Symlink) need no
+                    // pack read once locator presence is confirmed.
+                    if location.role.has_references() {
+                        work.push((*location, mode));
+                    }
+                }
+                Some(Err(())) | None => {
+                    complete = false;
+                }
+            }
+        }
+        work.sort_unstable_by_key(|(loc, mode)| {
+            (loc.pack_id, loc.group_number, loc.record_number, *mode)
+        });
+        let mut discovered = Vec::new();
+        for (location, mode) in work {
+            options.check()?;
+            match reader.delta_base(&location) {
+                Ok(Some(base)) => discovered.push((base, 0i64)),
+                Ok(None) => {}
+                Err(_) => complete = false,
+            }
+            if mode == 1 {
+                match super::project::children(reader, policy, &location) {
+                    Ok(children) => {
+                        for child in children {
+                            discovered.push((child, 1i64));
+                        }
+                    }
+                    Err(_) => complete = false,
+                }
+            }
+        }
+        let tx = scratch.0.transaction().map_err(sql)?;
+        for (parent, mode) in &batch {
+            tx.execute(
+                "UPDATE pending SET done=1 WHERE id=?1 AND mode=?2",
+                params![parent, mode],
+            )
+            .map_err(sql)?;
+        }
+        for (id, mode) in discovered {
+            tx.execute(
+                "INSERT OR IGNORE INTO pending(id,mode) VALUES(?1,?2)",
+                params![id.as_bytes().as_slice(), mode],
+            )
+            .map_err(sql)?;
+        }
+        tx.commit().map_err(sql)?;
+    }
 }
 
 fn blocks(

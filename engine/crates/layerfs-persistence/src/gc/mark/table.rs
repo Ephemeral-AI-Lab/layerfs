@@ -42,6 +42,14 @@ pub(crate) fn by_bytes(left: &ObjectId, right: &ObjectId) -> Ordering {
 const FENCE_BYTES: usize = 4 * 1024 * 1024;
 const MARK_BYTES: usize = 8 * 1024 * 1024;
 
+/// What [`Marks::note`] tells the walk to do with a reached object.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Note {
+    Skip,
+    First,
+    PromoteLogical,
+}
+
 /// What the walk knows about each object, by rank: two bits, whether it was
 /// reached as a root or through a logical reference ([`records::LOGICAL`])
 /// and whether as a direct delta base ([`records::BASE`]). An object with
@@ -58,13 +66,23 @@ impl Marks {
         }
     }
 
-    /// Notes why the object at `rank` was reached, and says whether this is
-    /// the first time it is.
-    pub(super) fn note(&mut self, rank: u64, kind: u8) -> HistoryResult<bool> {
+    /// Notes why the object at `rank` was reached, and says whether the walk
+    /// must visit it: for the first time, or again to walk its logical
+    /// references after it was first reached only as a delta base.
+    pub(super) fn note(&mut self, rank: u64, kind: u8) -> HistoryResult<Note> {
         let shift = (rank % 4) * 2;
         let kind = kind & (records::LOGICAL | records::BASE);
-        let before = self.kinds.raise(rank / 4, kind << shift)?;
-        Ok((before >> shift) & 3 == 0 && kind != 0)
+        if kind == 0 {
+            return Ok(Note::Skip);
+        }
+        let before = (self.kinds.raise(rank / 4, kind << shift)? >> shift) & 3;
+        if before == 0 {
+            Ok(Note::First)
+        } else if kind & records::LOGICAL != 0 && before & records::LOGICAL == 0 {
+            Ok(Note::PromoteLogical)
+        } else {
+            Ok(Note::Skip)
+        }
     }
 
     /// Why the object at `rank` was reached; zero when it was not.

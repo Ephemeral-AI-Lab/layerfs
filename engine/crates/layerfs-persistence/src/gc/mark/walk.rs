@@ -8,7 +8,7 @@
 //! bounded run of rows at a time.
 use super::super::spill::records::{self, Based, Edge, Kept, Row};
 use super::super::spill::sort::{Sealed, Sorter};
-use super::table::{Locators, Marks};
+use super::table::{Locators, Marks, Note};
 use super::{
     edges,
     objects::{storage, ClosureSource},
@@ -49,9 +49,12 @@ struct Readers {
 }
 
 /// Admits every object reachable from `roots` through logical references and
-/// delta bases, exactly once, and records each in `kept`: the record it is
-/// stored in, and apart from that its rank when a delta base was the first
-/// to reach it.
+/// delta bases, and records each once in `kept`: the record it is stored in,
+/// and apart from that its rank when a delta base was the first to reach it.
+/// An object reached only as a delta base keeps its own delta-base chain
+/// without walking its logical references, matching `diagnostic::verify`; if a
+/// logical reference reaches it later, it is revisited once to walk those
+/// logical references without repeating `kept` or its delta base.
 ///
 /// The walk is metadata-only: a role that names no other object
 /// ([`ObjectRole::has_references`]) costs one record header read, not a payload
@@ -106,12 +109,27 @@ pub(super) fn walk(
                 let (rank, location) = table
                     .find(mechanics, &edge.id, sparse)?
                     .ok_or(HistoryError::Integrity("mark object locator"))?;
-                if marks.note(rank, edge.kind)? {
-                    frontier.push(Row {
-                        location,
-                        rank,
-                        kind: edge.kind,
-                    })?;
+                match marks.note(rank, edge.kind)? {
+                    Note::First => {
+                        let kind = if edge.kind & records::LOGICAL != 0 {
+                            records::LOGICAL
+                        } else {
+                            records::BASE
+                        };
+                        frontier.push(Row {
+                            location,
+                            rank,
+                            kind,
+                        })?;
+                    }
+                    Note::PromoteLogical if location.role.has_references() => {
+                        frontier.push(Row {
+                            location,
+                            rank,
+                            kind: records::PROMOTED,
+                        })?;
+                    }
+                    Note::PromoteLogical | Note::Skip => {}
                 }
             }
         }
@@ -196,7 +214,9 @@ fn walk_rows(
             let id = location.object_id;
             source.enter(location.pack_id, inventory)?;
             let role = location.role;
-            let references = if role.has_references() {
+            let promoted = row.kind == records::PROMOTED;
+            let logical = row.kind & records::LOGICAL != 0;
+            let references = if logical && role.has_references() {
                 expect_bases(source, readers, &location)?;
                 let canonical = {
                     let mut resolver = Resolver::new(
@@ -240,6 +260,9 @@ fn walk_rows(
                     reached,
                 )?;
             }
+            if promoted {
+                continue;
+            }
             // The base identity lives in the record header. An encoded group
             // has no header to read on its own, so its edge borrows the group.
             let edge = match headers.remove(&id) {
@@ -263,7 +286,7 @@ fn walk_rows(
                 width: edge.width,
             })?;
             // An object kept only as a delta base was first reached as one.
-            if row.kind & records::LOGICAL == 0 {
+            if !logical {
                 based.push(Based {
                     rank: row.rank,
                     width: edge.width,
@@ -373,8 +396,25 @@ fn reach(
 ) -> HistoryResult<()> {
     match source.held_here(&id) {
         Some(row) => {
-            if marks.note(row.rank, kind)? {
-                local.push(Row { kind, ..row });
+            match marks.note(row.rank, kind)? {
+                Note::First => {
+                    let row_kind = if kind & records::LOGICAL != 0 {
+                        records::LOGICAL
+                    } else {
+                        records::BASE
+                    };
+                    local.push(Row {
+                        kind: row_kind,
+                        ..row
+                    });
+                }
+                Note::PromoteLogical if row.location.role.has_references() => {
+                    local.push(Row {
+                        kind: records::PROMOTED,
+                        ..row
+                    });
+                }
+                Note::PromoteLogical | Note::Skip => {}
             }
             Ok(())
         }
