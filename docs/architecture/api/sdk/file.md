@@ -64,7 +64,7 @@ Shared rules:
 | Path guards | `--unchanged-since C` (`write`, `edit`, `rm`, `mv`, `cp`, `apply`): every path the call changes must be at the head as it was at `C`, else `Conflict`; Commits that changed other paths do not refuse it. `C` is an id or a prefix of 8 or more characters and must be in the Branch's history, else `NotFound` (raised `NotInHistory`). A path absent at both is unchanged; a folder `rm` removes, `mv` moves away or `cp` copies onto counts with everything under it; a folder `chmod` or `mkdir` changes counts alone; `cp`'s source is read, not changed. `--create` (`write`): the path must not exist at the head, else `Conflict`. Both are checked against the head the private Workspace bound to, where `--expected` is, and may be given with it. A Commit that lands after that bind merges with the call's change as every write does: a text file both changed merges line by line, so only a change to the same lines (or a binary, oversized or type change) is the merge's `Conflict`, and nothing is lost either way (a path a `.lww` rule takes is overwritten, as always, and named in `overwritten`). The refusal names the paths in its message and as `conflicts` (the first 20, then `conflicts_count`), the head as `commit`; its detail adds `reason` (`exists` or `changed`), `branch`, `head`, `since` and the whole `conflicts` list | [`change/guard.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/guard.rs) |
 | Message | `-m` in the shell; without one the Commit message is `Apply filesystem changes` | same |
 | Mode | octal text, four digits `0000` to `7777` (`"0644"`), as `stat` answers it. A new file is `0644` and an existing one keeps its mode; a folder `mkdir` makes gets `--mode`, missing parents `0755` | [`change/mutation.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/mutation.rs) |
-| Scope | every path must be the scope's folder or under it; Branch names are composed into the scope's namespace; `file.history` is refused (`out of scope: history`) | [`guard/scope.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/scope.rs) |
+| Scope | every path must be the scope's folder or under it; Branch names (including `file.cp` and `file.apply` `cp` `from`) are composed into the scope's namespace as described in [Folder scope](../calls/README.md#folder-scope); `file.history` is refused (`out of scope: history`) | [`guard/scope.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/scope.rs) |
 
 ### file.read
 
@@ -616,7 +616,7 @@ Node    await layerfs.file.cp(project, branch, path, to, { from, overwrite, expe
 | `branch` | name | a Branch name, the one written |
 | `path` | text | the absolute path copied |
 | `to` | text | the absolute path of the copy |
-| `from` option | name | copy `path` as this Branch, `main` or Commit (an id or a prefix of 8 or more characters) holds it; the Branch's own head when left out |
+| `from` option | name | copy `path` as this Branch, `main` or Commit (an id or a prefix of 8 or more characters) holds it; the Branch's own head when left out. Under a folder scope, only a 66-character lowercase hex Commit id stays as given; any other value is composed into `<scope.branch>.<name>` |
 | `overwrite` option | bool | replace what `to` holds instead of refusing `Exists` |
 | `expected` option | name | refuse `Conflict` unless the Branch's head is this Commit when the call starts; a Commit that lands later merges with the change, and refuses `Conflict` only where it cannot merge |
 | `unchanged_since` option | name | refuse `Conflict` if a path this call changes differs from this Commit (an id or a prefix of 8 or more characters, in the Branch's history) at the head the call starts on; a Commit that lands later merges, as for `expected` |
@@ -718,7 +718,7 @@ same bounded numbered preview as `file.edit` for text edits and patches.
 | `mkdir` | `path`, `mode` | make it and missing parents |
 | `chmod` | `path`, `mode` | set permission bits |
 | `rm` | `path`, `recursive` | remove a path |
-| `cp` | `path`, `to`, `from`, `overwrite` | copy, keeping hard links: `file.cp`'s fields, `from` the Branch or Commit copied from; one without `path` is refused `InvalidInput` |
+| `cp` | `path`, `to`, `from`, `overwrite` | copy, keeping hard links: `file.cp`'s fields, `from` the Branch or Commit copied from (composed into the Branch namespace under a folder scope, not checked as a path); one without `path` is refused `InvalidInput` |
 | `mv` | `from`, `to` | move |
 
 Any other field is refused `InvalidInput`, so a folder scope sees every path

@@ -30,7 +30,7 @@ pub(crate) const CALL: Call = call(
     "copy a path, a folder with everything in it; one Commit",
     run,
 )
-.scoped(Rule::File(&["path", "to"]))
+.scoped(Rule::FileCopy)
 .policy(Policy::Project("project"))
 .saves()
 .form(&COMMITTED);
