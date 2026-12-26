@@ -478,7 +478,7 @@ the work and never sent to the Store (`Store::merge_records`,
 in memory up to `RESIDENT_BYTES` (8 MiB), then in a private, nameless SQLite
 file of that one operation in the folder of the process's overlay template,
 which goes with the operation; a merge costs the Store no transaction on
-either engine. Four operations use them, at six call sites:
+either engine. The operations that use them:
 
 | Call | Records for |
 | --- | --- |
@@ -486,6 +486,7 @@ either engine. Four operations use them, at six call sites:
 | `branch.merge` with merge units | reverting each unit to the side it takes (`merge_units`, `units.revert`) |
 | Commit merge before the lane (`merge_candidate`) | the merge of the roots, then the time stamps of the merged root (`merge.time`) |
 | `branch.publish` | the time stamps of the published root (`branch.publish.time`) |
+| any of these, a Commit, and its merge in the lane, over a tree from before a `project.hide_path` | taking the hidden paths out of that tree (`whiteout.rs` `derived`), one set of records per tree: a hidden folder releases everything below it. Under the lane too: the records open nothing of the Store, but the lane is then held for a time that grows with the hidden folder, not bounded by `LANE_MERGE_PATHS`. That needs a Commit whose head before the lane predates the hide and another Commit landing before its lane |
 
 ## Revert
 
