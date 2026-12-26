@@ -415,6 +415,19 @@ impl Locator<'_> {
 }
 
 impl<'a> ChangeWalk<'a> {
+    /// List only the descendants of an already resolved directory, as
+    /// additions. Uses the same bounded windows as the two-tree walk.
+    pub(crate) fn descendants(
+        reader: &'a dyn AuthenticatedObjects,
+        tree: &'a TreeTable,
+        path: &str,
+        dir: EntryFacts,
+    ) -> ContentResult<Self> {
+        let mut walk = Self::new(reader, tree, tree, None, None);
+        walk.enter(&(path.to_owned(), None, Some(dir)))?;
+        Ok(walk)
+    }
+
     /// The walk of both whole trees. A resumed walk names the first component
     /// of its resume path as `from`, and the root lists from it.
     pub fn full(

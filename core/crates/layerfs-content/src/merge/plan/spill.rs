@@ -70,6 +70,14 @@ pub(crate) const BOUND: u32 = 0x4D47_0018;
 pub(crate) const LEFT: u32 = 0x4D47_0019;
 /// (side, serial) to a path named before.
 pub(crate) const PATH: u32 = 0x4D47_001A;
+/// A moved directory whose original path still needs a separate child.
+pub(crate) const UNIT_MOVE: u32 = 0x4D47_001B;
+/// The selected side for a hard-linked inode encountered in a decided unit.
+pub(crate) const UNIT_LINK: u32 = 0x4D47_001C;
+/// Distinct unit conflict by kind and path, across both walks.
+pub(crate) const UNIT_CONFLICT: u32 = 0x4D47_001D;
+/// (retention query, directory serial) to whether a descendant is needed.
+pub(crate) const UNIT_KEEP: u32 = 0x4D47_001E;
 
 /// Bytes of one chunk record.
 pub(super) const CHUNK_BYTES: usize = 60 * 1024;

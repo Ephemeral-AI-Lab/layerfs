@@ -382,8 +382,20 @@ marker read still refuses every change (SPEC D16).
 
 A merge unit (a glob list) that both sides changed comes whole from the side
 with the later write (ours on a tie); the losing side is reverted in the same
-Save before the ordinary merge. The decision algorithm is in
-[Core: Compare and merge](../../core/compare-and-merge/README.md).
+Save before the ordinary merge. Both sides read the original opposite root
+to check the directories needed by independently retained children. Even a
+side with no lost unit may need an empty directory where it deleted a file
+and the opposite side replaced that file with a directory. If a file or
+symlink blocks a required child, `branch.merge` returns `Conflict` and drops
+the Save before loading `/.lww`. The same applies when units assign
+incompatible values to one hard-linked file. The two reverts have separate
+construction records and share one scratch index for inode choices and
+conflict identities. The reply counts each distinct unit conflict once.
+Only a sorted prefix stays in the result list, sized for both the 20 paths
+and the 16 KiB details window in [the SDK](../../../../engine/crates/layerfs-protocol/src/sdk.rs).
+Ordinary merge still handles
+excluded edits inside a surviving directory. See
+[Core: Revert](../../core/compare-and-merge/merge.md#revert).
 
 ### Read sessions
 

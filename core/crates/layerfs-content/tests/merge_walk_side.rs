@@ -18,6 +18,8 @@
 mod generated;
 #[path = "merge_walk_side/places.rs"]
 mod places;
+#[path = "merge_walk_side/units.rs"]
+mod units;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};

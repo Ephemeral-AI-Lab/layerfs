@@ -449,6 +449,1013 @@ fn overlapping_units_belong_to_the_first_listed() {
 }
 
 #[test]
+fn a_new_directory_keeps_the_child_that_a_different_unit_won() {
+    let fixture = seeded("f057-new-parent");
+    let inner = "/pkg/inner.txt";
+    sides(
+        &fixture,
+        ("l", vec![write(inner, "left\n")]),
+        (
+            "r",
+            vec![write(inner, "right\n"), write("/pkg/drop", "drop\n")],
+        ),
+    );
+    // The last write gives the directory to l, but r still wins inner.txt.
+    let chmod = SdkValue::map([
+        ("op", text("chmod")),
+        ("path", text("/pkg")),
+        ("mode", SdkValue::Int(0o700)),
+    ]);
+    fixture.apply("l", vec![chmod, write("/pkg/outer.txt", "outer\n")]);
+    let reply = merge(&fixture, "split", Some(bare(&[inner, "/pkg"]))).unwrap();
+    let units = units_of(&reply);
+    assert_eq!(units.len(), 2, "{reply:?}");
+    assert_eq!(units[0].get_text("unit"), Some(inner));
+    assert_eq!(units[0].get_text("kept"), Some("theirs"));
+    assert_eq!(units[1].get_text("unit"), Some("/pkg"));
+    assert_eq!(units[1].get_text("kept"), Some("ours"));
+    assert_eq!(read(&fixture, "split", inner).as_deref(), Some("right\n"));
+    assert_eq!(
+        read(&fixture, "split", "/pkg/outer.txt").as_deref(),
+        Some("outer\n")
+    );
+    let merged = view(&fixture, reply.get_text("root").unwrap());
+    assert!(under(&merged, "/pkg/drop").is_empty(), "{merged:?}");
+    let directory = |tree: &[String]| {
+        tree.iter()
+            .find(|line| line.starts_with("/pkg "))
+            .unwrap()
+            .clone()
+    };
+    let ours = directory(&view(&fixture, &root_of(&fixture, "l")));
+    assert!(ours.ends_with(" mode=700"), "{ours}");
+    assert_eq!(directory(&merged), ours);
+    // Reversing the rules gives the whole directory to l.
+    let whole = merge(&fixture, "whole", Some(bare(&["/pkg", inner]))).unwrap();
+    assert_eq!(units_of(&whole).len(), 1);
+    assert_eq!(read(&fixture, "whole", inner).as_deref(), Some("left\n"));
+    assert_eq!(read(&fixture, "l", inner).as_deref(), Some("left\n"));
+    assert_eq!(read(&fixture, "r", inner).as_deref(), Some("right\n"));
+    fixture.cleanup();
+}
+
+#[test]
+fn a_new_directory_replacing_a_file_can_also_have_a_separate_unit() {
+    let fixture = seeded("f057-replace-parent");
+    let inner = "/top.txt/inner";
+    sides(
+        &fixture,
+        ("r", vec![rm("/top.txt"), write(inner, "kept\n")]),
+        (
+            "l",
+            vec![rm("/top.txt"), write("/top.txt/outer", "outer\n")],
+        ),
+    );
+    let reply = merge(&fixture, "m", Some(bare(&[inner, "/top.txt"]))).unwrap();
+    assert_eq!(units_of(&reply).len(), 1);
+    assert_eq!(units_of(&reply)[0].get_text("kept"), Some("ours"));
+    assert_eq!(read(&fixture, "m", inner).as_deref(), Some("kept\n"));
+    assert_eq!(
+        read(&fixture, "m", "/top.txt/outer").as_deref(),
+        Some("outer\n")
+    );
+    fixture.cleanup();
+}
+
+#[test]
+fn a_required_directory_cannot_replace_a_winning_file() {
+    let fixture = seeded("f057-required-parent");
+    let inner = "/top.txt/inner";
+    sides(
+        &fixture,
+        ("r", vec![rm("/top.txt"), write(inner, "kept\n")]),
+        ("l", vec![write("/marker", "latest\n")]),
+    );
+    let outer = group("outer", &["/top.txt", "/marker"]);
+    let rules = SdkValue::List(vec![text(inner), outer]);
+    let refused = merge(&fixture, "m", Some(rules)).expect_err("a file cannot hold a child");
+    assert_eq!(refused.code, "Conflict", "{refused:?}");
+    let Some(SdkValue::List(conflicts)) = refused.detail.get("conflicts") else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].get_text("path"), Some("/top.txt"));
+    assert_eq!(conflicts[0].get_text("kind"), Some("type"));
+    assert_eq!(read(&fixture, "l", "/top.txt").as_deref(), Some("top\n"));
+    assert_eq!(read(&fixture, "r", inner).as_deref(), Some("kept\n"));
+    // The refused merge left the name free.
+    fixture.fork("m");
+    fixture.cleanup();
+}
+
+#[test]
+fn a_truncated_conflict_reply_counts_each_blocked_directory_once() {
+    const COUNT: usize = 101;
+    let fixture = Fixture::new("f057-conflict-prefix", |source| {
+        for i in 0..COUNT {
+            let dir = source.join(format!("p{i:03}"));
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("child"), "base\n").unwrap();
+        }
+        COUNT * 2
+    });
+    let mut files = Vec::new();
+    let mut children = vec![write("/parent", "early")];
+    files.push(write("/child", "early"));
+    for i in 0..COUNT {
+        let path = format!("/p{i:03}");
+        files.push(rm(&path));
+        files.push(write(&path, "file"));
+        children.push(write(&format!("{path}/child"), "edited"));
+    }
+    sides(&fixture, ("l", files), ("r", children));
+    fixture.apply("l", vec![write("/parent", "late")]);
+    // Deleting the children takes the root's timestamp after the parents
+    // become files. Make the child unit win after the final root change on l.
+    fixture.apply("r", vec![write("/child", "latest")]);
+    // Both walks can report the same path, once for the winning file
+    // and once for the directory its winning child needs.
+    for (name, branch, with) in [("lr", "l", "r"), ("rl", "r", "l")] {
+        let refused = fixture
+            .try_call(
+                "branch.merge",
+                vec![
+                    ("branch", text(branch)),
+                    ("with", text(with)),
+                    ("name", text(name)),
+                    ("units", bare(&["child", "/p*"])),
+                ],
+            )
+            .unwrap_err();
+        assert_eq!(refused.code, "Conflict");
+        let detail = &refused.detail;
+        assert_eq!(int(detail, "total"), COUNT as i64);
+        assert!(detail.get_bool("conflictsTruncated"));
+        let Some(SdkValue::List(paths)) = detail.get("paths") else {
+            panic!("{detail:?}");
+        };
+        assert_eq!(paths.len(), 20);
+        for (i, path) in paths.iter().enumerate() {
+            assert_eq!(*path, text(&format!("/p{i:03}")));
+        }
+        let Some(SdkValue::List(conflicts)) = detail.get("conflicts") else {
+            panic!("{detail:?}");
+        };
+        // 16 KiB, charged 256 bytes and a five-byte path per record.
+        assert_eq!(conflicts.len(), (16 * 1024) / (256 + 5));
+        for (i, item) in conflicts.iter().enumerate() {
+            assert_eq!(item.get_text("path").unwrap(), format!("/p{i:03}"));
+            assert_eq!(item.get_text("kind"), Some("type"));
+        }
+        fixture.fork(name);
+    }
+    fixture.cleanup();
+}
+
+#[test]
+fn a_winning_file_also_blocks_a_separate_child_in_an_existing_directory() {
+    let fixture = seeded("f057-existing-parent");
+    sides(
+        &fixture,
+        (
+            "r",
+            vec![write("/nm/inner", "kept\n"), write("/nm/drop", "drop\n")],
+        ),
+        ("l", vec![rm("/nm"), write("/nm", "file\n")]),
+    );
+    let refused = merge(&fixture, "split", Some(bare(&["/nm/inner", "/nm"])))
+        .expect_err("the inner unit needs a directory");
+    assert_eq!(refused.code, "Conflict");
+    assert_eq!(refused.detail.get("paths"), Some(&bare(&["/nm"])));
+    // A separate rule that retains no change must not block the replacement.
+    let reply = merge(&fixture, "whole", Some(bare(&["/nm/a", "/nm"]))).unwrap();
+    assert_eq!(units_of(&reply)[0].get_text("kept"), Some("ours"));
+    assert_eq!(read(&fixture, "whole", "/nm").as_deref(), Some("file\n"));
+    fixture.cleanup();
+}
+
+#[test]
+fn an_unchanged_file_is_still_required_when_its_group_wins() {
+    let fixture = seeded("f057-group-parent");
+    sides(
+        &fixture,
+        ("r", vec![write("/nm/drop", "drop\n")]),
+        ("l", vec![rm("/nm"), write("/nm", "file\n")]),
+    );
+    fixture.apply("r", vec![write("/marker", "latest\n")]);
+    // The marker gives r the entire group, including the original /nm/a.
+    let inner = group("inner", &["/nm/a", "/marker"]);
+    let rules = SdkValue::List(vec![inner, text("/nm")]);
+    let refused = merge(&fixture, "m", Some(rules)).expect_err("a file cannot hold a group member");
+    assert_eq!(refused.code, "Conflict");
+    assert_eq!(refused.detail.get("paths"), Some(&bare(&["/nm"])));
+    let units = units_of(&refused.detail);
+    assert_eq!(units[0].get_text("kept"), Some("theirs"));
+    assert_eq!(units[1].get_text("kept"), Some("ours"));
+    fixture.cleanup();
+}
+
+#[test]
+fn a_discarded_directory_restores_the_file_and_its_outside_link() {
+    let fixture = seeded("f057-revert-link");
+    sides(
+        &fixture,
+        (
+            "r",
+            vec![mv("/nm/a", "/moved_a"), write("/nm/a/drop", "drop\n")],
+        ),
+        ("l", vec![write("/nm/c", "latest\n")]),
+    );
+    let reply = merge(&fixture, "m", Some(bare(&["/nm/a/keep", "/nm"]))).unwrap();
+    assert_eq!(int(&units_of(&reply)[0], "crossLinks"), 1);
+    assert_eq!(read(&fixture, "m", "/nm/a").as_deref(), Some("a\n"));
+    let merged = view(&fixture, reply.get_text("root").unwrap());
+    let rows = under(&merged, "/nm/a");
+    assert_eq!(rows.len(), 1, "{merged:?}");
+    assert!(rows[0].ends_with(" link=/moved_a"), "{merged:?}");
+    fixture.cleanup();
+}
+
+#[test]
+fn a_new_directory_keeps_only_the_ancestors_of_excluded_paths() {
+    let fixture = seeded("f057-new-exclusion");
+    sides(
+        &fixture,
+        (
+            "r",
+            vec![
+                write("/pkg/deep/keep", "kept\n"),
+                write("/pkg/deep/drop", "drop\n"),
+                write("/pkg/unused/drop", "drop\n"),
+            ],
+        ),
+        ("l", vec![write("/pkg/outer", "outer\n")]),
+    );
+    let units = SdkValue::List(vec![group("tree", &["/pkg", "!/pkg/deep/keep"])]);
+    let reply = merge(&fixture, "m", Some(units)).unwrap();
+    assert_eq!(units_of(&reply)[0].get_text("kept"), Some("ours"));
+    assert_eq!(
+        read(&fixture, "m", "/pkg/deep/keep").as_deref(),
+        Some("kept\n")
+    );
+    let merged = view(&fixture, reply.get_text("root").unwrap());
+    assert!(under(&merged, "/pkg/deep/drop").is_empty(), "{merged:?}");
+    assert!(under(&merged, "/pkg/unused").is_empty(), "{merged:?}");
+    fixture.cleanup();
+}
+
+#[test]
+fn a_deleted_directory_keeps_a_winning_groups_unchanged_member() {
+    let fixture = seeded("f057-deleted-group");
+    sides(
+        &fixture,
+        ("r", vec![write("/src/drop", "drop\n")]),
+        ("l", vec![rm("/src")]),
+    );
+    fixture.apply("r", vec![write("/marker", "latest\n")]);
+    let config = group("config", &["/src/s", "/marker"]);
+    let reply = merge(
+        &fixture,
+        "m",
+        Some(SdkValue::List(vec![config, text("/src")])),
+    )
+    .unwrap();
+    assert_eq!(units_of(&reply)[0].get_text("kept"), Some("theirs"));
+    assert_eq!(units_of(&reply)[1].get_text("kept"), Some("ours"));
+    assert_eq!(read(&fixture, "m", "/src/s").as_deref(), Some("1\n2\n3\n"));
+    let tree = view(&fixture, reply.get_text("root").unwrap());
+    assert_eq!(under(&tree, "/src").len(), 2, "{tree:?}");
+    fixture.cleanup();
+}
+
+#[test]
+fn a_deleted_directory_keeps_a_winning_edit() {
+    let fixture = seeded("f057-deleted-edit");
+    sides(
+        &fixture,
+        ("r", vec![write("/src/drop", "drop\n")]),
+        ("l", vec![rm("/src")]),
+    );
+    fixture.apply("r", vec![write("/src/s", "edited\n")]);
+    let reply = merge(&fixture, "m", Some(bare(&["/src/s", "/src"]))).unwrap();
+    assert_eq!(units_of(&reply)[0].get_text("kept"), Some("theirs"));
+    assert_eq!(units_of(&reply)[1].get_text("kept"), Some("ours"));
+    assert_eq!(read(&fixture, "m", "/src/s").as_deref(), Some("edited\n"));
+    let tree = view(&fixture, reply.get_text("root").unwrap());
+    assert_eq!(under(&tree, "/src").len(), 2, "{tree:?}");
+    fixture.cleanup();
+}
+
+#[test]
+fn a_file_blocks_a_winning_child_added_only_on_the_other_side() {
+    let fixture = seeded("f057-blocked-new");
+    sides(
+        &fixture,
+        (
+            "l",
+            vec![
+                rm("/src"),
+                write("/src", "plain\n"),
+                write("/marker", "L\n"),
+            ],
+        ),
+        ("r", vec![write("/src/new", "R\n")]),
+    );
+    let config = group("config", &["/src/new", "/marker"]);
+    let refused = merge(&fixture, "m", Some(SdkValue::List(vec![config]))).unwrap_err();
+    assert_eq!(refused.code, "Conflict");
+    assert_eq!(refused.detail.get("paths"), Some(&bare(&["/src"])));
+    assert_eq!(
+        units_of(&refused.detail)[0].get_text("kept"),
+        Some("theirs")
+    );
+    fixture.fork("m");
+    fixture.cleanup();
+}
+
+#[test]
+fn an_excluded_edit_under_a_replacement_still_uses_lww() {
+    let fixture = seeded("f057-excluded-lww");
+    sides(
+        &fixture,
+        (
+            "r",
+            vec![write("/src/s", "earlier\n"), write("/src/t", "changed\n")],
+        ),
+        (
+            "l",
+            vec![
+                rm("/src"),
+                write("/src", "plain\n"),
+                write("/.lww", "/src/s\n"),
+            ],
+        ),
+    );
+    let outer = group("outer", &["/src", "!/src/s"]);
+    let reply = merge(&fixture, "m", Some(SdkValue::List(vec![outer]))).unwrap();
+    assert_eq!(units_of(&reply)[0].get_text("kept"), Some("ours"));
+    assert_eq!(read(&fixture, "m", "/src").as_deref(), Some("plain\n"));
+    let Some(SdkValue::List(lww)) = reply.get("lww") else {
+        panic!("{reply:?}");
+    };
+    assert_eq!(lww.len(), 1);
+    assert_eq!(lww[0].get_text("path"), Some("/src/s"));
+    fixture.cleanup();
+}
+
+#[test]
+fn a_deleted_file_leaves_room_for_an_independent_new_child() {
+    let fixture = seeded("f057-deleted-file");
+    let inner = "/top.txt/inner";
+    sides(
+        &fixture,
+        ("r", vec![rm("/top.txt"), write(inner, "kept\n")]),
+        ("l", vec![rm("/top.txt")]),
+    );
+    let rules = bare(&[inner, "/top.txt"]);
+    let reply = merge(&fixture, "m", Some(rules.clone())).unwrap();
+    assert_eq!(units_of(&reply).len(), 1);
+    assert_eq!(units_of(&reply)[0].get_text("kept"), Some("ours"));
+    assert_eq!(read(&fixture, "m", inner).as_deref(), Some("kept\n"));
+    fixture.apply("l", vec![write("/.lww", "/top.txt\n")]);
+    merge(&fixture, "with-rule", Some(rules)).unwrap();
+    assert_eq!(
+        read(&fixture, "with-rule", inner).as_deref(),
+        Some("kept\n")
+    );
+    let reply = merge(&fixture, "whole", Some(bare(&["/top.txt"]))).unwrap();
+    let tree = view(&fixture, reply.get_text("root").unwrap());
+    assert!(under(&tree, "/top.txt").is_empty(), "{tree:?}");
+    fixture.cleanup();
+}
+
+#[test]
+fn a_late_file_deletion_cannot_hide_a_winning_child_through_lww() {
+    let fixture = seeded("f057-late-delete");
+    let inner = "/top.txt/inner";
+    sides(
+        &fixture,
+        (
+            "l",
+            vec![write("/marker", "earlier\n"), write("/.lww", "/top.txt\n")],
+        ),
+        ("r", vec![rm("/top.txt"), write(inner, "kept\n")]),
+    );
+    fixture.apply("l", vec![rm("/top.txt")]);
+    let config = group("config", &[inner, "/marker"]);
+    let reply = merge(&fixture, "m", Some(SdkValue::List(vec![config]))).unwrap();
+    assert_eq!(units_of(&reply)[0].get_text("kept"), Some("theirs"));
+    assert_eq!(read(&fixture, "m", inner).as_deref(), Some("kept\n"));
+    fixture.cleanup();
+}
+
+#[test]
+fn deleting_an_ancestor_still_checks_nested_file_replacements() {
+    let fixture = seeded("f057-removed-ancestor");
+    let child = "/src/s/child";
+    sides(
+        &fixture,
+        ("r", vec![rm("/src/s"), write(child, "retained\n")]),
+        ("l", vec![rm("/src"), write("/.lww", "/src/s\n")]),
+    );
+    let reply = merge(&fixture, "m", Some(bare(&[child, "/src"]))).unwrap();
+    assert_eq!(units_of(&reply)[0].get_text("kept"), Some("ours"));
+    assert_eq!(read(&fixture, "m", child).as_deref(), Some("retained\n"));
+    let tree = view(&fixture, reply.get_text("root").unwrap());
+    assert_eq!(under(&tree, "/src").len(), 3, "{tree:?}");
+    fixture.cleanup();
+}
+
+#[test]
+fn a_moved_directory_keeps_its_old_name_and_only_the_separate_new_child() {
+    let fixture = seeded("f057-moved-parent");
+    sides(
+        &fixture,
+        (
+            "r",
+            vec![mv("/nm/lib", "/pkg"), write("/pkg/inner", "kept\n")],
+        ),
+        ("l", vec![write("/pkg/outer", "outer\n")]),
+    );
+    let outer = group("outer", &["/pkg", "/nm/lib"]);
+    let rules = SdkValue::List(vec![text("/pkg/inner"), outer]);
+    let reply = merge(&fixture, "m", Some(rules)).unwrap();
+    assert_eq!(units_of(&reply)[0].get_text("kept"), Some("ours"));
+    assert_eq!(read(&fixture, "m", "/nm/lib/x").as_deref(), Some("x\n"));
+    assert_eq!(read(&fixture, "m", "/pkg/inner").as_deref(), Some("kept\n"));
+    assert_eq!(
+        read(&fixture, "m", "/pkg/outer").as_deref(),
+        Some("outer\n")
+    );
+    let tree = view(&fixture, reply.get_text("root").unwrap());
+    assert_eq!(under(&tree, "/pkg").len(), 3, "{tree:?}");
+    fixture.cleanup();
+}
+
+#[test]
+fn a_restored_directory_preserves_the_deletion_time_of_excluded_children() {
+    let fixture = seeded("f057-excluded-time");
+    sides(
+        &fixture,
+        (
+            "r",
+            vec![write("/src/t", "earlier\n"), write("/src/drop", "drop\n")],
+        ),
+        ("l", vec![rm("/src"), write("/.lww", "/src/t\n")]),
+    );
+    fixture.apply("r", vec![write("/src/s", "latest\n")]);
+    let outer = group("outer", &["/src", "!/src/t"]);
+    let rules = SdkValue::List(vec![text("/src/s"), outer]);
+    let reply = merge(&fixture, "m", Some(rules)).unwrap();
+    let Some(SdkValue::List(lww)) = reply.get("lww") else {
+        panic!("{reply:?}");
+    };
+    assert_eq!(lww.len(), 1);
+    assert_eq!(lww[0].get_text("path"), Some("/src/t"));
+    assert_eq!(lww[0].get_text("kept"), Some("ours"));
+    assert_eq!(lww[0].get("deleted"), Some(&SdkValue::Bool(true)));
+    assert_eq!(read(&fixture, "m", "/src/s").as_deref(), Some("latest\n"));
+    let tree = view(&fixture, reply.get_text("root").unwrap());
+    assert_eq!(under(&tree, "/src").len(), 2, "{tree:?}");
+    fixture.cleanup();
+}
+
+#[test]
+fn a_move_outside_the_only_decided_group_keeps_the_winning_path() {
+    let fixture = seeded("f057-only-lost-move");
+    sides(
+        &fixture,
+        ("l", vec![mv("/src", "/dst"), write("/marker", "early\n")]),
+        ("r", vec![write("/src/new", "kept\n")]),
+    );
+    let rules = SdkValue::List(vec![group("child", &["/src/new", "/marker"])]);
+    let moved = view(&fixture, &root_of(&fixture, "l"));
+    for (name, branch, with, winner) in [("lr", "l", "r", "theirs"), ("rl", "r", "l", "ours")] {
+        let reply = fixture.call(
+            "branch.merge",
+            vec![
+                ("branch", text(branch)),
+                ("with", text(with)),
+                ("name", text(name)),
+                ("units", rules.clone()),
+            ],
+        );
+        assert_eq!(units_of(&reply).len(), 1);
+        assert_eq!(units_of(&reply)[0].get_text("kept"), Some(winner));
+        let tree = view(&fixture, reply.get_text("root").unwrap());
+        assert_eq!(
+            read(&fixture, name, "/src/new").as_deref(),
+            Some("kept\n"),
+            "{tree:?}"
+        );
+        assert_eq!(under(&tree, "/src").len(), 2, "{tree:?}");
+        assert_eq!(under(&tree, "/dst"), under(&moved, "/dst"));
+        assert!(under(&tree, "/marker").is_empty());
+    }
+    fixture.cleanup();
+}
+
+#[test]
+fn a_surviving_lost_directory_keeps_the_time_of_an_excluded_deletion() {
+    let fixture = seeded("f057-existing-excluded-time");
+    // Each orientation loads /.lww from its own destination.
+    sides(
+        &fixture,
+        (
+            "r",
+            vec![write("/.lww", "/src/t\n"), write("/src/t", "earlier\n")],
+        ),
+        ("l", vec![rm("/src/t"), write("/.lww", "/src/t\n")]),
+    );
+    fixture.apply("r", vec![write("/src/s", "latest\n")]);
+    let rules = SdkValue::List(vec![group("outer", &["/src", "!/src/t"])]);
+    for (name, branch, with, winner, deleter) in [
+        ("lr", "l", "r", "theirs", "ours"),
+        ("rl", "r", "l", "ours", "theirs"),
+    ] {
+        let reply = fixture.call(
+            "branch.merge",
+            vec![
+                ("branch", text(branch)),
+                ("with", text(with)),
+                ("name", text(name)),
+                ("units", rules.clone()),
+            ],
+        );
+        assert_eq!(units_of(&reply)[0].get_text("kept"), Some(winner));
+        assert_eq!(read(&fixture, name, "/src/s").as_deref(), Some("latest\n"));
+        let Some(SdkValue::List(lww)) = reply.get("lww") else {
+            panic!("{reply:?}")
+        };
+        assert_eq!(lww.len(), 1);
+        assert_eq!(lww[0].get_text("path"), Some("/src/t"));
+        assert_eq!(lww[0].get_text("kept"), Some(deleter), "{lww:?}");
+        assert_eq!(lww[0].get("deleted"), Some(&SdkValue::Bool(true)));
+        assert!(under(&view(&fixture, reply.get_text("root").unwrap()), "/src/t").is_empty());
+    }
+    fixture.cleanup();
+}
+
+#[test]
+fn a_recreated_directory_keeps_the_time_of_an_excluded_deletion() {
+    let fixture = seeded("f057-recreated-excluded-time");
+    // Each orientation loads /.lww from its own destination.
+    sides(
+        &fixture,
+        (
+            "r",
+            vec![write("/.lww", "/src/t\n"), write("/src/t", "earlier\n")],
+        ),
+        ("l", vec![rm("/src"), write("/.lww", "/src/t\n")]),
+    );
+    fixture.apply("l", vec![write("/src/drop", "recreate\n")]);
+    fixture.apply("r", vec![write("/src/s", "latest\n")]);
+    let rules = SdkValue::List(vec![group("outer", &["/src", "!/src/t"])]);
+    for (name, branch, with, winner, deleter) in [
+        ("lr", "l", "r", "theirs", "ours"),
+        ("rl", "r", "l", "ours", "theirs"),
+    ] {
+        let reply = fixture.call(
+            "branch.merge",
+            vec![
+                ("branch", text(branch)),
+                ("with", text(with)),
+                ("name", text(name)),
+                ("units", rules.clone()),
+            ],
+        );
+        assert_eq!(units_of(&reply)[0].get_text("kept"), Some(winner));
+        assert_eq!(read(&fixture, name, "/src/s").as_deref(), Some("latest\n"));
+        assert_eq!(read(&fixture, name, "/src/drop"), None);
+        let Some(SdkValue::List(lww)) = reply.get("lww") else {
+            panic!("{reply:?}")
+        };
+        assert_eq!(lww.len(), 1);
+        assert_eq!(lww[0].get_text("path"), Some("/src/t"));
+        assert_eq!(lww[0].get_text("kept"), Some(deleter), "{lww:?}");
+        assert_eq!(lww[0].get("deleted"), Some(&SdkValue::Bool(true)));
+        assert!(under(&view(&fixture, reply.get_text("root").unwrap()), "/src/t").is_empty());
+    }
+    fixture.cleanup();
+}
+
+#[test]
+fn nested_losing_moves_keep_only_directories_with_a_surviving_child() {
+    let fixture = Fixture::new("f057-nested-lost-move", |source| {
+        for d in ["a", "z"] {
+            let path = source.join("src").join(d);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("keep"), d).unwrap();
+        }
+        5
+    });
+    sides(
+        &fixture,
+        ("l", vec![mv("/src", "/pkg")]),
+        ("r", vec![write("/pkg/outer", "later\n")]),
+    );
+    let outer = group("outer", &["/src", "/pkg"]);
+    let rules = SdkValue::List(vec![text("/pkg/z/keep"), outer]);
+    let reply = merge(&fixture, "m", Some(rules)).unwrap();
+    assert_eq!(units_of(&reply)[0].get_text("kept"), Some("theirs"));
+    assert_eq!(read(&fixture, "m", "/src/a/keep").as_deref(), Some("a"));
+    assert_eq!(read(&fixture, "m", "/src/z/keep").as_deref(), Some("z"));
+    assert_eq!(read(&fixture, "m", "/pkg/z/keep").as_deref(), Some("z"));
+    assert_eq!(
+        read(&fixture, "m", "/pkg/outer").as_deref(),
+        Some("later\n")
+    );
+    let tree = view(&fixture, reply.get_text("root").unwrap());
+    assert!(under(&tree, "/pkg/a").is_empty(), "{tree:?}");
+    fixture.cleanup();
+}
+
+#[test]
+fn a_winning_directory_move_does_not_redirect_a_separate_new_child() {
+    let fixture = seeded("f057-move-away");
+    sides(
+        &fixture,
+        (
+            "r",
+            vec![write("/src/new", "kept\n"), write("/src/drop", "drop\n")],
+        ),
+        ("l", vec![mv("/src", "/dst"), write("/marker", "earlier\n")]),
+    );
+    fixture.apply("r", vec![write("/marker", "latest\n")]);
+    let inner = group("inner", &["/src/new", "/marker"]);
+    let outer = group("outer", &["/src", "/dst"]);
+    let rules = SdkValue::List(vec![inner, outer]);
+    let reply = merge(&fixture, "m", Some(rules)).unwrap();
+    assert_eq!(units_of(&reply)[0].get_text("kept"), Some("theirs"));
+    assert_eq!(units_of(&reply)[1].get_text("kept"), Some("ours"));
+    assert_eq!(read(&fixture, "m", "/src/new").as_deref(), Some("kept\n"));
+    let tree = view(&fixture, reply.get_text("root").unwrap());
+    assert_eq!(under(&tree, "/src").len(), 2, "{tree:?}");
+    assert_eq!(
+        under(&tree, "/dst"),
+        under(&view(&fixture, &root_of(&fixture, "l")), "/dst")
+    );
+    fixture.cleanup();
+}
+
+#[test]
+fn a_file_removed_at_its_old_name_on_both_sides_keeps_the_winning_bytes() {
+    let fixture = seeded("f057-moved-value");
+    let path = "/pkg/inner";
+    sides(
+        &fixture,
+        ("r", vec![write("/pkg/drop", "drop\n"), mv("/src/s", path)]),
+        (
+            "l",
+            vec![
+                rm("/src/s"),
+                write(path, "left\n"),
+                write("/pkg/outer", "outer\n"),
+            ],
+        ),
+    );
+    fixture.apply("r", vec![write(path, "right\n")]);
+    let outer = group("outer", &["/src/s", "/pkg"]);
+    let rules = SdkValue::List(vec![text(path), outer]);
+    let reply = merge(&fixture, "m", Some(rules)).unwrap();
+    assert_eq!(units_of(&reply)[0].get_text("kept"), Some("theirs"));
+    assert_eq!(units_of(&reply)[1].get_text("kept"), Some("ours"));
+    assert_eq!(int(&units_of(&reply)[1], "crossLinks"), 0);
+    assert_eq!(read(&fixture, "m", path).as_deref(), Some("right\n"));
+    assert_eq!(
+        read(&fixture, "m", "/pkg/outer").as_deref(),
+        Some("outer\n")
+    );
+    let tree = view(&fixture, reply.get_text("root").unwrap());
+    assert!(under(&tree, "/src/s").is_empty(), "{tree:?}");
+    fixture.cleanup();
+}
+
+#[test]
+fn an_excluded_addition_cannot_replace_a_file_that_won_its_unit() {
+    let fixture = seeded("f057-kept-file");
+    sides(
+        &fixture,
+        (
+            "r",
+            vec![rm("/top.txt"), write("/top.txt/inner", "child\n")],
+        ),
+        ("l", vec![write("/marker", "latest\n")]),
+    );
+    let unit = group("outer", &["/top.txt", "!/top.txt/inner", "/marker"]);
+    let refused = merge(&fixture, "m", Some(SdkValue::List(vec![unit]))).unwrap_err();
+    assert_eq!(refused.code, "Conflict");
+    assert_eq!(refused.detail.get("paths"), Some(&bare(&["/top.txt"])));
+    fixture.fork("m");
+    fixture.cleanup();
+}
+
+#[test]
+fn new_children_at_a_winning_move_destination_join_the_moved_contents() {
+    let fixture = seeded("f057-move-to");
+    let inner = "/dst/new";
+    sides(
+        &fixture,
+        (
+            "r",
+            vec![write(inner, "new\n"), write("/dst/drop", "drop\n")],
+        ),
+        ("l", vec![mv("/src", "/dst")]),
+    );
+    let outer = group("outer", &["/src", "/dst"]);
+    let rules = SdkValue::List(vec![text(inner), outer]);
+    let reply = merge(&fixture, "m", Some(rules)).unwrap();
+    assert_eq!(read(&fixture, "m", inner).as_deref(), Some("new\n"));
+    assert_eq!(read(&fixture, "m", "/dst/s").as_deref(), Some("1\n2\n3\n"));
+    assert_eq!(read(&fixture, "m", "/dst/t").as_deref(), Some("t\n"));
+    let tree = view(&fixture, reply.get_text("root").unwrap());
+    assert_eq!(under(&tree, "/dst").len(), 4, "{tree:?}");
+    assert!(under(&tree, "/src").is_empty(), "{tree:?}");
+    fixture.cleanup();
+}
+
+#[test]
+fn two_new_aliases_of_one_inode_cannot_take_opposite_edits() {
+    let fixture = Fixture::new("f057-new-aliases", |source| {
+        fs::write(source.join("old"), "base\n").unwrap();
+        fs::hard_link(source.join("old"), source.join("common")).unwrap();
+        fs::write(source.join(".lww"), "*\n").unwrap();
+        3
+    });
+    sides(
+        &fixture,
+        (
+            "l",
+            vec![
+                mv("/old", "/a"),
+                write("/a", "left\n"),
+                write("/mr", "early"),
+            ],
+        ),
+        (
+            "r",
+            vec![
+                mv("/old", "/b"),
+                write("/b", "right\n"),
+                write("/ml", "early"),
+            ],
+        ),
+    );
+    fixture.apply("l", vec![write("/ml", "late")]);
+    fixture.apply("r", vec![write("/mr", "late")]);
+    let rules = SdkValue::List(vec![group("a", &["/a", "/ml"]), group("b", &["/b", "/mr"])]);
+    for (name, branch, with) in [("lr", "l", "r"), ("rl", "r", "l")] {
+        let refusal = fixture
+            .try_call(
+                "branch.merge",
+                vec![
+                    ("branch", text(branch)),
+                    ("with", text(with)),
+                    ("name", text(name)),
+                    ("units", rules.clone()),
+                ],
+            )
+            .expect_err("two chosen aliases must conflict before .lww");
+        assert_eq!(refusal.code, "Conflict");
+        let Some(SdkValue::List(conflicts)) = refusal.detail.get("conflicts") else {
+            panic!("{refusal:?}");
+        };
+        assert_eq!(int(&refusal.detail, "total"), 1);
+        assert_eq!(conflicts[0].get_text("kind"), Some("content"));
+        assert!(matches!(conflicts[0].get_text("path"), Some("/a" | "/b")));
+        assert_eq!(refusal.detail.get("lww"), Some(&bare(&[])));
+        fixture.fork(name);
+    }
+    assert_eq!(read(&fixture, "l", "/common").as_deref(), Some("left\n"));
+    assert_eq!(read(&fixture, "r", "/common").as_deref(), Some("right\n"));
+    fixture.cleanup();
+}
+
+#[test]
+fn competing_units_cannot_assign_two_values_to_the_same_hard_link() {
+    let fixture = seeded("f057-link-disagree");
+    sides(
+        &fixture,
+        ("l", vec![write("/nm/hl", "left\n")]),
+        ("r", vec![write("/nm/hl", "right\n")]),
+    );
+    fixture.apply("l", vec![write("/nm/a", "latest\n")]);
+    let outer = group("outer", &["/nm", "/out/hl"]);
+    let rules = SdkValue::List(vec![text("/nm/hl"), outer]);
+    let refused = merge(&fixture, "m", Some(rules)).unwrap_err();
+    assert_eq!(refused.code, "Conflict");
+    assert_eq!(
+        units_of(&refused.detail)[0].get_text("kept"),
+        Some("theirs")
+    );
+    assert_eq!(units_of(&refused.detail)[1].get_text("kept"), Some("ours"));
+    assert_eq!(read(&fixture, "l", "/out/hl").as_deref(), Some("left\n"));
+    assert_eq!(read(&fixture, "r", "/out/hl").as_deref(), Some("right\n"));
+    fixture.fork("m");
+    fixture.cleanup();
+}
+
+#[test]
+fn deleting_a_replaced_link_keeps_outside_edits() {
+    let fixture = seeded("f057-link-removed");
+    sides(
+        &fixture,
+        (
+            "r",
+            vec![
+                rm("/nm/hl"),
+                write("/nm/hl/drop", "drop\n"),
+                write("/out/hl", "outside\n"),
+            ],
+        ),
+        ("l", vec![rm("/nm/hl"), write("/nm/c", "latest\n")]),
+    );
+    let reply = merge(&fixture, "m", Some(bare(&["/nm/hl/keep", "/nm"]))).unwrap();
+    assert_eq!(int(&units_of(&reply)[0], "crossLinks"), 0);
+    assert_eq!(read(&fixture, "m", "/out/hl").as_deref(), Some("outside\n"));
+    let tree = view(&fixture, reply.get_text("root").unwrap());
+    assert!(under(&tree, "/nm/hl").is_empty(), "{tree:?}");
+    fixture.cleanup();
+}
+
+#[test]
+fn an_excluded_deletion_keeps_its_time_when_the_directory_loses() {
+    let fixture = seeded("f057-time-rebuilt");
+    sides(
+        &fixture,
+        ("r", vec![write("/src/t", "earlier\n")]),
+        ("l", vec![rm("/src"), write("/.lww", "/src/t\n")]),
+    );
+    fixture.apply("r", vec![write("/src/s", "latest\n")]);
+    let outer = group("outer", &["/src", "!/src/t"]);
+    let reply = merge(&fixture, "m", Some(SdkValue::List(vec![outer]))).unwrap();
+    assert_eq!(units_of(&reply)[0].get_text("kept"), Some("theirs"));
+    assert_eq!(read(&fixture, "m", "/src/s").as_deref(), Some("latest\n"));
+    let Some(SdkValue::List(lww)) = reply.get("lww") else {
+        panic!("{reply:?}");
+    };
+    assert_eq!(lww[0].get_text("kept"), Some("ours"));
+    assert_eq!(lww[0].get("deleted"), Some(&SdkValue::Bool(true)));
+    assert!(under(&view(&fixture, reply.get_text("root").unwrap()), "/src/t").is_empty());
+    fixture.cleanup();
+}
+
+#[test]
+fn a_replaced_source_and_destination_do_not_redirect_the_inner_unit() {
+    let fixture = seeded("f057-replaced-move");
+    sides(
+        &fixture,
+        (
+            "r",
+            vec![write("/src/new", "kept\n"), write("/src/drop", "drop\n")],
+        ),
+        (
+            "l",
+            vec![
+                rm("/lib"),
+                mv("/src", "/lib"),
+                write("/src/fresh", "fresh\n"),
+                write("/marker", "earlier\n"),
+            ],
+        ),
+    );
+    fixture.apply("r", vec![write("/marker", "latest\n")]);
+    let inner = group("inner", &["/src/new", "/marker"]);
+    let outer = group("outer", &["/src", "/lib"]);
+    let reply = merge(&fixture, "m", Some(SdkValue::List(vec![inner, outer]))).unwrap();
+    assert_eq!(read(&fixture, "m", "/src/new").as_deref(), Some("kept\n"));
+    assert_eq!(
+        read(&fixture, "m", "/src/fresh").as_deref(),
+        Some("fresh\n")
+    );
+    let tree = view(&fixture, reply.get_text("root").unwrap());
+    assert_eq!(
+        under(&tree, "/lib"),
+        under(&view(&fixture, &root_of(&fixture, "l")), "/lib")
+    );
+    assert_eq!(under(&tree, "/src").len(), 3, "{tree:?}");
+    fixture.cleanup();
+}
+
+#[test]
+fn moving_a_directory_out_of_a_deleted_ancestor_keeps_the_inner_path() {
+    let fixture = seeded("f057-nested-move");
+    sides(
+        &fixture,
+        (
+            "r",
+            vec![write("/nm/lib/new", "kept\n"), write("/nm/drop", "drop\n")],
+        ),
+        (
+            "l",
+            vec![
+                mv("/nm/lib", "/dst"),
+                rm("/nm"),
+                write("/marker", "earlier\n"),
+            ],
+        ),
+    );
+    fixture.apply("r", vec![write("/marker", "latest\n")]);
+    let inner = group("inner", &["/nm/lib/new", "/marker"]);
+    let outer = group("outer", &["/nm", "/dst"]);
+    let reply = merge(&fixture, "m", Some(SdkValue::List(vec![inner, outer]))).unwrap();
+    assert_eq!(
+        read(&fixture, "m", "/nm/lib/new").as_deref(),
+        Some("kept\n")
+    );
+    let tree = view(&fixture, reply.get_text("root").unwrap());
+    assert_eq!(
+        under(&tree, "/dst"),
+        under(&view(&fixture, &root_of(&fixture, "l")), "/dst")
+    );
+    assert_eq!(under(&tree, "/nm").len(), 3, "{tree:?}");
+    fixture.cleanup();
+}
+
+#[test]
+fn removing_one_name_does_not_hide_competing_hard_link_decisions() {
+    let fixture = seeded("f057-link-split");
+    sides(
+        &fixture,
+        ("l", vec![write("/nm/hl", "left\n")]),
+        ("r", vec![rm("/nm/hl"), write("/out/hl", "right\n")]),
+    );
+    fixture.apply("l", vec![write("/nm/a", "latest\n")]);
+    let refused = merge(&fixture, "m", Some(bare(&["/out/hl", "/nm"]))).unwrap_err();
+    assert_eq!(refused.code, "Conflict");
+    assert_eq!(
+        units_of(&refused.detail)[0].get_text("kept"),
+        Some("theirs")
+    );
+    assert_eq!(units_of(&refused.detail)[1].get_text("kept"), Some("ours"));
+    fixture.fork("m");
+    fixture.cleanup();
+}
+
+#[test]
+fn a_winning_file_moved_to_the_root_keeps_its_edits() {
+    let fixture = seeded("f057-move-root");
+    sides(
+        &fixture,
+        ("r", vec![mv("/src/s", "/x")]),
+        ("l", vec![rm("/src/s"), write("/x", "left\n")]),
+    );
+    fixture.apply("r", vec![write("/x", "right\n")]);
+    let reply = merge(&fixture, "m", Some(bare(&["/x", "/src/s"]))).unwrap();
+    assert_eq!(read(&fixture, "m", "/x").as_deref(), Some("right\n"));
+    let tree = view(&fixture, reply.get_text("root").unwrap());
+    assert!(under(&tree, "/src/s").is_empty(), "{tree:?}");
+    fixture.cleanup();
+}
+
+#[test]
+fn a_move_cannot_assign_conflicting_edits_to_one_inode() {
+    let fixture = seeded("f057-moved-edits");
+    sides(
+        &fixture,
+        ("r", vec![write("/src/drop", "drop\n")]),
+        ("l", vec![mv("/src", "/dst"), write("/dst/s", "left\n")]),
+    );
+    fixture.apply("r", vec![write("/src/s", "right\n")]);
+    let outer = group("outer", &["/src", "/dst"]);
+    let rules = SdkValue::List(vec![text("/src/s"), outer]);
+    let refused = merge(&fixture, "m", Some(rules)).unwrap_err();
+    assert_eq!(refused.code, "Conflict");
+    assert_eq!(
+        units_of(&refused.detail)[0].get_text("kept"),
+        Some("theirs")
+    );
+    assert_eq!(units_of(&refused.detail)[1].get_text("kept"), Some("ours"));
+    fixture.fork("m");
+    fixture.cleanup();
+}
+
+#[test]
+fn renaming_one_link_cannot_hide_competing_unit_decisions() {
+    let fixture = seeded("f057-move-linked");
+    sides(
+        &fixture,
+        (
+            "r",
+            vec![mv("/nm/hl", "/moved"), write("/moved", "right\n")],
+        ),
+        ("l", vec![write("/out/hl", "left\n")]),
+    );
+    fixture.apply("r", vec![write("/marker", "latest\n")]);
+    let inner = group("inner", &["/nm/hl", "/moved", "/marker"]);
+    let rules = SdkValue::List(vec![inner, text("/out/hl")]);
+    let refused = merge(&fixture, "m", Some(rules)).unwrap_err();
+    assert_eq!(refused.code, "Conflict");
+    assert_eq!(
+        units_of(&refused.detail)[0].get_text("kept"),
+        Some("theirs")
+    );
+    assert_eq!(units_of(&refused.detail)[1].get_text("kept"), Some("ours"));
+    fixture.fork("m");
+    fixture.cleanup();
+}
+
+#[test]
 fn a_hard_link_across_the_boundary_takes_the_units_value() {
     let fixture = seeded("f057-link");
     // Ours edits the file through its outside name; theirs wins the unit.

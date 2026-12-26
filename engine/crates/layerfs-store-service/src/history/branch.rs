@@ -15,8 +15,8 @@ use crate::store::{CommitError, Store};
 use layerfs_content::{
     filesystem::FilesystemRootId,
     merge::{
-        merge_roots, stamp_branch_merge, stamp_publication, MergeInput, MergeTimeContext,
-        MergeUnit, RulesFrom, Units,
+        merge_roots, stamp_branch_merge, stamp_publication, Conflict, LwwDecision, MergeInput,
+        MergeTimeContext, MergeUnit, RulesFrom, UnitReport, Units,
     },
 };
 use layerfs_history::{
@@ -24,7 +24,7 @@ use layerfs_history::{
     CommitMeta, CommitRecord, CommitVia, ForkRequest, ForkSource, HistoryError, LayerId,
     LayerStackRecord, MergeCommit, MergeHead, MergeSide, NodeId, Relation, MAXIMUM_PAGE_RECORDS,
 };
-use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_protocol::sdk::{self, SdkRefusal, SdkValue};
 use layerfs_vfs::InodeSerials;
 use std::sync::Arc;
 
@@ -34,20 +34,12 @@ pub const MAIN: &str = "main";
 /// Serials one merge reservation takes.
 const MERGE_SERIALS: u64 = 64;
 
-/// The conflicting paths a merge's `Conflict` names in `paths`, in order:
-/// the call surface's inline list (its first 20), whatever the byte window
-/// of `conflicts` held; `total` counts them all.
-const CONFLICT_PATHS: usize = 20;
-
 /// One merge side by name.
 fn side(
     store: &Arc<Store>,
     stack: &LayerStackRecord,
     name: &str,
-) -> Result<
-    (MergeSide, NodeId, Option<layerfs_history::BranchRecord>),
-    layerfs_protocol::sdk::SdkRefusal,
-> {
+) -> Result<(MergeSide, NodeId, Option<layerfs_history::BranchRecord>), SdkRefusal> {
     if name == MAIN {
         return Ok((MergeSide::Main, NodeId::Layer(stack.head_layer), None));
     }
@@ -416,12 +408,69 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
             policy,
             capacities: &capacities,
         };
+        let conflict = |conflicts: &[Conflict],
+                        total: usize,
+                        lww: &[LwwDecision],
+                        reports: &[UnitReport],
+                        commented: &[&str]| {
+            let hint = match commented {
+                [] => String::new(),
+                [pattern, rest @ ..] => format!(
+                    "; /.lww rule `{pattern}`{} holds a `#` after whitespace, which is part of \
+                     its pattern: a comment must be a whole line",
+                    match rest.len() {
+                        0 => String::new(),
+                        more => format!(" and {more} more"),
+                    }
+                ),
+            };
+            refuse(
+                "Conflict",
+                format!("{left} + {right} conflict in {total} file(s); nothing changed{hint}"),
+                SdkValue::map([
+                    ("sources", sources.clone()),
+                    ("mergeBase", SdkValue::text(node_text(base_node))),
+                    ("conflicts", sdk::conflicts(conflicts)),
+                    ("paths", sdk::conflict_paths(conflicts)),
+                    (
+                        "total",
+                        SdkValue::Int(i64::try_from(total).unwrap_or(i64::MAX)),
+                    ),
+                    ("lww", sdk::lww(lww)),
+                    (
+                        "lwwComments",
+                        SdkValue::List(commented.iter().map(|p| SdkValue::text(*p)).collect()),
+                    ),
+                    (
+                        "conflictsTruncated",
+                        SdkValue::Bool(
+                            total > conflicts.len() || sdk::conflicts_truncated(conflicts),
+                        ),
+                    ),
+                    ("lwwTruncated", SdkValue::Bool(sdk::lww_truncated(lww))),
+                    ("units", sdk::units(reports)),
+                    (
+                        "unitsTruncated",
+                        SdkValue::Bool(sdk::units_truncated(reports)),
+                    ),
+                ]),
+            )
+        };
         if !admitted.is_empty() {
             let units = crate::telemetry::timed("branch.merge.units", |timing| {
                 super::merge_units::decide(
                     store, &save, &hints, &admitted, &sides, &mut fresh, timing,
                 )
             })?;
+            if units.total != 0 {
+                return Err(conflict(
+                    &units.conflicts,
+                    units.total,
+                    &[],
+                    &units.reports,
+                    &[],
+                ));
+            }
             (sides.ours, sides.theirs, decided) = (units.ours, units.theirs, units.reports);
         }
         let input = MergeInput {
@@ -456,7 +505,6 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
             (None, None) => args::content(error),
         })?;
         store.note_merge(&merged);
-        let lww = layerfs_protocol::sdk::lww(&merged.lww);
         if !merged.clean() {
             // Nothing is created: the unfinished Save is dropped.
             drop(save);
@@ -465,63 +513,12 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
             let commented = (merged.rules.as_ref())
                 .map(|loaded| loaded.rules().trailing_comments())
                 .unwrap_or_default();
-            let hint = match commented.as_slice() {
-                [] => String::new(),
-                [pattern, rest @ ..] => format!(
-                    "; /.lww rule `{pattern}`{} holds a `#` after whitespace, which is part of \
-                     its pattern: a comment must be a whole line",
-                    match rest.len() {
-                        0 => String::new(),
-                        more => format!(" and {more} more"),
-                    }
-                ),
-            };
-            return Err(refuse(
-                "Conflict",
-                format!(
-                    "{left} + {right} conflict in {} file(s); nothing changed{hint}",
-                    merged.conflicts.len()
-                ),
-                SdkValue::map([
-                    ("sources", sources),
-                    ("mergeBase", SdkValue::text(node_text(base_node))),
-                    (
-                        "conflicts",
-                        layerfs_protocol::sdk::conflicts(&merged.conflicts),
-                    ),
-                    (
-                        "paths",
-                        SdkValue::List(
-                            (merged.conflicts.iter().take(CONFLICT_PATHS))
-                                .map(|conflict| SdkValue::text(&conflict.path))
-                                .collect(),
-                        ),
-                    ),
-                    (
-                        "total",
-                        SdkValue::Int(i64::try_from(merged.conflicts.len()).unwrap_or(i64::MAX)),
-                    ),
-                    ("lww", lww),
-                    (
-                        "lwwComments",
-                        SdkValue::List(commented.iter().map(|p| SdkValue::text(*p)).collect()),
-                    ),
-                    (
-                        "conflictsTruncated",
-                        SdkValue::Bool(layerfs_protocol::sdk::conflicts_truncated(
-                            &merged.conflicts,
-                        )),
-                    ),
-                    (
-                        "lwwTruncated",
-                        SdkValue::Bool(layerfs_protocol::sdk::lww_truncated(&merged.lww)),
-                    ),
-                    ("units", layerfs_protocol::sdk::units(&decided)),
-                    (
-                        "unitsTruncated",
-                        SdkValue::Bool(layerfs_protocol::sdk::units_truncated(&decided)),
-                    ),
-                ]),
+            return Err(conflict(
+                &merged.conflicts,
+                merged.conflicts.len(),
+                &merged.lww,
+                &decided,
+                &commented,
             ));
         }
         (merged.root, merged.lww, Some(base_root), merged.rules)
@@ -567,8 +564,8 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
         .saturating_mul(1000)
         .saturating_add(i64::from(stamped.stamped_time.1 / 1_000_000));
     let merged_root = stamped.root;
-    let lww = layerfs_protocol::sdk::lww(&decisions);
-    let lww_truncated = layerfs_protocol::sdk::lww_truncated(&decisions);
+    let lww = sdk::lww(&decisions);
+    let lww_truncated = sdk::lww_truncated(&decisions);
     let known = store.logical_size(ln).map_err(history)?;
     let saved = save.finish().map_err(args::failed)?;
     store.note_save(&saved);
@@ -662,10 +659,10 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
         ("lww", lww),
         ("conflictsTruncated", SdkValue::Bool(false)),
         ("lwwTruncated", SdkValue::Bool(lww_truncated)),
-        ("units", layerfs_protocol::sdk::units(&decided)),
+        ("units", sdk::units(&decided)),
         (
             "unitsTruncated",
-            SdkValue::Bool(layerfs_protocol::sdk::units_truncated(&decided)),
+            SdkValue::Bool(sdk::units_truncated(&decided)),
         ),
     ]))
 }

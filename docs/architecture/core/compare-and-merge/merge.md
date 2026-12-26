@@ -139,7 +139,7 @@ come from one side: `RulesFrom::Ours` for `branch.merge`,
 
 | Syntax | Meaning |
 | --- | --- |
-| `#` at the start of a line | comment. As in gitignore, a `#` later in a line is part of the pattern, so `*.json # note` matches nothing; a `branch.merge` Conflict names such rules in its message and as `lwwComments` (#1149) |
+| `#` at the start of a line | comment. As in gitignore, a `#` later in a line is part of the pattern, so `*.json # note` matches nothing; a `branch.merge` conflict after loading the rules names such rules in its message and as `lwwComments` (#1149) |
 | `!pattern` | negates: clears an earlier match |
 | trailing `/` | ignored |
 | pattern containing `/` | anchored at the root |
@@ -496,12 +496,14 @@ Merge units let `branch.merge` take a group of paths whole from one side
 ```text
  Units::new(patterns)        reject empty names, duplicates, comments,
         |                    "//", control characters, all-negated units
- unit_changes(base, ours)    per unit: changed paths, latest mtime
- unit_changes(base, theirs)
+ classify_units(base, ours)    changed count and latest mtime per unit
+ classify_units(base, theirs)  directory addition, removal and replacement flags
         |
  decide_units                unit both sides changed: later side wins,
         |                    ours on a tie
- revert_units(loser)         loser's paths in the unit bound as in base
+ revert_units_with_peer      restore lost paths from the base
+        |                    keep ancestors of retained children
+        |                    refuse incompatible parent and child types
         |
  merge_roots(base, ours', theirs')   no text merge or conflict inside
                                      a decided unit
@@ -511,7 +513,15 @@ Merge units let `branch.merge` take a group of paths whole from one side
 | --- | --- |
 | A unit covers every path one of its patterns matches and everything below; the first listed unit wins; the root is in none. | [`units.rs`](../../../../core/crates/layerfs-content/src/merge/rule/units.rs) `unit_of` |
 | A path is changed when added, deleted, or its kind, bytes or metadata differ; a new serial with the same kind, bytes and metadata is not a change. | [`units.rs`](../../../../core/crates/layerfs-content/src/merge/rule/units.rs) `changed` |
-| The revert binds, at every path of a lost unit, what the base binds there. A base directory the side moved elsewhere is rebuilt under a fresh serial; a restored file the side also binds elsewhere keeps one serial and counts as a cross link. | [`revert.rs`](../../../../core/crates/layerfs-content/src/merge/rule/revert.rs) |
+| The revert restores lost paths from the base. A base directory the side moved elsewhere is rebuilt under a fresh serial. A restored file the side also binds elsewhere keeps one serial and counts as a cross link. | [`revert.rs`](../../../../core/crates/layerfs-content/src/merge/rule/revert.rs) |
+| A new directory in a lost unit can contain a child in an earlier unit or a child excluded by a negation. When either is possible, the walk defers the directory binding until it has visited its children. With no retained child it restores the base binding, including absence. | [`units.rs`](../../../../core/crates/layerfs-content/src/merge/rule/units.rs) `may_keep_below`, [`revert.rs`](../../../../core/crates/layerfs-content/src/merge/rule/revert.rs) `Frame::bind` |
+| A child in a separate unit needs its ancestors. A new directory takes the winning directory's metadata when available. If the side moved the directory from another base path, its retained children use a fresh directory serial. | [`revert.rs`](../../../../core/crates/layerfs-content/src/merge/rule/revert.rs) `Revert::close` |
+| When a directory was deleted, the walk restores only the base paths needed to undo losses beneath it. This covers an unchanged file in a group the other side won through a different path. A directory needed only for a new child after a move can start empty. Rebuilt ancestors inherit the nearest surviving parent's deletion time. A directory still present on the losing side retains its own time when it has an excluded deletion, even if the side recreated it under a new serial. Both preserve the ordering for ordinary `/.lww` decisions. | [`revert.rs`](../../../../core/crates/layerfs-content/src/merge/rule/revert.rs) `Listing::Missing` |
+| Where a file or symlink blocks a winning child, the walk checks the other side's actual descendants in bounded windows. This finds new names missing from the base. The merge reports a type conflict at the blocking path before loading `/.lww`. An excluded edit in an existing directory still follows ordinary rules. An addition in a new directory cannot displace a file selected by a unit. | [`changes.rs`](../../../../core/crates/layerfs-content/src/compare/changes.rs) `ChangeWalk::descendants`, [`revert.rs`](../../../../core/crates/layerfs-content/src/merge/rule/revert.rs) `required_directory`, `Kept` |
+| A file deleted on one side and replaced by a directory on the other can leave a separate child to keep. The deleting side then contributes an empty directory to the ordinary merge. The classification flags skip this extra check when no file became a directory. | [`units.rs`](../../../../core/crates/layerfs-content/src/merge/rule/units.rs) `classify_units`, [`revert.rs`](../../../../core/crates/layerfs-content/src/merge/rule/revert.rs) `RevertPeer` |
+| A moved directory must not carry an independently selected addition away from the original path. When a move is possible, a single walk of the peer's changes propagates retained additions up the open directories. This also applies when the moving side loses every decided unit. Backed marks on the base serials let the destination precede the source. The descendant check records the answer per query and directory serial. Both moves into losing directories and matching move destinations can reuse answers for nested directories. Each query distinguishes which side and unit decisions it checks. The moved tree can then use distinct directory serials. | [`revert.rs`](../../../../core/crates/layerfs-content/src/merge/rule/revert.rs) `mark_moves`, [`spill.rs`](../../../../core/crates/layerfs-content/src/merge/plan/spill.rs) `UNIT_MOVE` |
+| If both sides abandon the old name, restoring it must not reset a moved file's bytes or an outside link. Both walks share the selected side by inode serial, including names added on just one side. Conflicting selections compare file bytes and metadata using the same equality as unit classification. Different representations of equal data agree. Incompatible choices cause a content conflict before ordinary merge. | [`choices.rs`](../../../../core/crates/layerfs-content/src/merge/rule/choices.rs) `UnitChecks::select`, [`spill.rs`](../../../../core/crates/layerfs-content/src/merge/plan/spill.rs) `UNIT_LINK` |
+| Both walks share a backed set of conflict identities. The distinct count includes paths past the retained ordered prefix. | [`choices.rs`](../../../../core/crates/layerfs-content/src/merge/rule/choices.rs) `UnitChecks::conflict` |
 | State per unit and side is a count and a time, never a path list. | [`units.rs`](../../../../core/crates/layerfs-content/src/merge/rule/units.rs) |
 
 The engine wires units in [`history/merge_units.rs`](../../../../engine/crates/layerfs-store-service/src/history/merge_units.rs).

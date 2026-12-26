@@ -84,7 +84,10 @@ impl Plan {
             .is_none());
     }
     fn build(self) -> Fixture {
-        let scope = scope_for_seed([13; 32]);
+        self.build_in(13)
+    }
+    fn build_in(self, seed: u8) -> Fixture {
+        let scope = scope_for_seed([seed; 32]);
         let inodes: Vec<_> = self
             .inodes
             .iter()
@@ -223,6 +226,30 @@ fn removed(b: &Bench, serial: u64) {
         (InodeKind::Directory, 0, 0),
         "removed directory {serial}"
     );
+}
+
+#[test]
+fn equal_bindings_in_different_inode_scopes_can_have_different_kinds() {
+    let mut directory = Plan::new();
+    directory.directory(1);
+    directory.directory(2);
+    directory.bind(1, "dist", 2);
+    let mut file = Plan::new();
+    file.store = directory.store.clone();
+    file.directory(1);
+    file.regular(2);
+    file.bind(1, "dist", 2);
+    let a = directory.build_in(13);
+    let b = file.build_in(14);
+    let client = Arc::new(CanonicalClient::new(Arc::new(a.store), CACHE));
+    let first = layerfs_vfs::BaseView::open(client.clone(), a.root, a.scope).unwrap();
+    let second = layerfs_vfs::BaseView::open(client, b.root, b.scope).unwrap();
+    let left = first.stat(1).unwrap().value;
+    let right = second.stat(1).unwrap().value;
+    assert_eq!(left.content_root, right.content_root);
+    assert_eq!(first.subdirs(left), Ok(1));
+    assert_eq!(second.subdirs(right), Ok(0));
+    assert_eq!(first.subdirs(left), Ok(1));
 }
 
 #[test]

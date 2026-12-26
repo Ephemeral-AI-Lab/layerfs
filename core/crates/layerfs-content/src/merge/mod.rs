@@ -23,7 +23,11 @@ pub use outcome::{
     RulesFrom, Side, WalkSide,
 };
 pub use roots::merge_roots;
+pub use rule::choices::UnitChecks;
 pub use rule::lww::{Rule, Rules};
-pub use rule::revert::{revert_units, RevertInput, Reverted};
-pub use rule::units::{decide_units, unit_changes, MergeUnit, UnitChange, UnitReport, Units};
+pub use rule::revert::{revert_units, revert_units_with_peer, RevertInput, RevertPeer, Reverted};
+pub use rule::units::{
+    classify_units, decide_units, unit_changes, DirectoryChanges, MergeUnit, UnitChange,
+    UnitReport, Units,
+};
 pub use workspace_time::{stamp_workspace_merge, WorkspaceMergeTime};

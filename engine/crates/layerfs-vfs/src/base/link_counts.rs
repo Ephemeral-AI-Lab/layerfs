@@ -4,12 +4,12 @@
 //! serial, and an inode's reference count is not a POSIX link count. The
 //! number of a base directory's bindings that are directories is therefore
 //! derived, by visiting them in name order and reading the kinds of their
-//! serials in bounded windows. A serial's kind never changes, so the answer is a pure
-//! function of the directory's content root and is remembered under it.
+//! serials in bounded windows. A serial's kind is stable within its inode
+//! scope. Different scopes can give the same directory bindings other kinds.
 use crate::BaseView;
 use layerfs_content::filesystem::tree::directory::{root_shapes, visit_serials};
 use layerfs_content::filesystem::tree::inode::{visit_many, InodeReadWork};
-use layerfs_content::filesystem::{DirectoryRoot, FilesystemRead, FilesystemRootId};
+use layerfs_content::filesystem::{DirectoryRoot, FilesystemRead, FilesystemRootId, InodeScope};
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::object::Recency;
 use layerfs_content::AuthenticatedObjects;
@@ -18,9 +18,9 @@ use std::collections::BTreeMap;
 
 /// Remembered counts. A fixed number of entries for the whole daemon, shared
 /// by every Workspace through the canonical cache owner: it does not grow
-/// with directories, files or mutations. One entry is 84 logical bytes: the
-/// 32-byte content root, the count and its place in the map, the content root
-/// and two links in the order of use; 1,376,256 bytes at capacity. This is
+/// with directories, files or mutations. One entry is 148 logical bytes. The
+/// 64-byte key occurs in both the map and the order of use. Its count,
+/// position and two links add 20 bytes, giving 2,424,832 at capacity. This is
 /// accounting of the stored values, not a measured allocation.
 pub const DIRECTORY_COUNT_CAPACITY: usize = 16_384;
 /// Changed directories one Commit remembers counts for, one inode demand.
@@ -35,21 +35,23 @@ const NOT_REMEMBERED: ContentError = ContentError::ProviderFailure {
     what: "base directory count not resident",
 };
 
-/// Least-recently-used counts by content root. Eviction loses a remembered
+pub(crate) type CountKey = (InodeScope, ObjectId);
+
+/// Least-recently-used counts by scope and directory content root. Eviction loses a remembered
 /// answer and nothing else: the next demand derives it again.
 #[derive(Default)]
 pub(crate) struct DirectoryCounts {
     /// Each count and its place in `order`.
-    counts: BTreeMap<ObjectId, (u64, u32)>,
-    order: Recency<ObjectId>,
+    counts: BTreeMap<CountKey, (u64, u32)>,
+    order: Recency<CountKey>,
 }
 impl DirectoryCounts {
-    pub(crate) fn get(&mut self, root: ObjectId) -> Option<u64> {
+    pub(crate) fn get(&mut self, root: CountKey) -> Option<u64> {
         let (count, place) = self.counts.get(&root)?;
         self.order.touch(*place);
         Some(*count)
     }
-    pub(crate) fn insert(&mut self, root: ObjectId, count: u64) {
+    pub(crate) fn insert(&mut self, root: CountKey, count: u64) {
         if let Some((kept, place)) = self.counts.get_mut(&root) {
             *kept = count;
             self.order.touch(*place);
@@ -73,6 +75,12 @@ impl DirectoryCounts {
     }
 }
 impl BaseView {
+    /// Equal name-to-serial mappings need the same allocation scope for
+    /// their child kinds to agree across roots.
+    pub(crate) fn count_key(&self, root: ObjectId) -> CountKey {
+        (self.root().scope(), root)
+    }
+
     /// The number of this base directory's bindings that are directories.
     /// Reads the directory root page for its entry count; see
     /// [`BaseView::subdirs_among`].
@@ -96,7 +104,7 @@ impl BaseView {
             return Ok(0);
         }
         let client = self.client();
-        if let Some(count) = client.directory_count(value.content_root)? {
+        if let Some(count) = client.directory_count(self.count_key(value.content_root))? {
             return Ok(count);
         }
         if client.is_resident() {
@@ -134,7 +142,7 @@ impl BaseView {
         if listed != entries {
             return Err(ContentError::InvalidRecord("directory entry count"));
         }
-        client.remember_directory_count(value.content_root, count)?;
+        client.remember_directory_count(self.count_key(value.content_root), count)?;
         Ok(count)
     }
 
@@ -171,7 +179,7 @@ impl BaseView {
         let client = self.client();
         for ((root, entries, subdirs), (_, count)) in kept.into_iter().zip(shapes) {
             if count == entries {
-                client.remember_constructed_count(root.0, subdirs)?;
+                client.remember_constructed_count(self.count_key(root.0), subdirs)?;
             }
         }
         Ok(())

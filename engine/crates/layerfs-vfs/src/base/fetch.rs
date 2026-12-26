@@ -1,4 +1,5 @@
 //! Authenticated canonical acquisition and exact immutable cache keys.
+use crate::base::link_counts::CountKey;
 use crate::base::streams::{batch, is_small, Binding, SIBLING_PREFETCH_MIN_CACHE};
 pub(super) use crate::cache::CANONICAL_BYTES;
 use crate::cache::{check_verified, owned, CanonicalCache};
@@ -444,26 +445,26 @@ impl CanonicalClient {
         state.work.portable_metadata_reads = state.work.portable_metadata_reads.saturating_add(1);
         Ok(metadata)
     }
-    /// The remembered child-directory count of one directory content root.
-    pub(crate) fn directory_count(&self, root: ObjectId) -> ContentResult<Option<u64>> {
+    /// The remembered child-directory count of one scope and directory root.
+    pub(crate) fn directory_count(&self, root: CountKey) -> ContentResult<Option<u64>> {
         Ok(self.state()?.counts.get(root))
     }
     /// Whether a lookup of the directory `root` lists nothing: its count is
     /// remembered, or this client could not list it.
-    pub(crate) fn lists_nothing(&self, root: ObjectId) -> bool {
+    pub(crate) fn lists_nothing(&self, root: CountKey) -> bool {
         self.resident || matches!(self.directory_count(root), Ok(Some(_)))
     }
     /// Remembers one count a Commit constructed, without counting a scan.
     pub(crate) fn remember_constructed_count(
         &self,
-        root: ObjectId,
+        root: CountKey,
         count: u64,
     ) -> ContentResult<()> {
         self.state()?.counts.insert(root, count);
         Ok(())
     }
     /// Remembers one derived count; the least recently used one makes room.
-    pub(crate) fn remember_directory_count(&self, root: ObjectId, count: u64) -> ContentResult<()> {
+    pub(crate) fn remember_directory_count(&self, root: CountKey, count: u64) -> ContentResult<()> {
         let mut state = self.state()?;
         state.counts.insert(root, count);
         state.work.directory_count_scans = state.work.directory_count_scans.saturating_add(1);
