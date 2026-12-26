@@ -1,8 +1,7 @@
 //! macOS mount facts the process runtime reads from `mountinfo` on Linux: the
-//! mount table (`mount`) and a forced unmount (`umount -f`). Each tool is one
-//! run with a fixed path and the C locale, read once; nothing is retried.
-//! An inspection read's table ([`mount_table`]) is the same tool under a
-//! deadline (layerfs-project#178 security rule 8).
+//! mount table (`getfsstat(MNT_NOWAIT)`) and a forced unmount (`umount -f`).
+//! An inspection read's table ([`mount_table`]) is the same listing
+//! (layerfs-project#178 security rule 8).
 //! The process facts (`proc_pidinfo`, `sysctl`) are `layerfs_os::process`
 //! (layerfs-project#112), below the drivers and the home.
 use layerfs_os::process::Retained;
@@ -15,7 +14,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MOUNT: &str = "/sbin/mount";
 const UMOUNT: &str = "/sbin/umount";
 const UNMOUNT_WAIT: Duration = Duration::from_secs(60);
 const REAP_WAIT: Duration = Duration::from_secs(5);
@@ -26,27 +24,9 @@ const OUTPUT: usize = 2048;
 /// ([`layerfs_os::process::Retained`]), never by a second wait here.
 static RETAINED: LazyLock<Retained> = LazyLock::new(Retained::default);
 
-/// One tool's standard output, or its failure with what it said.
-fn output(program: &str, args: &[&str]) -> io::Result<(bool, String)> {
-    let out = Command::new(program)
-        .args(args)
-        .env_clear()
-        .env("LC_ALL", "C")
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .stdin(Stdio::null())
-        .output()?;
-    Ok((
-        out.status.success(),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-    ))
-}
-
-/// Every mount point now, from `mount`'s `<what> on <point> (<options>)`.
+/// Every mount point now, from `getfsstat(MNT_NOWAIT)` (`<what> on <point> (<options>)`).
 pub(crate) fn mount_points() -> io::Result<Vec<PathBuf>> {
-    let (ran, text) = output(MOUNT, &[])?;
-    if !ran {
-        return Err(io::Error::other("mount listing failed"));
-    }
+    let text = mount_table()?;
     Ok(text.lines().filter_map(mount_point).collect())
 }
 
