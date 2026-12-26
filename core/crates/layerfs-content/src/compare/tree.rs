@@ -596,6 +596,88 @@ pub fn locate(
     Ok(found)
 }
 
+/// Locates up to each wanted serial's expected link count (at least 1),
+/// stopping once every serial has reached its expected count or `limit`
+/// directories have been listed. Returns `(paths_by_serial, truncated)`.
+pub fn locate_all(
+    reader: &dyn AuthenticatedObjects,
+    tree: &TreeTable,
+    wanted: &BTreeMap<u64, u64>,
+    limit: usize,
+) -> ContentResult<(BTreeMap<u64, Vec<String>>, bool)> {
+    let mut found: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+    let mut satisfied = 0usize;
+    if let Some(&expected) = wanted.get(&tree.root_serial()) {
+        found.insert(tree.root_serial(), vec!["/".to_owned()]);
+        if 1 >= expected {
+            satisfied += 1;
+        }
+    }
+    let mut queue = VecDeque::from([(tree.root_serial(), "/".to_owned())]);
+    let mut listed = 0usize;
+    while let Some((directory, path)) = queue.pop_front() {
+        if satisfied == wanted.len() || listed >= limit {
+            break;
+        }
+        listed += 1;
+        let Some(value) = tree.value(reader, directory)? else {
+            continue;
+        };
+        let remaining = limit - listed;
+        let mut children = Vec::new();
+        let classify = |children: &mut Vec<(PathName, u64)>,
+                        queue: &mut VecDeque<(u64, String)>|
+         -> ContentResult<()> {
+            if children.is_empty() || queue.len() == remaining {
+                return Ok(());
+            }
+            let serials: Vec<_> = children.iter().map(|(_, serial)| *serial).collect();
+            let values = tree.values(reader, &serials)?;
+            for ((name, serial), value) in children.drain(..).zip(values) {
+                if value.is_some_and(|value| value.kind == InodeKind::Directory) {
+                    queue.push_back((serial, join(&path, &name)));
+                    if queue.len() == remaining {
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        visit_after(
+            reader,
+            DirectoryRoot(value.content_root),
+            None,
+            &mut DirectoryReadWork::default(),
+            |name, serial| {
+                if let Some(&expected) = wanted.get(&serial) {
+                    let paths = found.entry(serial).or_default();
+                    if (paths.len() as u64) < expected {
+                        paths.push(join(&path, name));
+                        if (paths.len() as u64) >= expected {
+                            satisfied += 1;
+                            if satisfied == wanted.len() {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+                if children.len() == KIND_WINDOW {
+                    classify(&mut children, &mut queue)?;
+                }
+                if queue.len() < remaining {
+                    children.push((name.clone(), serial));
+                }
+                Ok(true)
+            },
+        )?;
+        if satisfied < wanted.len() {
+            classify(&mut children, &mut queue)?;
+        }
+    }
+    Ok((found, satisfied < wanted.len()))
+}
+
 /// Every entry below one directory, depth first, paths relative to `path`.
 pub fn subtree(
     reader: &dyn AuthenticatedObjects,
@@ -707,20 +789,20 @@ pub fn root_changes(
     })?;
     let directory =
         |value: &Option<InodeValue>| value.filter(|value| value.kind == InodeKind::Directory);
-    let mut wanted = BTreeSet::new();
+    let mut wanted = BTreeMap::new();
     for (serial, (before, after)) in &changed {
         match (directory(before), directory(after), before, after) {
             (Some(_), Some(_), _, _) => {
-                wanted.insert(*serial);
+                wanted.insert(*serial, 1);
             }
-            (None, None, Some(_), Some(_)) => {
-                wanted.insert(*serial);
+            (None, None, Some(_), Some(after)) => {
+                wanted.insert(*serial, after.namespace_ref_count.max(1));
             }
             _ => {}
         }
     }
-    let paths = locate(reader, &r, &wanted, limit)?;
-    out.truncated |= paths.len() < wanted.len();
+    let (paths, locate_truncated) = locate_all(reader, &r, &wanted, limit)?;
+    out.truncated |= locate_truncated;
     let mut entries = BTreeMap::new();
     let mut metadata = crate::filesystem::tree::attribute::AttributeReadWork::default();
     for (serial, (before, after)) in &changed {
@@ -731,10 +813,13 @@ pub fn root_changes(
         let (Some(before), Some(after)) = (before, after) else {
             continue;
         };
-        let Some(path) = paths.get(serial) else {
+        let Some(serial_paths) = paths.get(serial) else {
             continue;
         };
         if before.kind == InodeKind::Directory && after.kind == InodeKind::Directory {
+            let Some(path) = serial_paths.first() else {
+                continue;
+            };
             // When the content roots agree, inode_changes already compared
             // the metadata. Binding changes take precedence at a
             // path where the directory was moved or replaced.
@@ -801,24 +886,26 @@ pub fn root_changes(
             }
         } else if before.kind != InodeKind::Directory && after.kind != InodeKind::Directory {
             let (serial, before, after) = (*serial, *before, *after);
-            record(
-                &mut entries,
-                path.clone(),
-                ChangeKind::Removed,
-                EntryFacts {
-                    serial,
-                    value: before,
-                },
-            );
-            record(
-                &mut entries,
-                path.clone(),
-                ChangeKind::Added,
-                EntryFacts {
-                    serial,
-                    value: after,
-                },
-            );
+            for path in serial_paths {
+                record(
+                    &mut entries,
+                    path.clone(),
+                    ChangeKind::Removed,
+                    EntryFacts {
+                        serial,
+                        value: before,
+                    },
+                );
+                record(
+                    &mut entries,
+                    path.clone(),
+                    ChangeKind::Added,
+                    EntryFacts {
+                        serial,
+                        value: after,
+                    },
+                );
+            }
         }
     }
     let mut kept = Vec::new();
