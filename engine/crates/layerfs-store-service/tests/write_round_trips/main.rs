@@ -9,6 +9,7 @@ mod edit_large;
 #[path = "../support/fault/proxy.rs"]
 mod fault_proxy;
 mod kept_markers;
+mod lost_slots;
 mod named_refusals;
 mod planned_files;
 mod planned_paths;

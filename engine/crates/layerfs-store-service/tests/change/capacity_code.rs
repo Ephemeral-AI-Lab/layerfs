@@ -1,6 +1,6 @@
 //! A Store port's definite refusal for lack of space reaches an SDK file
-//! write as `Capacity`, not `Unknown` (#379). `Unknown` would also keep the
-//! call's private Workspace. A busy Store's refusal is `Busy` the same way.
+//! write as `Capacity`, not `Unknown` (#379). A busy Store's refusal is `Busy`
+//! the same way.
 use layerfs_history::HistoryError;
 use layerfs_storage::{port::PersistenceError, StorageError};
 use layerfs_store_service::{filesystem::change::mutation::failure, store::PortError};

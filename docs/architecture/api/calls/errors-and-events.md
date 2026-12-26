@@ -179,7 +179,9 @@ A read never clears an intent. An engine read that fails is a known `Failed`,
 never `Unknown` (`read_failure` in
 [`change/mutation.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/mutation.rs)).
 A file write whose serial reservation, Save or merge meets a busy Store is
-`Busy`: nothing was changed, and its private Workspace is closed.
+`Busy`: nothing was changed, and its private Workspace is closed. A file call
+refused before its Commit closes it whatever the code is, `Unknown` included;
+only an uncertain Commit keeps it.
 After an `Unknown` from `project.init` on a worker, a staged copy left by
 `send` `Unknown` (or `install` `Unavailable`) is recorded as an `init_staged`
 leftover and cleaned by `project.delete` or `store.remove` (the first failure

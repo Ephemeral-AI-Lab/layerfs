@@ -186,10 +186,11 @@ pub fn commit(
             since: since.as_ref(),
         };
         change(&workspace, changes, &options, call)
-    })?;
+    });
     let (replaced, preview) = match result {
         Ok(result) => result,
-        Err(error) if error.code == "Unknown" => return Err(error),
+        // `Unknown` too: before the Commit nothing is published, so no
+        // outcome depends on the Workspace.
         Err(error) => {
             close(service, &workspace);
             return Err(error);
@@ -411,13 +412,14 @@ struct Call<'c> {
 
 /// Applies `changes` to the private Workspace: how many texts its edits
 /// replaced, or the first refused change's refusal, after the changes
-/// before it are finished in the overlay.
+/// before it are finished in the overlay. The caller closes the Workspace
+/// on any refusal.
 fn change(
     workspace: &crate::store::BoundWorkspace,
     mut changes: Changes<'_, '_>,
     options: &WriteOptions<'_>,
     call: Call<'_>,
-) -> Result<Result<(u64, Option<Preview>), SdkRefusal>, SdkRefusal> {
+) -> Result<(u64, Option<Preview>), SdkRefusal> {
     let Call {
         project,
         branch,
@@ -595,7 +597,7 @@ fn change(
         }
     }
     if result.as_ref().is_err_and(|e| e.code == "Unknown") {
-        return Ok(result.map(|()| (replaced, preview)));
+        return result.map(|()| (replaced, preview));
     }
     if let (Ok(()), Some(since)) = (&result, since) {
         let (reader, head) = opened()?;
@@ -608,7 +610,7 @@ fn change(
         result = super::guard::unchanged(&workspace.store, &sides, since, branch, node, changed);
     }
     mutation.finish()?;
-    Ok(result.map(|()| (replaced, preview)))
+    result.map(|()| (replaced, preview))
 }
 
 /// A refused change's refusal with the change named in its detail: its
