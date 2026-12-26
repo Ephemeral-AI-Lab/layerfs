@@ -264,6 +264,24 @@ fn glob_removed_count_counts_the_hidden_results_at_any_depth_on_every_page() {
     assert!(matched(&below).is_empty(), "{below:?}");
     assert_eq!(below.get_int("removed_count"), Some(2), "{below:?}");
 
+    // The marker can be above the literal prefix. Multiple patterns need
+    // the union of their matches, including a pattern with no fixed prefix.
+    let deep = glob(&fixture, "d/sub/*.txt", "/");
+    assert_eq!(deep.get_int("removed_count"), Some(1));
+    let combined = |other: &str| {
+        fixture.call(
+            "file.glob",
+            vec![
+                ("branch", text("work")),
+                ("pattern", text("d/sub/*.txt")),
+                ("patterns", SdkValue::List(vec![text(other)])),
+            ],
+        )
+    };
+    assert_eq!(combined("d/*.txt").get_int("removed_count"), Some(2));
+    assert_eq!(combined("*.txt").get_int("removed_count"), Some(3));
+    assert_eq!(combined("e/*.txt").get_int("removed_count"), Some(1));
+
     // `removed_count` is present at 0 when the pattern matches no hidden entry.
     let visible_only = glob(&fixture, "/b*", "/");
     assert_eq!(matched(&visible_only), vec!["/b.txt"], "{visible_only:?}");

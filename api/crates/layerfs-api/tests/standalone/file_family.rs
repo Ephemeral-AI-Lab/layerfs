@@ -462,6 +462,38 @@ fn path_guards_refuse_only_the_paths_a_write_changes() {
 }
 
 #[test]
+fn glob_can_change_detail_between_pages_without_changing_visibility() {
+    let (home, folder) = project();
+    for path in ["/a.rs", "/b.rs", "/c.rs"] {
+        write(&home, path, t("file"));
+    }
+    ok(&home, "project.hide_path", &[p(), ("path", t("/b.rs"))]);
+    let page = |extra: &[(&str, SdkValue)]| {
+        let mut args = vec![
+            p(),
+            dev(),
+            ("pattern", t("*.rs")),
+            ("limit", SdkValue::Int(1)),
+        ];
+        args.extend_from_slice(extra);
+        ok(&home, "file.glob", &args)
+    };
+    let short = page(&[]);
+    let long = page(&[detail()]);
+    assert_eq!(items(&short)[0].get_text("path"), Some("/a.rs"));
+    assert!(short.get("skipped_hidden").is_none());
+    assert_eq!(long.get_int("skipped_hidden"), Some(1));
+    let cursor = short.get_text("next_cursor").unwrap();
+    assert_eq!(long.get_text("next_cursor"), Some(cursor));
+    let last = page(&[("cursor", t(cursor)), detail()]);
+    assert_eq!(items(&last)[0].get_text("path"), Some("/c.rs"));
+    assert_eq!(last.get_int("skipped_hidden"), Some(1));
+    assert!(last.get_text("next_cursor").is_none());
+    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn cursors_carry_their_filters_and_the_commit_their_first_page_read() {
     let (home, folder) = project();
     // a write makes no missing parent folders: `file.mkdir` does

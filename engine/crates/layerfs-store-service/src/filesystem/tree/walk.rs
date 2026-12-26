@@ -98,14 +98,15 @@ pub fn leading(pattern: &str) -> Option<String> {
 }
 
 /// True when some path below the folder `path` can start with `folders`.
-fn agrees(folders: &str, path: &str) -> bool {
+pub(super) fn agrees(folders: &str, path: &str) -> bool {
     let path = path.trim_start_matches('/');
-    let below = if path.is_empty() {
-        String::new()
-    } else {
-        format!("{path}/")
-    };
-    folders.starts_with(&below) || below.starts_with(folders)
+    // Nonempty literal folders end in '/'. Compare components without
+    // allocating a slash-terminated copy of each visited path.
+    path.is_empty()
+        || path.starts_with(folders)
+        || folders
+            .strip_prefix(path)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 pub struct Walker<'a> {

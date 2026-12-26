@@ -187,7 +187,9 @@ Store kinds; layerfs-project#274). Each answers within the engine's own
 reply budget (48 KiB, 64 KiB for commit and branch list pages), far below
 the worker's 1 MiB reply frame.
 The envelope contains the Store and project names and the allowlisted
-read arguments. The worker resolves the binding and checks the current
+read arguments. For a short `file.glob` answer the CLI sends the boolean
+`omitHiddenCount` on each page. This skips the total while keeping the same
+visibility checks and cursor. The worker resolves the binding and checks the current
 Store record under its admission lock. An endpoint path or request that
 does not fit uses the direct route, chosen before dialing. An error reading
 the worker's home identity is a definite refusal before any send. If operation

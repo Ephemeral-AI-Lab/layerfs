@@ -693,6 +693,56 @@ fn damage(store: &installed::Fixture, id: ObjectId) {
     assert_eq!(removed, 1, "the damaged object's location");
 }
 
+/// A damaged hidden folder distinguishes a skipped count from a count that
+/// ran and discarded its answer. The visible page ends before that folder.
+#[test]
+fn glob_reads_a_hidden_folder_only_when_the_count_needs_it() {
+    let fixture = Fixture::new("glob-hidden-reads", |source| {
+        fs::create_dir(source.join("src")).unwrap();
+        fs::create_dir(source.join("src2")).unwrap();
+        for file in ["src/a.rs", "src/b.rs", "src2/hidden.rs"] {
+            fs::write(source.join(file), "").unwrap();
+        }
+        5
+    });
+    fixture.fork("work");
+    hide(&fixture, "/src2");
+    let folder = {
+        let store = &fixture.service.store;
+        let stack = lookup::project(store, PROJECT).unwrap();
+        let (reader, snap) = root::open(store, &stack, "work").unwrap();
+        Cached::new(&reader)
+            .unwrap()
+            .entry(snap.root, "/src2")
+            .unwrap()
+            .unwrap()
+            .value
+            .content_root
+    };
+    let host = fixture.close();
+    damage(&host, folder);
+    let fixture = reopen(host);
+    let glob = |pattern: &str, omit: bool| {
+        let mut fields = vec![
+            ("branch", text("work")),
+            ("pattern", text(pattern)),
+            ("pageSize", SdkValue::Int(1)),
+        ];
+        if omit {
+            fields.push(("omitHiddenCount", SdkValue::Bool(true)));
+        }
+        fixture.try_call("file.glob", fields)
+    };
+    let short = glob("*.rs", true).unwrap();
+    assert!(short.get("removed_count").is_none());
+    assert_eq!(short.get_text("nextAfterPath"), Some("/src/a.rs"));
+    let scoped = glob("src/*.rs", false).unwrap();
+    assert_eq!(scoped.get_int("removed_count"), Some(0));
+    assert_eq!(scoped.get("items"), short.get("items"));
+    assert_eq!(glob("*.rs", false).unwrap_err().code, "Failed");
+    fixture.cleanup();
+}
+
 /// A listing whose count is zero still refuses the object it cannot read: a
 /// damaged folder page where the page lists, a damaged inode leaf where it
 /// takes its entries' kinds; an intact folder beside them still answers.

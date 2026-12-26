@@ -300,6 +300,14 @@ impl Visibility {
             return Ok(0);
         }
         let root = path.trim_start_matches('/');
+        // A marker may hide an ancestor of the common literal folders.
+        // Keep those ancestors, but skip disjoint markers before any lookup.
+        let leading = globs.leading();
+        let outside = |path: &str| {
+            leading
+                .as_deref()
+                .is_some_and(|folders| !walk::agrees(folders, path))
+        };
         let mut found: BTreeSet<String> = BTreeSet::new();
         let mut walked: Vec<String> = Vec::new();
         for marker in &self.markers {
@@ -309,7 +317,7 @@ impl Visibility {
             if relative.is_empty() {
                 continue;
             }
-            if Self::under(root, relative).is_none() {
+            if Self::under(root, relative).is_none() || outside(relative) {
                 continue;
             }
             if walked.iter().any(|hidden| {
@@ -344,7 +352,7 @@ impl Visibility {
                     entry,
                     None,
                     false,
-                    &excluded,
+                    |path| outside(path) || excluded(path),
                     |child, _| {
                         if globs.matches_path(child) {
                             found.insert(child.to_owned());
