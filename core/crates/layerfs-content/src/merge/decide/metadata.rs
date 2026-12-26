@@ -157,6 +157,15 @@ impl Ctx<'_, '_> {
         Ok(InodeMetadata::Root(root))
     }
 
+    /// True when two folders' metadata are the same but for their times, which
+    /// every change of a name in one of them moves.
+    pub(crate) fn same_but_time(&self, a: InodeValue, b: InodeValue) -> ContentResult<bool> {
+        match (a.metadata_root, b.metadata_root) {
+            (InodeMetadata::Inline(a), InodeMetadata::Inline(b)) => Ok(a.mode == b.mode),
+            _ => self.same_metadata(a, b),
+        }
+    }
+
     /// True when `a`'s metadata is `b`'s by value: #360's root and inline
     /// forms of equal metadata differ in bytes but are no change, as
     /// `inode_changes` already judges them (`same_inode`).

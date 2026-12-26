@@ -76,7 +76,7 @@ of ours.
    f, i both present, i != b -----------> decide(b, f, i) at s's path
    i == b (only from changed) ----------> take f
    b, f present, i absent --------------> defer (into deleted it)
-   b, i present, f absent, i != b ------> deleted_and_changed
+   b, i present, f absent, i != b ------> defer (from deleted it)
 ```
 
 When both sides changed one entry, `Decider::decide` picks the result. An
@@ -93,6 +93,13 @@ are the same entry and their children decide
 | 5 | `o`, `t` regular files; the first of base, ours, theirs that is not text within the bounds | ours | `binary` (not UTF-8, a NUL byte, or a base that is not a regular file) or `too_large` (past the bounds) |
 | 6 | one side a non-directory, the other absent | the kept side, with deletion markers if text | `modify/delete` (ours kept) or `delete/modify` |
 | 7 | anything else (kinds disagree) | ours if present, else theirs | `type` |
+
+The entries at one name can be different files, when a side moved one there.
+Whether a side changed the name, or its mode, is told by its own entry; what the
+other side changed in that same file, at another name, is taken along. When that
+change gives the file the bytes the base has at the name, `b` is left out: the
+two are decided as files both sides put there, an `add/add` conflict unless they
+are the same.
 
 "Same" for regular files means the same bytes (`same_content`), not the same
 root. In a bounded merge (the publication lane) bytes are compared only up
@@ -141,8 +148,9 @@ come from one side: `RulesFrom::Ours` for `branch.merge`,
 | `%include <file>` | applies another file of the same tree in place at each occurrence. An include back to an active file is skipped. The loader admits at most 16 distinct paths in forward order, including `/.lww` and any absent or non-text paths it reads. |
 
 The last matching rule decides. A path both sides changed that a rule matches
-takes the side whose entry has the newer modification time, ours on a tie. A
-deleted path takes the time of its nearest surviving parent directory.
+takes the side whose entry has the newer modification time, ours on a tie: the
+entry's own, also where that side holds it at another path. A deleted path takes
+the time of its nearest surviving parent directory.
 
 The loader reads each admitted path once. It visits those files in reverse
 include order to keep the last occurrence of each source rule, so nested
@@ -169,7 +177,9 @@ component, while `**` can cross a separator.
 ## Places and names
 
 A move follows its serial: an edit inside a directory one side moved lands
-at the new path. Two record-driven parts handle structure.
+at the new path. The names of each listing are decided one by one; then each
+directory one side moved, deleted or made again gets one place in the result,
+one where a side holds it.
 
 ```text
   directory d (serial 12) changed on from
@@ -183,20 +193,37 @@ at the new path. Two record-driven parts handle structure.
 
 | Part | Rule | Source |
 | --- | --- | --- |
-| Name points | At each name `from`'s listing changed: `into` already binds what `from` binds, nothing; `into` binds what the base bound, take `from`'s binding; both rebound, decide by the entries. Two new directories at one name merge by name into `into`'s. | [`names.rs`](../../../../core/crates/layerfs-content/src/merge/serial/names.rs) |
-| Survive | A serial `from` deleted that the merge keeps keeps its binding, and each parent `from` also deleted survives with only what it keeps. | [`places.rs`](../../../../core/crates/layerfs-content/src/merge/serial/places.rs) |
-| Revive | A serial `into` lacks that the merge keeps is bound where `from` holds it; missing parents are revived from `from`. | [`places.rs`](../../../../core/crates/layerfs-content/src/merge/serial/places.rs) |
-| Resurrect | A serial `from` bound that `into` deleted comes back with its whole subtree as `from` holds it. | [`names.rs`](../../../../core/crates/layerfs-content/src/merge/serial/names.rs) |
-| Moved directory | A directory both sides moved to different places, or moved inside itself, is a `type` conflict and `from`'s move is cancelled. | [`places.rs`](../../../../core/crates/layerfs-content/src/merge/serial/places.rs) `moved` |
+| Name points | At each name `from`'s listing changed: `into` already binds what `from` binds, nothing; `into` binds what the base bound, take `from`'s binding; both rebound, decide by the entries. Two new directories at one name merge by name into `into`'s. A name that depends on where a directory ends is decided with the places. | [`names.rs`](../../../../core/crates/layerfs-content/src/merge/serial/names.rs) |
+| Moved directory | It is where the side that moved it holds it. Both moved it, to two places: `into`'s, and a `type` conflict. One path in two directories is one place when the two are merged by name, or when one side alone moved the directory it is in. One that would end inside itself goes back to its other place, a `type` conflict. A directory both sides hold but an older base does not: the side that holds it where the base had another one, now gone, did not move it. | [`settle.rs`](../../../../core/crates/layerfs-content/src/merge/serial/settle.rs) |
+| Deleted directory | The other side moved it: kept whole at the new place. Else it stays with only what the other side added or changed in it, and so does each directory above it that was deleted too. A file changed or replaced in it that a `/.lww` rule gives to the deletion goes, and is reported as decided, also when the directory, or one made again in its place, leaves the result with it. | [`keep.rs`](../../../../core/crates/layerfs-content/src/merge/serial/keep.rs) |
+| Directory made again | An entry a side took out of a directory, and put back into the one it made again there, was moved: it outlives its deletion by the other side, but gives way where that side moved it elsewhere. A file put back at its own name is no new one there: it gives way to the one the other side put at that name. A directory kept whole that meets the one the other side made again in its place is merged with it, and keeps only what was added or changed in it. | [`names.rs`](../../../../core/crates/layerfs-content/src/merge/serial/names.rs) |
+| Two directories at one name | Each held by one side alone: merged by name into `into`'s, their modes and attributes as those of one directory. One that both sides hold merges with no other. An empty one gives way; else it goes back to its other place and the name is a `type` conflict. | [`rivals.rs`](../../../../core/crates/layerfs-content/src/merge/serial/rivals.rs) |
+| A directory and a file or symlink at one name | Decided as two entries. A directory that keeps nothing but what its side added to it, made again or not, gives way without a conflict; with an edit or a moved entry in it, the name is a `type` conflict. No `/.lww` rule takes a directory that holds an entry of both sides, whichever side's it is, nor the last place of one that both sides hold: against a file, the name is a `type` conflict. A file that lost the place theirs moved it to stays where ours holds it, and keeps each other name either side gave it; an empty directory there gives way to it when it is the base's at that name, or that one made again. | [`rivals.rs`](../../../../core/crates/layerfs-content/src/merge/serial/rivals.rs) |
+| Order | A name is settled again when an entry moves onto it or away from it. A conflict is decided at once. What leaves the result without one leaves last, theirs' before ours', when nothing can move into it any more. The contents of what one side deleted and the other changed are decided after the places. | [`settle.rs`](../../../../core/crates/layerfs-content/src/merge/serial/settle.rs) |
+| Brought back | The subtree of a directory kept whole for `from`, as `from` holds it, and the directories only the places changed. | [`places.rs`](../../../../core/crates/layerfs-content/src/merge/serial/places.rs) |
+
+A file with several names is decided at one of them. Where each side removed or
+replaced another of its names, the file goes, with an edit one side made in it.
+Where the name it is decided at binds another file, and it stays at another
+name, it has its own side's value there.
+Where one side moved the directory that holds a file, and the other took the
+file out of it or put it back into one it made again, the file has both names.
 
 Paths are named only where a rule needs one, from `BindingHints` when given,
 else by breadth-first `locate` ([Compare and merge](README.md#naming-changed-inodes)).
+A directory a side holds where the base does is named as the base names it,
+without asking for its bindings, and so is a file whose bindings do not name
+it: a Workspace's own tree has none recorded.
 A file both sides changed is not named when at most one of them changed its
 content root and its metadata, inline on every side, has no mode changed two
 ways: neither a `/.lww` rule nor a conflict can apply. That is most files
 two Workspaces of one Branch edit, since each merge gives the other's files a
 new time (#1409). The side with the new root is then the decided entry, its
 time included, even when that root holds the base's bytes in another form.
+
+Every look-up of a name or a serial descends from its tree's root, so one
+merge keeps the tree pages it decoded, at most `MERGE_PAGE_BYTES` (1 MiB),
+until it ends.
 
 ## Metadata
 

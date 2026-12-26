@@ -5,6 +5,7 @@
 mod branch_time;
 pub mod decide;
 pub(crate) mod outcome;
+mod pages;
 pub(crate) mod plan;
 pub(crate) mod roots;
 pub mod rule;

@@ -231,6 +231,16 @@ impl Plan<'_, '_> {
         Ok(serial)
     }
 
+    /// True when a decision at a name gave `serial` its value.
+    pub(crate) fn given(&self, serial: u64) -> ContentResult<bool> {
+        if !self.assigned.may_hold(serial) {
+            return Ok(false);
+        }
+        let given = self.spill.get(ASSIGNED, single(serial))?;
+        let given = given.as_deref().map(assigned_entries).transpose()?;
+        Ok(given.is_some_and(|given| given.iter().any(|(_, held)| *held == serial)))
+    }
+
     /// True when the plan holds a final value for `serial`.
     pub(crate) fn valued(&self, serial: u64) -> ContentResult<bool> {
         Ok(self.spill.get(VALUE, single(serial))?.is_some())

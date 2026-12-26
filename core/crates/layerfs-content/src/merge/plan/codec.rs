@@ -1,4 +1,4 @@
-//! Byte forms of the merge's spilled entries: decisions and their paths.
+//! Byte forms of the merge's spilled entries.
 
 use crate::compare::tree::EntryFacts;
 use crate::error::{ContentError, ContentResult};
@@ -33,12 +33,6 @@ impl<'b> Cursor<'b> {
         ))
     }
 
-    /// A path written by [`put_text`].
-    pub(crate) fn text(&mut self) -> ContentResult<String> {
-        let length = u16::from_be_bytes(self.take(2)?.try_into().map_err(|_| malformed())?);
-        String::from_utf8(self.take(length as usize)?.to_vec()).map_err(|_| malformed())
-    }
-
     pub(crate) fn entry(&mut self) -> ContentResult<EntryFacts> {
         let serial = self.number()?;
         let value = decode_inode_value(self.take(INODE_VALUE_BYTES)?)?;
@@ -52,13 +46,6 @@ impl<'b> Cursor<'b> {
             Err(malformed())
         }
     }
-}
-
-pub(crate) fn put_text(out: &mut Vec<u8>, text: &str) -> ContentResult<()> {
-    let length = u16::try_from(text.len()).map_err(|_| malformed())?;
-    out.extend_from_slice(&length.to_be_bytes());
-    out.extend_from_slice(text.as_bytes());
-    Ok(())
 }
 
 pub(crate) fn put_entry(out: &mut Vec<u8>, entry: &EntryFacts) {
