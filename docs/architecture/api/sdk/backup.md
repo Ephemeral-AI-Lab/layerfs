@@ -270,8 +270,8 @@ Node    await layerfs.backup.restore(bucket, file, store, { on_progress })
 Reads `file` from the bucket into the sqlite Store `store` on this computer:
 a new Store (`outcome` `created`), or a replacement for an idle Store on
 the host machine unchanged, in history and in the paths its projects hide,
-since its last backup or restore through this bucket
-(`outcome` `replaced`), held as the Store's `op` (`restore`). Replacing an
+since its last backup or restore through this bucket, when `file` holds all
+that the Store does (`outcome` `replaced`), held as the Store's `op` (`restore`). Replacing an
 existing Store hands off any idle host worker lease via `handoff` (`store.close`
 allowing `backup.restore`) and settles the Store lease before checking `replaceable`
 and cleaning `restore_staging`. If
@@ -307,16 +307,53 @@ A restore holds the lock of its staging folder until it ends, and
 
 The heads a link records cover the paths its projects hide. A link recorded
 without them matches a Store whose projects hide nothing (a hidden path is
-never unhidden) and no Store that hides a path: back it up again first.
+never unhidden) and no Store that hides a path: restore the file under a new
+name.
+
+A file that lacks something the Store holds never replaces it: a project, a
+Branch, Commits of a Branch, a removal of either, or a hidden path. That is an
+older file, a bucket's file rolled back to an earlier version, or one that went
+another way since. A file that goes on from the Store, such as a newer backup
+from another computer, replaces it, and what that computer removed or hid
+since is then removed or hidden here too. The comparison runs after the
+download and before anything is replaced
+([`jobs/restore_lost.rs`](../../../../control/crates/layerfs-store/src/backup/jobs/restore_lost.rs)).
+To go back on purpose, restore the file under a new name. No refusal says to
+back the Store up first: under the file's own name that would replace the file.
+
+Some files are refused though nothing would be missed: one whose Branch a
+`commit --force` moved off the Store's head; one from which a removed project
+or Branch was also collected (`store compact`) on another computer; one that
+hides a path this Store hides too, but hid it at an earlier point; one with a
+new Branch under a name this Store removed; and, when this Store was compacted
+since, one with a new project or Branch that the Store cannot tell from one it
+removed and collected (the message says it "may have removed it"), and one that
+removed a Branch whose head here is not a Commit made on it.
+
+Some removals can come back unseen, because a compaction forgets what was
+removed and compactions are only counted: what only this Store removed and
+collected returns from a file whose Store was compacted at least as often as
+this one since the two were one. A Branch it removed and collected also returns
+when the file has newer Commits on it, or when this Store made a new Branch of
+that name and has no Commit on it yet.
+
+A Branch is known by its project and its name. When both computers made one of
+the same name and the other removed its own, this Store's is removed too if it
+has no Commit of its own and the Store was not compacted since. In all these
+cases the file holds every Commit of this Store's Branches.
+
+A Store of an older format than this build's cannot be compared: a different
+file over it is `Failed`, with `layerfs store upgrade <store>` as the `fix`.
 
 | Refusal | When |
 | --- | --- |
 | `Unsupported` | the Store to replace is not on the host machine (move it there first); `store/<name>/` exists and is not a private `0700` folder of this user |
 | `InUse` | a process holds the Store, a Sandbox of it is recorded (the next field `sandboxes` names them; when no process holds it the `fix` removes them, as `store.move`'s), or its `-wal`/`-shm` exists |
-| `Conflict` | the Store changed since its last transfer through this bucket (a path hidden since included), has no link, or was replaced during the download |
+| `Conflict` | the Store changed since its last transfer through this bucket (a path hidden since included), has no link, or was replaced during the download; or `file` lacks what the Store holds (the message names the first 5 losses). The `fix` restores the file under a new name when a free one fits; a Store that changed during the download has none |
 | `Exists` | a Store of that name was made during the download |
 | `Stopped` | stopped by the caller (`detail { phase, committed, where }`: `committed: false` before `install` / `rename`, or `committed: true` if interrupted on post-install Store lock wait, settling `op` into `last_op { outcome: "stopped" }` and writing the link or retiring `op` in-process if the lock stays held; `where` is the Store's machine or target in-process host machine) |
-| `Failed` | the download or its checks failed; the backup's binding is another Store's; the restored Store's projects cannot be read; the home moved (`home.move`) before the staging folder was made |
+| `Busy` | another writer held the Store when the two were compared; nothing was replaced |
+| `Failed` | the download or its checks failed; the Store and the file could not be compared, or the Store is of an older format (the `fix` upgrades it); the backup's binding is another Store's; the restored Store's projects cannot be read; the home moved (`home.move`) before the staging folder was made |
 | `Unavailable` | the OS refused to start the thread of the download: the transfer did not start, and nothing was downloaded |
 | any code, `detail.committed: true` | the Store was installed but its records were not all written: `Store <name> was replaced` (or `created`) `by the restore, but its records were not all written: …`; the restore is left uncertain for the next call to settle, and only when that write fails too does `detail.settle` say the record still names it |
 
