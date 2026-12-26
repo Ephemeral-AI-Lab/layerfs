@@ -2,6 +2,27 @@
 
 > **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
 
+The [experimental Windows control crate](../engine/kernel-routes/winfsp.md#route-and-ownership) owns a separate native home and one process per host mount. Recovery requires a released owner lease and reuses the registered WinFsp device and case settings. The pending-data route checks the base before publishing a fresh registration. A fresh WinFsp mount can request an [idle checkpoint timer](../engine/kernel-routes/winfsp.md#automatic-exports). A restore always starts with that timer off.
+
+For the opt-in [SMB route](../../../control/crates/layerfs-windows/src/smb), the private Windows registration selects an independent WSL home. The Windows owner forwards management calls to the Linux CLI, which uses the Linux host Workspace and local SQLite Store. A mount-scoped Samba process exports only that Workspace. Guests receive data access through a SID-restricted invitation. Store access, Commit and unmount stay with the owner. With `--file-acls` the NT token carries the local account SID, and share access limits and file DACLs both apply. An SMB owner holds a non-shareable writer lease. Explicit pending recovery after a Windows owner or Samba failure requires the live Linux Workspace ID, project, Branch, path, FUSE device, kernel boot identity and an unmoved base. The replacement owner starts with no guests. See [operation and limits](../../../tools/windows-smb/cli.md).
+
+A fresh [SMB mount](../../../control/crates/layerfs-windows/src/smb/owner.rs)
+reserves its name before the first WSL call. A missing project or Branch
+can be a definitive refusal. The bridge requires the CLI refusal status,
+a structured lookup error, no stdout and successful removal of only the
+two new empty directories. Only then can the Windows owner withdraw the
+matching reservation under its lease. The daemon returns a named lookup
+refusal only after withdrawing admission. If the reply is lost or unclear,
+the owner preserves the registration for inspection. On failure the
+Windows CLI reports the process status and both diagnostic streams,
+including UTF-16LE launcher errors. Successful replies require UTF-8.
+
+For normal unmount the owner queries the Linux dirty state before
+checking open SMB handles. A busy result leaves the mapping attached.
+This check cannot block racing opens. After disconnection Linux still
+refuses to unmount a dirty Workspace. The owner retains its registration
+and serves status and explicit Commit in that case.
+
 **The question this layer answers:** Which machines, Stores, projects,
 Sandboxes and buckets exist, where does each call run, and how does it
 reach a machine, a daemon or a bucket?
@@ -110,7 +131,7 @@ macOS and Linux, none on Windows) is where a sqlite Store goes when
 `store create` names no machine, one end of every `store move`, and the
 machine a `backup restore` installs on; on a host with none those refuse
 `Unsupported`. This computer is never a machine: see
-[Platforms](machines/platforms.md#host-platformshost).
+[Platforms](machines/platforms.md#host-platformhost).
 
 `plan` reads no worker record and dials nothing; the first worker call
 dials `machine/<m>/worker.json` and a worker not recorded or not answering

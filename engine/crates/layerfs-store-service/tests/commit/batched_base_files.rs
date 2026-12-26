@@ -155,12 +155,14 @@ const POSTGRESQL: &[Wire] = &[
     },
     Wire {
         scenario: "commit.metadata",
-        writer: [0, 8, 20, 2],
+        // The 1,100 metadata-only edits keep one checked length per file.
+        // They fill two logical windows, saving one trip and statement.
+        writer: [0, 7, 19, 2],
         workspace: [0, 0, 0, 0],
         phases: &[
             ("construct", 1),
             ("finish", 3),
-            ("logical.count", 3),
+            ("logical.count", 2),
             ("publish.fused", 1),
         ],
         wave: 0,

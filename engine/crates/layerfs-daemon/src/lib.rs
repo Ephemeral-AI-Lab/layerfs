@@ -9,18 +9,25 @@
 //! command launch and supervision stay with the Sandbox or external executor.
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
 mod operator;
 mod ports;
 pub use ports::{request as mount_request, Mounted};
+#[cfg(unix)]
 pub mod telemetry;
-pub use layerfs_store_service::store::{self, install as shared_install, open as bootstrap};
+#[cfg(unix)]
+pub use layerfs_store_service::store::install as shared_install;
+pub use layerfs_store_service::store::{self, open as bootstrap};
 
 pub use layerfs_store_service::{
     JobWork, OriginalInput, Owner, OwnerClient, OwnerConfig, OwnerError, OwnerStart, OwnerWork,
     ServiceClass, WorkspacePanic,
 };
 
+#[cfg(unix)]
 pub mod workspace;
 
+#[cfg(unix)]
 pub mod application;
+#[cfg(unix)]
 pub mod install;

@@ -713,6 +713,7 @@ dependencies = [
  "layerfs-store",
  "layerfs-store-service",
  "layerfs-telemetry",
+ "layerfs-windows",
  "layerfs-workspace",
  "libc",
  "nix",
@@ -761,6 +762,7 @@ dependencies = [
  "layerfs-store-service",
  "layerfs-telemetry",
  "layerfs-vfs",
+ "layerfs-winfsp",
  "nix",
  "sha2 0.11.0",
 ]
@@ -871,6 +873,7 @@ name = "layerfs-overlay"
 version = "2.0.1"
 dependencies = [
  "blake3",
+ "layerfs-win32",
  "nix",
  "rusqlite",
 ]
@@ -885,6 +888,7 @@ dependencies = [
  "layerfs-history",
  "layerfs-storage",
  "layerfs-telemetry",
+ "layerfs-win32",
  "native-tls",
  "nix",
  "postgres",
@@ -906,6 +910,7 @@ dependencies = [
  "layerfs-protocol",
  "layerfs-storage",
  "layerfs-telemetry",
+ "layerfs-win32",
  "postgres",
  "sha2 0.11.0",
 ]
@@ -983,6 +988,7 @@ name = "layerfs-store-service"
 version = "2.0.1"
 dependencies = [
  "blake3",
+ "getrandom 0.4.3",
  "layerfs-content",
  "layerfs-history",
  "layerfs-os",
@@ -993,6 +999,7 @@ dependencies = [
  "layerfs-storage",
  "layerfs-telemetry",
  "layerfs-vfs",
+ "layerfs-win32",
  "nix",
  "postgres",
  "regex",
@@ -1016,6 +1023,43 @@ dependencies = [
  "layerfs-overlay",
  "layerfs-store-service",
  "layerfs-telemetry",
+]
+
+[[package]]
+name = "layerfs-win32"
+version = "2.0.1"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
+name = "layerfs-windows"
+version = "2.0.1"
+dependencies = [
+ "getrandom 0.4.3",
+ "layerfs-daemon",
+ "layerfs-history",
+ "layerfs-overlay",
+ "layerfs-persistence",
+ "layerfs-project",
+ "layerfs-storage",
+ "layerfs-store-service",
+ "layerfs-telemetry",
+ "layerfs-vfs",
+ "layerfs-win32",
+ "layerfs-winfsp",
+ "mio",
+]
+
+[[package]]
+name = "layerfs-winfsp"
+version = "2.0.1"
+dependencies = [
+ "cc",
+ "layerfs-content",
+ "layerfs-overlay",
+ "layerfs-vfs",
+ "layerfs-win32",
 ]
 
 [[package]]

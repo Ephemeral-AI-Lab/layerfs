@@ -1,5 +1,5 @@
-//! A write refused by the file size limit of the process (`RLIMIT_FSIZE`)
-//! while the device has room. SQLite reports it as it reports a quota and a
+//! A write refused by RLIMIT_FSIZE on Unix or a mandatory byte lock
+//! on Windows. SQLite reports it as it reports a quota and a
 //! failing disk: an I/O error, not a full disk. What such a write left behind
 //! is not known, so the engine closes itself, whether the job wrote one row,
 //! which is a transaction of its own, or several between BEGIN and COMMIT.
@@ -7,6 +7,7 @@ use crate::support::fixture::Temp;
 use layerfs_overlay::*;
 
 /// Names the rows of each job to the child process.
+#[cfg(unix)]
 const CHILD: &str = "LAYERFS_OVERLAY_SIZE_LIMIT_CHILD";
 
 fn row(serial: u64) -> Inode {
@@ -26,6 +27,7 @@ fn row(serial: u64) -> Inode {
 }
 /// The child of [`a_write_past_the_file_size_limit_closes_the_engine`]: it
 /// writes jobs of so many rows until one is refused.
+#[cfg(unix)]
 #[test]
 fn size_limit_child() {
     let Ok(rows) = std::env::var(CHILD) else {
@@ -36,8 +38,36 @@ fn size_limit_child() {
     let db = temp.db();
     db.open_workspace([9; 32]).unwrap();
     let source = db.acquire_base_source(1).unwrap();
+    verify_refusal(&db, source, rows);
+}
+
+#[cfg(windows)]
+#[test]
+fn mandatory_lock_failure_closes_the_engine() {
+    use layerfs_win32::{private, writer::Lane};
+
+    for rows in [1, 2] {
+        let temp = Temp::new();
+        let dir = temp.0.join("locked-write");
+        private::create(&dir).unwrap();
+        // Use the existing one-byte lock helper. In this private test folder
+        // its target is the overlay itself. NTFS refuses SQLite's page-one
+        // write on the other handle, outside SQLite's own locking range.
+        let path = dir.join(".layerfs-writer");
+        let db = Overlay::create(&path, ProfileConfig::default()).unwrap();
+        db.open_workspace([9; 32]).unwrap();
+        let source = db.acquire_base_source(1).unwrap();
+        let lock = Lane::acquire(&dir, false).unwrap().unwrap();
+        verify_refusal(&db, source, rows);
+        assert!(lock.release().is_ok());
+        assert!(db.quarantined());
+    }
+}
+
+fn verify_refusal(db: &Overlay, source: BaseSource, rows: u64) {
     let mut next = 2;
     let refused = loop {
+        assert!(next < 65536, "write fault never reached SQLite");
         let changes = Changes {
             inodes: (next..next + rows).map(row).collect(),
             ..Changes::default()
@@ -57,6 +87,7 @@ fn size_limit_child() {
     assert!(db.quarantined());
     println!("REFUSED at row {next}");
 }
+#[cfg(unix)]
 #[test]
 fn a_write_past_the_file_size_limit_closes_the_engine() {
     for rows in ["1", "2"] {

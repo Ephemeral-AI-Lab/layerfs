@@ -1,0 +1,21 @@
+[SQL-Db] SHA256=6dc9b097705207796c8a5e85352f133df17c0f676f8b5a99cabe7292614d9ec0
+BINARY 82BB7F109A86B3513C2E32B2D384232F3C5E74F75B07DEACC26E7736DF4FD60A
+READY 2026-12-26T04:52:57 media=D:\
+BEGIN Health
+HEALTH OS=10.0.20348 Defender=True/True AVversion=1.321.69.0 SysMain=Running Prefetch= freeKiB=1429740 cpu=33 QPC=100000000
+DRIVE LFS1552PERF LFS1217PERF
+END Health
+BEGIN PerfD
+RETAIN ns=785571900 ws=17076224 peak=18296832  FIRST length=1051018 clusters=257 allocated=1052672  SECOND length=1051064 clusters=257 allocated=1052672
+WALL action=PerfD ns=3273543700 exit=0
+END PerfD
+SERIAL PerfD ns=3348644626
+BEGIN VerifyD
+PROOF original=unchanged versions=2 bytes=1048765 clean=1
+WALL action=VerifyD ns=2831081000 exit=0
+END VerifyD
+SERIAL VerifyD ns=2863278871
+BYE
+{"when": "before", "rd_bytes": 786944, "ops": 61, "trace_to": 13933585, "streams": [[155559, 978593280], [62, 787456], [284, 19384320]], "eligible": true, "store_hits": 0, "hits_sample": []}
+{"when": "after", "rd_bytes": 1466880, "ops": 123, "trace_to": 13995303, "streams": [[156177, 992028672], [124, 1467392], [286, 19394560]], "eligible": true, "store_hits": 58, "hits_sample": [[24981504, 4096], [25354240, 28672], [42852352, 32768], [25411584, 32768]]}
+a47cbf5063404b9e5342f9bf6019c41a1d276499ad0b047737e34f4944cb53b8  perf-db.trace

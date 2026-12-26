@@ -192,6 +192,59 @@ impl NamespaceJob {
             planned.map(|(changes, inode)| (Some(changes), Some(inode)))
         };
         Ok(match &self.operation {
+            #[cfg(windows)]
+            Operation::WindowsCreate {
+                parent,
+                name,
+                mode,
+                directory,
+                descriptor,
+                flags,
+            } => {
+                let kind = if *directory {
+                    InodeKind::Directory
+                } else {
+                    InodeKind::File
+                };
+                created(
+                    create::create(eval, *parent, name, self.fresh(kind, *mode, None)?, now)?.map(
+                        |(mut changes, inode)| {
+                            changes.windows_acl = descriptor.clone().map(|sd| (inode.serial, sd));
+                            changes.windows_flags = (*flags != 0).then_some((inode.serial, *flags));
+                            (changes, inode)
+                        },
+                    ),
+                )
+            }
+            #[cfg(all(target_os = "linux", feature = "smb-acl"))]
+            Operation::SmbSet { serial, dos, value } => {
+                attributes::set(eval, *serial, None, None, None, now)?.map(|(changes, inode)| {
+                    let mut change = changes.unwrap_or_else(|| Changes {
+                        inodes: vec![inode.clone()],
+                        ..Default::default()
+                    });
+                    change.smb = Some((*serial, *dos, value.clone()));
+                    (Some(change), Some(inode))
+                })
+            }
+            #[cfg(windows)]
+            Operation::WindowsSet {
+                serial,
+                mode,
+                mtime,
+                descriptor,
+                flags,
+            } => {
+                attributes::set(eval, *serial, *mode, *mtime, None, now)?.map(|(changes, inode)| {
+                    let mut change = changes.unwrap_or_else(|| Changes {
+                        inodes: vec![inode.clone()],
+                        ..Default::default()
+                    });
+                    change.windows_acl = descriptor.clone().map(|sd| (*serial, sd));
+                    change.windows_flags = flags.map(|bits| (*serial, bits));
+                    (Some(change), Some(inode))
+                })
+            }
             Operation::Create { parent, name, mode } => created(create::create(
                 eval,
                 *parent,
@@ -215,6 +268,20 @@ impl NamespaceJob {
                 *parent,
                 name,
                 self.fresh(InodeKind::Symlink, 0o777, Some(target))?,
+                now,
+            )?),
+            #[cfg(windows)]
+            Operation::ReplacePlaceholder {
+                parent,
+                name,
+                target,
+                expected,
+            } => created(create::replace_placeholder(
+                eval,
+                *parent,
+                name,
+                self.fresh(InodeKind::Symlink, 0o777, Some(target))?,
+                *expected,
                 now,
             )?),
             Operation::Link {
@@ -283,6 +350,22 @@ impl NamespaceJob {
                 data,
             } => write::write(eval, *serial, *position, data, now, false)?
                 .map(|(changes, inode)| (changes, Some(inode))),
+            #[cfg(windows)]
+            Operation::WindowsOverwrite { file, mode, flags } => {
+                let serial = file.serial();
+                attributes::set(eval, serial, *mode, Some(now), Some(0), now)?.map(
+                    |(mut changes, inode)| {
+                        if let Some(bits) = flags {
+                            let change = changes.get_or_insert_with(|| Changes {
+                                inodes: vec![inode.clone()],
+                                ..Default::default()
+                            });
+                            change.windows_flags = Some((serial, *bits));
+                        }
+                        (changes, Some(inode))
+                    },
+                )
+            }
         })
     }
 }

@@ -2,6 +2,8 @@
 
 > **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
 
+The [experimental Windows CLI](../engine/kernel-routes/winfsp.md#route-and-ownership) exposes a subset through `layerfs_api::windows`. The default WinFsp route accepts `--ignore-case` and the drive-letter option `--network-volume`. Explicit `workspace recover --pending` validates and restores its uncommitted overlay. The CLI also accepts [manual checkpoints and optional timed exports](../../../engine/crates/layerfs-winfsp/cli.md#save-changed-work-automatically) on this route. The separate [SMB CLI](../../../tools/windows-smb/cli.md) requires `--backend smb` at Store creation and mount. It adds SID-based join and leave, optional per-file DACLs with `store create --file-acls`, server-side link queries, Windows-only visible-name enumeration and an owner execute-bit command. On SMB, `workspace recover --pending` reconnects only to the original live Linux Workspace. The call table below describes the released clients.
+
 The public surface: the `layerfs-api` call table with its one dispatcher, and the front ends (the `layerfs` command, Node and a local MCP server) that expose its 92 calls in ten families with the same names and arguments (the MCP server lists 17 of them in its `work` profile and all 92 in `admin`).
 
 | | |
@@ -98,3 +100,49 @@ give each call's own arguments, answer and errors.
 
 The [api guide](../../../api/AGENTS.md) holds the binding rules for code in
 this layer; these pages explain the design.
+
+## Windows command reference
+
+This table covers the [experimental Windows x64 front end](../../../api/crates/layerfs-cli/src/windows.rs)
+and its [Rust entry points](../../../api/crates/layerfs-api/src/lib.rs).
+On Windows `layerfs_api::windows` re-exports
+[`layerfs-windows`](../../../control/crates/layerfs-windows/src/lib.rs).
+See [mount options](../../../control/crates/layerfs-windows/src/options.rs)
+and [SMB](../../../control/crates/layerfs-windows/src/smb/mod.rs).
+Upstream has no equivalent native Windows CLI. It keeps its Unix call
+table. Node and MCP continue using that table. They cannot request a
+Windows mount. The new surface is subject to owner approval.
+
+`layerfs help` or `--help` prints text. `--version` identifies the
+experimental build. The Windows subset does not produce the Unix
+`help --json` catalog. It refuses that request with exit 2. Pass
+`--caller NAME` or set `LAYERFS_CALLER` for operations. `LAYERFS_ROOT`
+selects an existing absolute local NTFS directory. Its default is
+`LOCALAPPDATA`. The home is its private `LayerFS-native` child.
+Success prints a JSON `result` string and exits 0. The CLI accepts
+`--json` and `--detail` without changing that envelope. Errors use
+a JSON `error` string on stderr, with exit 2 for usage or 125 for an
+operation failure. No option selects a different SQLite profile.
+
+| New on Windows | Default and answer | Important refusals |
+| --- | --- | --- |
+| `home doctor`, `machine doctor native` | Local home and WinFsp version | Invalid home or unavailable driver |
+| `store create STORE [--machine native] [--backend winfsp]`, `store list`, `store doctor STORE` | Native SQLite, names, or a local or WSL check | Unknown machine, duplicate name, unsuitable storage |
+| `store create STORE --backend smb [--file-acls] [--distro DISTRO] [--linux-user USER] [--cli-dir DIR] [--image IMAGE]` | Ubuntu, layerfs-dev, share ACL. [Image and binary defaults](../../../tools/windows-smb/cli.md#setup) depend on the ACL mode | Missing WSL tools or Linux bundle, invalid route |
+| `project init STORE/PROJECT SOURCE [--branch BRANCH]` and `branch fork STORE/PROJECT NEW [FROM]` | Init creates `work` by default and reports its root (SMB reports the Commit). Fork starts at `main` and identifies the forked Commit | Invalid input, missing base or duplicate name |
+| `workspace mount STORE/PROJECT BRANCH --host --path PATH [--name NAME] [--ignore-case] [--backend winfsp]` | Exact lookup and local disk by default. Returns Workspace, path and owner. Without a name use the project and Branch for status, checkpoint, Commit and unmount | Reserved names, occupied drive or wrong backend |
+| `--network-volume` and `--auto-checkpoint SECONDS` on that mount | WinFsp drive-letter network presentation and timer (1 to 4,294,967,295 seconds) are independently optional. [Status and receipt fields](../../../engine/crates/layerfs-winfsp/cli.md#save-changed-work-automatically) | SMB, zero, overflow or invalid interval |
+| `--backend smb [--reader SID] [--writer SID]` on mount | Private encrypted share, optional per-role invitation. Name and case options still apply | Nonmatching Store, unavailable server or missing file ACL capability |
+| `workspace join INVITE --path DRIVE` and `workspace leave INVITE --path DRIVE` | Map the assigned guest role or remove its mapping | Wrong account or invitation |
+| `workspace hardlink host:NAME EXISTING NEW`, `symlink host:NAME RELATIVE_TARGET NEW` | Create another name, or a relative WinFsp symlink | SMB refuses symlinks. No WinFsp native hard-link creation |
+| `workspace link-info host:NAME PATH`, `links host:NAME PATH`, `links --visible DRIVE PATH`, `chmod host:NAME u+x\|u-x PATH` | SMB server identity and count, names or owner execute bit. The visible scan only reports readable aliases | Owner commands refuse guests. The Windows redirector may undercount or omit names |
+| `workspace checkpoint host:NAME` and `workspace recover host:NEW --checkpoint ID --path PATH` | WinFsp manual receipt or restored mount, timer off | Busy export, invalid identity, changed base or SMB |
+| `workspace recover host:NAME [--pending] [--path PATH]` | Explicit [local recovery](../../../engine/crates/layerfs-winfsp/cli.md#recover-after-a-host-process-exits) or [SMB reconnect](../../../tools/windows-smb/cli.md#recover-a-stopped-export) | Live owner, untrusted backing, missing pending option on SMB, lost Linux state |
+| `workspace status host:NAME`, `commit host:NAME [-m MESSAGE]`, `unmount host:NAME [--discard [--force]]` | Read the current state, explicitly publish, or detach. No implicit Commit | Busy state, unconfirmed result, pending edits on normal unmount or unauthorized caller |
+
+The Windows owner runs native callbacks in its own process. It does
+not pair with an older worker. For SMB install the Linux CLI and daemon
+together. The Windows owner probes the private FUSE capability before
+serving file ACLs. Keep the ACL mode off with a daemon that lacks it.
+Do not pass an invitation to anyone except its intended account. Treat
+`--discard` and `--force` as destructive operations.

@@ -179,6 +179,14 @@ impl<T: Clone> ServiceReply<Arc<T>> {
 /// custody without provider I/O, a new cache or a whole-Workspace lock. The
 /// request's services observe its mount's fence.
 pub trait MountServices: Send + Sync {
+    #[cfg(all(target_os = "linux", feature = "smb-acl"))]
+    fn smb_value(&self, _serial: u64, _dos: bool) -> Result<Option<Vec<u8>>, ServiceError> {
+        Err("mount does not expose SMB metadata".into())
+    }
+    #[cfg(windows)]
+    fn windows_flags(&self, serial: u64) -> Result<u32, ServiceError>;
+    #[cfg(windows)]
+    fn windows_acl(&self, serial: u64) -> Result<Option<Vec<u8>>, ServiceError>;
     fn request(&self, fence: &Fence) -> Result<Arc<dyn RequestServices>, ServiceError>;
 }
 /// One kernel request's original operations. No concrete daemon command,

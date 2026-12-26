@@ -334,6 +334,45 @@ fn acquisitions(client: &CanonicalClient, call: impl FnOnce()) -> u64 {
         - (before.cache_hits + before.cache_misses + before.decoded.hits)
 }
 
+#[cfg(any(windows, all(target_os = "linux", feature = "smb-acl")))]
+#[test]
+fn windows_fields_reuse_only_the_checked_inode_and_still_read_attributes() {
+    let f = common::fixture_with(Vec::new());
+    let client = Arc::new(CanonicalClient::with_cache(
+        Arc::new(f.store.clone()),
+        Some(Arc::new(f.store.clone())),
+        Arc::new(CanonicalCache::with_decoded(1 << 20, 0)),
+    ));
+    let base = BaseView::open(client.clone(), f.root, f.scope).unwrap();
+    let read = |serial| {
+        #[cfg(windows)]
+        {
+            assert_eq!(base.windows_flags(serial).unwrap(), 0);
+            assert!(base.windows_acl(serial).unwrap().is_none());
+        }
+        #[cfg(all(target_os = "linux", feature = "smb-acl"))]
+        {
+            assert!(base.smb_value(serial, true).unwrap().is_none());
+            assert!(base.smb_value(serial, false).unwrap().is_none());
+        }
+    };
+    // Reads of an absent field do not fill the memo. With the decoded
+    // allowance disabled every walk still acquires its actual pages.
+    read(2);
+    let table = acquisitions(&client, || {
+        assert!(base.values(&[2]).unwrap()[0].is_some());
+    });
+    assert!(table > 0);
+    let walked = acquisitions(&client, || read(2));
+    base.inode(2).unwrap();
+    let remembered = acquisitions(&client, || read(2));
+    assert!(remembered > 0);
+    assert_eq!(walked, remembered + 2 * table);
+    assert_eq!(acquisitions(&client, || read(2)), remembered);
+    // A newly allocated overlay serial has no entry in this base.
+    read(9000);
+}
+
 #[test]
 fn a_base_lookup_acquires_only_the_pages_on_its_path() {
     let f = common::fixture_with(Vec::new());

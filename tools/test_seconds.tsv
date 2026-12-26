@@ -187,6 +187,7 @@ layerfs-nfs	write	spilled_companions_outnumber_the_open_file_limit	0.6
 layerfs-nfs	write	two_guarded_creates_of_one_companion_name_leave_one_entry	1.1
 layerfs-overlay	custody	changed_windows::a_window_shows_the_upper_row_while_a_capture_runs_and_as_it_folds_back	0.7
 layerfs-overlay	custody	recent_rows::the_kept_rows_answer_what_the_file_holds	2.2
+layerfs-overlay	custody	size_limit::mandatory_lock_failure_closes_the_engine	8.7
 layerfs-overlay	payload	layers::a_tall_shrink_staircase_keeps_logarithmic_lookups_and_exact_bytes	0.6
 layerfs-overlay	payload	mixed::a_job_a_full_overlay_refuses_changes_no_byte	3.3
 layerfs-overlay	payload	mixed::everything_at_once_reads_like_plain_files	2.9

@@ -2,6 +2,21 @@
 
 > **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
 
+The experimental Windows x64 CLI defaults to [WinFsp](winfsp.md).
+The [optional SMB route](../../../../tools/windows-smb/cli.md) exports a WSL FUSE Workspace through Samba.
+Both are separate from the released clients below.
+
+The dedicated Linux daemon feature `smb-acl` adds owner-only FUSE get/set for
+`user.layerfs.smb` and `user.DOSATTRIB` plus a read-only root capability
+probe on **private user mounts**. [The session](../../../../engine/crates/layerfs-fuse/src/session/attach.rs)
+keeps the normal connection-wide xattr refusal on direct mounts and on user
+mounts with `allow_other`, including in this build. The default build always
+refuses. On a private user mount the [callbacks](../../../../engine/crates/layerfs-fuse/src/request/callbacks.rs)
+return `EOPNOTSUPP` for an unknown key without disabling the supported keys.
+They check the request UID before serving a supported key. A missing value
+returns `ENODATA`. Metadata writes use a normal kernel mutation. There is no
+general extended attribute, POSIX ACL or security namespace API.
+
 How the kernel reaches a mounted Workspace: route-neutral mount ports, then FUSE or a loopback NFSv3 export, with the cache-coherence rules both keep.
 
 | | |

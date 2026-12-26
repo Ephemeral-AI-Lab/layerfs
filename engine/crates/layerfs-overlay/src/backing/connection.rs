@@ -14,6 +14,8 @@ use std::{
 /// Daemon-local engine of one Workspace. The daemon runs short jobs on it one
 /// at a time, each on its calling thread under the Workspace lock.
 pub struct Overlay {
+    #[cfg(windows)]
+    pub(super) recovery: RefCell<Option<super::windows::Recovery>>,
     pub(crate) identity: u64,
     pub(crate) connection: Connection,
     pub(crate) open: RefCell<crate::open::OpenState>,
@@ -427,6 +429,27 @@ impl Overlay {
     /// exclusive lock and runs one job at a time, so they see the same state.
     /// A job with no SQL writes begins and commits no SQLite transaction.
     fn transaction<T>(&self, job: impl FnOnce() -> OverlayResult<T>) -> OverlayResult<T> {
+        #[cfg(windows)]
+        {
+            let before = self.workspace.get();
+            let result = self.run_transaction(job);
+            if let Err(failure) = self.finish_record(before) {
+                self.quarantined.set(true);
+                let (cause, completion) = match result {
+                    Err(cause) => (cause, Some(Box::new(failure))),
+                    Ok(_) => (failure, None),
+                };
+                return Err(OverlayError::Uncertain {
+                    cause: Box::new(cause),
+                    completion,
+                });
+            }
+            result
+        }
+        #[cfg(not(windows))]
+        self.run_transaction(job)
+    }
+    fn run_transaction<T>(&self, job: impl FnOnce() -> OverlayResult<T>) -> OverlayResult<T> {
         self.available()?;
         if self.transaction.get() != Transaction::None {
             return Err(OverlayError::Invalid("nested transaction"));
@@ -441,7 +464,11 @@ impl Overlay {
         );
         let workspace = self.workspace.get();
         let result = job().and_then(|value| {
+            #[cfg(windows)]
+            self.save_revision(workspace)?;
             if self.last.borrow().is_some() && self.transaction.get() == Transaction::Wanted {
+                #[cfg(windows)]
+                self.invalidate_record()?;
                 self.transaction.set(Transaction::Alone);
             }
             self.settle_last().map(|()| value)
@@ -527,6 +554,8 @@ impl Overlay {
         let Transaction::Wanted = self.transaction.get() else {
             return Ok(());
         };
+        #[cfg(windows)]
+        self.invalidate_record()?;
         // BEGIN IMMEDIATE is itself a writing statement.
         self.transaction.set(Transaction::Beginning);
         let begun = self.execute(StatementKind::Begin, "BEGIN IMMEDIATE", &[], 0);

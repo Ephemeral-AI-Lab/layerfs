@@ -21,6 +21,10 @@ fn git(args: &[&str]) -> String {
 }
 
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rustc-link-arg-bin=layerfs=/DELAYLOAD:winfsp-x64.dll");
+        println!("cargo:rustc-link-arg-bin=layerfs=delayimp.lib");
+    }
     for name in ["LAYERFS_BUILD_COMMIT", "LAYERFS_BUILD_DIRTY"] {
         println!("cargo:rerun-if-env-changed={name}");
     }

@@ -94,11 +94,43 @@ impl Allocation {
             work: self.work.get(),
         })
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    pub(crate) fn new(file: File, path: &Path) -> OverlayResult<Self> {
+        let info = layerfs_win32::ntfs::checked_file(&file, path)?;
+        Ok(Self {
+            file,
+            device: info.identity.0,
+            inode: info.identity.1,
+            path: path.to_owned(),
+            work: Cell::new(AllocationWork::default()),
+            high_water: Cell::new(info.allocated),
+        })
+    }
+    #[cfg(windows)]
+    pub(crate) fn state(&self) -> OverlayResult<AllocationState> {
+        let mut work = self.work.get();
+        work.observations = work.observations.saturating_add(1);
+        self.work.set(work);
+        let info = layerfs_win32::ntfs::checked_file(&self.file, &self.path)?;
+        if info.identity != (self.device, self.inode) {
+            return Err(OverlayError::Invalid("overlay identity"));
+        }
+        self.high_water
+            .set(self.high_water.get().max(info.allocated));
+        Ok(AllocationState {
+            logical_bytes: info.length,
+            allocated_bytes: info.allocated,
+            high_water_allocated_bytes: self.high_water.get(),
+            reserved_tail_bytes: 0,
+            cleanup_headroom_bytes: 0,
+            work,
+        })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     pub(crate) fn new(_file: File, _path: &Path) -> OverlayResult<Self> {
         Err(OverlayError::UnsupportedPlatform)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     pub(crate) fn state(&self) -> OverlayResult<AllocationState> {
         Err(OverlayError::UnsupportedPlatform)
     }
@@ -114,7 +146,15 @@ impl Allocation {
         Ok(u64::from(filesystem.blocks_available())
             .saturating_mul(u64::from(filesystem.fragment_size())))
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    fn device_available(&self) -> OverlayResult<u64> {
+        let parent = self
+            .path
+            .parent()
+            .ok_or(OverlayError::Invalid("overlay directory"))?;
+        Ok(layerfs_win32::ntfs::available(parent)?)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     fn device_available(&self) -> OverlayResult<u64> {
         Err(OverlayError::UnsupportedPlatform)
     }
@@ -132,7 +172,15 @@ impl Allocation {
         // those are not ordinary writable capacity. Retain the original cause.
         Ok(filesystem.blocks_available() == 0)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    pub(crate) fn device_full(&self) -> OverlayResult<bool> {
+        self.state()?;
+        let mut work = self.work.get();
+        work.capacity_checks = work.capacity_checks.saturating_add(1);
+        self.work.set(work);
+        Ok(self.device_available()? == 0)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     pub(crate) fn device_full(&self) -> OverlayResult<bool> {
         Err(OverlayError::UnsupportedPlatform)
     }

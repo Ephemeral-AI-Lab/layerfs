@@ -45,6 +45,11 @@ pub enum KernelInput {
         mtime: Option<Time>,
         size: Option<u64>,
     },
+    #[cfg(windows)]
+    WindowsOverwrite {
+        mode: Option<u32>,
+        flags: Option<u32>,
+    },
 }
 impl KernelInput {
     /// The operation over the request's descriptor, when the two agree.
@@ -76,6 +81,12 @@ impl KernelInput {
                 mode: *mode,
                 mtime: *mtime,
                 size: *size,
+            },
+            #[cfg(windows)]
+            (Self::WindowsOverwrite { mode, flags }, Some(file)) => Operation::WindowsOverwrite {
+                file,
+                mode: *mode,
+                flags: *flags,
             },
             _ => return None,
         })

@@ -216,6 +216,15 @@ job, the sorted inode merge observes each changed serial's
 original and final canonical values. That includes link-count changes,
 fresh values and removals released with a dropped directory. It records
 the same file roots and signed weights as the inode-table difference.
+When only metadata changes, the regular file has the same content root
+and link count on both sides. Both paths put that root in one slot with
+weight zero. Storage must still answer for it. This halves the slots in
+a run of ACL edits without hiding an absent or malformed file. Counts above
+the signed 64-bit range keep the two checked multiplications, as do changed
+link counts and replaced file contents. The
+[weight calculation](../../../../core/crates/layerfs-content/src/filesystem/construction/statistics.rs)
+does not change directory hints or the proof of name bindings.
+
 Full windows of 1,024 weighted roots occupy 48 KiB each in the existing
 operation record scope. Its partial window is resident, together with
 the existing bounded changed-directory hints. The count reads one

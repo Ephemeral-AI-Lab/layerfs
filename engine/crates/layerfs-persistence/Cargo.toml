@@ -27,6 +27,9 @@ tokio-postgres = "=0.7.18"
 # The trait tokio-postgres's `RowStream` answers rows through; the version it uses.
 futures-core = { version = "=0.3.34", default-features = false }
 
+[target.'cfg(windows)'.dependencies]
+layerfs-win32 = { path = "../layerfs-win32" }
+
 [dev-dependencies]
 blake3 = { version = "=1.8.5", default-features = false }
 

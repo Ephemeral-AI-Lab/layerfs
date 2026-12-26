@@ -207,6 +207,10 @@ class InstallTests(unittest.TestCase):
         tools = ["awk", "cat", "cp", "grep", "gzip", "ln", "mkdir", "mktemp", "mv", "readlink", "rm", "shasum", "tar"]
         for program in tools:
             (self.tools / program).symlink_to(shutil.which(program))
+        # WSL checks the installation paths with realpath -m before it
+        # downloads a release. Keep sha256sum absent to exercise shasum.
+        if realpath := shutil.which("realpath"):
+            (self.tools / "realpath").symlink_to(realpath)
         self.env["PATH"] = str(self.tools)
         self.assertIn(TAG, self.install())
         self.assertIn("page=2", (self.root / "requests").read_text())

@@ -56,6 +56,53 @@ pub(crate) fn create(
     let Some(directory) = free_name(eval, parent, name)? else {
         return Ok(None);
     };
+    binding(eval, directory, name, fresh, now, None)
+}
+
+/// WinFsp SET_REPARSE_POINT on the newly-created, exclusively held
+/// placeholder. A failed precondition leaves the entire binding intact.
+#[cfg(windows)]
+pub(crate) fn replace_placeholder(
+    eval: &mut Eval<'_>,
+    parent: u64,
+    name: &PathName,
+    fresh: Fresh<'_>,
+    expected: u64,
+    now: Time,
+) -> WorkspaceResult<Option<(Changes, Inode)>> {
+    let directory = eval.directory(parent)?;
+    let layers = eval.layers(parent, name)?;
+    let bound = eval.bound(parent, directory.as_ref(), name, layers);
+    let (Some(directory), Some(bound)) = (directory, bound) else {
+        return Ok(None);
+    };
+    if bound != Some(expected) {
+        return refuse(Refusal::Missing);
+    }
+    let Some(old) = eval.target(expected)? else {
+        return Ok(None);
+    };
+    if fresh.target.is_none_or(|s| s.as_bytes().is_empty())
+        || old.kind == InodeKind::Symlink
+        || old.entries != 0
+        || old.size != 0
+        || old.nlink != 1
+    {
+        return refuse(Refusal::NotPermitted);
+    }
+    binding(eval, directory, name, fresh, now, Some(old))
+}
+
+fn binding(
+    eval: &mut Eval<'_>,
+    directory: Inode,
+    name: &PathName,
+    fresh: Fresh<'_>,
+    now: Time,
+    replaced: Option<Inode>,
+) -> WorkspaceResult<Option<(Changes, Inode)>> {
+    let parent = directory.serial;
+    let target = fresh.target.map(SymlinkTarget::as_bytes).unwrap_or(&[]);
     let inode = Inode {
         serial: fresh.serial,
         kind: fresh.kind,
@@ -86,16 +133,31 @@ pub(crate) fn create(
             },
         )
     });
+    let mut inodes = vec![
+        inode.clone(),
+        touched(
+            &directory,
+            now,
+            Some(fresh.kind),
+            replaced.as_ref().map(|i| i.kind),
+        )?,
+    ];
+    if let Some(old) = &replaced {
+        inodes.push(super::remove::dereferenced(old))
+    }
     let changes = Changes {
         open: None,
+        #[cfg(all(target_os = "linux", feature = "smb-acl"))]
+        smb: None,
+        #[cfg(windows)]
+        windows_acl: None,
+        #[cfg(windows)]
+        windows_flags: None,
         // The serial was reserved for this job: nothing holds a row of it.
         created: Some(fresh.serial),
-        detached: None,
+        detached: replaced.map(|i| i.serial),
         moved_directory: None,
-        inodes: vec![
-            inode.clone(),
-            touched(&directory, now, Some(fresh.kind), None)?,
-        ],
+        inodes,
         directory_entries: vec![bind(parent, name, fresh.serial)],
         cell,
         write: None,
@@ -140,6 +202,12 @@ pub(crate) fn link(
             file.clone(),
             touched(&directory, now, Some(file.kind), None)?,
         ],
+        #[cfg(all(target_os = "linux", feature = "smb-acl"))]
+        smb: None,
+        #[cfg(windows)]
+        windows_acl: None,
+        #[cfg(windows)]
+        windows_flags: None,
         directory_entries: vec![bind(parent, name, serial)],
         cell: None,
         write: None,

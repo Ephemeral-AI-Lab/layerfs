@@ -4,6 +4,8 @@
 
 Capturing a Workspace's published frontier, constructing it, publishing a Commit (merging with a moved head) and installing the new base.
 
+The optional Linux `smb-acl` daemon reads each changed inode's NT ACL and DOS attributes together in one owner job from the retained generation through [the owner](../../../../engine/crates/layerfs-store-service/src/workspace/owner/ports/captured_namespace.rs). [Construction](../../../../engine/crates/layerfs-vfs/src/construction/namespace/inodes.rs) patches the existing attribute tree or builds one with the portable mode and mtime. The Windows-domain keys `smb.ntacl.v1` and `smb.dos.v1` hold Samba's opaque blobs. The native WinFsp descriptor uses a different encoding and key. No second ACL database is involved.
+
 | | |
 | --- | --- |
 | Layer | [Engine](../README.md) |

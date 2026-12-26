@@ -108,6 +108,14 @@ impl Overlay {
                 self.put_inode(&state, &lower)?;
                 self.dirty_counts(1, 0)?;
             }
+            #[cfg(all(target_os = "linux", feature = "smb-acl"))]
+            if lower.nlink == 0 {
+                self.fold_smb(serial, item.target, state.active.number())?;
+            }
+            #[cfg(windows)]
+            if lower.nlink == 0 {
+                self.fold_windows_metadata(serial, item.target, state.active.number())?;
+            }
             if let Some(next) = serial.checked_add(1) {
                 self.advance_item(item, 1, next, -1, &[])?;
                 return Ok((1, 0, false));
@@ -134,6 +142,15 @@ impl Overlay {
                 layer
             }
         };
+        #[cfg(all(target_os = "linux", feature = "smb-acl"))]
+        if item.cursor != serial || item.aux < 0 {
+            self.fold_smb(serial, item.target, top.gen)?;
+        }
+        // Fold each Windows field independently. A newer ACL need not supersede older flags.
+        #[cfg(windows)]
+        if item.cursor != serial || item.aux < 0 {
+            self.fold_windows_metadata(serial, item.target, top.gen)?;
+        }
         let cell = self
             .query(
                 StatementKind::Reclaim,

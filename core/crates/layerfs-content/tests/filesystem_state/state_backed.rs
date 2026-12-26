@@ -1027,6 +1027,186 @@ fn a_lost_rebuilt_root_cannot_be_replaced_by_a_supplied_directory_value() {
 }
 
 #[test]
+fn same_content_with_a_link_count_change_keeps_both_weights() {
+    for alias in [false, true] {
+        let fixture = file_fixture(1, alias);
+        let root = fixture.inodes[1].value.content_root;
+        let mut store = TreeStore::new();
+        let base = build(
+            &fixture,
+            FilesystemResources::default(),
+            &mut Records::default(),
+            &mut store,
+        )
+        .unwrap()
+        .root;
+        let directories = [DirectoryUpdate {
+            parent: 1,
+            changes: vec![(name_of("zz-alias"), (!alias).then_some(2))],
+        }];
+        let input = FilesystemInput {
+            base: Some(base),
+            directories: &directories,
+            inodes: &[],
+            new_inodes: &[],
+            ..fixture.input(FilesystemResources::default())
+        };
+        let rows = Rows::of(&input);
+        let mut records = Records::default();
+        let mut emitted = TreeStore::new();
+        let (built, changes) = update_filesystem_streamed_backed_counted(
+            &mut FilesystemObjects::new(&store, &mut emitted),
+            &prepared(&rows),
+            &mut records,
+        )
+        .unwrap();
+        store.absorb(&emitted);
+        let (known, expected) = if alias { (22, 11) } else { (11, 22) };
+        let mut lengths = |ids: &[ObjectId]| {
+            assert_eq!(ids, &[root, root]);
+            Ok(vec![11; 2])
+        };
+        assert_eq!(
+            changes.count(&mut records, known, &mut lengths).unwrap().0,
+            expected
+        );
+        assert_eq!(
+            logical_size_and_directories(&store, base, built.root, known, &mut lengths, None,)
+                .unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn metadata_only_count_checks_each_file_once_and_preserves_refusals() {
+    for count in [
+        1,
+        LENGTH_WINDOW / 2 + 1,
+        LENGTH_WINDOW,
+        2 * LENGTH_WINDOW + 1,
+    ] {
+        // The first file has two names. Every file retains its own root.
+        let mut fixture = file_fixture(count, true);
+        let roots = (0..count)
+            .map(|i| synthetic(&format!("payload-{i}")))
+            .collect::<Vec<_>>();
+        for (inode, root) in fixture.inodes[1..].iter_mut().zip(&roots) {
+            inode.value.content_root = *root;
+        }
+        let mut store = TreeStore::new();
+        let base = build(
+            &fixture,
+            FilesystemResources::default(),
+            &mut Records::default(),
+            &mut store,
+        )
+        .unwrap()
+        .root;
+        let inodes = roots
+            .iter()
+            .enumerate()
+            .map(|(i, root)| InodeUpdate {
+                serial: i as u64 + 2,
+                value: value(InodeKind::RegularFile, *root, synthetic("new metadata")),
+            })
+            .collect::<Vec<_>>();
+        let input = FilesystemInput {
+            base: Some(base),
+            directories: &[],
+            inodes: &inodes,
+            new_inodes: &[],
+            ..fixture.input(FilesystemResources::default())
+        };
+        let rows = Rows::of(&input);
+        let mut records = Records::default();
+        let mut emitted = TreeStore::new();
+        let (built, changes) = update_filesystem_streamed_backed_counted(
+            &mut FilesystemObjects::new(&store, &mut emitted),
+            &prepared(&rows),
+            &mut records,
+        )
+        .unwrap();
+        assert_ne!(base, built.root);
+        assert!(changes.matches(base, built.root));
+        assert_eq!(
+            records
+                .values
+                .keys()
+                .filter(|key| key.kind == LENGTHS)
+                .count(),
+            count / LENGTH_WINDOW
+        );
+        store.absorb(&emitted);
+        let known = (count as u64 + 1) * 7;
+        let mut windows = Vec::new();
+        let (logical, directories) = changes
+            .count(&mut records, known, &mut |ids| {
+                windows.push(ids.to_vec());
+                Ok(vec![7; ids.len()])
+            })
+            .unwrap();
+        assert_eq!(logical, known);
+        assert!(windows
+            .iter()
+            .map(Vec::as_slice)
+            .eq(roots.chunks(LENGTH_WINDOW)));
+        let mut ordinary = layerfs_content::compare::ChangedDirectories::default();
+        let mut asked = Vec::new();
+        let logical = logical_size_and_directories(
+            &store,
+            base,
+            built.root,
+            known,
+            &mut |ids| {
+                asked.push(ids.to_vec());
+                Ok(vec![7; ids.len()])
+            },
+            Some(&mut ordinary),
+        )
+        .unwrap();
+        assert_eq!(logical, known);
+        assert_eq!(asked, windows);
+        assert_eq!(ordinary, directories);
+
+        let mut calls = 0;
+        let refusal = |_: &[ObjectId]| {
+            Err(ContentError::ProviderFailure {
+                what: "missing file",
+            })
+        };
+        let mut failed = Records::default();
+        let (_, changes) = update_filesystem_streamed_backed_counted(
+            &mut FilesystemObjects::new(&store, &mut TreeStore::new()),
+            &prepared(&rows),
+            &mut failed,
+        )
+        .unwrap();
+        assert_eq!(
+            changes.count(&mut failed, known, &mut |ids| {
+                calls += 1;
+                refusal(ids)
+            }),
+            Err(ContentError::ProviderFailure {
+                what: "missing file"
+            })
+        );
+        assert_eq!(calls, 1);
+        assert_eq!(
+            logical_size_and_directories(
+                &store,
+                base,
+                built.root,
+                known,
+                &mut |_| Ok(vec![]),
+                None
+            ),
+            Err(ContentError::InvalidRecord("file length cardinality"))
+        );
+    }
+}
+
+#[test]
 fn canonical_logical_transitions_match_root_diff_across_the_length_window() {
     let count = LENGTH_WINDOW / 2 + 1;
     let fixture = file_fixture(count, true);

@@ -54,11 +54,9 @@ ORDER BY b.branch_id";
 /// The read-only URI of one database file that must not be changed while it is
 /// read. Path bytes are percent-encoded so `?`, `#` and `%` do not misdirect
 /// the URI (§7 step 6).
-#[cfg(unix)]
 pub(crate) fn immutable_uri(path: &Path) -> String {
-    use std::os::unix::ffi::OsStrExt;
     let mut uri = String::from("file:");
-    for byte in path.as_os_str().as_bytes() {
+    for byte in path.as_os_str().as_encoded_bytes() {
         match byte {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
                 uri.push(char::from(*byte));

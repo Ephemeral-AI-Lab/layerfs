@@ -20,6 +20,10 @@ nix = { version = "=0.31.3", default-features = false, features = ["fs", "user"]
 layerfs-os = { path = "../layerfs-os" }
 regex = "=1.13.1"
 
+[target.'cfg(windows)'.dependencies]
+getrandom = "=0.4.3"
+layerfs-win32 = { path = "../layerfs-win32" }
+
 [dev-dependencies]
 # Only the PostgreSQL tests use it directly (schema cleanup).
 postgres = "=0.19.14"
@@ -58,6 +62,7 @@ name = "commit_abort_release"
 path = "tests/standalone/commit_abort_release.rs"
 
 [features]
+smb-acl = ["layerfs-vfs/smb-acl"]
 # Test-only fault switches for reclaim thread panic recovery tests (#214).
 # Never a default feature; checked by the boundary guard.
 daemon-fault = []

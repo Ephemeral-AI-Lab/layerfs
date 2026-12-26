@@ -28,7 +28,7 @@ use layerfs_content::filesystem::PathName;
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_history::{CommitVia, WorkspaceId};
 use layerfs_persistence::{PersistenceConfig, SqlitePersistenceProfile};
-use layerfs_protocol::sdk::{SdkCall, SdkValue};
+use layerfs_protocol::sdk::{node_text, SdkCall, SdkValue};
 use layerfs_store_service::filesystem::change::mutation::Mutation;
 use layerfs_store_service::{store::open::open_store_observed, Owner, OwnerConfig, StoreService};
 use layerfs_vfs::{Operation, Time};
@@ -89,20 +89,6 @@ fn files(m: &Mutation<'_>) -> Vec<(String, u64, u64, PortableMetadata)> {
         }
     }
     out
-}
-
-fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
-    bytes
-        .iter()
-        .flat_map(|byte| {
-            [
-                DIGITS[usize::from(byte >> 4)],
-                DIGITS[usize::from(byte & 15)],
-            ]
-        })
-        .map(char::from)
-        .collect()
 }
 
 /// Statements of the writer and every reader session so far.
@@ -201,7 +187,7 @@ fn relink(
     let (root, id) = match &outcome.history {
         Some(layerfs_history::CommitOutcome::Committed { record, .. }) => (
             format!("{:?}", record.root),
-            hex(layerfs_history::NodeId::Commit(record.id).as_slice()),
+            node_text(layerfs_history::NodeId::Commit(record.id)),
         ),
         other => panic!("{other:?}"),
     };
@@ -284,7 +270,7 @@ fn clean_relink_commit() {
     let head = branch
         .head_commit
         .filter(|_| resume)
-        .map(|id| hex(layerfs_history::NodeId::Commit(id).as_slice()));
+        .map(|id| node_text(layerfs_history::NodeId::Commit(id)));
     let commits: Vec<String> = head
         .into_iter()
         .chain((1..=rounds).map(|round| relink(&service, &workspace, round, keep_times)))

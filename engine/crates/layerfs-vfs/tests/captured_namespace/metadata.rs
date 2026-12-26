@@ -192,6 +192,61 @@ fn the_walker_compares_the_complete_attribute_key_set() {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "smb-acl"))]
+#[test]
+fn one_smb_read_per_inode_keeps_both_captured_fields_together() {
+    use layerfs_vfs::{BaseView, CanonicalClient, Operation, OverlayCapturedNamespace, Time};
+    use std::sync::Arc;
+
+    let b = Bench::new("cm-smb-pair");
+    let put = |dos, value: &[u8]| {
+        b.applied(
+            Operation::SmbSet {
+                serial: 2,
+                dos,
+                value: value.to_vec(),
+            },
+            Time {
+                seconds: 1_900_000_000,
+                nanoseconds: 7,
+            },
+        );
+    };
+    put(true, b"captured flags");
+    put(false, b"captured descriptor");
+    let taken = producer::take(&b);
+    put(false, b"live descriptor");
+    put(true, b"live flags");
+    let recorder = producer::Recording::new(&b.overlay);
+    let attempt = producer::construct(&b, &recorder, &taken, &mut b.fixture.store.clone());
+    let root = producer::root_of(&attempt, "SMB metadata");
+    assert_eq!(recorder.log.borrow().smb_pairs, [2]);
+    let client = Arc::new(CanonicalClient::with_lengths(
+        Arc::new(b.fixture.store.clone()),
+        Arc::new(b.fixture.store.clone()),
+        1 << 20,
+    ));
+    let before = BaseView::open(client.clone(), b.fixture.root, b.fixture.scope).unwrap();
+    let after = BaseView::open(client, root, b.fixture.scope).unwrap();
+    before.inode(2).unwrap();
+    for (dos, old, new) in [
+        (false, "captured descriptor", "live descriptor"),
+        (true, "captured flags", "live flags"),
+    ] {
+        assert!(before.smb_value(2, dos).unwrap().is_none());
+        assert_eq!(after.smb_value(2, dos).unwrap().unwrap(), old.as_bytes());
+        after.inode(2).unwrap();
+        assert_eq!(after.smb_value(2, dos).unwrap().unwrap(), old.as_bytes());
+        assert!(before.smb_value(2, dos).unwrap().is_none());
+        assert_eq!(
+            b.overlay.smb_value(2, dos, None).unwrap().unwrap(),
+            new.as_bytes()
+        );
+    }
+    producer::release(&b, taken, attempt.custody);
+    assert!(b.overlay.captured_smb_metadata(taken.reader, 2).is_err());
+}
+
 #[test]
 fn a_metadata_patch_keeps_every_other_key_and_its_value_root() {
     let (fixture, model) = tagged();
