@@ -26,6 +26,7 @@ use crate::filesystem::change::mutation::Mutation;
 use crate::store::{BoundWorkspace, CommitError, PortError, Store};
 use layerfs_content::compare::tree::join;
 use layerfs_content::compare::{list_directory, same_value, EntryFacts, TreeTable};
+use layerfs_content::filesystem::construction::reference_count::FileBacking;
 use layerfs_content::filesystem::{
     update_filesystem, DirectoryUpdate, FilesystemInput, FilesystemObjects, FilesystemResources,
     FilesystemRootId, PathName,
@@ -338,6 +339,39 @@ fn updates(
         .collect())
 }
 
+/// Private temporary directory for [`FileBacking`] spill runs during
+/// [`derived`], removed on drop after [`update_filesystem`] releases its runs.
+struct OrderingScratch(std::path::PathBuf);
+
+impl OrderingScratch {
+    fn new() -> Result<Self, ContentError> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("layerfs-whiteout-{pid}-{seq}"));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => {
+                    return Err(ContentError::ResourceUnavailable {
+                        what: "ordering backing",
+                    })
+                }
+            }
+        }
+        Err(ContentError::ResourceUnavailable {
+            what: "ordering backing",
+        })
+    }
+}
+
+impl Drop for OrderingScratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// One immutable root with `paths` removed, or `root` when there is none.
 fn derived(
     reader: &dyn AuthenticatedObjects,
@@ -362,9 +396,11 @@ fn derived(
         new_inodes: &[],
         resources: FilesystemResources::default(),
     };
+    let scratch = OrderingScratch::new()?;
+    let mut backing = FileBacking::new(&scratch.0);
     let mut sink = save.sink();
     let mut objects = FilesystemObjects::new(reader, &mut sink);
-    Ok(update_filesystem(&mut objects, &input, None)?.root)
+    Ok(update_filesystem(&mut objects, &input, Some(&mut backing))?.root)
 }
 
 /// The root of `node` with every entry the markers hide there removed.

@@ -432,3 +432,33 @@ fn a_mount_keeps_its_markers_for_every_commit_it_makes() {
     workspace.close().unwrap();
     fixture.cleanup();
 }
+
+#[test]
+fn hiding_a_folder_with_more_than_4095_entries_allows_branch_publish() {
+    const ENTRIES: usize = 4_100;
+    let fixture = Fixture::new("t55-large-hidden-folder", |source| {
+        let dir = source.join("big");
+        fs::create_dir(&dir).unwrap();
+        for i in 0..ENTRIES {
+            fs::write(dir.join(format!("f{i:04}")), "x\n").unwrap();
+        }
+        fs::write(source.join("keep"), "keep\n").unwrap();
+        ENTRIES + 2
+    });
+    fixture.fork("work");
+    remove(&fixture, "/big");
+
+    fixture.call(
+        "file.write",
+        vec![
+            ("branch", text("work")),
+            ("path", text("/after")),
+            ("content", text("after\n")),
+        ],
+    );
+    absent(&fixture, "work", "/big");
+    absent(&fixture, "work", "/big/f0000");
+    assert_eq!(visible(&fixture, "work", "/keep"), "keep\n");
+    assert_eq!(visible(&fixture, "work", "/after"), "after\n");
+    fixture.cleanup();
+}
