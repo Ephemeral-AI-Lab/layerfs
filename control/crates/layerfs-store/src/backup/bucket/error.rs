@@ -1,5 +1,4 @@
-//! What a remote request reports. Only `Uncertain` and `PartsLeft` say a
-//! sent request's outcome is unknown; nothing is resent for either.
+//! Unknown outcomes are never replayed.
 use std::fmt;
 
 /// Why a remote operation did not complete.
@@ -23,14 +22,7 @@ pub enum RemoteError {
     Local(String),
     /// A request was sent and its outcome is unknown. It is never resent.
     Uncertain(String),
-    /// A multipart upload failed and its abort failed too: its parts may
-    /// remain on the remote under `upload`.
-    PartsLeft {
-        cause: Box<RemoteError>,
-        upload: String,
-        abort: Box<RemoteError>,
-    },
-    /// Not built in this phase (for example TLS endpoints).
+    /// The build or provider lacks a required capability.
     Unsupported(String),
     /// Stopped at the caller's request.
     Stopped,
@@ -50,14 +42,6 @@ impl fmt::Display for RemoteError {
             Self::Integrity(why) => write!(f, "remote file integrity: {why}"),
             Self::Local(why) => write!(f, "local file: {why}"),
             Self::Uncertain(why) => write!(f, "remote outcome unknown (not resent): {why}"),
-            Self::PartsLeft {
-                cause,
-                upload,
-                abort,
-            } => write!(
-                f,
-                "{cause}; abort of multipart upload {upload} failed ({abort}), its parts may remain"
-            ),
             Self::Unsupported(why) => write!(f, "unsupported: {why}"),
             Self::Stopped => f.write_str("stopped"),
         }

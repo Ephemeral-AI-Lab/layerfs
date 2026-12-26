@@ -122,6 +122,27 @@ fn pair(file: &str, state: &str) -> (String, String) {
 }
 
 #[test]
+fn s3_url_writes_and_cleans_up_a_diagnostic_object_against_minio() {
+    let (Ok(endpoint), Ok(bucket)) = (
+        std::env::var("LAYERFS_REMOTE_ENDPOINT"),
+        std::env::var("LAYERFS_REMOTE_BUCKET"),
+    ) else {
+        eprintln!("NOT_RUN: LAYERFS_REMOTE_ENDPOINT / LAYERFS_REMOTE_BUCKET unset");
+        return;
+    };
+    let home = tempdir("s3-diagnostic");
+    home::open(&home).unwrap();
+    let url = format!("s3://{bucket}/probe-{}?endpoint={endpoint}", run_id());
+    connect(&home, "s3test", &url);
+    let record = layerfs_store::backup::bucket::record::BucketRecord::of(&home, "s3test").unwrap();
+    assert_eq!(record.url(), url);
+    let report = ok(&home, "backup.test_write", &[("bucket", t("s3test"))]);
+    assert!(report.get_bool("ok"), "{report:?}");
+    assert!(record.driver(&home).unwrap().list("").unwrap().is_empty());
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn backups_against_minio() {
     let (Ok(endpoint), Ok(bucket)) = (
         std::env::var("LAYERFS_REMOTE_ENDPOINT"),

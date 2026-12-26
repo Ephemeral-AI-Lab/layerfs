@@ -6,9 +6,9 @@
 pub mod bucket;
 pub mod copy;
 pub mod jobs;
+#[cfg(feature = "s3")]
+pub mod opendal;
 pub mod providers;
-#[cfg(feature = "s3_api")]
-pub mod s3_api;
 
 #[doc(hidden)]
 pub use crate::backup::bucket::secret;

@@ -19,8 +19,16 @@ layerfs-home = { path = "../layerfs-home" }
 layerfs-machine = { path = "../layerfs-machine" }
 # The bucket drivers' sha256 manifests (backup/bucket/).
 sha2 = "=0.11.0"
-# https:// bucket endpoints, checked against the system's roots.
-native-tls = { version = "=0.2.18", optional = true }
+# Only host builds talk to object storage.
+opendal-core = { version = "=0.60.0", default-features = false, features = ["reqsign-rustcrypto"], optional = true }
+opendal-service-s3 = { version = "=0.60.0", optional = true }
+opendal-http-transport-reqwest = { version = "=0.60.0", default-features = false, features = ["native-tls"], optional = true }
+opendal-service-gcs = { version = "=0.60.0", optional = true }
+opendal-service-azblob = { version = "=0.60.0", optional = true }
+reqwest = { version = "=0.13.5", default-features = false, features = ["native-tls"], optional = true }
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "time", "net"], optional = true }
+futures-util = { version = "=0.3.34", default-features = false, optional = true }
+http = { version = "=1.6.0", optional = true }
 libc = "=0.2.189"
 # `resource` and `process`: the host worker keeps a held PostgreSQL
 # password out of core dumps (#819 P-B).
@@ -28,19 +36,15 @@ nix = { version = "=0.31.3", default-features = false, features = ["fs", "user",
 layerfs-os = { path = "../../../engine/crates/layerfs-os" }
 
 [features]
-default = ["local_folder", "minio"]
-# A folder on the local filesystem as a bucket, for tests.
+default = ["local_folder", "cloud"]
 local_folder = []
-# The shared S3 API client: one-attempt SigV4 over HTTP/1.1, multipart.
-s3_api = []
-# https:// remotes: Cloudflare R2, MinIO behind TLS, checked against the
-# system's roots. Off by default; the host's `layerfs` is built with it
-# (`--features layerfs-cli/tls`, docs/install). A machine's worker is
-# built without it and needs none: the caller's process sends every bucket
-# request, and a worker only stages and serves bytes (backup/jobs/create.rs).
-tls = ["s3_api", "dep:native-tls"]
-# The MinIO provider over the S3 API.
-minio = ["s3_api"]
+cloud = ["s3", "gcs", "azblob"]
+s3 = ["dep:opendal-core", "dep:opendal-service-s3", "dep:opendal-http-transport-reqwest", "dep:reqwest", "dep:tokio", "dep:futures-util", "dep:http"]
+gcs = ["s3", "dep:opendal-service-gcs"]
+azblob = ["s3", "dep:opendal-service-azblob"]
+# Existing host build flags.
+tls = ["cloud"]
+minio = ["s3"]
 # The host worker's fault switches and shorter waits, for its tests only
 # (layerfs-project#177, #179 E): `admin/host_worker` write faults. Never a
 # default feature; only layerfs-api's worker-fault names it.

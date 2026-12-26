@@ -1,13 +1,18 @@
-//! MinIO: one bucket on an S3-compatible server, path-style, over HTTP or,
-//! with the `tls` feature, HTTPS. Objects up to 50 TiB; one PUT up to 5 TiB;
+//! MinIO: one path-style S3 bucket over HTTP or HTTPS. Objects up to 50 TiB; one PUT up to 5 TiB;
 //! multipart parts of 5 MiB–5 GiB, at most 10,000, so one upload carries at
 //! most 48.83 TiB.
+#[cfg(feature = "s3")]
+use super::S3Config;
 use crate::backup::bucket::auth::Credentials;
+#[cfg(feature = "s3")]
 use crate::backup::bucket::error::RemoteError;
 use crate::backup::bucket::limits::Limits;
-use crate::backup::s3_api::{S3Client, S3Config, MAX_PART, MAX_PARTS};
+#[cfg(feature = "s3")]
 use std::time::Duration;
 
+pub const MIN_PART: u64 = 5 << 20;
+pub const MAX_PART: u64 = 5 << 30;
+pub const MAX_PARTS: u64 = 10_000;
 const TIB: u64 = 1024 * 1024 * 1024 * 1024;
 /// Multipart part size unless settings choose another.
 pub const DEFAULT_PART_SIZE: u64 = 64 * 1024 * 1024;
@@ -37,16 +42,26 @@ pub struct MinioSettings {
 }
 
 /// A driver for `settings`, resolving its credentials. Sends nothing.
-pub fn connect(settings: &MinioSettings) -> Result<S3Client, RemoteError> {
-    S3Client::new(S3Config {
-        endpoint: settings.endpoint.clone(),
-        bucket: settings.bucket.clone(),
-        prefix: settings.prefix.clone(),
-        region: settings.region.clone(),
-        credentials: settings.credentials.checked()?,
-        connect_timeout: Duration::from_secs(5),
-        io_timeout: Duration::from_secs(60),
-        part_size: settings.part_size,
-        limits: limits(),
-    })
+#[cfg(feature = "s3")]
+pub fn connect(
+    settings: &MinioSettings,
+) -> Result<crate::backup::opendal::OpenDalDriver, RemoteError> {
+    settings.config().connect()
+}
+
+#[cfg(feature = "s3")]
+impl MinioSettings {
+    pub fn config(&self) -> S3Config {
+        S3Config {
+            endpoint: self.endpoint.clone(),
+            bucket: self.bucket.clone(),
+            prefix: self.prefix.clone(),
+            region: self.region.clone(),
+            credentials: self.credentials.clone(),
+            connect_timeout: Duration::from_secs(5),
+            io_timeout: Duration::from_secs(60),
+            part_size: self.part_size,
+            limits: limits(),
+        }
+    }
 }

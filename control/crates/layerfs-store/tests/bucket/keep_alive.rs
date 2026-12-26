@@ -4,8 +4,9 @@
 //! is not reused; a failure on a kept connection, and a reply body cut
 //! short, are `Uncertain` and the request is never sent again.
 use layerfs_store::backup::bucket::{Credentials, Driver, RemoteError, Span};
+use layerfs_store::backup::opendal::OpenDalDriver;
 use layerfs_store::backup::providers::s3;
-use layerfs_store::backup::s3_api::{S3Client, S3Config, MIN_PART};
+use layerfs_store::backup::providers::s3::{S3Config, MIN_PART};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -35,6 +36,8 @@ enum Act {
     HangUp,
     /// Sends the head and part of the body, then closes.
     Cut,
+    IgnoreRange,
+    WrongRange,
 }
 
 /// One request the server read: its connection, its request line and
@@ -126,7 +129,13 @@ fn serve(
             let _ = tell.send(());
             return;
         }
-        let (status, mut headers, body) = answer(&line, field("range"));
+        let (mut status, mut headers, body) = answer(&line, field("range"));
+        if act == Act::IgnoreRange {
+            status = 200;
+        }
+        if act == Act::WrongRange {
+            headers[1] = "content-range: bytes 0-9/1000".into();
+        }
         let mut sent = body.as_slice();
         match act {
             Act::ReplyClose => headers.push("connection: close".to_owned()),
@@ -175,8 +184,8 @@ fn answer(line: &str, range: Option<String>) -> (u16, Vec<String>, Vec<u8>) {
     (206, headers, body)
 }
 
-fn client(endpoint: &str) -> S3Client {
-    S3Client::new(S3Config {
+fn client(endpoint: &str) -> OpenDalDriver {
+    S3Config {
         endpoint: endpoint.to_owned(),
         bucket: "layerfs-test".to_owned(),
         prefix: String::new(),
@@ -189,12 +198,13 @@ fn client(endpoint: &str) -> S3Client {
         io_timeout: WAIT,
         part_size: MIN_PART,
         limits: s3::limits(),
-    })
+    }
+    .connect()
     .unwrap()
 }
 
 /// One ranged read of `length` bytes at `offset`, checked against the object.
-fn read(client: &S3Client, offset: u64, length: u64) -> Result<(), RemoteError> {
+fn read(client: &OpenDalDriver, offset: u64, length: u64) -> Result<(), RemoteError> {
     let mut out = Vec::new();
     let span = Span { offset, length };
     let bytes = client.download_file("obj", Some(span), &mut out)?;
@@ -246,10 +256,7 @@ fn a_failure_on_a_kept_connection_is_uncertain_and_not_resent() {
     let client = client(&server.endpoint);
     read(&client, 0, 10).unwrap();
     let error = read(&client, 10, 10).unwrap_err();
-    let RemoteError::Uncertain(why) = &error else {
-        panic!("{error:?}");
-    };
-    assert!(why.contains("on a connection kept"), "{why}");
+    assert!(matches!(error, RemoteError::Uncertain(_)), "{error:?}");
     server.closed.recv_timeout(WAIT).unwrap();
     // sent once, on the kept connection; nothing was sent again
     assert_eq!(connections(&server), vec![0, 0]);
@@ -264,11 +271,29 @@ fn a_body_cut_short_is_uncertain_and_its_connection_dropped() {
     let server = server(vec![Act::Cut]);
     let client = client(&server.endpoint);
     let error = read(&client, 0, 100).unwrap_err();
-    let RemoteError::Uncertain(why) = &error else {
-        panic!("{error:?}");
-    };
-    assert!(why.contains("reply body ended early"), "{why}");
-    assert!(why.contains("40 bytes short"), "{why}");
+    assert!(matches!(error, RemoteError::Uncertain(_)), "{error:?}");
     read(&client, 100, 100).unwrap();
     assert_eq!(connections(&server), vec![0, 1]);
+}
+
+#[test]
+fn range_requires_partial_status_and_exact_offsets_before_output() {
+    for act in [Act::IgnoreRange, Act::WrongRange] {
+        let server = server(vec![act]);
+        let mut out = Vec::new();
+        let result = client(&server.endpoint).download_file(
+            "obj",
+            Some(Span {
+                offset: 4,
+                length: 10,
+            }),
+            &mut out,
+        );
+        assert!(
+            matches!(result, Err(RemoteError::Integrity(_))),
+            "{result:?}"
+        );
+        assert!(out.is_empty());
+        assert_eq!(seen(&server).len(), 1);
+    }
 }

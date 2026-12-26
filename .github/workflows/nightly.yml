@@ -137,7 +137,7 @@ jobs:
         env:
           TARGETS: ${{ matrix.targets }}
         run: |
-          rustup toolchain install 1.85.1 --profile minimal --target "$TARGETS" --no-self-update
+          rustup toolchain install 1.95.0 --profile minimal --target "$TARGETS" --no-self-update
           args=(-p layerfs-cli -p layerfs-daemon --bin layerfs --bin layerfs-daemon)
           if [[ $PLATFORM == linux ]]; then
             sudo apt-get update
@@ -152,7 +152,7 @@ jobs:
           IFS=, read -r -a targets <<< "$TARGETS"
           for target in "${targets[@]}"; do
             # Build from the root so Cargo supplies the ARMv8 and SQLite flags.
-            cargo +1.85.1 build --locked --release --features layerfs-cli/tls --target "$target" "${args[@]}"
+            cargo +1.95.0 build --locked --release --features layerfs-cli/tls --target "$target" "${args[@]}"
             arch=${target%%-*}
             host="host-$arch"
             mkdir -p "$host/bin" "$host/skills"
@@ -177,7 +177,7 @@ jobs:
       - name: Seal guest tools, image and runtime, and collect their sources
         if: matrix.platform == 'bundle-linux'
         run: |
-          docker pull rust:1.85.1-bookworm
+          docker pull rust:1.95.0-bookworm
           docker pull node:24-bookworm
           # A step stops at 300 s, its most, and goes on when run again. So does sources after a
           # download error, keeping the files it has. Any other refusal ends the job.

@@ -43,7 +43,7 @@ for (const flag of remapFlags) {
 }
 const rustflags = existingRustflags.join(" ");
 const result = spawnSync("cargo", [
-  "+1.85.1", "build", "--manifest-path", "Cargo.toml", "--locked",
+  "+1.95.0", "build", "--manifest-path", "Cargo.toml", "--locked",
   ...(profile === "release" ? ["--release"] : []), "-p", "layerfs-node",
   ...(features.length ? ["--features", features.join(",")] : []),
 ], { cwd: root, stdio: "inherit", env: { ...process.env, CARGO_TARGET_DIR: target, RUSTFLAGS: rustflags } });

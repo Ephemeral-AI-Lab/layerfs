@@ -2,7 +2,7 @@
 
 > **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
 
-The `backup` calls: connect r2 or S3-endpoint buckets, list the Store files on them, copy a sqlite Store up to a bucket or back down to the host machine, and check a bucket, within the [SDK](README.md). `backup.doctor` is one of [the doctors](../../control/doctor/README.md).
+The `backup` calls: connect cloud buckets, list the Store files on them, copy a sqlite Store up to a bucket or back down to the host machine, and check a bucket, within the [SDK](README.md). `backup.doctor` is one of [the doctors](../../control/doctor/README.md).
 
 | | |
 | --- | --- |
@@ -34,7 +34,7 @@ The `backup` calls: connect r2 or S3-endpoint buckets, list the Store files on t
 | [`backup.restore`](#backuprestore) | `{ ok }` + `projects` | `admin` |
 | [`backup.doctor`](#backupdoctor) | the doctor report | `admin` |
 
-A bucket is an r2 or S3-endpoint bucket and prefix, recorded by name in
+A bucket is a cloud bucket and prefix, recorded by name in
 `backup/<name>/record.json`; each Store keeps one link per bucket in its
 record (its file, heads, last transfer and last attempt, as
 [`store get`](store.md#storeget) shows them). The connected buckets, each
@@ -46,7 +46,7 @@ LayerFS never deletes a bucket object. A folder scope refuses every
 
 ### backup.connect
 
-Connect a bucket (r2, or an S3 endpoint) for Store backups.
+Connect a bucket for Store backups.
 
 ```text
 CLI     layerfs backup connect <name> <url> --access-key K --key-stdin
@@ -56,9 +56,9 @@ Node    await layerfs.backup.connect(name, url, { access_key, secret_key })
 | Argument | Kind | Rule |
 | --- | --- | --- |
 | `name` | name | the bucket's name in this home |
-| `url` | text | the bucket's address: `r2://...`, or an S3 endpoint `http(s)://<host:port>/<bucket>/<prefix>` |
-| `access_key` option | text | the key's id; required; required |
-| `secret_key` option | content | the key's secret; required; the shell reads it from stdin with --key-stdin; required; shell `--key-stdin` |
+| `url` | text | [provider URL](../../control/backups/buckets.md#cloud-providers) with an optional prefix |
+| `access_key` option | text | required key ID, token label or Azure account name |
+| `secret_key` option | content | required secret or GCS bearer token, passed on stdin with `--key-stdin` |
 
 | Answer | Keys |
 | --- | --- |
@@ -68,13 +68,10 @@ Node    await layerfs.backup.connect(name, url, { access_key, secret_key })
 
 Records a bucket after listing it once with the key
 ([`bucket/record.rs`](../../../../control/crates/layerfs-store/src/backup/bucket/record.rs)).
-`url` names the provider, the bucket and the prefix:
-`r2://<account>/<bucket>/<prefix>` (with `?jurisdiction=eu|fedramp`) or an
-S3 endpoint `http(s)://<host:port>/<bucket>/<prefix>`; the prefix may be
-empty, the bucket may not. An r2 bucket's region is `auto` and an S3
-endpoint's `us-east-1`. `--access-key` is the key's id; its secret comes on
-stdin with `--key-stdin` and no other way (Node passes
-`secret_key`). Both are required: a command line without one is exit 2, and
+The URL selects MinIO (`http://` or `https://`), R2 (`r2://`), S3
+(`s3://`), Google Cloud Storage (`gs://`) or Azure Blob (`azblob://`).
+The [provider table](../../control/backups/buckets.md#cloud-providers)
+gives the URL and credential fields for each service. Both fields are required. A command line without one is exit 2, and
 a Node or MCP call without one is refused `InvalidInput` before
 anything runs. The secret is kept in the home's secret folder
 (`secret/bucket/<bucket>`, `0600`), never answered, and the call log records
@@ -82,7 +79,7 @@ its byte count only, as it does for the URL. The long form is `ok, outcome,
 bucket, provider, url, access_key`, with `outcome` `connected`.
 
 Connected again under a taken name at the same URL (the same provider,
-bucket and prefix after parsing, with r2's account and `?jurisdiction=`
+bucket and prefix after parsing, with the S3 region, Azure account, R2 account and `?jurisdiction=`
 and an endpoint's scheme and host, the host and r2's account in lower
 case and an endpoint's default port left out; `BucketRecord::same_place`),
 it replaces
@@ -342,11 +339,12 @@ layerfs backup test-write <bucket>
 layerfs.backup.test_write("bucket")
 ```
 
-This call changes the bucket. With object versioning enabled, it writes a
-small object, reads it back, then deletes its exact version. The answer
-contains `ok`, the attempted `steps` with their outcomes and evidence, and
-`retained` with the key and version when cleanup could not be confirmed.
-The CLI prints this report and exits 1 when `ok` is false. Ctrl-C, SIGTERM
+This call changes the bucket. It conditionally writes a small object under
+a random key and verifies its bytes and metadata. Where supported, the
+read and delete use the exact version. Without a version, only a verified
+object is deleted by key. The answer contains `ok`, the attempted `steps`
+with their outcomes and evidence, and `retained` with the key and optional
+version when cleanup could not be confirmed. The CLI prints this report and exits 1 when `ok` is false. Ctrl-C, SIGTERM
 and a Node `AbortSignal` stop the probe at a step boundary. The skipped
 step has outcome `cancelled`. If the PUT may
 have created a version, reconciliation and cleanup still run once, within

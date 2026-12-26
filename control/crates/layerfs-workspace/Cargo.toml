@@ -13,7 +13,7 @@ layerfs-home = { path = "../layerfs-home" }
 layerfs-machine = { path = "../layerfs-machine" }
 layerfs-protocol = { path = "../../../engine/crates/layerfs-protocol" }
 layerfs-sandbox = { path = "../layerfs-sandbox" }
-layerfs-store = { path = "../layerfs-store" }
+layerfs-store = { path = "../layerfs-store", default-features = false }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rusqlite = { version = "=0.40.2", features = ["cache"] }

@@ -19,7 +19,7 @@ import time
 
 L, RB = os.environ["LAYERFS"], os.environ["RB"]
 SOURCE, BUILD = os.environ.get("SOURCE_STORE", "source"), os.environ.get("BUILD_STORE", "build")
-IMAGE, TOOLCHAIN = os.environ.get("IMAGE", "rust:1.85.1-bookworm"), os.environ.get("TOOLCHAIN", "1.85.1")
+IMAGE, TOOLCHAIN = os.environ.get("IMAGE", "rust:1.95.0-bookworm"), os.environ.get("TOOLCHAIN", "1.95.0")
 TOML = '[workspace]\nmembers=["a","b","d","m","app"]\nresolver="2"\n'
 
 

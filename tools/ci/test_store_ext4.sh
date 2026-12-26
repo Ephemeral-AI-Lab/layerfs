@@ -253,12 +253,12 @@ if ! command -v cargo >/dev/null 2>&1; then
   done
 fi
 if ! command -v cargo >/dev/null 2>&1 && [ "$list_only" -eq 0 ]; then
-  refuse "cargo is not installed or not on PATH; install Rust 1.85.1 (rustup) first."
+  refuse "cargo is not installed or not on PATH; install Rust 1.95.0 (rustup) first."
 fi
 
 cargo_cmd=(cargo)
-if command -v rustup >/dev/null 2>&1 && rustup toolchain list 2>/dev/null | grep -q '^1\.85\.1'; then
-  cargo_cmd=(cargo +1.85.1)
+if command -v rustup >/dev/null 2>&1 && rustup toolchain list 2>/dev/null | grep -q '^1\.95\.0'; then
+  cargo_cmd=(cargo +1.95.0)
 fi
 
 if [ -n "${LAYERFS_TEST_JOBS:-}" ]; then

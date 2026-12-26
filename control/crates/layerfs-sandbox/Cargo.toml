@@ -14,7 +14,7 @@ layerfs-persistence = { path = "../../../engine/crates/layerfs-persistence" }
 layerfs-project = { path = "../../../engine/crates/layerfs-project" }
 layerfs-home = { path = "../layerfs-home" }
 layerfs-machine = { path = "../layerfs-machine" }
-layerfs-store = { path = "../layerfs-store" }
+layerfs-store = { path = "../layerfs-store", default-features = false }
 libc = "=0.2.189"
 nix = { version = "=0.31.3", features = [
     "poll",

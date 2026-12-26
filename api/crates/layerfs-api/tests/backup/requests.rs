@@ -246,7 +246,7 @@ fn each_bucket_call_sends_its_requests() {
             &["GET list", "HEAD object"],
         ),
         // `check` before the snapshot and again after it (jobs/create.rs),
-        // one PUT (s3_api/client.rs), then the stat of piece 0 that clears
+        // one PUT, then the stat of piece 0 that clears
         // pieces an older copy left (`remove_pieces_from`, bucket/pieces.rs)
         (
             "backup.create",

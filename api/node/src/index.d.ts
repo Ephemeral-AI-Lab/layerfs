@@ -881,7 +881,7 @@ export interface StoreFamily {
 }
 
 export interface BackupFamily {
-  /** connect a bucket (r2, or an S3 endpoint) for Store backups */
+  /** connect a MinIO, R2, S3, GCS or Azure Blob bucket for Store backups */
   connect(name: string, url: string, options: BackupConnectOptions): Promise<Result>;
   /** forget a bucket; its files stay */
   disconnect(bucket: string, options?: CallOptions): Promise<Result>;

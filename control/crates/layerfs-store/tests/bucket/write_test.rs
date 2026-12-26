@@ -1,10 +1,5 @@
-//! `backup/bucket/probe.rs` and `backup/bucket/write_test.rs`
-//! (layerfs-project#227 §2.3, §5): one signed listing request, and the
-//! write test `backup test-write` runs, against the fault peer. Moved from
-//! `layerfs-inspect`'s `tests/doctor/backup_target.rs`: nothing is written
-//! without enabled versioning, a refused list does not keep the write test
-//! from running, every mutation is sent once, and an object the test could
-//! not delete is named by its exact key and owned version.
+//! One signed list and conditional diagnostic writes against a fault peer.
+//! Exercise both versioned and unversioned ownership and cleanup failures.
 use crate::peer::{Mode, Server};
 use layerfs_home::disk::{self, paths, write_entity};
 use layerfs_protocol::sdk::SdkValue;
@@ -146,7 +141,7 @@ fn a_write_test_writes_reads_and_deletes_only_its_own_version() {
     });
     let tested = f.tested(Some(until()));
     assert!(tested.ok(), "{:?}", tested.to_sdk());
-    for name in ["versioning", "put", "get", "delete"] {
+    for name in ["put", "get", "delete"] {
         assert_eq!(step(&tested, name).as_deref(), Some("ok"), "{name}");
     }
     assert_eq!(tested.retained, None);
@@ -156,24 +151,68 @@ fn a_write_test_writes_reads_and_deletes_only_its_own_version() {
 }
 
 #[test]
-fn unversioned_and_capability_denied_destinations_receive_no_put() {
+fn unversioned_probe_uses_one_conditional_token_key() {
+    let f = Fixture::new(Mode {
+        unversioned: true,
+        ..Mode::default()
+    });
+    let tested = f.tested(Some(until()));
+    assert!(tested.ok(), "{tested:?}");
+    let state = f.server.state.lock().unwrap();
+    let methods: Vec<_> = state.requests.iter().map(|r| r.method.as_str()).collect();
+    assert_eq!(methods, ["PUT", "GET", "DELETE"]);
+    assert_eq!(state.token.len(), 64);
+    let key = format!("/bucket/saved/prefix/_layerfs_doctor/{}", state.token);
+    assert!(state.requests.iter().all(|r| r.target == key));
+    assert!(state.versions.is_empty());
+}
+
+#[test]
+fn collision_and_mismatched_token_bytes_never_authorize_blind_cleanup() {
     for mode in [
         Mode {
-            unversioned: true,
+            collision: true,
             ..Mode::default()
         },
         Mode {
-            versioning_denied: true,
+            unversioned: true,
+            bad_download: true,
             ..Mode::default()
         },
     ] {
         let f = Fixture::new(mode);
         let tested = f.tested(Some(until()));
-        assert!(!tested.ok());
-        assert_ne!(step(&tested, "versioning").as_deref(), Some("ok"));
-        assert_eq!(step(&tested, "put"), None);
-        assert_eq!(f.methods("PUT"), 0);
-        assert_eq!(f.server.state.lock().unwrap().requests.len(), 1);
+        assert_eq!((f.methods("PUT"), f.methods("DELETE")), (1, 0));
+        if mode.collision {
+            assert_eq!(step(&tested, "put").as_deref(), Some("refused"));
+            assert!(tested.retained.is_none());
+        } else {
+            assert_eq!(step(&tested, "get").as_deref(), Some("integrity"));
+            assert!(tested.retained.unwrap().version.is_none());
+        }
+    }
+}
+
+#[test]
+fn lost_delete_reports_retained_and_never_replays() {
+    for mode in [
+        Mode {
+            lost_delete: true,
+            ..Mode::default()
+        },
+        Mode {
+            error_after_delete: true,
+            ..Mode::default()
+        },
+    ] {
+        let f = Fixture::new(mode);
+        let tested = f.tested(Some(until()));
+        assert_eq!(step(&tested, "delete").as_deref(), Some("uncertain"));
+        assert_eq!(
+            tested.retained.unwrap().version.as_deref(),
+            Some("owned-v1")
+        );
+        assert_eq!(f.methods("DELETE"), 1);
     }
 }
 
@@ -198,7 +237,7 @@ fn a_denied_put_deletes_nothing() {
     assert_eq!(step(&tested, "put").as_deref(), Some("refused"));
     assert_eq!(step(&tested, "delete"), None);
     assert_eq!(tested.retained, None);
-    assert_eq!(f.server.state.lock().unwrap().requests.len(), 2);
+    assert_eq!(f.server.state.lock().unwrap().requests.len(), 1);
 }
 
 #[test]
@@ -211,7 +250,7 @@ fn a_lost_put_is_reconciled_never_resent_and_a_denied_delete_names_what_is_left(
     let tested = f.tested(Some(until()));
     assert_eq!(step(&tested, "put").as_deref(), Some("uncertain"));
     assert_eq!(step(&tested, "reconcile").as_deref(), Some("ok"));
-    assert_eq!(step(&tested, "get").as_deref(), Some("ok"));
+    assert_eq!(f.methods("GET"), 1);
     assert_eq!(step(&tested, "delete").as_deref(), Some("refused"));
     let left = tested.retained.clone().unwrap();
     assert!(
@@ -230,6 +269,24 @@ fn a_lost_put_is_reconciled_never_resent_and_a_denied_delete_names_what_is_left(
 }
 
 #[test]
+fn a_server_error_after_put_reconciles_without_a_second_write() {
+    let f = Fixture::new(Mode {
+        error_after_put: true,
+        ..Mode::default()
+    });
+    let tested = f.tested(Some(until()));
+    assert_eq!(step(&tested, "put").as_deref(), Some("uncertain"));
+    assert_eq!(step(&tested, "reconcile").as_deref(), Some("ok"));
+    assert_eq!(step(&tested, "delete").as_deref(), Some("ok"));
+    assert_eq!(
+        (f.methods("PUT"), f.methods("GET"), f.methods("DELETE")),
+        (1, 1, 1)
+    );
+    assert!(tested.retained.is_none());
+    assert!(!tested.ok());
+}
+
+#[test]
 fn a_corrupt_read_does_not_hide_a_failed_cleanup() {
     let f = Fixture::new(Mode {
         bad_download: true,
@@ -244,18 +301,14 @@ fn a_corrupt_read_does_not_hide_a_failed_cleanup() {
 
 #[test]
 fn a_get_using_its_entire_window_still_allows_owned_cleanup() {
-    use layerfs_store::backup::bucket::write_test::{run, STEP_WINDOW};
-    use layerfs_store::backup::s3_api::S3Client;
+    use layerfs_store::backup::bucket::write_test::STEP_WINDOW;
 
     let f = Fixture::new(Mode {
         stall_get: true,
         get_stall: Some(STEP_WINDOW + Duration::from_millis(200)),
         ..Mode::default()
     });
-    let mut config = f.server.config();
-    config.io_timeout = STEP_WINDOW + Duration::from_secs(2);
-    let client = S3Client::new(config).unwrap();
-    let report = run(&client, None).unwrap();
+    let report = f.tested(None);
     assert_ne!(step(&report, "get").as_deref(), Some("ok"));
     assert_eq!(step(&report, "delete").as_deref(), Some("ok"));
     assert_eq!(report.retained, None);
@@ -283,7 +336,7 @@ fn cancellation_after_create_skips_get_and_reports_retained_if_delete_fails() {
     );
     assert_eq!(
         (f.methods("GET"), f.methods("PUT"), f.methods("DELETE")),
-        (1, 1, 1)
+        (0, 1, 1)
     );
 }
 
@@ -332,6 +385,6 @@ fn a_failed_step_s_evidence_is_words_and_numbers() {
     });
     assert_eq!(shown.get("s3_code"), Some(&SdkValue::Null));
     assert_eq!(shown.get_int("http_status"), Some(403));
-    let shown = evidence(&RemoteError::Unavailable("TCP: refused".into()));
-    assert_eq!(shown.get_text("phase"), Some("tcp"));
+    let shown = evidence(&RemoteError::Uncertain("timeout".into()));
+    assert_eq!(shown.get_text("phase"), Some("exchange_after_send"));
 }

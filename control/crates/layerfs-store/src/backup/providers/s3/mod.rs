@@ -2,4 +2,10 @@
 pub(crate) mod settings;
 pub(crate) mod url;
 
-pub use settings::{connect, limits, MinioSettings, DEFAULT_PART_SIZE};
+#[cfg(feature = "s3")]
+pub use settings::connect;
+pub use settings::{limits, MinioSettings, DEFAULT_PART_SIZE, MAX_PART, MAX_PARTS, MIN_PART};
+#[cfg(feature = "s3")]
+mod config;
+#[cfg(feature = "s3")]
+pub use config::S3Config;

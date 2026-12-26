@@ -79,7 +79,8 @@ fn said(error: &layerfs_store::backup::bucket::RemoteError) -> String {
     match error {
         RemoteError::Refused { status, .. } => format!("refused with HTTP {status}"),
         RemoteError::Unavailable(_) => "no connection was made; nothing was sent".to_owned(),
-        RemoteError::Uncertain(_) => "its answer was lost".to_owned(),
+        RemoteError::Missing => "the bucket or prefix was not found (HTTP 404)".to_owned(),
+        RemoteError::Uncertain(_) => "the request outcome is unknown".to_owned(),
         RemoteError::Integrity(_) => "its answer is not a listing of the saved prefix".to_owned(),
         RemoteError::Unsupported(_) => "the request is not supported".to_owned(),
         _ => "the request could not be made".to_owned(),

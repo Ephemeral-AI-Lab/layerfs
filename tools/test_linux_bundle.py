@@ -229,7 +229,7 @@ class LinuxBundleTests(unittest.TestCase):
         self.assertRegex(record["target_volume"], r"^layerfs-linux-bundle-[0-9a-f]{12}-target$")
         self.assertNotEqual(record["target_volume"], bundle.setup(self.root / "other")["target_volume"])
         self.assertEqual(Path(record["cargo_home"]), self.repo / "target/linux-bundle/cargo-home")
-        self.assertEqual(record["images"], {"build": "rust:1.85.1-bookworm", "sandbox": "node:24-bookworm"})
+        self.assertEqual(record["images"], {"build": "rust:1.95.0-bookworm", "sandbox": "node:24-bookworm"})
 
     def test_fetch_comes_first_and_has_the_network(self):
         shutil.rmtree(Path(self.record["cargo_home"]) / "registry")

@@ -8964,7 +8964,7 @@
      "today": [
       "backup.connect"
      ],
-     "help": "connect a bucket (r2, or an S3 endpoint) for Store backups",
+     "help": "connect a MinIO, R2, S3, GCS or Azure Blob bucket for Store backups",
      "cli": "layerfs backup connect <name> <url> --access-key K --key-stdin",
      "positionals": [
       {
@@ -9030,7 +9030,7 @@
       {
        "today": "--region",
        "now": "(dropped)",
-       "why": "r2 is always auto and an S3 endpoint keeps us-east-1, today's defaults; no other region in 2.0"
+       "why": "R2 uses auto and MinIO defaults to us-east-1. The s3:// URL accepts a region parameter."
       },
       {
        "today": "--part-size",
@@ -9435,12 +9435,12 @@
      "item": null,
      "examples": {
       "short": [
-       "{\"ok\":true,\"steps\":[{\"step\":\"versioning\",\"outcome\":\"ok\",\"evidence\":null},{\"step\":\"put\",\"outcome\":\"ok\",\"evidence\":null},{\"step\":\"get\",\"outcome\":\"ok\",\"evidence\":null},{\"step\":\"delete\",\"outcome\":\"ok\",\"evidence\":null}],\"retained\":null}"
+       "{\"ok\":true,\"steps\":[{\"step\":\"put\",\"outcome\":\"ok\",\"evidence\":null},{\"step\":\"get\",\"outcome\":\"ok\",\"evidence\":null},{\"step\":\"delete\",\"outcome\":\"ok\",\"evidence\":null}],\"retained\":null}"
       ],
-      "long": "{\"ok\":false,\"steps\":[{\"step\":\"versioning\",\"outcome\":\"unsupported\",\"evidence\":null}],\"retained\":null}"
+      "long": "{\"ok\":false,\"steps\":[{\"step\":\"put\",\"outcome\":\"unsupported\",\"evidence\":{\"cause\":\"unsupported\",\"http_status\":null,\"phase\":\"local_or_validation\",\"s3_code\":null}}],\"retained\":null}"
      },
      "dropped": [],
-     "new_work": "S1 (Ephemeral-AI-Lab/layerfs#896, §5): what `backup doctor --full` did, as its own call: one version-owned write, read and delete of one small object. It changes the bucket. One attempt: an uncertain write is reported, never resent."
+     "new_work": "S1 (Ephemeral-AI-Lab/layerfs#896, §5): what `backup doctor --full` did, as its own call: conditionally create one small object, verify its bytes and metadata, then delete its version where supported or its verified random key. It changes the bucket. One attempt: an uncertain write is reported, never resent."
     }
    ]
   }

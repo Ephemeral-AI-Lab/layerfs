@@ -1,4 +1,4 @@
-//! `backup.connect`: connect a bucket (r2, or an S3 endpoint) by name; its
+//! `backup.connect`: connect a cloud bucket by name; its
 //! key's secret comes on stdin in the shell and is kept in the home's
 //! secret folder, never answered. Connected again at the same URL it
 //! replaces the key and keeps the Stores' links (spec v21).
@@ -30,7 +30,7 @@ pub(crate) const CALL: Call = call(
             .from_stdin("--key-stdin")
             .required(),
     ],
-    "connect a bucket (r2, or an S3 endpoint) for Store backups",
+    "connect a MinIO, R2, S3, GCS or Azure Blob bucket for Store backups",
     run,
 )
 .form(&FORM);

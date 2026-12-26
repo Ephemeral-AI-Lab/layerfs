@@ -753,13 +753,13 @@ const ARGS: &[(&str, &str, &str)] = &[
     (
         "backup.connect",
         "url",
-        "r2://…, or an S3 endpoint http(s)://<host:port>/<bucket>/<prefix>",
+        "bucket URL (http, https, r2, s3, gs or azblob) with an optional prefix",
     ),
-    ("backup.connect", "access_key", "the key's id"),
+    ("backup.connect", "access_key", "key ID, GCS token label or Azure account name"),
     (
         "backup.connect",
         "secret_key",
-        "the key's secret, read from stdin",
+        "secret key or GCS bearer token, read from stdin",
     ),
     ("backup.list", "bucket", "list only this bucket"),
     ("backup.create", "store", "a sqlite Store"),
@@ -942,7 +942,7 @@ const EXAMPLES: &[(&str, &str)] = &[
     ("store.verify", "layerfs store verify shop --progress"),
     (
         "backup.connect",
-        "layerfs backup connect r2 r2://my-bucket --access-key KEY --key-stdin",
+        "layerfs backup connect s3 s3://my-bucket --access-key KEY --key-stdin",
     ),
     ("backup.disconnect", "layerfs backup disconnect r2"),
     ("backup.list", "layerfs backup list"),

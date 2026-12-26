@@ -1,15 +1,11 @@
 //! #506 E4/E9: the progress cell and its throttle, the phases an upload and
-//! a download report, the folder listing, the size metadata and the two
-//! S3 timestamp forms.
+//! a download report, the folder listing and size metadata.
 #[path = "../support/progress_cell.rs"]
 mod progress_cell;
 use layerfs_store::backup::bucket::pieces;
 use layerfs_store::backup::bucket::progress::{self, Progress};
+use layerfs_store::backup::bucket::{Driver, Limits, Metadata};
 use layerfs_store::backup::providers::local_folder::LocalFolder;
-use layerfs_store::backup::{
-    bucket::{Driver, Limits, Metadata},
-    s3_api::time,
-};
 use progress_cell::{Cell, Sample};
 use std::fs;
 use std::path::PathBuf;
@@ -205,38 +201,4 @@ fn folder_lists_by_prefix_with_metadata() {
         .collect();
     assert_eq!(b, ["b/other", "b/store.sqlite"]);
     assert!(remote.list("none/").unwrap().is_empty());
-}
-
-#[test]
-fn timestamps_in_both_s3_forms() {
-    let expected = 1_445_412_480_000;
-    assert_eq!(
-        time::http_date("Wed, 21 Oct 2015 07:28:00 GMT"),
-        Some(expected)
-    );
-    assert_eq!(time::iso8601("2015-10-21T07:28:00Z"), Some(expected));
-    assert_eq!(
-        time::iso8601("2015-10-21T07:28:00.123Z"),
-        Some(expected + 123)
-    );
-    assert_eq!(
-        time::iso8601("2015-10-21T07:28:00.5Z"),
-        Some(expected + 500)
-    );
-    assert_eq!(time::http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
-    assert_eq!(time::iso8601("2000-02-29T00:00:00Z"), Some(951_782_400_000));
-    for bad in [
-        "",
-        "Wed, 21 Oct 2015 07:28:00",
-        "Wed, 21 Foo 2015 07:28:00 GMT",
-    ] {
-        assert_eq!(time::http_date(bad), None, "{bad}");
-    }
-    for bad in [
-        "2015-10-21 07:28:00Z",
-        "2015-13-21T07:28:00Z",
-        "2015-10-21T07:28:00.Z",
-    ] {
-        assert_eq!(time::iso8601(bad), None, "{bad}");
-    }
 }

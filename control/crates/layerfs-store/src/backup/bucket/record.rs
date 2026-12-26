@@ -1,5 +1,4 @@
-//! A bucket's record, `backup/<bucket>/record.json` (#536 §9.2): an r2 or
-//! S3-endpoint bucket and prefix with its key's id, made from the URL
+//! A bucket record stores its provider, bucket and prefix with its key's id, made from the URL
 //! `backup.connect` is given, and the driver it names. The key's secret is
 //! in the home's secret folder ([`super::secret`]), never in the record.
 //! The URL is read by its provider (`providers/*/url.rs`, chosen in
@@ -105,6 +104,9 @@ impl BucketRecord {
     pub fn same_place(&self, other: &Self) -> bool {
         self.fields.get_text("provider") == other.fields.get_text("provider")
             && self.place() == other.place()
+            && (self.fields.get_text("provider") != Some("s3")
+                || self.fields.get_text("region").unwrap_or("us-east-1")
+                    == other.fields.get_text("region").unwrap_or("us-east-1"))
     }
 
     /// The URL [`Self::same_place`] compares: [`Self::url`] with its host
@@ -112,7 +114,7 @@ impl BucketRecord {
     fn place(&self) -> String {
         let text = |name: &str| self.fields.get_text(name).unwrap_or("");
         let host = match self.fields.get_text("provider") {
-            Some("r2") => text("account").to_ascii_lowercase(),
+            Some("r2" | "azblob") => text("account").to_ascii_lowercase(),
             _ => {
                 let endpoint = text("endpoint");
                 let (scheme, host) = endpoint.split_once("://").unwrap_or(("", endpoint));
@@ -143,8 +145,7 @@ impl BucketRecord {
         Self::from_record(&self.name, fields)
     }
 
-    /// The URL the record was made from: `r2://<account>/<bucket>/<prefix>`
-    /// (with `?jurisdiction=`) or `<endpoint>/<bucket>/<prefix>`.
+    /// Canonical URL for display and reconnecting with new credentials.
     pub fn url(&self) -> String {
         let text = |name: &str| self.fields.get_text(name).unwrap_or("");
         let mut path = text("bucket").to_owned();
@@ -158,6 +159,20 @@ impl BucketRecord {
                     "" => url,
                     j => format!("{url}?jurisdiction={j}"),
                 }
+            }
+            Some("gcs") => format!("gs://{path}"),
+            Some("azblob") => format!("azblob://{}/{path}", text("account")),
+            Some("s3") => {
+                let mut url = format!("s3://{path}");
+                let region = self.fields.get_text("region").unwrap_or("us-east-1");
+                if region != "us-east-1" {
+                    url.push_str(&format!("?region={region}"));
+                }
+                if !text("endpoint").is_empty() {
+                    url.push(if url.contains('?') { '&' } else { '?' });
+                    url.push_str(&format!("endpoint={}", text("endpoint")));
+                }
+                url
             }
             _ => format!("{}/{path}", text("endpoint")),
         }
@@ -210,25 +225,7 @@ impl BucketRecord {
             .map_err(remote_error)
     }
 
-    /// Diagnostic S3 client from the exact saved provider settings and key
-    /// `credentials`; sends nothing.
-    pub fn diagnostic_client(
-        &self,
-        credentials: Credentials,
-    ) -> Result<crate::backup::s3_api::S3Client> {
-        match Provider::from_record(&self.fields, credentials)? {
-            Provider::Minio(settings) => {
-                crate::backup::providers::s3::connect(&settings).map_err(remote_error)
-            }
-            Provider::R2(settings) => {
-                crate::backup::providers::r2::connect(&settings).map_err(remote_error)
-            }
-        }
-    }
-
-    /// A bucket record from `request`'s URL:
-    /// `http(s)://host:port/<bucket>/<prefix>` for an S3 endpoint,
-    /// `r2://<account>/<bucket>/<prefix>[?jurisdiction=eu|fedramp]` for r2.
+    /// A bucket record from the provider URL and key ID.
     pub fn from_url(request: &BucketConnect) -> Result<Self> {
         Ok(Self::from_record(
             &request.name,

@@ -14,9 +14,9 @@
 # Verify the tree you actually changed, per workspace:
 #
 #   core (the replacement product):
-#     cargo +1.85.1 test  --manifest-path Cargo.toml --locked
-#     cargo +1.85.1 clippy --manifest-path Cargo.toml --locked --all-targets -- -D warnings
-#     cargo +1.85.1 fmt   --manifest-path Cargo.toml --all --check
+#     cargo +1.95.0 test  --manifest-path Cargo.toml --locked
+#     cargo +1.95.0 clippy --manifest-path Cargo.toml --locked --all-targets -- -D warnings
+#     cargo +1.95.0 fmt   --manifest-path Cargo.toml --all --check
 #     python3 tools/check_product_boundary.py
 #     python3 -m unittest discover -s tools -p 'test_*.py'
 #

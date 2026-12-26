@@ -2,4 +2,6 @@
 pub(crate) mod settings;
 pub(crate) mod url;
 
-pub use settings::{connect, limits, R2Settings};
+#[cfg(feature = "s3")]
+pub use settings::connect;
+pub use settings::{limits, R2Settings};

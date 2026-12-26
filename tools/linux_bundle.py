@@ -23,8 +23,8 @@ The namespaces backend reads a docker-archive with uncompressed layers, named by
 its config digest (#527). Docker with the containerd store saves gzip layers, so
 `seal` rewrites `docker save`'s output into that shape, one layer at a time.
 
-The binaries are built in Docker, in the build image (`--build-image`, Rust 1.85.1;
-`rust:1.85.1-bookworm` by default), with the clone mounted read-only, a Linux
+The binaries are built in Docker, in the build image (`--build-image`, Rust 1.95.0;
+`rust:1.95.0-bookworm` by default), with the clone mounted read-only, a Linux
 Cargo home in `target/linux-bundle/cargo-home/` and a Linux Cargo target in the
 Docker volume `layerfs-linux-bundle-<clone hash>-target`: both private to the
 clone and kept warm from build to build. Docker never pulls an image here: pull
@@ -90,8 +90,8 @@ from urllib.parse import quote
 from cleanup_state import Refused
 
 ROOT = Path(__file__).resolve().parents[1]
-TOOLCHAIN = "1.85.1"
-BUILD_IMAGE = "rust:1.85.1-bookworm"
+TOOLCHAIN = "1.95.0"
+BUILD_IMAGE = "rust:1.95.0-bookworm"
 SANDBOX_IMAGE = "node:24-bookworm"
 JOBS = 6
 # the source a build step built: `seal` refuses unless every step built what the clone has now

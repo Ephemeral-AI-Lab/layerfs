@@ -1,11 +1,12 @@
-//! Cloudflare R2: one bucket of an account, path-style over HTTPS (the `tls`
-//! feature), SigV4 region `auto`. Objects up to 4.995 TiB; one PUT up to
+//! Cloudflare R2: path-style over HTTPS, SigV4 region `auto`. Objects up to 4.995 TiB; one PUT up to
 //! 4.995 GiB; multipart parts of 5 MiB–5 GiB, equal-sized but the last, at
 //! most 10,000.
+#[cfg(feature = "s3")]
+use super::super::s3::S3Config;
 use crate::backup::bucket::auth::Credentials;
 use crate::backup::bucket::error::RemoteError;
 use crate::backup::bucket::limits::Limits;
-use crate::backup::s3_api::{S3Client, S3Config};
+#[cfg(feature = "s3")]
 use std::time::Duration;
 
 const MIB: u64 = 1024 * 1024;
@@ -21,7 +22,7 @@ pub fn limits() -> Limits {
     }
 }
 
-/// One R2 remote. Holds a credential reference, never the secret.
+/// One R2 remote. Debug output redacts credentials.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct R2Settings {
     /// The Cloudflare account id: 32 lowercase hex digits.
@@ -65,15 +66,16 @@ impl R2Settings {
         }
     }
 
-    /// The S3 client inputs, with `credentials` resolved by the caller.
-    pub fn config(&self, credentials: Credentials) -> Result<S3Config, RemoteError> {
+    /// The static S3 inputs for this account.
+    #[cfg(feature = "s3")]
+    pub fn config(&self) -> Result<S3Config, RemoteError> {
         self.validate()?;
         Ok(S3Config {
             endpoint: self.endpoint(),
             bucket: self.bucket.clone(),
             prefix: self.prefix.clone(),
             region: "auto".to_owned(),
-            credentials,
+            credentials: self.credentials.clone(),
             connect_timeout: Duration::from_secs(10),
             io_timeout: Duration::from_secs(60),
             part_size: self.part_size,
@@ -83,6 +85,9 @@ impl R2Settings {
 }
 
 /// A driver for `settings`, resolving its credentials. Sends nothing.
-pub fn connect(settings: &R2Settings) -> Result<S3Client, RemoteError> {
-    S3Client::new(settings.config(settings.credentials.checked()?)?)
+#[cfg(feature = "s3")]
+pub fn connect(
+    settings: &R2Settings,
+) -> Result<crate::backup::opendal::OpenDalDriver, RemoteError> {
+    settings.config()?.connect()
 }
