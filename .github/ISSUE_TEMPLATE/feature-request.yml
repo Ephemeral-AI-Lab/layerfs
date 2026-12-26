@@ -1,12 +1,13 @@
 name: Feature request
 description: Propose a capability; nothing is built before a maintainer's Implementation approval.
+title: "{feat} "
 labels:
-  - new feature
+  - feat
 body:
   - type: markdown
     attributes:
       value: |
-        Follow [contribute-to-layerfs › issue](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/skills/contribute-to-layerfs/references/issue.md#a-feature).
+        Follow [contribute-to-layerfs › issue](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/skills/contribute-to-layerfs/contribute/issue.md#a-feature).
         A new capability, public call, CLI option, backend, platform or dependency is a feature. Build nothing
         until a maintainer comments `Implementation approval` on the issue.
   - type: textarea
@@ -53,7 +54,7 @@ body:
     id: labels
     attributes:
       label: Proposed labels
-      description: One priority (P0–P3), the type `new feature`, then topics, from the label table in docs/policy/code-review.md.
-      placeholder: P3, new feature, api/sdk
+      description: One priority (P0–P3), the type `feat`, then topics, from the label table in docs/policy/code-review.md.
+      placeholder: P3, feat, api/sdk
     validations:
       required: true

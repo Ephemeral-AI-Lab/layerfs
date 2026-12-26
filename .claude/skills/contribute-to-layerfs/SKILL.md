@@ -1,6 +1,6 @@
 ---
 name: contribute-to-layerfs
-description: Use when filing an issue or opening a pull request on a LayerFS repository (layerfs, dsh-layerfs, layerfs-project), or when a maintainer checks one. Requires develop-in-layerfs; the work is done inside LayerFS with that skill, and this skill adds what a contribution needs around it. Covers the issue first, the log tag gh:<repo>:<number> on every call, the evidence block generated from the call log, the commit trailers that bind it to the code, the issue and pull request bodies, and checking the evidence of someone else's pull request.
+description: Use when filing an issue or opening a pull request on a LayerFS repository (layerfs, dsh-layerfs, layerfs-project). Requires develop-in-layerfs; the work is done inside LayerFS with that skill, and this skill adds what a contribution needs around it. Covers choosing the type of a change, what each type must bring, the issue, the log tag gh:<repo>:<number> on every call, the evidence block and commit trailers, and the pull request. Reviewing or landing one is review-layerfs.
 ---
 
 # Contribute to LayerFS
@@ -8,7 +8,131 @@ description: Use when filing an issue or opening a pull request on a LayerFS rep
 Every LayerFS issue and pull request comes from work done inside LayerFS,
 and carries evidence of it that LayerFS wrote, not the author.
 
-**Contents:** [Before you start](#before-you-start) · [Documentation only](#documentation-only) · [Words](#words) · [The tag](#the-tag) · [Rules](#rules) · [A contribution in steps](#a-contribution-in-steps) · [Done when](#done-when) · [Where the details are](#where-the-details-are)
+**Contents:** [Where to go](#where-to-go) · [The workflow](#the-workflow) · [Pick the type](#pick-the-type) · [Before you start](#before-you-start) · [Words](#words) · [The tag](#the-tag) · [Rules](#rules) · [A contribution in steps](#a-contribution-in-steps) · [Done when](#done-when) · [Every page](#every-page)
+
+## Where to go
+
+| You are | Read |
+| --- | --- |
+| contributing a change | [pick the type](#pick-the-type), that type's page, then [the steps](#a-contribution-in-steps) |
+| reporting a problem or an idea | [pick the type](#pick-the-type), then [issue](contribute/issue.md) |
+| reviewing or landing a change | the [review-layerfs](../review-layerfs/SKILL.md) skill, not this one |
+
+Read only the pages your task names.
+
+## The workflow
+
+**1. From a problem to an issue you can work on**
+
+```text
+ What do you have?
+   |
+   +-- a security or privacy problem --> private report, never an issue
+   +-- a question or an early idea ----> ask on Discord
+   +-- LayerFS will not start ---------> issue: "Cannot run LayerFS"
+   +-- only text to correct -----------> {docs}: open the pull request. Done
+   |
+   v
+ Pick the type: the first one that fits
+   |
+   +-- wrong, lost, crash or hang -----> {correctness}
+   +-- LayerFS cannot do it yet -------> {feat}
+   +-- right, but slow or heavy -------> {perf}
+   +-- cleaner code, same behaviour ---> {refactor}
+   +-- build, tests or tools ----------> {setting}
+   |
+   v
+ Open the issue, set the tag
+   |
+   v
+ Does it need a yes first?
+   |
+   +-- {feat} -------------------------> wait for a maintainer
+   +-- a new dependency ---------------> wait for the owner too
+   +-- stored format or concurrency ---> wait for the owner
+   |
+   v
+ {correctness} or {perf}: does it show on main?
+   |
+   +-- no -----------------------------> stop: nothing to fix yet
+   |
+   v
+ Start the work
+```
+
+**2. From the fix to the merge**
+
+```text
+ Fork a task Branch, change it, test it <----------------------------+
+   |                                                                 |
+   v                                                                 |
+ What does the change touch?                                         |
+   |                                                                 |
+   +-- merge, Commit, publish, ---> random-input tests, and all      |
+   |   storage, upgrade, removal    five turns of the slow tests     |
+   +-- {perf}, or a path where ---> mini benchmark                   |
+   |   speed matters                  different results? ----------->+
+   |                                  over a maintainer's limit? --->+
+   |                                  (or open it, name the price,   |
+   |                                  and the owner decides)         |
+   v                                                                 |
+ Final checks pass? -- no ------------------------------------------>+
+   | yes                                                             |
+   v                                                                 |
+ Make the evidence, one git commit                                   |
+   |                                                                 |
+   v                                                                 |
+ Agent review in a fresh session (two for merge, Commit or storage): |
+ something to fix? -- yes ------------------------------------------>+
+   | no                                                              |
+   v                                                                 |
+ Your person approves the evidence and the text? -- no ------------->+
+   | yes                                                             |
+   v                                                                 |
+ Push, open the pull request                                         |
+   |                                                                 |
+   v                                                                 |
+ The maintainer asks for a change? -- yes -------------------------->+
+   | no
+   v
+ Merged: sync main
+```
+
+Each line has its details in [the steps](#a-contribution-in-steps) and on
+the type's page.
+
+## Pick the type
+
+The type says **what is wrong**, not which code changes. Take the first
+line that fits:
+
+| Type | It fits when | Page |
+| --- | --- | --- |
+| `{correctness}` | a wrong result, lost data, a crash, a hang, memory that grows without limit, a wrong refusal or message | [correctness](types/correctness.md) |
+| `{feat}` | LayerFS cannot do this yet | [feat](types/feat.md) |
+| `{perf}` | the result is right, but it is slow or uses too much CPU, memory or disk | [perf](types/perf.md) |
+| `{docs}` | the code is right and the text is wrong or missing | [docs](types/docs.md) |
+| `{refactor}` | cleaner code, with the same behaviour and speed | [refactor](types/refactor.md) |
+| `{setting}` | build, tests, tools, an updated dependency or repository settings | [setting](types/setting.md) |
+
+- **One type per issue.** If two fit, take the earlier line, or open two
+  issues.
+- **An issue title starts with its type in curly brackets:**
+  `{perf} file search is slow with many hidden folders`. Quote the title
+  with single quotes in a shell.
+- **A slowdown LayerFS caused is `{perf}`.** Its priority says it got
+  worse.
+- **Docs that promise what the code does not do** are `{correctness}`.
+- **A format change is not a type.** It can come with any type, and the
+  owner decides on it before any code.
+
+**Every change to code also brings,** whatever its type:
+
+| When | Bring |
+| --- | --- |
+| always | tests inside the [test time](guides/tests.md) |
+| it touches merge, Commit, publish, storage, upgrade or removal | random-input tests, and all five turns of the slow tests, once ([test speed](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/develop/test-speed.md)) |
+| it touches a speed-sensitive path, or adds work for each file, line or request | a [mini benchmark](guides/mini-bench.md#when-to-run-one) |
 
 ## Before you start
 
@@ -17,20 +141,8 @@ contribution is developed inside LayerFS with it: the project, the task
 Branch, `file` edits, builds and tests with `workspace exec`, delivery.
 This skill only adds what a contribution needs around that work and never
 repeats it. Without develop-in-layerfs, stop and install it: never edit a
-host checkout instead.
-
-## Documentation only
-
-A pull request that changes only documentation (Markdown files, such as
-`AGENTS.md` and skill pages, and the pictures they show; a skill's script
-is code) bypasses the rules below: no issue, no work inside LayerFS, no
-tag, no evidence and no trailers. Edit it in a git checkout and open the
-pull request with the `Tier:` line first, as every pull request
-([review policy](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/policy/code-review.md#recording-the-tier)),
-and `Docs only` on the line after it. `evidence.py check` passes it
-without a block once every changed path is documentation; one other file
-and the whole flow applies. Owner-only documents (every `AGENTS.md`,
-`docs/policy/`) still need the owner's approval, as the review policy says.
+host checkout instead. The one exception is a change to
+[documentation only](types/docs.md).
 
 ## Words
 
@@ -40,6 +152,8 @@ and the whole flow applies. Owner-only documents (every `AGENTS.md`,
 | **evidence block** | the part of an issue or pull request body that `scripts/evidence.py` writes from the tagged calls; nobody edits it |
 | **trailers** | three `LayerFS-…` lines that end the git commit message and name the evidence |
 | **final checks** | the `workspace exec` calls on the task Branch after its last change: the tests the pull request reports |
+| **type block** | the part of a pull request body that differs by type, from [templates/pr-block](templates/pr-block/) |
+| **mini benchmark** | a small script and result for one issue, in the repository's `perf/` folder ([guide](guides/mini-bench.md)) |
 | `<n>` | the issue number |
 | `<repo>` | the GitHub repository's name: `layerfs`, `dsh-layerfs`, `layerfs-project` |
 
@@ -64,12 +178,13 @@ call, and `layerfs home log --tag gh:layerfs:1234` reads them back.
 ## Rules
 
 1. **Issue first.** Every pull request closes exactly one issue, except a
-   [documentation only](#documentation-only) one. One issue has at most one
-   open pull request.
-2. **A feature waits for approval.** A new capability, public call, CLI
-   option, backend, platform or dependency is a feature, whatever its title
-   says. Open it as an issue and build nothing until a maintainer posts an
-   `Implementation approval` on it. A confirmed bug needs no approval.
+   [documentation only](types/docs.md) one. One issue has at most one open
+   pull request.
+2. **Some work waits for a yes.** A `{feat}` waits for a maintainer's
+   `Implementation approval` on its issue. A new capability, public call,
+   CLI option, backend, platform or dependency is a `{feat}`, whatever its
+   title says, and a new dependency needs the owner's yes too. A change to a stored format or to the concurrency model
+   waits for the owner, at any type.
 3. **Work only inside LayerFS,** with develop-in-layerfs, under the tag.
    Nothing done outside it is evidence.
 4. **Never edit the evidence block.** `evidence.py check` finds any change
@@ -81,58 +196,62 @@ call, and `layerfs home log --tag gh:layerfs:1234` reads them back.
    repository's private vulnerability report, and never put a Store, a home,
    a password or a key in any report.
 7. **Small and focused.** One topic per pull request; split larger work
-   into one issue per pull request under a tracking issue.
+   into one issue per pull request under a tracking issue. New tests and
+   benchmarks stay short too ([test time](guides/tests.md),
+   [benchmark time](guides/mini-bench.md#keep-it-small)).
 8. **No pull request without an agent review of its head.** Before it
    opens, and after every push, a fresh agent session that never saw the
-   author's work reviews the head commit against the review policy, and
-   every finding is fixed or answered
-   ([agent review](references/pr.md#agent-review)). A maintainer returns a
-   pull request whose report is missing, names another commit, or leaves a
-   finding open, before reading its code. Documentation only needs none.
+   author's work tries to break the head commit, and every finding is fixed
+   or answered. Merge, Commit and storage changes need two ([start one](../review-layerfs/agent-review.md#start-one)).
+9. **Say what got worse.** Every cost of a change is reported, also when
+   nobody asked. A small, honest cost is fine; a hidden one is not
+   ([trade-offs](guides/trade-offs.md)).
 
 ## A contribution in steps
 
 | Step | Done by |
 | --- | --- |
-| 1. Find or open the issue; for a feature, wait for approval | [issue](references/issue.md) |
-| 2. Set the caller and the tag; check the tag landed | [above](#the-tag) |
-| 3. Set up the project; fork the task Branch `gh-<n>-<slug>` from `main` | develop-in-layerfs [setup](../develop-in-layerfs/references/setup.md) and [work](../develop-in-layerfs/references/work.md) |
-| 4. Reproduce, edit, build and test in a Sandbox | develop-in-layerfs [work](../develop-in-layerfs/references/work.md) |
-| 5. Deliver: take `main`, run the final checks, merge into `<task>-pub` | develop-in-layerfs [deliver to main](../develop-in-layerfs/references/deliver.md#deliver-to-main), steps 1 to 6 |
-| 6. Make the evidence on the host mount of `<task>-pub`; the person approves it | [pull request](references/pr.md#make-the-evidence) |
-| 7. One git commit ending in the trailers | [pull request](references/pr.md#commit-push-and-open-the-pull-request) |
-| 8. Agent review of that commit in a fresh session; a fix goes back to step 4 and is reviewed again | [pull request](references/pr.md#agent-review) |
-| 9. Push; open the pull request with the report (never publish to `main`) | [pull request](references/pr.md#commit-push-and-open-the-pull-request) |
-| 10. After a review change: new final checks, new evidence, one more commit on `<task>-pub`, a new agent review | [pull request](references/pr.md#after-review) |
-| 11. After it merges: sync `main` from upstream | [pull request](references/pr.md#after-it-merges) |
+| 1. Pick the type and read its page | [above](#pick-the-type) |
+| 2. Find or open the issue; wait for a yes where rule 2 asks for one | [issue](contribute/issue.md) |
+| 3. Set the caller and the tag; check the tag landed | [above](#the-tag) |
+| 4. Set up the project; fork the task Branch `gh-<n>-<slug>` from `main` | develop-in-layerfs [setup](../develop-in-layerfs/references/setup.md) and [work](../develop-in-layerfs/references/work.md) |
+| 5. Reproduce, edit, build and test in a Sandbox | develop-in-layerfs [work](../develop-in-layerfs/references/work.md) |
+| 6. `{perf}`, or a speed-sensitive path: run the mini benchmark | [mini benchmark](guides/mini-bench.md) |
+| 7. Deliver: take `main`, run the final checks, merge into `<task>-pub` | develop-in-layerfs [deliver to main](../develop-in-layerfs/references/deliver.md#deliver-to-main), steps 1 to 6 |
+| 8. Make the evidence on the host mount of `<task>-pub`; the person approves it | [pull request](contribute/pull-request.md#make-the-evidence) |
+| 9. One git commit ending in the trailers; write the body | [pull request](contribute/pull-request.md#commit-and-write-the-body) |
+| 10. Agent review of that commit in a fresh session; a fix goes back to step 5 and is reviewed again | review-layerfs [agent review](../review-layerfs/agent-review.md#start-one) |
+| 11. Push; open the pull request with the report (never publish to `main`) | [pull request](contribute/pull-request.md#push-and-open) |
+| 12. After a review change: new final checks, new evidence, one more commit on `<task>-pub-2`, a new agent review | [pull request](contribute/pull-request.md#after-review) |
+| 13. After it merges: sync `main` from upstream | [pull request](contribute/pull-request.md#after-it-merges) |
 
-A bug report is steps 1, 2 and 4, then [the issue's evidence](references/issue.md#a-bug).
+A report without a change is steps 1 to 3 and 5, then
+[the issue's evidence](contribute/issue.md#open-an-issue).
 
 ## Done when
 
 - The issue or pull request body holds an evidence block (or the issue is
-  a `Cannot run LayerFS` report or a feature request), its
-  `Proposed labels:` line names one priority and one type, and
+  a `Cannot run LayerFS` report or a `{feat}`), its `Proposed labels:` line
+  names one priority and one type, and
   `python3 skills/contribute-to-layerfs/scripts/evidence.py check --pr <number>`
   (or `--issue <n>`) answers `PASS`. The repository's triage workflow runs
   the same check and labels what fails `needs-evidence`
-  ([the triage check](references/issue.md#the-triage-check)).
-- A pull request's head commit ends in the trailers `make` printed, and its
-  body has an `Agent review report` that names that head commit in full,
-  the tier it found from the paths, each evidence row the tier requires,
-  and a disposition for every finding; `check` fails a report that is
-  missing, names another commit or has no `Findings` line.
+  ([the triage check](contribute/issue.md#the-triage-check)).
+- The pull request has everything its type page lists under **Bring**.
+- Its head commit ends in the trailers `make` printed, and its body has an
+  `Agent review report` that names that head commit in full, what was tried,
+  and a disposition for every finding.
 - Its Tests section names the command of every final check, in order, with
   its result.
 - develop-in-layerfs's own [done when](../develop-in-layerfs/SKILL.md#done-when) holds.
 
-## Where the details are
+## Every page
 
-| Page | Read it when |
+| Folder | Pages |
 | --- | --- |
-| [issue](references/issue.md) | reporting a bug, proposing a feature, or LayerFS cannot run at all |
-| [pull request](references/pr.md) | turning a delivered task into a pull request, after review, and after it merges |
-| [maintainer](references/maintainer.md) | landing a pull request: the check, the review record, fixing a contributor's pull request on the pull request, the squash merge, the sync |
-| [evidence](references/evidence.md) | what the block holds and leaves out, the privacy review, checking someone else's evidence |
-| [templates](templates/) | the bodies to fill: `pr-body.md`, `bug-report.md`, `feature-request.md` |
-| [evidence.py](scripts/evidence.py) | `make` and `check`; `--help` lists every option |
+| `types/` | [correctness](types/correctness.md), [feat](types/feat.md), [perf](types/perf.md), [docs](types/docs.md), [refactor](types/refactor.md), [setting](types/setting.md): what each type needs |
+| `contribute/` | [issue](contribute/issue.md), [pull request](contribute/pull-request.md), [evidence](contribute/evidence.md): the author's steps |
+| `maintain/` | [weekly](maintain/weekly.md): the weekly benchmark run |
+| `guides/` | [test time](guides/tests.md), [mini benchmark](guides/mini-bench.md), [perf scenarios](guides/perf-scenarios.md), [trade-offs](guides/trade-offs.md), [diagrams](guides/diagrams.md): how to test, measure and draw |
+| `templates/` | [pr-body.md](templates/pr-body.md), one [issue](templates/issue/) body and one [pull request block](templates/pr-block/) per type |
+| `scripts/` | [evidence.py](scripts/evidence.py): `make` and `check`; `--help` lists every option |

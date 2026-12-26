@@ -1,13 +1,13 @@
 #!/usr/bin/env node
-// Copy the repository's skills (skills/develop-in-layerfs and
-// skills/contribute-to-layerfs) into the package's skill/ folder, so
+// Copy the repository's skills (skills/develop-in-layerfs,
+// skills/contribute-to-layerfs and skills/review-layerfs) into the package's skill/ folder, so
 // `npm pack` carries them. The copies are generated and git-ignored: no
 // fourth permanent copy lives in the repository.
 import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const SKILL_NAMES = ["develop-in-layerfs", "contribute-to-layerfs"];
+const SKILL_NAMES = ["develop-in-layerfs", "contribute-to-layerfs", "review-layerfs"];
 const BUILD_DIR = "skill";
 const packageRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 

@@ -4,9 +4,9 @@ import { statSync } from "node:fs";
 import path from "node:path";
 import { readTree, sha256 } from "./files.js";
 
-// Installed together, in this order: contribute-to-layerfs links to
-// develop-in-layerfs as its sibling folder and does not work without it.
-export const SKILL_NAMES = Object.freeze(["develop-in-layerfs", "contribute-to-layerfs"]);
+// Installed together, in this order: contribute-to-layerfs and review-layerfs
+// link to the others as sibling folders and do not work without them.
+export const SKILL_NAMES = Object.freeze(["develop-in-layerfs", "contribute-to-layerfs", "review-layerfs"]);
 
 function isFile(target) {
   try {

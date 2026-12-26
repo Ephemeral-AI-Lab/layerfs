@@ -6,11 +6,11 @@ Proposed labels: <priority>, <type>, <topics>
 
 <What changes for a user, in two or three sentences.>
 
+<Put the block for your type here, from templates/pr-block/<type>.md.>
+
 ## Changes
 
 - `<path>`: <what and why>
-
-<Paste evidence.md here, whole and unchanged.>
 
 ## Tests
 
@@ -21,25 +21,33 @@ The final checks, in the order of the evidence table:
 
 Not run: <NOT_RUN (reason)>, or none.
 
-## Production LOC
+Test time added: <+a s quick, +b s slow for one turn, c new test files; or none>.
 
-<The Production LOC block from the commit message.>
+<If a mini benchmark ran and the type is not {perf}: a `## Benchmark` section with the tables your script printed. Otherwise delete this line.>
 
 ## Docs
 
 <Topics updated, or: no architecture impact (reason).>
 
+<Paste evidence.md here, whole and unchanged.>
+
+## Production LOC
+
+<The Production LOC block from the commit message.>
+
 ## Agent review report
 
 - **Head:** `<the full 40-character head commit>`
-- **Reviewer:** <harness and model>, a fresh session given only the diff, the review policy and the AGENTS.md files below
-- **Read:** <the diff from `<base>`; the review policy; the AGENTS.md files>
-- **Tier:** <the tier found from the paths, and whether the `Tier:` line agrees>
-- **Evidence the tier requires:** <each row that applies: present, or missing>
+- **Reviewer:** <harness and model>, a fresh session that never saw the author's work
+- **Read:** <the diff from `<base>`; the callers; the review policy; the AGENTS.md files>
+- **Tried:**
+  1. <what was tried>: <what happened>
 - **Findings:**
-  1. <finding>: <fixed in `<commit>`, or not changed: why>
+  1. <finding> (<must fix, already on main, or optional>): <fixed in `<commit>`, or not changed: why>
 
   or: none.
+- **Tier:** <the tier found from the paths, and whether the `Tier:` line agrees>
+- **Evidence the tier requires:** <each row that applies: present, or missing>
 - **Not checked:** <what it could not check, or none>
 
 ## AI usage

@@ -23,7 +23,7 @@ const packageRoot = path.dirname(path.dirname(cli));
 const repoSkills = path.resolve(packageRoot, "../../skills");
 const repoSkill = path.join(repoSkills, "develop-in-layerfs");
 const MANIFEST = ".layerfs-skills.json";
-const SKILLS = ["develop-in-layerfs", "contribute-to-layerfs"];
+const SKILLS = ["develop-in-layerfs", "contribute-to-layerfs", "review-layerfs"];
 const FORMATS = [".claude/skills", ".agents/skills"];
 const CLAUDE = ".claude/skills/develop-in-layerfs";
 const AGENTS = ".agents/skills/develop-in-layerfs";
@@ -61,7 +61,7 @@ function occurrences(text, needle) {
   return text.split(needle).length - 1;
 }
 
-test("install writes both skills for both formats and records each install", (t) => {
+test("install writes every skill for both formats and records each install", (t) => {
   const project = temporaryProject(t);
   const result = run(["install", "--project", project]);
   assert.equal(result.status, 0, result.stderr);
@@ -88,13 +88,22 @@ test("contribute-to-layerfs finds develop-in-layerfs beside it once installed", 
   for (const [, link] of links) assert.ok(existsSync(path.join(contribute, link)), link);
 });
 
-test("list reports both installs up to date and one not installed", (t) => {
+test("review-layerfs finds contribute-to-layerfs beside it once installed", (t) => {
+  const project = temporaryProject(t);
+  assert.equal(run(["install", "--project", project, "--agent", "claude"]).status, 0);
+  const review = path.join(project, ".claude/skills/review-layerfs");
+  const links = [...readFileSync(path.join(review, "SKILL.md"), "utf8").matchAll(/\]\((\.\.\/contribute-to-layerfs\/[^)#]+)/g)];
+  assert.ok(links.length > 0, "SKILL.md links to contribute-to-layerfs");
+  for (const [, link] of links) assert.ok(existsSync(path.join(review, link)), link);
+});
+
+test("list reports every install up to date and one not installed", (t) => {
   const project = temporaryProject(t);
   assert.equal(run(["install", "--project", project, "--agent", "claude"]).status, 0);
   const result = run(["list", "--project", project]);
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(occurrences(result.stdout, "up to date"), 2);
-  assert.equal(occurrences(result.stdout, "not installed"), 2);
+  assert.equal(occurrences(result.stdout, "up to date"), SKILLS.length);
+  assert.equal(occurrences(result.stdout, "not installed"), SKILLS.length);
   assert.match(result.stdout, /agents {2}.*\.agents/);
 });
 
@@ -120,7 +129,7 @@ test("update leaves a project it never installed alone", (t) => {
   const project = temporaryProject(t);
   const result = run(["update", "--project", project]);
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(occurrences(result.stdout, "not installed"), 4);
+  assert.equal(occurrences(result.stdout, "not installed"), SKILLS.length * FORMATS.length);
   for (const format of FORMATS) assert.ok(!existsSync(path.join(project, format)), format);
 });
 
@@ -184,7 +193,7 @@ test("uninstall on a clean install removes it without --force", (t) => {
   const result = run(["uninstall", "--project", project]);
   assert.equal(result.status, 0, result.stderr);
   assert.equal(occurrences(result.stdout, "not installed"), 0);
-  assert.equal(occurrences(result.stdout, "removed"), 4);
+  assert.equal(occurrences(result.stdout, "removed"), SKILLS.length * FORMATS.length);
   for (const format of FORMATS) {
     for (const name of SKILLS) assert.ok(!existsSync(path.join(project, format, name)), `${format}/${name}`);
   }

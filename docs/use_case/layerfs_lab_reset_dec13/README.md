@@ -62,7 +62,7 @@ GitHub by syncs from upstream.
 | Build output | each agent saved its own build Branch | one stripped build of `main`, test executables kept, saved once per new `main`; every check mounts it warm and discards ([build](build.md)) |
 | Build size | 30 to 60 GB `target/` per build Branch | 6.3 GB, stored in 2.2 GiB |
 | How `main` moves | tasks published to the Store's `main`; GitHub followed by a fast-forward push | with a git upstream, only a sync from upstream moves the Store's `main`; tasks go upstream as pull requests and are squash-merged there ([deliver](../../../skills/develop-in-layerfs/references/deliver.md#how-main-moves)) |
-| Contributor pull requests | merged, then fixed in a follow-up | fixed on the pull request before the merge ([maintainer](../../../skills/contribute-to-layerfs/references/maintainer.md)) |
+| Contributor pull requests | merged, then fixed in a follow-up | fixed on the pull request before the merge ([maintainer](../../../skills/review-layerfs/land.md)) |
 | The installed build | checked when someone noticed | checked against its target before every task ([update](../../../skills/develop-in-layerfs/references/update.md)) |
 
 The merge model changed because the old one broke as soon as pull
