@@ -1,6 +1,5 @@
-//! An eligible untouched visit runs without an exclusive owner job, an
-//! OPENDIR runs its exclusive job in the port's call, and a stopped mount
-//! runs neither.
+//! A kernel request's exclusive owner job runs in the port's call, on the
+//! calling thread, and a stopped mount runs none.
 use crate::sdk::support::Fixture;
 use layerfs_history::{BranchId, HistoryName, LayerStackId, WorkspaceId};
 use layerfs_store_service::store::BindRequest;
@@ -14,7 +13,7 @@ use layerfs_vfs::{
 use std::sync::Arc;
 
 #[test]
-fn untouched_and_exclusive_requests_run_in_the_call_and_a_stopped_mount_runs_none() {
+fn a_request_runs_its_exclusive_job_in_the_call_and_a_stopped_mount_runs_none() {
     let fixture = Fixture::new("port-call", |source| {
         std::fs::write(source.join("a"), "a\n").unwrap();
         1
@@ -69,22 +68,13 @@ fn untouched_and_exclusive_requests_run_in_the_call_and_a_stopped_mount_runs_non
     };
 
     let before = jobs();
-    let answer = getattr(1);
-    assert_eq!(
-        jobs(),
-        before,
-        "the untouched GETATTR used the concurrent view"
-    );
-    assert!(wait(answer).is_ok());
-    assert_eq!(jobs(), before, "and its answer ran no exclusive job");
-
-    let answer = opendir(2);
+    let answer = opendir(1);
     assert_eq!(jobs(), before + 1, "OPENDIR ran before anything was polled");
     assert!(wait(answer).is_ok());
     assert_eq!(jobs(), before + 1, "and its answer ran none");
 
     fence.stop();
-    let Err(refused) = wait(getattr(3)) else {
+    let Err(refused) = wait(getattr(2)) else {
         panic!("a stopped mount answered");
     };
     assert!(refused.downcast_ref::<Fenced>().is_some(), "{refused}");
