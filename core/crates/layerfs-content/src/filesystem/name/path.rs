@@ -135,15 +135,17 @@ impl LogicalPath {
         ))
     }
 
-    /// Joins one checked name onto this path.
-    pub fn join(&self, name: &PathName) -> Self {
+    /// Joins one checked name, returning [`ContentError::PathLimitExceeded`]
+    /// if the resulting path exceeds the byte or component limit.
+    pub fn join(&self, name: &PathName) -> ContentResult<Self> {
         let mut bytes = Vec::with_capacity(self.bytes.len() + 1 + name.bytes.len());
         bytes.extend_from_slice(&self.bytes);
         if !self.bytes.is_empty() {
             bytes.push(b'/');
         }
         bytes.extend_from_slice(&name.bytes);
-        Self { bytes }
+        validate_path(&bytes)?;
+        Ok(Self { bytes })
     }
 }
 

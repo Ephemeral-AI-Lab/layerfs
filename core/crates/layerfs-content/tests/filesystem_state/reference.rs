@@ -436,7 +436,7 @@ fn collect_bindings(
     loop {
         let page = read.list(path, after.as_ref(), 64, 8192)?;
         for (name, serial) in &page.entries {
-            let child = path.join(name);
+            let child = path.join(name)?;
             let child_value = read.resolve(&child)?;
             assert_eq!(child_value.serial, *serial, "binding/serial mismatch");
             collect_bindings(read, &child, seen)?;
