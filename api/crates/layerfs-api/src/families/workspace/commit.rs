@@ -12,7 +12,13 @@ use layerfs_workspace::route::send::{commit, CommitRequest};
 
 const FORM: Form = Form::of(
     &["commit"],
-    &["unchanged", "merged", "overwritten", "overwritten_count"],
+    &[
+        "unchanged",
+        "merged",
+        "overwritten",
+        "overwritten_count",
+        "displaced",
+    ],
     &[
         "commit",
         "unchanged",

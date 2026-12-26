@@ -569,7 +569,11 @@ pub fn commit(home: &Path, events: &mut Events<'_>, request: &CommitRequest) -> 
 /// (`Dirty`): committing them is the fix that keeps them, replacing any fix
 /// the refusal brought. A write refused at
 /// write-out that no Commit has reported (phase `unmount:writeback`): the
-/// Commit reports it, and the unmount can follow; discard drops it. A
+/// Commit reports it, and the unmount can follow; discard drops it. A Mac's
+/// client that did not write back what it holds (`unmount:flush`): once
+/// nothing writes there the unmount can pass, and a Commit, which flushes for
+/// itself, keeps the changes when it does not; a discard after it asks for
+/// nothing. A
 /// process that holds the mount (`Busy` at phase `unmount:kernel`): see
 /// [`held_fix`]. `discard` is whether the refused call discarded; `nfs`
 /// whether the Workspace's Sandbox serves it over NFS (its record's route).
@@ -584,6 +588,14 @@ pub fn unmount_fix(refusal: SdkRefusal, ws: &str, discard: bool, nfs: bool) -> S
             let discard = format!("layerfs workspace unmount {ws} --discard");
             let fix =
                 format!("{commit} # reports it once; then unmount. To drop it instead: {discard}");
+            with_fix(refusal, fix)
+        }
+        Some("unmount:flush") => {
+            let again = format!("layerfs workspace unmount {ws}");
+            let fix = format!(
+                "{again} # once no program writes there. If it is refused again: {commit} keeps the \
+                 changes so far, then {again} --discard drops what was written after it"
+            );
             with_fix(refusal, fix)
         }
         Some("unmount:kernel") if refusal.code == "Busy" => held_fix(refusal, &ws, discard, nfs),

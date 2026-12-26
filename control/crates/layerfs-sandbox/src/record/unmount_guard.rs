@@ -520,7 +520,8 @@ fn restore(attempt: &Attempt) -> Result<(), SdkRefusal> {
     }
 }
 /// The daemon's phases of a refusal before any teardown effect: a writeback
-/// mount's drain or its unreported write-out failure, an operation not
+/// mount's drain or its unreported write-out failure, an NFS client that
+/// could not be asked for its held writes, an operation not
 /// admitted (`admission`, which includes retained Commit custody its one
 /// resolution did not settle), a forced unmount refused for that custody or
 /// before its admission/capability, a logical Close the caller can still
@@ -529,8 +530,9 @@ fn restore(attempt: &Attempt) -> Result<(), SdkRefusal> {
 /// still serves, and the next call must reach the daemon, whose own guards
 /// decide it. `force:detached` is post-detach and deliberately absent: the
 /// record becomes the detached terminal instead.
-const BEFORE_EFFECT: [&str; 8] = [
+const BEFORE_EFFECT: [&str; 9] = [
     "unmount:drain",
+    "unmount:flush",
     "unmount:writeback",
     "admission",
     "force:admission",

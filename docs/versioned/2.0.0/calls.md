@@ -394,7 +394,10 @@ An export is a read and records no `op`.
   regular files and bytes) against the caller's walk before the worker
   adds it; a short copy is refused `Failed` and removed whole, with
   nothing added to the Store or the home. A missing folder, or one with a
-  socket, FIFO or device file, is refused before anything is sent. The
+  socket, FIFO or device file or with a name LayerFS cannot store (over
+  255 bytes in UTF-8, with a backslash, or not UTF-8), is refused before
+  anything is sent, naming the entry. A file or folder that cannot be
+  read is `Failed`, naming it, and leaves no project. The
   project's entry is claimed first (a name the home already holds is
   `Exists`), so the project is listed `busy` while Init runs; a refusal
   removes the entry, and an outcome that is not known (a lost reply) keeps
@@ -1363,10 +1366,11 @@ path form of the handle is gone: `<sandbox>:/path` is refused
   plus the signal.
 - `commit` answers `{commit}` (the Branch's new head) with `unchanged`,
   `merged`, `overwritten` (paths a newer-write-wins rule decided, the
-  first 20) and `overwritten_count` past those; long: `outcome`, `branch`,
+  first 20), `overwritten_count` past those and `displaced` (the head a
+  `--force` replaced, which is then not in this Branch's history); long: `outcome`, `branch`,
   `parent` (the Commit before it, or for a Branch's first Commit the
   Layer it was forked at; null when unchanged), `root`, `message`,
-  `created_at`, `merged_from`, `displaced` and `timings`: where the
+  `created_at`, `merged_from` and `timings`: where the
   Commit's time went, in microseconds (`total_us`; `phases`, one after
   another; `producer`, `save` and `background`, at the same time).
   A change to a modification
@@ -1404,7 +1408,8 @@ path form of the handle is gone: `<sandbox>:/path` is refused
   `publish` (capture, construction, Save, publication and install) or
   `invalidate`, `unmount` in `close`, and when the daemon admitted it. `--path` filters within
   the same read. The long form's `writeback` says whether the Workspace was
-  mounted with `--writeback`; such a Workspace's status writes out the
+  mounted with `--writeback`; such a Workspace's status, and that of one
+  served over NFS (a mount on a Mac host), writes out the
   kernel's cached writes first, so `changes` is what a Commit would take.
   A refused write-out (`Busy`, an open file renamed or removed; `Failed`, a
   write the Workspace refused) does not fail the status: its message is the

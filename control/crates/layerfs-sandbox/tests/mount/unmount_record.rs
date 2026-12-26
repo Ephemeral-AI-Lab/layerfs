@@ -451,7 +451,7 @@ fn a_refusal_before_any_effect_keeps_no_record() {
         workspace: WorkspaceId::from_authority([9; 32]).unwrap(),
         namespace: 3,
     };
-    for phase in ["unmount:drain", "unmount:writeback"] {
+    for phase in ["unmount:drain", "unmount:flush", "unmount:writeback"] {
         let refusal =
             layerfs_sandbox::route::daemon::refusal::failure(Box::new(OperationFailure {
                 request: Request::Unmount(UnmountControl {

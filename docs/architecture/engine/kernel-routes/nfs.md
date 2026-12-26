@@ -400,7 +400,11 @@ or container, where the environment is passed differently.
                read host mount table once -> tracked: is <dir> listed?
  Commit:       flush helper (else the export volume's own flush: sync_volume_np
                on macOS, sync(2) elsewhere), close_files, Commit
- Unmount:      unmount helper (busy is reversible); failure or deadline
+ Drain:        on an idle Workspace the same flush alone, on macOS ended after 60 s
+               (a status sends it first)
+ Unmount:      without discard, idle and with no known change, the same
+               flush, on macOS ended after 60 s, then the dirty check;
+               unmount helper (busy is reversible); failure or deadline
                settled by the mount table; Server::stop, revoke, Close
  ForceUnmount: one forced client unmount (umount -f, or umount -f -l on
                Linux), then the same teardown

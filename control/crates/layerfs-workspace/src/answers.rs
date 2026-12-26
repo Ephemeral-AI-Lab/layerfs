@@ -167,8 +167,8 @@ pub fn state(activity: &str, phase: Option<&str>, since_ms: Option<i64>, ws: &st
 /// `workspace.status` of handle `ws`: `{ changes, changes_count, partial,
 /// branch_moved, state, op, reason, fix, branch, commit, base_layer,
 /// branch_head, activity, overlay, pending_merge, writeback, drain }`;
-/// `drain` is the message of a writeback Workspace's refused drain, else
-/// null. `changes` is the
+/// `drain` is the message of a refused drain (a writeback Workspace's, or
+/// one's served over NFS), else null. `changes` is the
 /// first [`layerfs_home::reply::values::SHOWN`] entries of the daemon's one bounded read, each `{ path,
 /// change, type }`; `changes_count` is the number read, given past those
 /// shown and beside a `partial` list that holds any; `partial` says the read

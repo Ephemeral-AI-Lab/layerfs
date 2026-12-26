@@ -373,8 +373,8 @@ fn platform_of(record: &DaemonRecord) -> SdkValue {
 }
 
 /// `backend.daemon.workspace.status(ws)` of the Workspace at `path`: for a
-/// writeback Workspace a daemon Drain first (a refused one is `drain`, its
-/// message), then the
+/// writeback Workspace, or one served over NFS, a daemon Drain first (a
+/// refused one is `drain`, its message), then the
 /// daemon's Status, which reads no Store, its changes at or below `under`
 /// from one bounded overlay read ([`changed`]), and the Branch head from
 /// one newest-first History read in this process.
@@ -430,7 +430,8 @@ pub fn status_with(
     let state = sandbox(host)?;
     let mounted = state.workspace(required(path, "path")?)?;
     let mut control = state.controls.lend()?;
-    // a writeback Workspace (its Ready receipt's bit 16) is drained first,
+    // a writeback Workspace (its Ready receipt's bit 16) and one served over
+    // NFS are drained first,
     // so its changes are what a Commit would take; a refused drain is shown
     // as `drain`, not the call's refusal
     let observed = workspace(&mut control)
