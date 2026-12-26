@@ -180,8 +180,9 @@ never `Unknown` (`read_failure` in
 [`change/mutation.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/mutation.rs)).
 A file write whose serial reservation, Save or merge meets a busy Store is
 `Busy`: nothing was changed, and its private Workspace is closed. A file call
-refused before its Commit closes it whatever the code is, `Unknown` included;
-only an uncertain Commit keeps it.
+refused before its Commit closes it and is never `Unknown`: a failure whose own
+outcome is unknown (a lost connection) is `Failed`, and a full overlay disk is
+`Capacity`. Only an uncertain Commit is `Unknown` and keeps its Workspace.
 After an `Unknown` from `project.init` on a worker, a staged copy left by
 `send` `Unknown` (or `install` `Unavailable`) is recorded as an `init_staged`
 leftover and cleaned by `project.delete` or `store.remove` (the first failure

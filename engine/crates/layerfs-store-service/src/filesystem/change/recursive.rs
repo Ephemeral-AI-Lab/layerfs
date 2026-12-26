@@ -239,18 +239,12 @@ impl Mutation<'_> {
             file_scope: index,
         };
         let result = copy(self, scope);
-        // Unknown operation custody is kept rather than released or replayed.
-        if result
-            .as_ref()
-            .is_err_and(|e: &layerfs_protocol::sdk::SdkRefusal| e.code == "Unknown")
-        {
-            return result;
-        }
+        // A refused copy's records close with its Workspace.
+        result?;
         self.op
             .overlay()
             .release_operation(self.workspace.route(), owner)
-            .map_err(args::failed)?;
-        result
+            .map_err(args::failed)
     }
     /// The copy of the source file `serial` the map holds, if any.
     pub(super) fn copied(
