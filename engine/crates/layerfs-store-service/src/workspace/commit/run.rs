@@ -273,6 +273,7 @@ impl BoundWorkspace {
                         )
                         .map_err(crate::history::whiteout::commit_error)?;
                     crate::history::whiteout::materialize_commit(
+                        &self.store,
                         &save,
                         FilesystemRootId(local),
                         found,

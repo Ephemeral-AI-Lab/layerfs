@@ -157,9 +157,15 @@ struct Fixture {
 }
 
 fn fixture(label: &str) -> Fixture {
+    fixture_with(label, |_| 0)
+}
+
+/// [`fixture`] over a project that also holds what `build` writes, which
+/// returns its entry count.
+fn fixture_with(label: &str, build: impl FnOnce(&std::path::Path) -> usize) -> Fixture {
     let sdk = support::Fixture::new(label, |source| {
         fs::write(source.join("seed.txt"), b"seed\n").unwrap();
-        1
+        1 + build(source)
     });
     sdk.fork(LANE);
     let config = sdk.host.config.clone();
@@ -460,6 +466,42 @@ fn a_commit_landing_before_the_lane_is_merged_in_the_lane() {
          moved_head_ms={:.2} moved_head_statements={} lane_paths={paths}; \
          release_to_reply uncontended_ms={:.1} moved_head_ms={:.1} samples=1",
         plain_hold.0, plain_hold.1, moved_hold.0, moved_hold.1, plain.ms, held.ms
+    );
+    fixture.sdk.cleanup();
+}
+
+/// The first Commits after a folder is hidden start from a head that still
+/// holds it, so the lane step takes the folder out of its base. The folder is
+/// one row more than the reference rows a tree update holds in memory.
+#[test]
+fn a_large_hidden_folder_leaves_the_lane_step_its_base() {
+    let files = layerfs_content::filesystem::FilesystemResources::default().maximum_pending_records;
+    let fixture = fixture_with("lane-merge-hidden", |source| {
+        fs::create_dir(source.join("big")).unwrap();
+        for file in 0..files - 1 {
+            fs::write(source.join(format!("big/f{file}")), format!("{file}\n")).unwrap();
+        }
+        files
+    });
+    let hide = vec![("path", SdkValue::text("/big"))];
+    fixture.sdk.call("project.hide_path", hide);
+    let token = mounted_write(&fixture, 88, "a.txt", b"a\n");
+    let before = fixture.store.save_counters().merge;
+    let held = commit_held(&fixture, token, || write(&fixture, "/b.txt", "b\n"));
+    assert!(published(&held.reply), "{:?}", held.reply);
+    let after = fixture.store.save_counters().merge;
+    assert_eq!(after.lane_steps - before.lane_steps, 1);
+    for (path, text) in [
+        ("/a.txt", "a\n"),
+        ("/b.txt", "b\n"),
+        ("/seed.txt", "seed\n"),
+    ] {
+        assert_eq!(read(&fixture, path).as_deref(), Some(text), "{path}");
+    }
+    assert_eq!(read(&fixture, "/big/f0"), None);
+    println!(
+        "LANE_MERGE hidden lane_hold_ms={:.1}",
+        fixture.last_hold().0
     );
     fixture.sdk.cleanup();
 }

@@ -163,11 +163,12 @@ impl BoundWorkspace {
 
     /// The in-lane step (#355): the head moved from `merged_with` to
     /// `current` after the merge, so only the changes between those two heads
-    /// are merged into `result`, in memory and without merge records. More
-    /// than [`LANE_MERGE_PATHS`] changed serials to decide is refused `LaneMerge`;
-    /// a text file both sides changed past the lane's text bound but within
-    /// the merge's is refused `LaneText` (#1265): the next Commit decides it
-    /// before the lane.
+    /// are merged into `result`, in memory and without merge records; only
+    /// taking hidden paths out of a head from before their hide uses records
+    /// (`whiteout::derive_root`). More than [`LANE_MERGE_PATHS`] changed
+    /// serials to decide is refused `LaneMerge`; a text file both sides
+    /// changed past the lane's text bound but within the merge's is refused
+    /// `LaneText` (#1265): the next Commit decides it before the lane.
     /// `rules` are what the merge before the lane loaded: the step reuses
     /// them when every rule file still carries the same identity at the
     /// head, and loads again otherwise (#341).

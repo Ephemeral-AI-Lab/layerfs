@@ -11,8 +11,9 @@ use crate::support;
 use std::collections::BTreeSet;
 
 use layerfs_content::filesystem::{
-    build_filesystem, update_filesystem, DirectoryUpdate, FilesystemInput, FilesystemObjects,
-    FilesystemRead, FilesystemResources, FilesystemRootId, InodeUpdate, LogicalPath, PathName,
+    build_filesystem, update_filesystem, update_filesystem_backed, DirectoryUpdate,
+    FilesystemInput, FilesystemObjects, FilesystemRead, FilesystemResources, FilesystemRootId,
+    InodeUpdate, LogicalPath, PathName,
 };
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::{ObjectId, ObjectRole};
@@ -410,6 +411,13 @@ fn released_subtrees_are_traversed_in_bounded_pages_and_aliases_survive() {
         let mut objects = FilesystemObjects::new(&provider, &mut sink);
         update_filesystem(&mut objects, &input, Some(&mut backing)).expect("subtree removal")
     };
+    let mut records = support::reference_records::Records::default();
+    let backed = {
+        let mut sink = TreeStore::new();
+        let mut objects = FilesystemObjects::new(&provider, &mut sink);
+        update_filesystem_backed(&mut objects, &input, &mut records).expect("backed removal")
+    };
+    assert_eq!(backed.root, result.root, "records change no root");
     assert_eq!(
         result.counters.release.released, 601,
         "the removed directory plus its 600 children"
