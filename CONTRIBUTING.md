@@ -11,13 +11,13 @@ page is the route; the rules it points to are the authority
 | --- | --- |
 | a vulnerability, or a leak of credentials or personal data | the repository's [Security page](https://github.com/Ephemeral-AI-Lab/layerfs/security), never a public issue |
 | a question or an early idea | the Discord in the [README](README.md)'s Community section |
-| a bug, or a feature to propose | an issue, made as [contribute-to-layerfs › issue](skills/contribute-to-layerfs/references/issue.md) describes |
+| a bug, or a feature to propose | an issue, made as [contribute-to-layerfs › issue](skills/contribute-to-layerfs/contribute/issue.md) describes |
 | a change to make | an issue first, then one pull request, below |
 | a documentation-only change | a pull request straight away: [documentation only](#documentation-only) |
 
 ## Set up: develop inside LayerFS
 
-Contributions are developed inside LayerFS with two skills, installed
+Contributions are developed inside LayerFS with three skills, installed
 together into your checkout for Claude Code (`.claude/skills`) and the
 agents convention (`.agents/skills`):
 
@@ -31,6 +31,8 @@ node api/skills/bin/layerfs-skills install
 - [contribute-to-layerfs](skills/contribute-to-layerfs/SKILL.md): the issue,
   the log tag `gh:<repo>:<number>` on every call, the evidence block, the
   commit trailers and the pull request.
+- [review-layerfs](skills/review-layerfs/SKILL.md): the agent review every
+  change gets before its pull request opens, and the maintainer's review.
 
 A person follows the same pages an agent does.
 

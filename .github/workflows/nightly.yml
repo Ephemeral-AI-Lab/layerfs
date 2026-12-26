@@ -170,7 +170,7 @@ jobs:
                 '.commit == $sha and .dirty == false and (.features | index("tls") != null)'
             fi
             cp LICENSE "$host/"
-            cp -R skills/develop-in-layerfs skills/contribute-to-layerfs "$host/skills/"
+            cp -R skills/develop-in-layerfs skills/contribute-to-layerfs skills/review-layerfs "$host/skills/"
             tar -czf "dist/layerfs-$TAG-$PLATFORM-$arch.tar.gz" -C "$host" .
           done
 

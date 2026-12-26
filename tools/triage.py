@@ -168,7 +168,8 @@ def plan(repo, number, item, existing, comments, p0_labeller, owners):
         after.add("needs-evidence")
     if route == "cannot-run":
         after.add("cannot-run")
-    if route == "feature" and not is_pr and not approved(comments, owners):
+    feature = route == "feature" or "feat" in evidence.proposed_labels(item.get("body") or "")
+    if feature and not is_pr and not approved(comments, owners):
         after.add("awaiting-approval")
     after |= from_proposal(item.get("body") or "", existing, after, is_pr)
     mine = next((c for c in comments if (c.get("body") or "").startswith(MARKER)), None)

@@ -23,7 +23,7 @@ assignment. Earlier wording of these guides is in the
 | Architecture docs change in the same commit as the code | [§4](#4-code-build-and-docs) |
 | Every commit records production LOC, split by core, engine, control and api | [Production LOC](#production-loc-comparison-for-every-commit) |
 | No AI tool or bot is credited as a commit author or co-author | [§4](#4-code-build-and-docs) |
-| A warm cache never credits a measured phase; one sample per case | [Measurements](#measurements) |
+| A warm cache never credits a measured phase; one sample per case, except in `perf/` | [Measurements](#measurements) |
 | Retired stays retired: the v0.1.6 reference, `layerfs-server`, standalone UI pages, removed platforms; fs-bench-pro is frozen | [Retired and frozen](#retired-and-frozen) |
 | Developing inside LayerFS: keep every Branch as the record, plumbing included; no `branch remove`, no `store compact` unless the owner asks | [Read first](#read-first) |
 
@@ -90,6 +90,7 @@ assignment. Earlier wording of these guides is in the
   [layerfs-benchmark](https://github.com/Ephemeral-AI-Lab/layerfs-benchmark)
   (moved out of `benchmark/` on 2026-10-23; routing is its
   [fs-bench-pro/AGENTS.md](https://github.com/Ephemeral-AI-Lab/layerfs-benchmark/blob/main/fs-bench-pro/AGENTS.md)).
+  Only the small scripts of a pull request live here, in `perf/`.
   Older documents' `benchmark/` paths are that repository's paths without the
   prefix; the root harness for the retired reference is at tag
   `reference-v0.1.6-final`.
@@ -336,6 +337,21 @@ them. In short:
    bounded queue to the calling thread, which keeps the one Save and publishes
    (owner approval, 2026-11-07; [Commit construction](docs/architecture/engine/commit/construction.md)).
    Measure speed and storage; reject about 50% speed loss for about 5% storage.
+
+**Exception for `perf/`** (owner, 2026-12-27). A mini benchmark in `perf/`
+compares two builds, and one run cannot tell a small gain from noise. So a
+script there:
+
+- runs three pairs, `main` and the change taking turns to go first, and
+  reports the median and every pair;
+- is first run with `main` as both builds, to show the noise;
+- may be run once by each reviewer, on a copy: that checks the author's
+  numbers and never replaces them;
+- stops itself after two minutes, in place of the 15 s limit.
+
+The number of pairs is fixed before the run, and nobody runs again to get a
+better number. Rule 1 still holds: both builds start from the same stated cache
+state. Everything outside `perf/` keeps one sample.
 
 The workflow's §5 keeps the cache-credit failure these rules came from.
 

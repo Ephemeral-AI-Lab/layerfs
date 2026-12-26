@@ -1,0 +1,185 @@
+# Pull request
+
+From a task delivered with develop-in-layerfs to a pull request with
+evidence. Add `--caller <caller>` to every `layerfs` call and begin every
+Bash tool call with `export LAYERFS_LOGS_TAG=gh:<repo>:<n>`. `<dir>` is a
+new empty folder in your scratch folder; `<skills>` is the folder this
+skill is installed in.
+
+A pull request that changes only documentation needs none of this:
+[docs](../types/docs.md).
+
+**Contents:** [Before the first change](#before-the-first-change) · [Deliver](#deliver) · [Make the evidence](#make-the-evidence) · [Commit and write the body](#commit-and-write-the-body) · [Push and open](#push-and-open) · [After review](#after-review) · [After it merges](#after-it-merges) · [When it fails](#when-it-fails)
+
+## Before the first change
+
+1. **The issue is open,** with the problem shown on `main` or the feature
+   approved ([issue](issue.md)), and you have read its
+   [type](../SKILL.md#pick-the-type) page.
+2. **`main` follows upstream:** develop-in-layerfs
+   [sync main from upstream](../../develop-in-layerfs/references/deliver.md#sync-main-from-upstream).
+   Save the head it answers as `U`, the Commit the pull request's GitHub
+   base holds: with a git upstream nothing but a sync moves `main`
+   ([how main moves](../../develop-in-layerfs/references/deliver.md#how-main-moves)). The evidence hashes the files that differ from `U`, and
+   GitHub compares the pull request against the same tree.
+
+   ```bash
+   U=$(layerfs branch get --caller <caller> <project> main --json | jq -r .commit); echo "$U"
+   ```
+
+   Write `U` into your task notes: a later Bash tool call does not keep it.
+3. **Fork the task Branch** `gh-<n>-<slug>` from `main`, under the tag, and
+   work on it with develop-in-layerfs
+   [work](../../develop-in-layerfs/references/work.md).
+
+## Deliver
+
+Follow develop-in-layerfs
+[deliver to main](../../develop-in-layerfs/references/deliver.md#deliver-to-main),
+steps 1 to 6, under the tag. Before it, run the
+[mini benchmark](../guides/mini-bench.md#when-to-run-one) if the change needs
+one: its script and `result.json` are part of the change. Its step 3, the gate on `<task>` after `main`
+was merged in, is the **final checks**: the evidence lists every
+`workspace exec` on a mount of `<task>` after the last change to
+`<task>`. A fix after the gate is a change: gate again.
+
+What the final checks run is the evidence your tier asks for
+([review policy](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/policy/code-review.md#evidence-the-author-reports)),
+nothing more: formatting, the product boundary guard, the tests of a changed
+tool, and a Linux mount proof when a mount can reach the change (write
+`NOT_RUN` with the reason if you cannot run it). For a Rust change it is also the repository's one build shape
+over the warm build of `main`
+([Rust example](../../develop-in-layerfs/examples/rust-layerfs.md#a-task)):
+the clippy line on the whole workspace, never narrowed, then the test
+executables the change reaches, built with `cargo +1.85.1 test --locked
+--workspace --test <name> --no-run` (or `--lib`, `--bin <name>`), never with
+`-p`, each run under 120 s. Say in the pull request which tests you did not
+run. A small fix costs the files it rebuilds, not a fresh target: no git
+worktree, no new target per commit compared, no source copy next to the
+evidence.
+
+Stop after step 6. The pull request continues below, with the evidence;
+never publish `<task>-pub` to `main`.
+
+## Make the evidence
+
+On the host mount of `<task>-pub` that develop-in-layerfs's
+[open the pull request](../../develop-in-layerfs/references/deliver.md#open-the-pull-request)
+uses, before its git commit:
+
+```bash
+mkdir -p <dir>
+layerfs workspace mount --caller <caller> <project> <task>-pub --host --path <dir> --name <task>-pub || exit
+python3 <skills>/contribute-to-layerfs/scripts/evidence.py make --caller <caller> --tag gh:<repo>:<n> \
+  --project <project> --branch <task> --base "$U" --tree <dir> --out <scratch>/evidence
+```
+
+- `--branch <task>`, not `<task>-pub`: the final checks ran on `<task>`.
+- `--tree <dir>`: the files are hashed from the tree that becomes the git
+  commit.
+- It writes `evidence.md` (the block), `evidence.json` and `trailers.txt`,
+  and prints the trailers. Its refusals are in [When it fails](#when-it-fails).
+
+Show the person `evidence.md` ([evidence](evidence.md#before-posting)).
+Nothing is posted without their yes.
+
+## Commit and write the body
+
+1. **One git commit** in `<dir>`, its message ending in the trailers, as
+   the last paragraph. A `{refactor}` may put its moves in a commit before it. A LayerFS repository's message also carries the
+   `Production LOC:` block its `AGENTS.md` asks for.
+
+   ```bash
+   cat <scratch>/message.txt <(echo) <scratch>/evidence/trailers.txt > <scratch>/commit.txt
+   git -C <dir> add -A && git -C <dir> commit -F <scratch>/commit.txt
+   ```
+
+2. **Write the body** from [templates/pr-body.md](../templates/pr-body.md):
+   - the `Tier:` line, `Closes #<n>` and the summary;
+   - the block for your type from
+     [templates/pr-block](../templates/pr-block/), filled in, with the
+     [diagrams](../guides/diagrams.md#which-ones) it asks for;
+   - `evidence.md` pasted whole where the template says;
+   - a Tests section that names the command of each final check, in the
+     table's order, with a reason for each one that exited non-zero.
+3. **Agent review of that commit** in a fresh session, before anything is
+   pushed ([start one](../../review-layerfs/agent-review.md#start-one)); its report goes into
+   the body. A finding you fix is a change: back to [deliver](#deliver),
+   then a new commit, a new body and a new review. The person approves the
+   whole body.
+
+## Push and open
+
+1. **Push, then keep the commit:** push, `workspace commit` and unmount
+   `<task>-pub`, as develop-in-layerfs's
+   [open the pull request](../../develop-in-layerfs/references/deliver.md#open-the-pull-request)
+   does, but open it with step 2 below, not that page's `gh pr create`.
+   Without write access to the repository, push to your fork and name it in
+   the pull request:
+
+   ```bash
+   git -C <dir> push <your fork's URL> HEAD:refs/heads/gh-<n>-<slug>
+   ```
+
+2. **Open it:**
+
+   ```bash
+   # from the repository itself: --head gh-<n>-<slug>
+   gh pr create --repo Ephemeral-AI-Lab/<repo> --base main --head <your login>:gh-<n>-<slug> --title '<topic>: <what>' --body-file <scratch>/body.md
+   ```
+
+3. **Check it:** `evidence.py check --pr <number> --repo Ephemeral-AI-Lab/<repo>`
+   answers `PASS`. A `NOTE` (a final check that exited non-zero) needs a
+   line in the Tests section saying why.
+
+## After review
+
+A round is a new delivery. Every number and trailer is made again, because the
+check reads only the head commit.
+
+1. **Fix it on `<task>`** under the same tag, and run the final checks again.
+2. **Deliver to `<task>-pub-2`** (then `-3`, never the old one), as
+   develop-in-layerfs [review rounds](../../develop-in-layerfs/references/deliver.md#review-rounds-and-newer-main)
+   steps 1 and 2 show. Take a new `U` if you synced `main`.
+3. **Join it to the pull request.** The merge commit becomes the head, so the
+   trailers go on it. `<head repository>` is your fork's URL, or `origin`:
+
+   ```bash
+   mkdir -p <dir>
+   layerfs workspace mount --caller <caller> <project> <task>-pub-2 --host --path <dir> --name <task>-pub-2 || exit
+   python3 <skills>/contribute-to-layerfs/scripts/evidence.py make --caller <caller> --tag gh:<repo>:<n> \
+     --project <project> --branch <task> --base "$U" --tree <dir> --out <scratch>/evidence || exit
+   cat <scratch>/message.txt <(echo) <scratch>/evidence/trailers.txt > <scratch>/commit.txt
+   git -C <dir> fetch <head repository> refs/heads/gh-<n>-<slug> || exit
+   git -C <dir> add -A && git -C <dir> commit -m '<what the round changed>' || exit
+   git -C <dir> merge -s ours -F <scratch>/commit.txt FETCH_HEAD || exit
+   ```
+
+4. **[Agent review](../../review-layerfs/agent-review.md#start-one) of the new head,** at
+   least of what changed. Replace the report and the evidence block in the
+   body, and show both to the person.
+5. **On their yes,** push `HEAD` to the same branch, `workspace commit` and
+   unmount `<task>-pub-2`, and update the body with
+   `gh pr edit <number> --body-file <scratch>/body.md`.
+
+## After it merges
+
+A maintainer merges it ([land](../../review-layerfs/land.md)). Then
+[sync `main`](../../develop-in-layerfs/references/deliver.md#sync-main-from-upstream):
+the Store's `main` takes the merge. `<task>` and `<task>-pub` stay as the
+record.
+
+## When it fails
+
+| What failed | Do |
+| --- | --- |
+| `make`: no call carries the tag | the tag was not set, or was dropped: [the tag](../SKILL.md#the-tag); work again under it |
+| `make`: no tagged call changed the Branch | the edits were made without the tag, or `--project` or `--branch` is wrong |
+| `make`: no `workspace exec` after the last change | run the final checks on a mount of `<task>` (deliver step 3) |
+| `make`: a path is in the diff but not under the tree | `--tree` is not the mount of `<task>-pub` |
+| `check`: a file is changed by the pull request but not in the evidence | the GitHub base is not `U`: sync `main` from upstream, then deliver and make the evidence again |
+| `check`: a trailer differs | the head commit is not the one made with this evidence: commit again with `trailers.txt` |
+| `check`: the readable part or evidence.json was edited | paste `evidence.md` again, whole and unchanged |
+| `check`: no `## Agent review report` section | run the [agent review](../../review-layerfs/agent-review.md#start-one) and add its report under that heading |
+| `check`: the report is for another commit, or names no full head | a push moved the head: review the new head and replace the report |
+| `check`: no `Findings` line, or the template's placeholders | fill in the report; write `none` when it found nothing |
