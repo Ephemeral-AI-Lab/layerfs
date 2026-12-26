@@ -283,15 +283,16 @@ impl BoundWorkspace {
             .pending
             .lock()
             .map_err(|_| format!("{:?}", WorkspaceError::BindingPoisoned))?;
-        // Paths an earlier conflicted merge left stay checked for markers,
-        // with the verdicts known for them.
-        let (conflicted, verdicts) = pending
+        // Paths and files an earlier conflicted merge left stay checked for
+        // markers, with the verdicts known for them.
+        let (conflicted, marked, verdicts) = pending
             .take()
-            .map(|pending| (pending.conflicted, pending.verdicts))
+            .map(|pending| (pending.conflicted, pending.marked, pending.verdicts))
             .unwrap_or_default();
         *pending = Some(super::merge::PendingMerge {
             local_root: local,
             conflicted,
+            marked,
             merge_base: Some(ours.0),
             verdicts,
         });

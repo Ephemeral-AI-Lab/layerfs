@@ -12,9 +12,8 @@ use crate::compare::tree::TreeTable;
 use crate::error::{ContentError, ContentResult};
 use crate::file::mapping::{PageCache, RangeCursor};
 use crate::file::FileView;
-use crate::filesystem::name::path::PathName;
 use crate::filesystem::FilesystemRootId;
-use crate::object::inode_leaf::InodeKind;
+use crate::object::inode_leaf::{InodeKind, InodeValue};
 use crate::object::{AuthenticatedObjects, ObjectId};
 
 /// Bounds what a scan reads past its first NUL or invalid UTF-8 byte (#981);
@@ -40,36 +39,69 @@ pub fn paths_with_markers(
     known: &[(ObjectId, bool)],
     timing: &TimingScope<'_, Active>,
 ) -> ContentResult<Vec<(String, ObjectId, bool)>> {
-    debug_assert!(known.is_sorted_by_key(|&(id, _)| id), "known by root");
-    // Path lookups share their upper tree pages through one memo (#272);
-    // file payload is read past it, so it never holds file bytes.
-    let pages = Memo::new(reader);
-    let tree = TreeTable::open(&pages, root)?;
+    let scan = Scan::open(reader, root, known, timing)?;
     let mut out = Vec::new();
-    'paths: for path in paths {
-        let mut serial = tree.root_serial();
-        for name in path.split('/').filter(|name| !name.is_empty()) {
-            match tree.lookup(&pages, serial, &PathName::new(name)?)? {
-                Some(child) => serial = child,
-                None => continue 'paths,
-            }
-        }
-        let Some(value) = tree.value(&pages, serial)? else {
+    for path in paths {
+        let Some(serial) = scan.tree.at(&scan.pages, path)? else {
             continue;
         };
-        if value.kind != InodeKind::RegularFile {
+        let Some(value) = scan.tree.value(&scan.pages, serial)? else {
             continue;
-        }
-        let root = value.content_root;
-        let marked = match known.binary_search_by_key(&root, |&(id, _)| id) {
-            Ok(at) => known[at].1,
-            Err(_) => timing
-                .child("markers.read")
-                .run(|scope| file_has_markers(reader, root, scope))?,
         };
-        out.push((path.clone(), root, marked));
+        if let Some((root, marked)) = scan.file(&value)? {
+            out.push((path.clone(), root, marked));
+        }
     }
     Ok(out)
+}
+
+/// One root's files, decided by their remembered verdicts or by reading them.
+pub(super) struct Scan<'a> {
+    reader: &'a dyn AuthenticatedObjects,
+    /// Lookups share their upper tree pages through one memo (#272); file
+    /// payload is read past it, so it never holds file bytes.
+    pub(super) pages: Memo<'a>,
+    pub(super) tree: TreeTable,
+    known: &'a [(ObjectId, bool)],
+    timing: &'a TimingScope<'a, Active>,
+}
+
+impl<'a> Scan<'a> {
+    /// `known` is sorted by root.
+    pub(super) fn open(
+        reader: &'a dyn AuthenticatedObjects,
+        root: FilesystemRootId,
+        known: &'a [(ObjectId, bool)],
+        timing: &'a TimingScope<'a, Active>,
+    ) -> ContentResult<Self> {
+        debug_assert!(known.is_sorted_by_key(|&(id, _)| id), "known by root");
+        let pages = Memo::new(reader);
+        let tree = TreeTable::open(&pages, root)?;
+        Ok(Self {
+            reader,
+            pages,
+            tree,
+            known,
+            timing,
+        })
+    }
+
+    /// A regular file's content root and whether it holds a complete marker
+    /// block; `None` for any other kind.
+    pub(super) fn file(&self, value: &InodeValue) -> ContentResult<Option<(ObjectId, bool)>> {
+        if value.kind != InodeKind::RegularFile {
+            return Ok(None);
+        }
+        let root = value.content_root;
+        let marked = match self.known.binary_search_by_key(&root, |&(id, _)| id) {
+            Ok(at) => self.known[at].1,
+            Err(_) => self
+                .timing
+                .child("markers.read")
+                .run(|scope| file_has_markers(self.reader, root, scope))?,
+        };
+        Ok(Some((root, marked)))
+    }
 }
 
 fn file_has_markers(
