@@ -1,4 +1,5 @@
-name: Nightly release
+# A nightly prerelease of main every day it changed, or a stable release by hand (inputs.version).
+name: Release builds
 
 on:
   schedule:
@@ -9,6 +10,12 @@ on:
         description: Build even if main has not changed since the last nightly
         type: boolean
         default: false
+      version:
+        description: Publish a stable release under this new tag (v2.0.1), marked Latest; empty for a nightly
+        type: string
+      commit:
+        description: The commit on main the stable release is built from; empty for its head
+        type: string
 
 permissions:
   contents: read
@@ -35,12 +42,37 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           FORCE: ${{ inputs.force }}
+          VERSION: ${{ inputs.version }}
+          FROM: ${{ inputs.commit }}
           TZ: Asia/Shanghai
         run: |
           # A dispatch can name a different ref. Resolve main once for all six jobs.
           repo="repos/$GITHUB_REPOSITORY"
-          commit=$(gh api "$repo/commits/main" --jq .sha)
+          if [[ -z $VERSION && -n $FROM ]]; then echo "commit goes with version"; exit 1; fi
+          commit=$(gh api "$repo/commits/${FROM:-main}" --jq .sha)
           [[ $commit =~ ^[0-9a-f]{40}$ ]]
+          if [[ -n $VERSION ]]; then
+            # The commit is on main, says this version itself and has its release text; the tag is new.
+            [[ $VERSION =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            onto=$(gh api "$repo/compare/$commit...main" --jq .status)
+            [[ $onto == ahead || $onto == identical ]]
+            # GitHub refuses this token a release on a commit whose workflows are not main's.
+            workflows=".[] | select(.name == \"workflows\") | .sha"
+            theirs=$(gh api "$repo/contents/.github?ref=main" --jq "$workflows")
+            [[ $theirs == "$(gh api "$repo/contents/.github?ref=$commit" --jq "$workflows")" ]]
+            gh api -H "Accept: application/vnd.github.raw" "$repo/contents/Cargo.toml?ref=$commit" > Cargo.toml
+            grep -xF "version = \"${VERSION#v}\"" Cargo.toml
+            gh api --silent "$repo/contents/docs/release-notes/${VERSION#v}/github-release.md?ref=$commit"
+            taken=$(gh api "$repo/git/matching-refs/tags/$VERSION" --jq ".[].ref")
+            if grep -qxF "refs/tags/$VERSION" <<< "$taken"; then echo "$VERSION exists"; exit 1; fi
+            {
+              echo "build=true"
+              echo "commit=$commit"
+              echo "timestamp=$(date --iso-8601=seconds)"
+              echo "tag=$VERSION"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           previous=$(gh api --paginate "$repo/releases?per_page=100" --jq '
             .[] | select(.prerelease and (.draft | not)) | .tag_name
             | select(test("^nightly-[0-9]{8}-[0-9]{4}$"))' | sort -r | sed -n '1p')
@@ -205,9 +237,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PREVIOUS: ${{ needs.plan.outputs.previous }}
         run: |
+          # gh stages the assets on a draft, then publishes it.
+          if [[ $TAG == v* ]]; then
+            gh api -H "Accept: application/vnd.github.raw" \
+              "repos/$GITHUB_REPOSITORY/contents/docs/release-notes/${TAG#v}/github-release.md?ref=$COMMIT" > page.md
+            title=$(sed -n "s/^# //p;q" page.md)
+            sed "1,/^---$/d" page.md > notes.md
+            [[ -n $title && -s notes.md ]]
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$COMMIT" \
+              --latest --title "$title" --notes-file notes.md dist/*
+            exit 0
+          fi
           notes=(--generate-notes)
           if [[ -n $PREVIOUS ]]; then notes+=(--notes-start-tag "$PREVIOUS"); fi
-          # gh stages the assets on a draft, then publishes with prerelease: true, make_latest: false.
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$COMMIT" \
             --prerelease --latest=false --title "LayerFS $TAG" --notes "Built from main at $COMMIT. No test suite ran on this build." \
             "${notes[@]}" dist/*

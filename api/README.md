@@ -79,8 +79,8 @@ of an existing directory for the tarball. For publishing, see
 
 ```bash
 npm --prefix api run build:native                           # node/layerfs.node
-(cd api/node && npm pack --pack-destination "$OUT")         # layerfs-node-2.0.0.tgz
-npm install "$OUT/layerfs-node-2.0.0.tgz"                   # in an empty project
+(cd api/node && npm pack --pack-destination "$OUT")         # layerfs-node-2.0.1.tgz
+npm install "$OUT/layerfs-node-2.0.1.tgz"                   # in an empty project
 
 cargo +1.85.1 build --release --locked -p layerfs-cli       # target/release/layerfs, one file
 ```
