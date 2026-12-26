@@ -7,7 +7,9 @@ memory that grows without limit, or a wrong refusal or message.
 
 - **Reproduce it on `main`,** inside LayerFS under the tag, with the
   smallest sequence of calls that shows it ([issue](../contribute/issue.md)).
-  No approval is needed once it is confirmed.
+  No approval is needed once it is confirmed, unless the fix
+  needs something that waits for the owner at any type, such as a new option
+  or error code ([rule 2](../SKILL.md#rules)).
 - **Find the cause before the fix.** Write it in one sentence: which code
   does what, and when.
 - **Look for the same mistake nearby.** A cause often has several callers.

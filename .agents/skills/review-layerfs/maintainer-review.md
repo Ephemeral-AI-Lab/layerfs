@@ -22,11 +22,14 @@ names everything missing**, so the author fixes it in one round:
 
 - the check answers `FAIL`
   ([evidence](../contribute-to-layerfs/contribute/evidence.md#checking));
-- the `Agent review report` is for another commit, leaves a finding open,
-  or says "none" without saying what was tried;
+- the `Agent review report` is for another commit, leaves a finding open that
+  [holds the change](classify.md#a-finding), has a finding without a class, or
+  misses a [test the change asks for](tests.md);
 - something its [type page](../contribute-to-layerfs/SKILL.md#pick-the-type)
   lists under **Bring** is missing;
-- a `{feat}` has no `Implementation approval` on its issue.
+- a `{feat}` has no `Implementation approval` on its issue; a `{change}`, or
+  a [public change](../contribute-to-layerfs/guides/public-changes.md) that
+  breaks or adds something, has none from the owner.
 
 The `Tier:` line names the highest tier of any changed path; only D1 lowers
 a tier. When it is wrong, the label and the review record carry the right
@@ -41,9 +44,12 @@ Read at the tier's depth and run again what the tier asks, on a LayerFS
 Branch of the pull request's head
 ([how to get it there](land.md#fix-on-the-pull-request)).
 
-- [Find problems](find-problems.md) yourself before reading the agent's
+- [Classify the change](classify.md#the-change) and
+  [find problems](find-problems.md) yourself before reading the agent's
   report.
-- Then read its attempts, and try at least one that it did not.
+- Then compare: a row it missed, or a class it made too mild, is a finding.
+- **Run yourself** what the policy asks for the tier, one test for each row
+  the change touches, and everything the report lists as `NOT RUN`.
 
 ## 3. Costs
 

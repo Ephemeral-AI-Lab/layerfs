@@ -13,8 +13,8 @@ A pull request that changes only documentation needs none of this:
 
 ## Before the first change
 
-1. **The issue is open,** with the problem shown on `main` or the feature
-   approved ([issue](issue.md)), and you have read its
+1. **The issue is open,** with the problem shown on `main`, or the
+   approval there that it [waits for](../SKILL.md#rules) ([issue](issue.md)), and you have read its
    [type](../SKILL.md#pick-the-type) page.
 2. **`main` follows upstream:** develop-in-layerfs
    [sync main from upstream](../../develop-in-layerfs/references/deliver.md#sync-main-from-upstream).
@@ -99,6 +99,8 @@ Nothing is posted without their yes.
    - the block for your type from
      [templates/pr-block](../templates/pr-block/), filled in, with the
      [diagrams](../guides/diagrams.md#which-ones) it asks for;
+   - for a [public change](../guides/public-changes.md), at any type, also
+     [its block](../templates/pr-block/public.md);
    - `evidence.md` pasted whole where the template says;
    - a Tests section that names the command of each final check, in the
      table's order, with a reason for each one that exited non-zero.

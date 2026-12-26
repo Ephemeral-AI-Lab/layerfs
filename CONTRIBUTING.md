@@ -11,7 +11,7 @@ page is the route; the rules it points to are the authority
 | --- | --- |
 | a vulnerability, or a leak of credentials or personal data | the repository's [Security page](https://github.com/Ephemeral-AI-Lab/layerfs/security), never a public issue |
 | a question or an early idea | the Discord in the [README](README.md)'s Community section |
-| a bug, or a feature to propose | an issue, made as [contribute-to-layerfs › issue](skills/contribute-to-layerfs/contribute/issue.md) describes |
+| a bug, a feature to propose, or something that should work differently | an issue, made as [contribute-to-layerfs › issue](skills/contribute-to-layerfs/contribute/issue.md) describes |
 | a change to make | an issue first, then one pull request, below |
 | a documentation-only change | a pull request straight away: [documentation only](#documentation-only) |
 
@@ -43,7 +43,11 @@ A person follows the same pages an agent does.
   block lists the environment and every refused or failed call.
 - A feature (a new capability, public call, CLI option, backend, platform
   or dependency) waits for a maintainer's `Implementation approval` on the
-  issue before any code. A confirmed bug needs no approval.
+  issue before any code.
+- A change to something that works as intended waits for the owner's. So does
+  anything that adds or breaks a command, option, call, answer field, error
+  code or setting ([public changes](skills/contribute-to-layerfs/guides/public-changes.md)).
+- Any other confirmed bug needs no approval.
 - Every issue ends with `Proposed labels: <priority>, <type>, <topics>`
   (one priority, one type); the triage workflow applies them.
 - A triage workflow checks every issue and pull request with
