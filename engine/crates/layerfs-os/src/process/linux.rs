@@ -21,6 +21,12 @@ pub fn boot() -> io::Result<u128> {
     Ok(*BOOT.get_or_init(|| boot))
 }
 
+/// Whether two ids [`boot`] gave can name different boots: Linux has one
+/// form, so always.
+pub fn boots_comparable(_: u128, _: u128) -> bool {
+    true
+}
+
 /// State, process group and start time of `pid`. The command name may hold
 /// spaces and parentheses, so fields are counted after its last `)`.
 pub fn stat(pid: u32) -> io::Result<Stat> {

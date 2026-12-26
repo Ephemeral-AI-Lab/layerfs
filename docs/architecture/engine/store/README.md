@@ -9,7 +9,7 @@ The one global Store: every project's history and immutable objects in one SQLit
 | Layer | [Engine](../README.md) |
 | Crates | `layerfs-persistence` |
 | Source | [`config/`](../../../../engine/crates/layerfs-persistence/src/config), [`backend/`](../../../../engine/crates/layerfs-persistence/src/backend), [`history/`](../../../../engine/crates/layerfs-persistence/src/history), [`metadata/`](../../../../engine/crates/layerfs-persistence/src/storage/metadata), [`storage/`](../../../../engine/crates/layerfs-persistence/src/storage), [`storage/`](../../../../engine/crates/layerfs-persistence/src/storage), [`blocks/`](../../../../engine/crates/layerfs-persistence/src/storage/blocks), [`sql/`](../../../../engine/crates/layerfs-persistence/sql) |
-| Uses | [Core: Physical storage](../../core/physical-storage/README.md), [Core: History](../../core/history/README.md), [Core: Telemetry](../../core/telemetry/README.md) |
+| Uses | [Core: Physical storage](../../core/physical-storage/README.md), [Core: History](../../core/history/README.md), [Core: Telemetry](../../core/telemetry/README.md), [Bridge](../bridge/README.md) (process identity of GC intent owners) |
 | Used by | [Store calls](../store-calls/README.md), [Project Init](../project-init/README.md), [Commit](../commit/README.md), [Daemon](../daemon/README.md), [Control: Stores and projects](../../control/stores-and-projects/README.md), [Control: Backups](../../control/backups/README.md), [Control: Doctor](../../control/doctor/README.md) |
 | Flows | [A call, end to end](../../flows/call.md), [Project Init](../../flows/init.md), [A Commit](../../flows/commit.md), [Fork and merge](../../flows/merge.md) |
 
