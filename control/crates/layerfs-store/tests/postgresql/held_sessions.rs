@@ -11,7 +11,7 @@ use layerfs_history::HistoryCatalogConfig;
 use layerfs_home::disk;
 use layerfs_home::names::ProjectRef;
 use layerfs_persistence::{PostgresHandles, PostgresSelection};
-use layerfs_protocol::sdk::SdkValue;
+use layerfs_protocol::sdk::{SdkCall, SdkValue};
 use layerfs_storage::StoragePolicy;
 use layerfs_store::admin::open::args::OpenArgs;
 use layerfs_store::admin::record::store::StoreRecord;
@@ -669,4 +669,71 @@ fn held_sessions_run_at_most_one_pooler_probe_and_reuse_without_reconnecting() {
         "reused held sessions keep the exact server backends"
     );
     pool::close_idle(Duration::ZERO);
+}
+
+const LIMITED: &str = "LAYERFS_TEST_LIMITED_WRITES";
+
+/// The child of [`a_write_session_whose_overlay_broke_serves_no_later_write`],
+/// under a file size limit with `SIGXFSZ` ignored: a large change breaks the
+/// session's overlay, and the next write is served by a new session.
+#[test]
+fn limited_writes_child() {
+    if std::env::var_os(LIMITED).is_none() {
+        return;
+    }
+    let _serial = serial();
+    let (_database, home, open) = connected(&url().unwrap());
+    let call = |method: &str, fields: SdkValue| {
+        let call = SdkCall {
+            method: method.to_owned(),
+            args: fields,
+        };
+        pool::run_write(&home, "pgs", "r1", &open, |service| {
+            layerfs_store_service::methods::call(service, &call)
+        })
+    };
+    let fork = [
+        ("project", SdkValue::text("app")),
+        ("name", SdkValue::text("work")),
+        ("from", SdkValue::text("main")),
+    ];
+    call("branch.fork", SdkValue::map(fork)).unwrap();
+    let write = |bytes: Vec<u8>| {
+        let fields = [
+            ("project", SdkValue::text("app")),
+            ("branch", SdkValue::text("work")),
+            ("path", SdkValue::text("/n")),
+            ("bytes", SdkValue::Bytes(bytes)),
+        ];
+        call("file.write", SdkValue::map(fields))
+    };
+    write(b"one".to_vec()).unwrap();
+    let broken = write(vec![7; 16 << 20]).unwrap_err();
+    println!("BROKEN {} {}", broken.code, broken.message);
+    write(b"two".to_vec()).unwrap();
+    println!("SERVED");
+}
+
+#[test]
+fn a_write_session_whose_overlay_broke_serves_no_later_write() {
+    if url().is_none() {
+        return;
+    }
+    // `ulimit -f` counts blocks of 512 bytes. An ignored SIGXFSZ stays
+    // ignored after exec: the write is refused and the child lives.
+    let child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("ulimit -f 8192 && trap '' XFSZ && exec \"$0\" \"$@\"")
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "held_sessions::limited_writes_child"])
+        .arg("--nocapture")
+        .env(LIMITED, "1")
+        .output()
+        .unwrap();
+    let output = [child.stdout, child.stderr].concat();
+    let output = String::from_utf8_lossy(&output);
+    assert!(
+        child.status.success() && output.contains("BROKEN Failed") && output.contains("SERVED"),
+        "{output}"
+    );
 }

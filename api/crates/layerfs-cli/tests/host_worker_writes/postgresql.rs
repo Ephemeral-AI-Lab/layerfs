@@ -274,14 +274,27 @@ fn a_server_drop_is_unknown_only_for_writes_in_flight() {
         terminated,
         "only the writes in flight were lost"
     );
-    assert!(lost.iter().all(|code| *code == "Unknown"), "{lost:?}");
-    // each uncertain outcome was recorded before its answer
+    // one cut before its Commit is `Failed` and never landed; one cut in its
+    // Commit is `Unknown`, recorded before its answer
+    let mut uncertain = 0;
+    for (n, outcome) in outcomes.iter().enumerate() {
+        match outcome.as_ref().map_err(String::as_str) {
+            Ok(_) => {}
+            Err("Unknown") => uncertain += 1,
+            Err(code) => {
+                assert_eq!(code, "Failed", "{outcomes:?}");
+                let target = format!("/s{n}.txt");
+                let read = call(&path, &["file", "read", "pg/p", "work", &target], None);
+                assert_eq!(read.unwrap_err(), "NotFound", "{target} landed");
+            }
+        }
+    }
     let kept = retained(&path);
-    assert_eq!(kept.len(), lost.len(), "{kept:?}");
+    assert_eq!(kept.len(), uncertain, "{kept:?}");
     assert!(kept.iter().all(|r| r.get_text("kind") == Some("uncertain")));
     // nothing was resent: the served ones once, a lost one at most once
     let after = commits(&path);
-    assert!(after >= before + served && after <= before + served + lost.len());
+    assert!(after >= before + served && after <= before + served + uncertain);
     let answer = call(&path, &["file", "mkdir", "pg/p", "work", "/later"], None);
     committed(&answer.unwrap());
     drain(&home);
