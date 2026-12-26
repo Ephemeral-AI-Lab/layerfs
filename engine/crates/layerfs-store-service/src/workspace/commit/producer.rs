@@ -15,7 +15,9 @@
 //! Workspace hands its idle handle there, and a Workspace without one takes
 //! it, so an SDK file call (a private Workspace per call) does not reload
 //! the policy row and content hints each time. One Save per handle at a
-//! time still holds: a taken handle is in no slot.
+//! time still holds: a taken handle is in no slot. A merge and a publication,
+//! which save without a Workspace, take it the same way
+//! ([`Store::lend_producer`]).
 //!
 //! A handle dropped in order returns its kept ordinals first
 //! (`Storage::release_kept_ordinals`, one write, never repeated): a closing
@@ -115,7 +117,40 @@ fn releases_first(a: &Storage, b: &Storage) -> bool {
     }
 }
 
+/// A handle for one call that saves without a Workspace. Dropped, it goes to
+/// the Store's idle slot as that of a closing Workspace does
+/// ([`Producer::hand_to`]): a Save that was refused or never finished left
+/// it whole, with its unused ids, and one with an unknown outcome kept none
+/// and has quarantined the session every later use would need.
+pub(crate) struct Lent<'s> {
+    to: &'s Producer,
+    storage: Option<Storage>,
+}
+impl std::ops::Deref for Lent<'_> {
+    type Target = Storage;
+    fn deref(&self) -> &Storage {
+        self.storage.as_ref().expect("a handle until drop")
+    }
+}
+impl Drop for Lent<'_> {
+    fn drop(&mut self) {
+        let own = Producer::default();
+        if let Some(storage) = self.storage.take() {
+            own.keep(storage);
+        }
+        own.hand_to(self.to);
+    }
+}
+
 impl Store {
+    /// The Store's idle handle, or a new one while another call has it.
+    pub(crate) fn lend_producer(&self) -> StorageResult<Lent<'_>> {
+        let (storage, _) = Producer::default().take(self)?;
+        Ok(Lent {
+            to: &self.idle_producer,
+            storage: Some(storage),
+        })
+    }
     /// For tests only: `storage` is the handle of the next Commit whose
     /// Workspace has none.
     pub fn set_producer(&self, storage: Storage) {

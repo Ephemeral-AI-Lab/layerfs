@@ -274,6 +274,16 @@ impl Backed {
 
 /// Runs one update on the streamed-backed route with a fresh record scope.
 pub fn update_backed(tree: &Tree, rows: &Rowset, resources: FilesystemResources) -> Backed {
+    update_backed_in(tree, rows, resources, Records::default())
+}
+
+/// The same over given records.
+pub fn update_backed_in(
+    tree: &Tree,
+    rows: &Rowset,
+    resources: FilesystemResources,
+    mut records: Records,
+) -> Backed {
     let (directories, inodes, new) = rows.rows();
     let input = FilesystemInput {
         base: Some(tree.root),
@@ -290,8 +300,7 @@ pub fn update_backed(tree: &Tree, rows: &Rowset, resources: FilesystemResources)
         base: &tree.store,
         emitted: emitted.clone(),
     };
-    let mut records = Records::default();
-    let streamed = Rows(&input);
+    let streamed = Rows::of(&input);
     let result = update_filesystem_streamed_backed(
         &mut FilesystemObjects::new_with_accepted(&tree.store, &mut consumer, &accepted),
         &prepared(&streamed),
@@ -409,7 +418,7 @@ pub fn build_backed(rows: &Rowset) -> (ContentResult<FilesystemResult>, TreeStor
     };
     let mut sink = TreeStore::new();
     let mut records = Records::default();
-    let streamed = Rows(&input);
+    let streamed = Rows::of(&input);
     let result = build_filesystem_streamed_backed(
         &mut FilesystemObjects::new(&TreeStore::new(), &mut sink),
         &prepared(&streamed),

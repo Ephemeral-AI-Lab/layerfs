@@ -248,7 +248,7 @@ fn unmount(fixture: &Fixture, token: WorkspaceToken, discard: bool) -> Reply {
 }
 
 #[test]
-fn unmount_marks_captured_paths_missing_even_when_later_paths_are_visible() {
+fn unmount_names_captured_and_later_paths_and_says_the_list_may_be_short() {
     let fixture = fixture("unmount-captured");
     let token = written_of(&fixture, 85, 1);
     let operation = fixture.service.operation(token).unwrap();
@@ -258,14 +258,17 @@ fn unmount_marks_captured_paths_missing_even_when_later_paths_are_visible() {
     let Reply::Dirty(report) = unmount(&fixture, token, false) else {
         panic!("an in-flight capture was closed as clean");
     };
-    assert!(report.paths.is_empty(), "{report:?}");
+    assert_eq!(report.paths, vec!["/new85.bin".to_owned()], "{report:?}");
     assert!(report.truncated, "{report:?}");
 
     write_file(&fixture, token, 86, 1);
     let Reply::Dirty(report) = unmount(&fixture, token, false) else {
         panic!("changes after capture were closed as clean");
     };
-    assert_eq!(report.paths, vec!["/new86.bin".to_owned()]);
+    assert_eq!(
+        report.paths,
+        vec!["/new85.bin".to_owned(), "/new86.bin".to_owned()]
+    );
     assert!(report.truncated, "{report:?}");
 
     operation.overlay().resolve_failed(route, capture).unwrap();

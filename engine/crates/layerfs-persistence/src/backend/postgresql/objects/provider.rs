@@ -1,6 +1,9 @@
 //! Bounded pack publication, reads and allocation over one PostgreSQL session.
-use super::super::session::{connection::Session, transaction::Mode};
-use crate::{publication, storage::metadata, SqlWork};
+use super::super::session::{
+    connection::Session,
+    transaction::{Mode, Transaction},
+};
+use crate::{publication, storage::metadata, FirstRead, SqlWork};
 use layerfs_content::ObjectId;
 use layerfs_storage::{
     location::{InodeValueRow, LocatedChains, LocatedObject, SignatureRow},
@@ -20,7 +23,24 @@ pub struct PostgresStorage {
     pub(crate) _lease: Option<super::super::session::publication::PublicationLease>,
 }
 
+/// The ids `batch` gives back, if it holds nothing else.
+fn only_ids(batch: &Publication) -> Option<(u32, usize)> {
+    let nothing = batch.packs.is_empty()
+        && batch.objects.is_empty()
+        && batch.inode_values.is_empty()
+        && batch.signatures.is_empty();
+    batch.release_ordinals.filter(|_| nothing)
+}
+
 impl PostgresStorage {
+    /// Whether the session's open read the catalog generation, which a
+    /// transaction sent as one message is fenced with (`session::alone`).
+    fn generation_known(&self) -> bool {
+        self.session
+            .incarnation
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != 0
+    }
     fn locate_root_packs(
         &self,
         roots: &[ObjectId],
@@ -73,7 +93,8 @@ impl PostgresStorage {
     /// TCP retransmission timeout) is found here, not by the mount's first
     /// read. A session that cannot serve is quarantined and never handed to
     /// a mount; its caller opens a new one. The check runs before any
-    /// operation uses the session, so no operation is retried.
+    /// operation uses the session, so no operation is retried. The mount
+    /// reads for itself: a reply kept for an earlier call is forgotten.
     pub fn usable(&self) -> bool {
         let Ok(mut state) = self.session.state.lock() else {
             return false;
@@ -83,6 +104,7 @@ impl PostgresStorage {
         }
         let threshold = u64::from(self.session.settings.reader_idle_check_ms);
         let quiet = state.client.silent() < std::time::Duration::from_millis(threshold);
+        state.client.forget_answer();
         let alive = state.client.alive()
             && (quiet || {
                 state.work.round_trips += 1;
@@ -103,9 +125,14 @@ impl PostgresStorage {
     /// binding, catalog generation (`catalog_incarnation`) and policy. A
     /// compaction swap, an upgrade, a schema dropped and initialized again,
     /// a closed or silent connection, or a late answer quarantines it and
-    /// its caller opens a new session. Nothing of the caller's operation has
-    /// been sent, so no operation is retried.
-    pub fn current(&self) -> bool {
+    /// its caller opens a new session. With `first`, what the call reads
+    /// first, that read goes in the same message when this connection has
+    /// prepared its statement. The check alone decides, in its own time: once
+    /// it passed, this waits for the read's reply as the call would have, and
+    /// the call finds it answered. A session refused here takes the reply
+    /// with it, so the call reads it on its new session. Nothing else of the
+    /// caller's operation has been sent, so no operation is retried.
+    pub fn current(&self, first: Option<&FirstRead>) -> bool {
         let Ok(mut state) = self.session.state.lock() else {
             return false;
         };
@@ -117,29 +144,22 @@ impl PostgresStorage {
             .incarnation
             .load(std::sync::atomic::Ordering::SeqCst);
         state.work.round_trips += 1;
-        let checked = (opened != 0 && state.client.alive())
-            .then(|| {
-                super::super::schema::light_within(
-                    &mut state.client,
-                    &self.session.settings.schema,
-                    &self.binding,
-                    crate::READER_CHECK_TIMEOUT,
-                )
-            })
-            .flatten();
-        let current = checked.is_some_and(|checked| {
-            checked.incarnation == opened && Some(&checked.policy) == self.session.policy.get()
-        });
+        let schema = &self.session.settings.schema;
+        let first = first.and_then(|first| state.first(schema, first.statement()));
+        let policy = self.session.policy.get();
+        let current = opened != 0
+            && state.client.alive()
+            && super::super::schema::serves_within(
+                &mut state.client,
+                (schema, &self.binding),
+                crate::READER_CHECK_TIMEOUT,
+                first,
+                |checked| checked.incarnation == opened && Some(&checked.policy) == policy,
+            );
         if !current {
             state.quarantine();
         }
         current
-    }
-    /// Prepares the statements a Workspace mount sends on this reader
-    /// session in one flight (#768): one round trip when the reader opens,
-    /// so the mount prepares none.
-    pub fn prepare_mount_reads(&self) -> Result<(), PersistenceError> {
-        self.session.prepare_mount_reads().map_err(Into::into)
     }
     /// Prepares the writer session's mount admission and owner release
     /// statements in one flight (#768): one round trip when the Store opens,
@@ -147,9 +167,8 @@ impl PostgresStorage {
     pub fn prepare_mount_writes(&self) -> Result<(), PersistenceError> {
         self.session.prepare_mount_writes().map_err(Into::into)
     }
-    /// Prepares the writer session's create statements in one flight (#818
-    /// W4): one round trip when the SDK opens the Store, so a first create
-    /// (a write that does not take the fused Commit) prepares none of them.
+    /// Prepares what a change of files sends on the writer session in one
+    /// flight (#818 W4), so a first file call prepares none of it later.
     pub fn prepare_sdk_writes(&self) -> Result<(), PersistenceError> {
         self.session.prepare_sdk_writes().map_err(Into::into)
     }
@@ -407,7 +426,7 @@ impl PackPersistence for PostgresStorage {
     fn signatures(&self, out: &mut Vec<SignatureRow>) -> Result<(), PersistenceError> {
         out.clear();
         self.session
-            .run(false, |tx| metadata::signatures::read(tx, out))
+            .read_statement(|tx| metadata::signatures::read(tx, out))
     }
     fn reserve(&self, request: Reserve) -> Result<Reserved, PersistenceError> {
         // #389 stage B: `UPDATE store_policy ... WHERE id=1 RETURNING ...` is
@@ -415,13 +434,16 @@ impl PackPersistence for PostgresStorage {
         // taking `store_lane` here serialized reservations behind publications.
         // When the caller explicitly holds the publication lane (nested write),
         // keep `Mode::Write` so a dead lane connection still refuses the write.
-        let mode = if self.session.admission.held_by_caller().unwrap_or(false) {
-            Mode::Write
-        } else {
-            Mode::Admit
-        };
-        self.session
-            .run_as::<_, PersistenceError>(mode, |tx| metadata::allocation::reserve(tx, request))
+        let reserve = |tx: &Transaction<'_>| metadata::allocation::reserve(tx, request);
+        if self.session.admission.held_by_caller().unwrap_or(false) {
+            return self.session.run_as(Mode::Write, reserve);
+        }
+        if !self.generation_known() {
+            return self.session.run_as(Mode::Admit, reserve);
+        }
+        metadata::allocation::reserve_by(request, |packs, ordinals| {
+            super::super::metadata::allocation::allocate_alone(&self.session, packs, ordinals)
+        })
     }
     /// Every ranged read is a round trip, so a pack up to the pack limit is
     /// taken whole in one statement and kept for the next demands.
@@ -454,15 +476,17 @@ impl PackPersistence for PostgresStorage {
     }
     fn publish(&self, batch: &Publication) -> Result<Published, PersistenceError> {
         publication::validate(batch, self.publication_bytes())?;
+        let held = self.session.admission.held_by_caller().unwrap_or(false);
+        if let (Some((first, count)), true) = (only_ids(batch), self.generation_known() && !held) {
+            let first = i64::from(first);
+            super::super::metadata::allocation::give_back(&self.session, first, count as i64)?;
+            return Ok(Published::default());
+        }
         // #389 stage D: no lane row. Pack ids were reserved, so the bodies go
         // by binary COPY with no conflict to meet; locations use schema 7's
         // `UNIQUE (object_id)` with `ON CONFLICT DO NOTHING`. Both commit
         // atomically in one `Mode::Admit` transaction.
-        let mode = if self.session.admission.held_by_caller().unwrap_or(false) {
-            Mode::Write
-        } else {
-            Mode::Admit
-        };
+        let mode = if held { Mode::Write } else { Mode::Admit };
         self.session.run_as::<_, PersistenceError>(mode, |tx| {
             if !batch.packs.is_empty() {
                 super::publish::packs(tx, &batch.packs)?;

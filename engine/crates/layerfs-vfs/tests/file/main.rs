@@ -9,5 +9,7 @@ mod read_ahead;
 mod recognize;
 mod shared_cache_client;
 mod sibling_lengths;
+mod small_runs;
+mod small_walk;
 mod verified_fetch;
 mod walk;

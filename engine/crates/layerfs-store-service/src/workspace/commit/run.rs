@@ -401,7 +401,7 @@ impl BoundWorkspace {
                         super::live::changed_serials(&reader, candidate, root)
                     })?;
                 }
-                drop(reader);
+                reader.leave();
                 // Rows written since the capture are checked first here,
                 // before the lane and unheld: an overlap already present
                 // refuses without taking the lane. The held check before the
@@ -820,6 +820,12 @@ impl BoundWorkspace {
                 .map_err(|_| CommitError::Workspace(WorkspaceError::BindingPoisoned))? = pending;
             Ok(())
         })();
+        // A file call's handle goes to the Store's one idle slot when its
+        // Workspace closes, with the packs its Save read. A mounted
+        // Workspace keeps its own, one of many, without them.
+        if let Some(storage) = producer.as_ref().filter(|_| via != CommitVia::Files) {
+            storage.forget_reads();
+        }
         if let Err(error) = result {
             retained.error = error;
             // A failed Commit drops its handle: on a definite failure the

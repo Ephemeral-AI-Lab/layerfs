@@ -18,15 +18,19 @@
 //! unplaced parent other than the root; otherwise no placement can land inside
 //! a territory and no base page is listed at all.
 //!
-//! **Rooted proof.** From every placed directory the walk goes upward: a
-//! directory placed away from its base parent, or allocated, continues at the
-//! parent its placement names, and a stored unplaced directory continues at the
-//! moved directory owning its territory. The walk is proven when it reaches the
-//! root, a stored unplaced directory outside every territory (its base
-//! position, whose base ancestry this operation left intact) or a directory an
-//! earlier walk already proved. A second walk over the same path marks it
-//! rooted, so later walks stop there and the whole pass is linear in the
-//! placements.
+//! **Rooted proof.** From every placed directory, in serial order, one walk
+//! goes upward: a directory placed away from its base parent, or allocated,
+//! continues at the parent its placement names, and a stored unplaced directory
+//! continues at the moved directory owning its territory. The walk is proven
+//! when it reaches the root, a stored unplaced directory outside every
+//! territory (its base position, whose base ancestry this operation left
+//! intact) or a directory an earlier walk already proved. Those are the placed
+//! directories before its start, each a proven walk's start itself, and those
+//! an earlier walk marked: a walk leaves its start's serial on every other
+//! directory it goes up from. So later walks stop there, no directory is left
+//! twice and the whole pass is linear in the placements. Where parents have
+//! lower serials than what is placed in them, as in a tree that was just
+//! created, every walk is one step and marks nothing.
 //!
 //! **Why this is sound.** The base is a tree by induction, and the reducer
 //! refuses any directory whose derived count is not one, so in an accepted
@@ -41,10 +45,10 @@
 //! parents to a moved member: it lies in that member's territory and is marked,
 //! because such a cycle contains both a moved stored directory and a placement,
 //! not in place, under a stored, unplaced, non-root parent, which is exactly
-//! when the territory pass runs. The walk therefore never leaves the cycle, and
-//! a simple upward path holds each placed directory at most once with at most
-//! one territory step between two of them: a walk longer than twice the
-//! placement count plus two has repeated a directory and is refused.
+//! when the territory pass runs. The walk therefore never leaves the cycle. It
+//! leaves a directory by one step that is always the same, so it comes back to
+//! its own start or to its own mark, and is refused there. It cannot meet the
+//! mark of an earlier walk on a cycle: that walk would not have ended.
 //!
 //! **Why it terminates before the alias verdict.** The reducer's verdict comes
 //! after this proof, so a stored directory may still be both in its base
@@ -54,8 +58,8 @@
 //! parent - its base binding, or the one placement that replaced a base
 //! binding the same header displaces by removing the name or giving it to
 //! another inode - so the pass follows edges of the base tree and lists each
-//! directory at most once; the rooted walk is bounded by its step count
-//! whatever the records say. An aliased directory can make the proof report a
+//! directory at most once; the rooted walk ends at the first directory it meets
+//! again, whatever the records say. An aliased directory can make the proof report a
 //! cycle one binding too early or accept a batch the reducer then refuses; it
 //! cannot make it loop or accept a cycle.
 //!
@@ -95,6 +99,8 @@ pub(super) fn check_effective_tree(
         records,
         work,
         territories: false,
+        window: Vec::new(),
+        reached: None,
     }
     .run();
     // A base-less operation reads no inode page here; the site keeps its name.
@@ -112,8 +118,9 @@ enum Step {
     Up(u64),
     /// The root, a base position or a directory already proven.
     Rooted,
-    /// A directory this operation allocates and nothing binds.
-    Dropped,
+    /// This walk came back to its own path, or to a directory this operation
+    /// allocates and nothing binds: it never reaches the root.
+    Never,
 }
 
 struct Proof<'a, 'r, 's, 'b> {
@@ -124,6 +131,10 @@ struct Proof<'a, 'r, 's, 'b> {
     records: &'r mut TopologyRecords<'s, 'b>,
     work: &'r mut ValidationWork,
     territories: bool,
+    /// The placements whose walks are being taken.
+    window: Vec<(u64, Placement)>,
+    /// Where the last walk ended: the walks of its neighbours end there too.
+    reached: Option<u64>,
 }
 
 impl Proof<'_, '_, '_, '_> {
@@ -141,26 +152,15 @@ impl Proof<'_, '_, '_, '_> {
                 self.mark_territories()?;
             }
         }
-        let limit = self
-            .records
-            .placements()
-            .saturating_mul(2)
-            .saturating_add(2);
-        let mut after = None;
+        let mut pass = self.records.placements_pass();
         loop {
-            let window = self.records.placements_after(after)?;
-            let Some((last, _)) = window.last().copied() else {
-                return Ok(());
-            };
-            // A window of fewer than 64 placements held every remaining one.
-            let short = window.len() < RECORD_WINDOW;
-            for (directory, _) in window {
-                self.prove(directory, limit)?;
-            }
-            if short {
+            self.window = self.records.next_placements(&mut pass)?;
+            if self.window.is_empty() {
                 return Ok(());
             }
-            after = Some(last);
+            for at in 0..self.window.len() {
+                self.prove(self.window[at].0)?;
+            }
         }
     }
 
@@ -176,13 +176,12 @@ impl Proof<'_, '_, '_, '_> {
     /// True when a placement that is not in place names a stored parent other
     /// than the root that kept its own base parent.
     fn landing(&self) -> ContentResult<bool> {
-        let mut after = None;
+        let mut pass = self.records.placements_pass();
         loop {
-            let window = self.records.placements_after(after)?;
-            let Some((last, _)) = window.last().copied() else {
+            let window = self.records.next_placements(&mut pass)?;
+            if window.is_empty() {
                 return Ok(false);
-            };
-            let short = window.len() < RECORD_WINDOW;
+            }
             for (_, placement) in window {
                 if !placement.in_place
                     && placement.parent_stored
@@ -192,10 +191,6 @@ impl Proof<'_, '_, '_, '_> {
                     return Ok(true);
                 }
             }
-            if short {
-                return Ok(false);
-            }
-            after = Some(last);
         }
     }
 
@@ -204,13 +199,12 @@ impl Proof<'_, '_, '_, '_> {
         let table = self
             .table
             .ok_or(ContentError::InvalidRecord("missing base inode"))?;
-        let mut after = None;
+        let mut pass = self.records.placements_pass();
         loop {
-            let window = self.records.placements_after(after)?;
-            let Some((last, _)) = window.last().copied() else {
+            let window = self.records.next_placements(&mut pass)?;
+            if window.is_empty() {
                 return Ok(());
-            };
-            let short = window.len() < RECORD_WINDOW;
+            }
             let moved = window
                 .into_iter()
                 .filter(|(_, placement)| placement.stored && !placement.in_place)
@@ -223,10 +217,6 @@ impl Proof<'_, '_, '_, '_> {
                 let base = base.ok_or(ContentError::InvalidRecord("missing base inode"))?;
                 self.territory(table, directory, base.content_root)?;
             }
-            if short {
-                return Ok(());
-            }
-            after = Some(last);
         }
     }
 
@@ -279,20 +269,40 @@ impl Proof<'_, '_, '_, '_> {
         Ok(())
     }
 
-    fn step(&self, directory: u64) -> ContentResult<Step> {
-        if directory == self.root || self.records.rooted(directory)? {
+    /// The placement of one directory. Every placement between the first and
+    /// the last serial of the window is in it: only others are read.
+    fn placement(&self, directory: u64) -> ContentResult<Option<Placement>> {
+        match self
+            .window
+            .binary_search_by_key(&directory, |(placed, _)| *placed)
+        {
+            Ok(at) => Ok(Some(self.window[at].1)),
+            Err(at) if 0 < at && at < self.window.len() => Ok(None),
+            Err(_) => self.records.placed(directory),
+        }
+    }
+
+    /// The step from one directory on the walk from `start`.
+    fn step(&self, directory: u64, start: u64) -> ContentResult<Step> {
+        if directory == self.root || self.reached == Some(directory) {
             return Ok(Step::Rooted);
         }
-        if let Some(Placement {
-            parent,
-            in_place: false,
-            ..
-        }) = self.records.placed(directory)?
-        {
+        let placement = self
+            .placement(directory)?
+            .filter(|placement| !placement.in_place);
+        if placement.is_some() && directory < start {
+            return Ok(Step::Rooted);
+        }
+        match self.records.walked(directory)? {
+            Some(walk) if walk == start => return Ok(Step::Never),
+            Some(_) => return Ok(Step::Rooted),
+            None => {}
+        }
+        if let Some(Placement { parent, .. }) = placement {
             return Ok(Step::Up(parent));
         }
         if self.table.is_none() || self.input.is_new(directory)? {
-            return Ok(Step::Dropped);
+            return Ok(Step::Never);
         }
         if self.territories {
             if let Some(owner) = self.records.territory(directory)? {
@@ -302,36 +312,26 @@ impl Proof<'_, '_, '_, '_> {
         Ok(Step::Rooted)
     }
 
-    /// Walks upward from one placed directory, then marks the proven path.
-    fn prove(&mut self, start: u64, limit: u64) -> ContentResult<()> {
+    /// Walks upward from one placed directory until something holds it.
+    fn prove(&mut self, start: u64) -> ContentResult<()> {
         let mut directory = start;
-        let mut steps = 0_u64;
         loop {
-            match self.step(directory)? {
+            match self.step(directory, start)? {
                 Step::Rooted => break,
-                // Neither the root nor a base position: nothing holds this path.
-                Step::Dropped => return Err(ContentError::InvalidRecord("effective tree cycle")),
-                Step::Up(parent) => {
-                    steps += 1;
-                    if steps > limit {
-                        return Err(ContentError::InvalidRecord("effective tree cycle"));
+                Step::Up(parent) if parent != start => {
+                    self.work.ancestry_steps = self.work.ancestry_steps.saturating_add(1);
+                    if directory != start {
+                        self.records.mark_walked(directory, start)?;
                     }
                     directory = parent;
                 }
+                // Neither the root nor a base position: nothing holds this path.
+                Step::Up(_) | Step::Never => {
+                    return Err(ContentError::InvalidRecord("effective tree cycle"));
+                }
             }
         }
-        self.work.ancestry_steps = self.work.ancestry_steps.saturating_add(steps);
-        let mut directory = start;
-        let mut path = Vec::with_capacity(RECORD_WINDOW);
-        while let Step::Up(parent) = self.step(directory)? {
-            path.push(directory);
-            if path.len() == RECORD_WINDOW {
-                let window = std::mem::replace(&mut path, Vec::with_capacity(RECORD_WINDOW));
-                self.records.mark_rooted(window)?;
-            }
-            self.work.ancestry_steps = self.work.ancestry_steps.saturating_add(1);
-            directory = parent;
-        }
-        self.records.mark_rooted(path)
+        self.reached = Some(directory);
+        Ok(())
     }
 }

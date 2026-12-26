@@ -26,7 +26,8 @@
 //! [`fits_worker`] holds one element at a time and measures it without
 //! printing it. A write's content then travels as data frames; any other
 //! change is printed once, and the worker builds it from its frames under
-//! the same budget, holding one frame and that value.
+//! the same budget, holding one frame and that value; on PostgreSQL the
+//! Store call holds some changes ahead (its `change/ahead.rs`, 512 KiB).
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 use crate::admin::host_worker::write::{header, InputKind};
 use layerfs_home::json;

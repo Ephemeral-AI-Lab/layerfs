@@ -83,7 +83,7 @@ cover is not installed at all, clean or conflicted (`LiveConflict`,
 | `TreeTable::open` | one root decoded once: its `FilesystemRoot` and inode table | [`tree.rs`](../../../../core/crates/layerfs-content/src/compare/tree.rs) |
 | `inode_changes` / `inode_differences` | inodes whose value differs, ignoring / including reference count and metadata form | same |
 | `binding_changes`, `new_bindings` | names whose binding differs; bindings only `right` holds | same |
-| `ChangedDirectories`, `directory_bindings` | the directories whose listing an inode difference shows changed; their new bindings, 128 directories a window with both root pages of a window read in one demand (#810) | same |
+| `ChangedDirectories`, `directory_bindings`, `listing_changes` | the directories whose listing an inode difference shows changed; their new bindings, or every rebound name, 128 directories a window with both root pages of a window read in one demand (#810) | same |
 | `root_changes` | Returns a bounded list of `Added`, `Removed` and `Modified` paths with a `truncated` flag. A retained directory's own portable metadata change is reported at its path independently of child bindings. A hard-linked file appears at its first breadth-first path. | same |
 
 An opened page is read in one demand with the pages after it at the same level
@@ -159,6 +159,16 @@ requested serial costs no lookup.
 
 A hint counts only when the tree binds that name to that serial, so a stale
 hint can make naming give up, never give a wrong path.
+
+A caller that needs every binding of an inode, such as a list of the changes
+above a tree, asks for bindings instead of paths. Both functions answer an inode
+whole, with as many bindings as its `namespace_ref_count`, or not at all
+([`bound.rs`](../../../../core/crates/layerfs-content/src/compare/bound.rs)):
+
+| Function | Reads | An inode it cannot answer |
+| --- | --- | --- |
+| `checked_bindings` | the recorded bindings the caller brings, in one inode wave and one wave per directory level | is returned as left over, with those of its bindings that the tree holds: the caller adds to them what an older part of the record has |
+| `walked_bindings` | the directories from the root down, 128 in one demand, until each wanted inode has all its bindings, or until about as many directories were read as the caller allows, every 64 names of a large one counted as one, so that the pages read are bounded too; what waits is bounded for each level, a wide directory is read in parts | is returned as left over; without a limit it fails the walk: the tree lacks bindings its reference count promises |
 
 ### Change lists
 

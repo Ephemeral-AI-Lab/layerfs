@@ -127,17 +127,20 @@ const SQLITE: &[Pin] = &[
 // the writer's startup flight (`commit_texts`), so a Commit parses none of
 // them at first use; statements are unchanged. `commit.overwrite`
 // 10 to 9 round trips; add and families unchanged.
+// #412: the writer's statements are prepared with its check (`commit.overwrite`
+// 9 to 8), and the block of ids and the similarity ring take one message each:
+// 8 to 6, 6 to 4 and 13 to 11.
 const POSTGRESQL: &[Pin] = &[
     Pin {
         scenario: "commit.overwrite",
-        counts: [[0, 9, 15, 2], [0, 0, 0, 0], [0, 1, 1, 0]],
+        counts: [[0, 6, 18, 2], [0, 0, 0, 0], [0, 1, 1, 0]],
         publications: 1,
         storage: [155, 153, 2, 2, 10_232],
         depths: [150, 0, 0],
     },
     Pin {
         scenario: "commit.add",
-        counts: [[0, 6, 14, 2], [0, 0, 0, 0], [0, 0, 0, 0]],
+        counts: [[0, 4, 17, 2], [0, 0, 0, 0], [0, 0, 0, 0]],
         publications: 1,
         storage: [164, 161, 3, 2, 7_872],
         depths: [150, 0, 0],
@@ -146,7 +149,7 @@ const POSTGRESQL: &[Pin] = &[
         scenario: "commit.families",
         // #414: writer round trips 15 → 14, statements 18 → 17; #389 (no lane
         // row): 13, 16.
-        counts: [[0, 13, 16, 3], [0, 0, 0, 0], [0, 0, 0, 0]],
+        counts: [[0, 11, 19, 3], [0, 0, 0, 0], [0, 0, 0, 0]],
         publications: 2,
         storage: [159, 35, 124, 3, 16_327],
         depths: [30, 120, 0],

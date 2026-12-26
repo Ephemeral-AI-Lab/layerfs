@@ -50,7 +50,7 @@ impl AuthenticatedObjects for Asked<'_> {
 
 /// The inode tree leaf that holds the row of `serial`: the last page its
 /// lookup reads, below the tree's root page.
-fn leaf(cached: &Cached, snap: &root::Snap, serial: u64) -> ObjectId {
+pub(crate) fn leaf(cached: &Cached, snap: &root::Snap, serial: u64) -> ObjectId {
     let asked = Asked {
         inner: cached,
         ids: RefCell::new(Vec::new()),
@@ -105,17 +105,39 @@ fn targets(store: &Store) -> (ObjectId, ObjectId) {
     found
 }
 
+/// The content root of the folder or file at `path`, on a new open.
+pub fn content_root(store: &Store, path: &str) -> ObjectId {
+    content(store, path).0
+}
+
+/// [`content_root`] with its canonical bytes.
+pub fn content(store: &Store, path: &str) -> (ObjectId, Vec<u8>) {
+    let opened = store.open("content");
+    let found = {
+        let service = &opened.service.store;
+        let stack = project::project(service, rt::PROJECT).unwrap();
+        let (reader, snap) = root::open(service, &stack, "main").unwrap();
+        let cached = Cached::new(&reader).unwrap();
+        let entry = cached.entry(snap.root, path).unwrap().expect(path);
+        let id = entry.value.content_root;
+        (id, cached.read_canonical(id).unwrap())
+    };
+    opened.stop();
+    found
+}
+
 /// Removes the location row of `id` from the closed Store.
-fn remove_location(store: &Store, id: ObjectId) {
+pub fn remove_location(store: &Store, id: ObjectId) {
     let id = id.as_bytes().to_vec();
     let removed = if let StoreSelection::Sqlite(config) = store.selection() {
-        rusqlite::Connection::open(&config.path)
-            .unwrap()
-            .execute(
-                "DELETE FROM object_location WHERE object_id = ?1",
-                rusqlite::params![id],
-            )
-            .unwrap() as u64
+        let file = rusqlite::Connection::open(&config.path).unwrap();
+        // A damaged file keeps no rule of its own: other rows may name this one.
+        file.pragma_update(None, "foreign_keys", false).unwrap();
+        file.execute(
+            "DELETE FROM object_location WHERE object_id = ?1",
+            rusqlite::params![id],
+        )
+        .unwrap() as u64
     } else {
         let mut admin = postgres::Client::connect(&store.url, postgres::NoTls).unwrap();
         admin

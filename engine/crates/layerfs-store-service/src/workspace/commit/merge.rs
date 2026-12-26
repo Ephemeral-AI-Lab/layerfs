@@ -2,9 +2,12 @@
 //! a Branch head that moved since the Workspace was bound, and a conflicted
 //! Workspace is refused while its marker blocks remain.
 use crate::store::{BoundWorkspace, CommitError, MergeReport};
-use layerfs_content::object::inode_leaf::InodeKind;
+use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::{
-    compare::{binding_changes, inode_changes, root_changes, DifferenceWork, TreeTable},
+    compare::{
+        inode_changes, listing_changes, root_changes, ChangedDirectory, DifferenceWork, TreeTable,
+        DIRECTORY_WINDOW,
+    },
     filesystem::FilesystemRootId,
     merge::{
         merge_roots, paths_with_markers, stamp_workspace_merge, LoadedRules, MergeInput, RulesFrom,
@@ -483,7 +486,9 @@ impl BoundWorkspace {
     /// that the installed root changed: every inode whose value changed or
     /// vanished, and every rebound name of a directory present in both. An
     /// inode only the installed root has is not visited; nothing could have
-    /// cached it. The walk streams; it holds no list of the changes.
+    /// cached it. The walk streams: the names come after the inodes of their
+    /// window of [`DIRECTORY_WINDOW`] directories, whose listings are read
+    /// together, and no more of the changes than that window is held.
     pub fn stale_after_install(
         &self,
         shown: ObjectId,
@@ -499,42 +504,50 @@ impl BoundWorkspace {
             open(installed).map_err(StaleError::Content)?,
         );
         let mut visited = None;
+        let mut visit = |stale: Stale<'_>| {
+            visit(stale).map_err(|error| {
+                visited = Some(error);
+                ContentError::OutputRejected
+            })
+        };
+        let mut listings: Vec<ChangedDirectory> = Vec::new();
         let mut work = DifferenceWork::default();
         let walked = inode_changes(reader, &before, &after, &mut work, |serial, was, now| {
             let Some(was) = was else { return Ok(()) };
-            if let Err(error) = visit(Stale::Inode(serial)) {
-                visited = Some(error);
-                return Err(ContentError::OutputRejected);
-            }
-            let Some(now) = now
-                .filter(|now| now.kind == InodeKind::Directory && was.kind == InodeKind::Directory)
-            else {
-                return Ok(());
+            visit(Stale::Inode(serial))?;
+            let listing = |value: &InodeValue| {
+                (value.kind == InodeKind::Directory).then_some(value.content_root)
             };
-            let mut inner = DifferenceWork::default();
-            binding_changes(
-                reader,
-                Some(was.content_root),
-                Some(now.content_root),
-                &mut inner,
-                |name, _, _| {
-                    visit(Stale::Entry {
-                        parent: serial,
-                        name: name.as_str(),
-                    })
-                    .map_err(|error| {
-                        visited = Some(error);
-                        ContentError::OutputRejected
-                    })
-                },
-            )
-        });
+            match (listing(was), now.and_then(listing)) {
+                (Some(was), Some(now)) if was != now => listings.push((serial, Some(was), now)),
+                _ => return Ok(()),
+            }
+            if listings.len() == DIRECTORY_WINDOW {
+                stale_names(reader, &mut listings, &mut visit)?;
+            }
+            Ok(())
+        })
+        .and_then(|()| stale_names(reader, &mut listings, &mut visit));
         match (walked, visited) {
             (_, Some(error)) => Err(StaleError::Visit(error)),
             (Err(error), None) => Err(StaleError::Content(error)),
             (Ok(()), None) => Ok(()),
         }
     }
+}
+
+/// Visits the rebound names of one window of directories and empties it.
+fn stale_names(
+    reader: &dyn AuthenticatedObjects,
+    listings: &mut Vec<ChangedDirectory>,
+    visit: &mut impl FnMut(Stale<'_>) -> Result<(), ContentError>,
+) -> Result<(), ContentError> {
+    listing_changes(reader, listings, |parent, name, _, _| {
+        let name = name.as_str();
+        visit(Stale::Entry { parent, name })
+    })?;
+    listings.clear();
+    Ok(())
 }
 
 fn content(error: ContentError) -> CommitError {

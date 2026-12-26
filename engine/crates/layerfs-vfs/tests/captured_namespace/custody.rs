@@ -26,7 +26,8 @@ use std::collections::BTreeMap;
 const FILE_LABELS: [&str; 3] = [FILE, "captured file original refusal", BACKING];
 
 /// One capture that needs every kind of provider call: a changed base file,
-/// a chunked new file, a symlink, new and removed names and a moved directory.
+/// a chunked new file, a small one, a symlink, new and removed names and a
+/// moved directory.
 fn scenario(d: &mut Drive<'_>) {
     d.write(".git/index", 150_000, &[0x42; 30_000]);
     d.create("new", 0o644);
@@ -35,6 +36,7 @@ fn scenario(d: &mut Drive<'_>) {
     d.symlink("link", b"new");
     d.mkdir("dir", 0o755);
     d.create("dir/a", 0o600);
+    d.write("dir/a", 0, b"small");
     d.mkdir("dir/empty", 0o700);
     d.remove("alias");
     d.rename("cache", "output/c");
@@ -86,17 +88,22 @@ enum Kept {
     /// `custody.file`, in the file custody's `records.failure`.
     FileRecords,
 }
-/// The expected slot of each call kind, stated before any failure is run.
-/// Inode points come from two callers: the name pass asks one per finished
-/// parent before the first inode page, and each file's own preparation asks
-/// its inode afterwards. `parent_points` is the number of the former.
-fn expected(call: Call, nth: u64, parent_points: u64) -> Kept {
+/// The expected slot of each call kind, stated before any failure is run. Files
+/// and directories have their rows from the page. Small new files are read for
+/// several of them at once, and changed files asked for their own content, so a
+/// refusal of these is the namespace's.
+fn expected(call: Call) -> Kept {
     match call {
-        Call::InodePage | Call::NamePage | Call::ParentPage | Call::NamePoint | Call::Symlink => {
-            Kept::Namespace
-        }
-        Call::InodePoint if nth < parent_points => Kept::Namespace,
-        Call::InodePoint | Call::RunStep => Kept::File,
+        Call::InodePage
+        | Call::InodePoint
+        | Call::NamePage
+        | Call::ChangePage
+        | Call::ParentPage
+        | Call::NamePoint
+        | Call::Symlink
+        | Call::SmallFiles
+        | Call::WrittenFiles => Kept::Namespace,
+        Call::RunStep => Kept::File,
         Call::NamespaceApply
         | Call::NamespaceGet
         | Call::NamespaceContains
@@ -142,10 +149,9 @@ fn kept(attempt: &CapturedNamespaceAttempt, call: Call, taken: &Taken, what: &st
 
 #[test]
 fn the_first_middle_and_last_failure_of_each_call_kind_lands_in_its_expected_slot() {
-    // The unfailed attempt gives the call counts and, from the order of its
-    // calls, how many inode points belong to the name pass. Every run repeats
-    // the same fixed scenario.
-    let (counts, parent_points) = {
+    // The unfailed attempt gives the call counts. Every run repeats the same
+    // fixed scenario.
+    let counts = {
         let b = Bench::new("cu-sweep-count");
         let mut d = Drive::new(&b);
         scenario(&mut d);
@@ -157,17 +163,10 @@ fn the_first_middle_and_last_failure_of_each_call_kind_lands_in_its_expected_slo
             .into_iter()
             .map(|call| (call, log.count(call)))
             .collect();
-        // One point per parent of the name sequence, all before the first
-        // inode page; every later point follows it.
-        let parents = log.parents().len();
-        let first_page = log.sequence(Call::InodePage)[0];
-        let points = log.sequence(Call::InodePoint);
-        assert!(parents > 0 && parents < points.len());
-        assert!(points[..parents].iter().all(|seq| *seq < first_page));
-        assert!(points[parents..].iter().all(|seq| *seq > first_page));
+        assert_eq!(log.count(Call::InodePoint), 0);
         drop(log);
         built.release(&b);
-        (counts, parents as u64)
+        counts
     };
     let mut attempts = 0;
     let mut seen = BTreeMap::<String, u64>::new();
@@ -175,10 +174,6 @@ fn the_first_middle_and_last_failure_of_each_call_kind_lands_in_its_expected_slo
         let count = counts[&call];
         assert!(count > 0, "{call:?} never occurs in the scenario");
         let mut selected = vec![0, count / 2, count - 1];
-        if call == Call::InodePoint {
-            // Both callers, at their boundary as well.
-            selected.extend([parent_points - 1, parent_points]);
-        }
         selected.sort_unstable();
         selected.dedup();
         for nth in selected {
@@ -202,7 +197,7 @@ fn the_first_middle_and_last_failure_of_each_call_kind_lands_in_its_expected_slo
                 (custody.reader, custody.operation),
                 (taken.reader, taken.operation)
             );
-            let wanted = expected(call, nth, parent_points);
+            let wanted = expected(call);
             let found = kept(&attempt, call, &taken, &what);
             assert_eq!(found, wanted, "{what}: kept in the wrong slot");
             match wanted {
@@ -229,8 +224,8 @@ fn the_first_middle_and_last_failure_of_each_call_kind_lands_in_its_expected_slo
             release(&b, taken, attempt.custody);
         }
     }
-    // Thirteen kinds, at least their first and last call, and all four slots.
-    assert!(attempts >= 26, "only {attempts} failures were exercised");
+    // Every kind, its first and last call where it has two, and all four slots.
+    assert!(attempts >= 20, "only {attempts} failures were exercised");
     assert_eq!(seen.len(), 4, "{seen:?}");
     evidence(format_args!(
         "R4-9 sweep: {attempts} failures, by slot {seen:?}, counts {counts:?}"
@@ -286,21 +281,18 @@ fn a_failed_inode_page_is_the_namespace_failure_after_the_names() {
 }
 
 #[test]
-fn a_failed_name_point_or_cursor_page_ends_the_sealed_update() {
-    for (tag, call) in [
-        ("cu-name-point", Call::NamePoint),
-        ("cu-parent-page", Call::ParentPage),
-    ] {
-        let (b, taken, attempt) = failed(tag, call, 0);
-        assert_eq!(label(&attempt, tag), ORIGINAL);
-        assert_eq!(slots(&attempt.custody), vec![Slot::Failure]);
-        assert_eq!(injected(&attempt.custody.failure), Some(call));
-        // Normalization completed and stays sealed; the update did not.
-        assert_eq!(sealed(&b, &taken), Some(true));
-        assert!(attempt.custody.work.files_constructed > 0);
-        retained(&b, &taken);
-        release(&b, taken, attempt.custody);
-    }
+fn a_failed_cursor_page_ends_the_sealed_update() {
+    // A name point is not among the calls that can fail here: the page just
+    // read answers it.
+    let (b, taken, attempt) = failed("cu-change-page", Call::ChangePage, 0);
+    assert_eq!(label(&attempt, "change page"), ORIGINAL);
+    assert_eq!(slots(&attempt.custody), vec![Slot::Failure]);
+    assert_eq!(injected(&attempt.custody.failure), Some(Call::ChangePage));
+    // Normalization completed and stays sealed; the update did not.
+    assert_eq!(sealed(&b, &taken), Some(true));
+    assert!(attempt.custody.work.files_constructed > 0);
+    retained(&b, &taken);
+    release(&b, taken, attempt.custody);
 }
 
 #[test]
@@ -385,9 +377,13 @@ fn a_released_reader_is_the_original_stale_refusal_of_the_engine() {
     assert_eq!(slots(&attempt.custody), vec![Slot::Failure]);
     // The engine's own error is retained as it was returned.
     let original = attempt.custody.failure.as_ref().unwrap();
-    let direct =
-        OverlayCapturedNamespace::captured_directory_entry_page(&b.overlay, taken.reader, None)
-            .unwrap_err();
+    let direct = OverlayCapturedNamespace::captured_directory_entry_page(
+        &b.overlay,
+        taken.reader,
+        None,
+        layerfs_overlay::PAGE_ROWS,
+    )
+    .unwrap_err();
     assert!(
         matches!(original, WorkspaceError::Overlay(_)),
         "{original:?}"

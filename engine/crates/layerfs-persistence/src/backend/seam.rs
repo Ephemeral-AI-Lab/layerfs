@@ -31,6 +31,19 @@ pub(crate) trait HistoryStatements {
     fn history(&self, key: &str, params: Vec<Param>) -> Result<Vec<Record>, BackendError>;
     /// The same open transaction's physical object and metadata access.
     fn mechanics(&self) -> &dyn Mechanics;
+    /// Whether [`Self::history_ahead`] saves this engine anything: it pays
+    /// a round trip per statement (PostgreSQL).
+    fn sends_ahead(&self) -> bool {
+        false
+    }
+    /// Statements the caller asks next through [`Self::history`]: these, in
+    /// this order, whatever each answers unless one is refused. An engine
+    /// that sends them together answers each as if it had been sent alone.
+    /// A write may be among them only if the caller cannot fail to ask it
+    /// once those before it succeeded.
+    fn history_ahead(&self, _: Vec<(&'static str, Vec<Param>)>) -> Result<(), BackendError> {
+        Ok(())
+    }
     /// One statement over parallel column arrays, where the engine binds
     /// arrays (PostgreSQL: one round trip for many rows). `None`: the
     /// engine has no such statement and the caller runs its per-row one.
@@ -275,7 +288,7 @@ pub(crate) fn ranges_by_acquisition<M: Mechanics + ?Sized>(
     Ok(())
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum Param {
     I64(i64),
     Text(String),
@@ -290,6 +303,7 @@ pub(crate) enum Value {
     Text(String),
     Bytes(Vec<u8>),
 }
+#[derive(Clone)]
 pub(crate) struct Record {
     pub(crate) cells: Vec<Value>,
 }

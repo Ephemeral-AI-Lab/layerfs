@@ -26,6 +26,7 @@ pub use backend::postgresql::server::status::{
 pub use backend::postgresql::session::connection::{
     dial_limit as postgresql_dial_limit, HANDSHAKE as POSTGRESQL_HANDSHAKE,
 };
+pub use backend::postgresql::session::first::FirstRead;
 pub use backend::postgresql::session::reopen::one_call;
 pub use backend::sqlite::acquisition::AcquisitionProvider;
 pub use backend::sqlite::compact::{compact_op_status, CompactOpStatus};

@@ -120,13 +120,16 @@ const SQLITE: &[InitPin] = &[
 /// `BEGIN` batch and `COMMIT` in the release's one flight: 2 statements and
 /// 1 transaction more per Init, no round trip).
 // #389: a publication takes no lane row: 3 statements fewer per Init.
+// #412: a Save's small transactions take one message each: `nested_1k` 93 to
+// 87, `flat_1k` 100 to 94, `hardlink_window` 292 to 286, `wide_hardlinks` 703
+// to 697, `dir_600` 100 to 94 and 1 cases more.
 const POSTGRESQL: &[InitPin] = &[
     // probe init.nested_1k at baseline: [0, 229, 118, 33]
     // at I2a [0, 209, 98, 33]; at I3a [0, 158, 79, 18]; at I3c [0, 145, 88, 18]
     // at I3b C [0, 119, 93, 18]
     pin(
         "nested_1k",
-        [0, 93, 102, 19],
+        [0, 87, 108, 18],
         9900,
         137268,
         "6ac312b34cca5d86",
@@ -136,7 +139,7 @@ const POSTGRESQL: &[InitPin] = &[
     // at I3b C [0, 129, 99, 19]
     pin(
         "flat_1k",
-        [0, 100, 111, 20],
+        [0, 94, 117, 19],
         10890,
         137359,
         "8a79e63caabd7530",
@@ -146,7 +149,7 @@ const POSTGRESQL: &[InitPin] = &[
     // at I3b C [0, 468, 438, 18]
     pin(
         "hardlink_window",
-        [0, 292, 447, 19],
+        [0, 286, 453, 18],
         780,
         7524,
         "d767c58fa69403d6",
@@ -156,7 +159,7 @@ const POSTGRESQL: &[InitPin] = &[
     // at I3c [0, 1,060, 995, 19]; at I3b C [0, 1,034, 1,000, 19]
     pin(
         "wide_hardlinks",
-        [0, 703, 1012, 20],
+        [0, 697, 1018, 19],
         5180,
         43894,
         "e6cba9e302a3c58f",
@@ -164,19 +167,13 @@ const POSTGRESQL: &[InitPin] = &[
     // baseline [0, 1,438, 1,317, 37]
     // at I2a [0, 228, 107, 37]; at I3a [0, 168, 85, 19]; at I3c [0, 155, 94, 19]
     // at I3b C [0, 129, 99, 19]
-    pin(
-        "dir_600",
-        [0, 100, 111, 20],
-        6490,
-        82511,
-        "f2238ebb0be91b92",
-    ),
+    pin("dir_600", [0, 94, 117, 19], 6490, 82511, "f2238ebb0be91b92"),
     // added at I1 (no baseline row)
     // at I2a [0, 255, 129, 38]; at I3a [0, 189, 105, 18]; at I3c [0, 173, 116, 18]
     // at I3b C [0, 147, 121, 18]
     pin(
         "mixed",
-        [0, 110, 130, 19],
+        [0, 104, 136, 18],
         1100005,
         402976,
         "186f611869dd16c6",

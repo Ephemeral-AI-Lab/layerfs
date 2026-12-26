@@ -420,4 +420,30 @@ fn an_ended_operation_goes_in_pages_and_its_last_page_ends_the_cleanup() {
     assert_eq!(steps().len(), 1);
     db.release_operation(other.owner).unwrap();
     assert_eq!(steps(), [(1, 5, true)]);
+    // What the first page leaves goes at once if no other operation has a
+    // record, and else in pages.
+    let alone = IndexedOperationRecordScope {
+        owner: db.acquire_operation(5).unwrap(),
+        ..many
+    };
+    let record = |number| put(key(1, number), vec![4; 9]);
+    let page: Vec<_> = (0..64).map(record).collect();
+    for start in [0, 64, 128] {
+        let moved: Vec<_> = (start..start + 64).map(record).collect();
+        apply(&db, alone, &moved);
+    }
+    db.release_operation(alone.owner).unwrap();
+    assert_eq!(steps(), [(64, 64 * 9, false), (128, 0, true)]);
+    let (first, second) = (
+        db.acquire_operation(6).unwrap(),
+        db.acquire_operation(7).unwrap(),
+    );
+    let beside = |owner| IndexedOperationRecordScope { owner, ..many };
+    apply(&db, beside(first), &page);
+    apply(&db, beside(first), &[record(64)]);
+    apply(&db, beside(second), &[record(0)]);
+    db.release_operation(first).unwrap();
+    assert_eq!(steps(), [(64, 64 * 9, false), (1, 9, true)]);
+    let counts = db.resources().unwrap().counts;
+    assert_eq!(counts.operation_record_rows, 1);
 }

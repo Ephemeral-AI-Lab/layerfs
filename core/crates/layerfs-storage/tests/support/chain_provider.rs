@@ -481,6 +481,9 @@ pub fn history_with(
         if shape.reopen == Some(version) {
             storage = open();
         }
+        // Each Save reads its chains itself, not from the packs the last one
+        // left (`save/kept_reads.rs`).
+        storage.forget_reads();
         for (file, bytes) in contents.iter_mut().enumerate() {
             if shape.rewrite {
                 *bytes = noise((version * 1000 + file) as u64 + 7, bytes.len());

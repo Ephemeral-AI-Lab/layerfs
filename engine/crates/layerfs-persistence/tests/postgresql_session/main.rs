@@ -1,8 +1,10 @@
+mod held;
 mod lane_liveness;
 mod localhost;
 mod mount_pipeline;
 mod multihost_and_pooler;
 mod open_check;
+mod opening;
 mod pipeline;
 mod proxy_accept;
 mod read_flight;

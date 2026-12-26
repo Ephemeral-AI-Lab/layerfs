@@ -31,7 +31,7 @@ pub use admission::holder::MountHolderView;
 
 pub use catalog::{
     ChainRow, ContextTarget, HistoryCatalog, HistoryCatalogConfig, MountMarkers, NamedSnapshot,
-    NodeRecord, PublishLane, ReadContext,
+    NodeRecord, PublishLane, ReadContext, RecentBindings, RecordedBindings,
 };
 pub use error::{
     GcHolder, HistoryError, HistoryResult, MountHolders, OpConflict, UnknownOutcomeState,
@@ -47,7 +47,7 @@ pub use records::{
     GcBranchAuditPage, GcDeletion, GcIntent, GcIntentDone, GcIntentKind, GcReconcile, GcScopeKind,
     InitStatistics, LayerHistoryRequest, LayerRecord, LayerStackRecord, MergeCommit, MergeHead,
     MergeSide, Page, PageResult, PathRemovalKind, PathRemovalOutcome, PathRemovalRecord,
-    PathRemovalRequest, RecordKind, Reservation, ReserveRequest, StackInitialization,
-    StoreStatistics, FILE_DIGEST_WINDOW, MAXIMUM_AUDIT_PAGE, MAXIMUM_CALLER_BYTES,
-    MAXIMUM_MESSAGE_BYTES, MAXIMUM_PAGE_RECORDS,
+    PathRemovalRequest, Publication, RecordKind, Relation, Reservation, ReserveRequest,
+    StackInitialization, StoreStatistics, FILE_DIGEST_WINDOW, MAXIMUM_AUDIT_PAGE,
+    MAXIMUM_CALLER_BYTES, MAXIMUM_MESSAGE_BYTES, MAXIMUM_PAGE_RECORDS,
 };

@@ -222,10 +222,19 @@ pub(crate) fn apply_inode_changes_observed(
     Engine::<CompactInodes>::apply_root(objects, base, None, changes, scratch_limit, observe)
 }
 
+/// The canonical empty directory page.
+fn empty_directory_page() -> ContentResult<crate::object::FinalizedObject> {
+    let canonical = empty_page::<CompactDirectory>(0)?;
+    crate::object::FinalizedObject::new(crate::object::ObjectRole::DirectoryLeaf, canonical)
+}
+
+/// The root of every directory without names.
+pub(crate) fn empty_directory_root() -> ContentResult<DirectoryRoot> {
+    empty_directory_page().map(|page| DirectoryRoot(page.id()))
+}
+
 /// Emits the canonical empty directory page as a real, final result.
 pub fn emit_empty_directory(objects: &mut FilesystemObjects<'_>) -> ContentResult<DirectoryRoot> {
-    let canonical = empty_page::<CompactDirectory>(0)?;
-    let object =
-        crate::object::FinalizedObject::new(crate::object::ObjectRole::DirectoryLeaf, canonical)?;
+    let object = empty_directory_page()?;
     objects.emit(object).map(DirectoryRoot)
 }

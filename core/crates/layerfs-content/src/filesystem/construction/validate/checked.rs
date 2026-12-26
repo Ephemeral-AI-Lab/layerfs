@@ -72,7 +72,7 @@ pub struct ValidationWork {
     pub inode_pages_by_site: ValidationReadSites,
     /// Directory placements classification recorded.
     pub placements: u64,
-    /// Upward steps the rooted proof took, over both of its walks.
+    /// Upward steps the walks of the rooted proof took.
     pub ancestry_steps: u64,
     /// Directories a territory walk listed, each moved directory included.
     pub territory_directories: u64,
@@ -399,6 +399,11 @@ impl ValidationState {
             .is_some_and(|(first, last)| first <= serial && serial <= last)
     }
 
+    /// Whether the base's record of this serial is at hand.
+    pub(crate) fn holds(&self, serial: u64) -> bool {
+        self.records.contains_key(&serial)
+    }
+
     fn make_room(&mut self) {
         if self.records.len() + self.absent.len() >= self.limit {
             self.records.clear();
@@ -576,6 +581,7 @@ fn check_new_identities(
     Ok(verified_fresh)
 }
 
+/// The root's kind and identity. Classification refused every name that binds it.
 fn check_root_invariants(input: &dyn OperationInput) -> ContentResult<()> {
     let root_serial = input.root_serial();
     if input.base().is_none() {
@@ -586,16 +592,6 @@ fn check_root_invariants(input: &dyn OperationInput) -> ContentResult<()> {
             return Err(ContentError::InvalidRecord("root inode kind"));
         }
     }
-    let mut rows = input.directories()?;
-    while let Some(update) = rows.next_row()? {
-        for change in update.changes()? {
-            let (_, binding) = change?;
-            if binding == Some(root_serial) {
-                return Err(ContentError::InvalidRecord("root directory binding"));
-            }
-        }
-    }
-    drop(rows);
     if input.base().is_some() && input.is_new(root_serial)? {
         return Err(ContentError::InvalidRecord("root inode allocation"));
     }

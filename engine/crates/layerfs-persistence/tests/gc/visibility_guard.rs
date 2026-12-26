@@ -79,6 +79,15 @@ const ALLOWED: &[Allow] = &[
                  tests/kept_node_closure.rs holds the two to the same rows",
     },
     Allow {
+        file: "history/layerstack/publications.sql",
+        markers: &[],
+        returns_state: false,
+        reason: "a list of main's publications names the Branch each one came from, a \
+                 removed one included, as one read each by history/branch/by_id_any.sql \
+                 does; tests/history/first_parent_window.rs holds the two to the same \
+                 answers",
+    },
+    Allow {
         file: "history/branch/by_id_any.sql",
         markers: &[],
         returns_state: false,

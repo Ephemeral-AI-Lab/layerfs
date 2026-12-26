@@ -613,22 +613,25 @@ fn sibling_group_budget_is_bounded_to_one_sixteenth_and_store_service_16mib_work
             work.charged_cache_bytes
         );
         // On a 4 MiB cache, 6,000 entries exceed the sibling-byte cap, so the
-        // oldest directory (d00) was evicted from sibling tracking and falls
-        // back to single-file reads, while the newest directory (d59) ramps.
+        // oldest directories (d00, d01) were evicted from sibling tracking and
+        // fall back to their inode numbers (#412), while the newest directory
+        // (d59) ramps. A remembered directory's batch ends with its last file;
+        // f98 of d00, the fourth file read, comes with the next seven numbers:
+        // f99, the directory d01 and its first five files.
         if allowance == 4 * 1024 * 1024 {
-            let d00_first = dir_serials[0] + 1;
+            let (d00, d01) = (dir_serials[0] + 1, dir_serials[1] + 1);
             let b0 = cache.diagnostics().unwrap().payload_batches;
-            for f in 0..3_u64 {
+            for serial in (d00 + 95..d00 + 100).chain(d01..d01 + 5) {
                 let mut buf = Vec::new();
-                view.plan_read(d00_first + f, 0, 4096)
+                view.plan_read(serial, 0, 4096)
                     .unwrap()
                     .emit(&mut buf)
                     .unwrap();
             }
             assert_eq!(
                 cache.diagnostics().unwrap().payload_batches - b0,
-                3,
-                "evicted oldest directory group must fall back to single-file reads"
+                4,
+                "evicted oldest directory groups must fall back to inode numbers"
             );
         }
         // Newest directory (d59) is retained at both 4 MiB and 16 MiB and ramps.
@@ -702,16 +705,22 @@ fn object_too_large_for_the_unreserved_cache_bypasses_retention() {
     );
 }
 
-#[test]
-fn probation_caps_speculative_payloads_to_one_quarter_and_promotes_on_second_hit() {
-    // Build a directory with 500 distinct 4 KiB files (~2 MiB total) and run
-    // against a 4 MiB cache (probation cap = 1 MiB, so ~240 4 KiB files fit in
-    // probation while >= 3 MiB stays protected for normal LRU entries).
+/// A directory of `total_files` distinct files of 4 KiB, a cache of
+/// `allowance` bytes over it, and the files' content roots.
+fn small_files(
+    total_files: u64,
+    allowance: usize,
+) -> (
+    Store,
+    Arc<CanonicalCache>,
+    Arc<CanonicalClient>,
+    BaseView,
+    Vec<ObjectId>,
+) {
     let store = Store::default();
     let scope = scope_for_seed([41; 32]);
     let dir_meta = metadata(&store, InodeKind::Directory);
     let file_meta = metadata(&store, InodeKind::RegularFile);
-    let total_files = 500_u64;
     let mut inodes = vec![
         InodeUpdate {
             serial: 1,
@@ -780,7 +789,6 @@ fn probation_caps_speculative_payloads_to_one_quarter_and_promotes_on_second_hit
     .unwrap()
     .root;
 
-    let allowance = 4 * 1024 * 1024;
     let cache = Arc::new(CanonicalCache::new(allowance));
     let client = Arc::new(CanonicalClient::with_cache(
         Arc::new(store.clone()),
@@ -788,34 +796,56 @@ fn probation_caps_speculative_payloads_to_one_quarter_and_promotes_on_second_hit
         cache.clone(),
     ));
     let view = BaseView::open(client.clone(), fs_root, scope).unwrap();
-    // Seed ~2.5 MiB of normal-segment objects (well below 3/4 = 3 MiB) so
-    // probation hitting its 1/4 = 1 MiB ceiling must evict ONLY probation
-    // entries and preserve normal objects (metadata_redemands == 0).
-    let mut protected_ids = vec![];
-    for i in 0..100_u32 {
-        let mut blob = vec![0x5a_u8; 20 * 1024];
-        blob[..4].copy_from_slice(&i.to_le_bytes());
-        let id = file(&store, &blob);
-        protected_ids.push(id);
-        let _ = client.read_canonical(id).unwrap();
-    }
+    (store, cache, client, view, file_roots)
+}
 
-    // List all 500 files into dir 2's sibling group.
+/// Lists the first 500 files into the directory's sibling group.
+fn list_small_files(view: &BaseView) {
     for start in [0, 129, 258, 387] {
         let mut facts = VisitFacts::default();
         facts
-            .supply(&view, &[Need::Name(2, name(&format!("p{start:04}")))], None)
+            .supply(view, &[Need::Name(2, name(&format!("p{start:04}")))], None)
             .unwrap();
     }
+}
 
-    let read_file = |n: u64| {
-        let mut buf = Vec::new();
-        view.plan_read(3 + n, 0, 8192)
-            .unwrap()
-            .emit(&mut buf)
-            .unwrap();
-        assert_eq!(buf.len(), 4096);
-    };
+fn read_small_file(view: &BaseView, n: u64) {
+    let mut buf = Vec::new();
+    view.plan_read(3 + n, 0, 8192)
+        .unwrap()
+        .emit(&mut buf)
+        .unwrap();
+    assert_eq!(buf.len(), 4096);
+}
+
+/// Reads `count` files of 20 KiB, which stay as normal-segment objects.
+fn seed_protected(store: &Store, client: &CanonicalClient, count: u32) -> Vec<ObjectId> {
+    (0..count)
+        .map(|i| {
+            let mut blob = vec![0x5a_u8; 20 * 1024];
+            blob[..4].copy_from_slice(&i.to_le_bytes());
+            let id = file(store, &blob);
+            let _ = client.read_canonical(id).unwrap();
+            id
+        })
+        .collect()
+}
+
+#[test]
+fn probation_caps_speculative_payloads_to_one_quarter_and_promotes_on_second_hit() {
+    // A directory with 500 distinct 4 KiB files (~2 MiB total) against a
+    // 4 MiB cache (probation limit = 1 MiB, so ~240 4 KiB files stay in
+    // probation once the cache is full, while >= 3 MiB stays protected for
+    // normal LRU entries).
+    let allowance = 4 * 1024 * 1024;
+    let (store, cache, client, view, file_roots) = small_files(500, allowance);
+    // Seed ~2.8 MiB of normal-segment objects (below 3/4 = 3 MiB, and enough
+    // to fill the cache with the walk below) so probation at its 1/4 = 1 MiB
+    // limit must evict ONLY probation entries and preserve normal objects
+    // (metadata_redemands == 0).
+    let protected_ids = seed_protected(&store, &client, 135);
+    list_small_files(&view);
+    let read_file = |n: u64| read_small_file(&view, n);
 
     // Read p0000 -> p0001 (triggers 8-file probation batch: p0001..=p0008).
     read_file(0);
@@ -884,4 +914,98 @@ fn probation_caps_speculative_payloads_to_one_quarter_and_promotes_on_second_hit
     let after_pressure = cache.diagnostics().unwrap();
     assert!(after_pressure.charged_cache_bytes <= allowance);
     assert!(after_pressure.speculative_unused_evictions > before_pressure);
+}
+
+/// #412: with nothing else in the cache, the files a walk prefetched all stay,
+/// also those past probation's quarter, so a second walk asks for none.
+#[test]
+fn small_files_use_the_free_room_of_the_cache() {
+    let allowance = 4 * 1024 * 1024;
+    let (_store, cache, _client, view, _) = small_files(500, allowance);
+    list_small_files(&view);
+    (0..500).for_each(|n| read_small_file(&view, n));
+    let first = cache.diagnostics().unwrap();
+    // More than twice what a quarter holds, in what was free.
+    assert!(first.charged_cache_bytes > 2 * 1024 * 1024, "{first:?}");
+    assert!(first.charged_cache_bytes <= allowance);
+    assert_eq!(
+        (first.evictions, first.speculative_unused_evictions),
+        (0, 0)
+    );
+    (0..500).for_each(|n| read_small_file(&view, n));
+    let second = cache.diagnostics().unwrap();
+    assert_eq!(second.payload_batches, first.payload_batches);
+    assert_eq!(second.cache_misses, first.cache_misses);
+}
+
+/// #412: what small files hold past their quarter is the first to go when
+/// anything else needs the room; nothing used gives way to it.
+#[test]
+fn small_files_past_their_quarter_leave_first() {
+    let allowance = 4 * 1024 * 1024;
+    let (store, cache, client, view, file_roots) = small_files(500, allowance);
+    list_small_files(&view);
+    (0..500).for_each(|n| read_small_file(&view, n));
+    let walked = cache.diagnostics().unwrap();
+    assert_eq!(walked.evictions, 0);
+    // ~2.8 MiB of other objects: less than the three quarters that are theirs.
+    let others = seed_protected(&store, &client, 135);
+    let full = cache.diagnostics().unwrap();
+    assert!(full.charged_cache_bytes <= allowance);
+    assert!(full.evictions > 0, "{full:?}");
+    let resident = CanonicalClient::resident(cache.clone());
+    let kept = |ids: &[ObjectId]| {
+        let there = ids
+            .iter()
+            .filter(|id| resident.read_canonical(**id).is_ok());
+        there.count()
+    };
+    // Every other object stayed, and so did the lengths the walk's lookups
+    // brought: only small files went.
+    assert_eq!(kept(&others), others.len());
+    assert_eq!(full.file_lengths, walked.file_lengths);
+    // More small files displace small files only, the oldest first.
+    (0..150).for_each(|n| read_small_file(&view, n));
+    assert_eq!(kept(&others), others.len());
+    assert!(cache.diagnostics().unwrap().charged_cache_bytes <= allowance);
+    assert_eq!(kept(&file_roots[..150]), 150);
+    let left = kept(&file_roots[1..]);
+    assert!((200..=260).contains(&left), "{left}");
+}
+
+/// #412: a batch passes over the files the cache still holds, and holds them:
+/// what it fetches pushes out others, not the ones the next reads come to. So a
+/// tree a little larger than the cache takes one demand for each batch of a
+/// pass, not a second for what the first one pushed out.
+#[test]
+fn a_batch_holds_the_files_it_passes_over() {
+    let allowance = 4 * 1024 * 1024;
+    let mut larger = 0;
+    for total in (800..=1000).step_by(20) {
+        let (_store, cache, _client, view, _) = small_files(total, allowance);
+        let names: Vec<Need> = (0..total)
+            .step_by(129)
+            .map(|first| Need::Name(2, name(&format!("p{first:04}"))))
+            .collect();
+        for need in names {
+            VisitFacts::default().supply(&view, &[need], None).unwrap();
+        }
+        let demands = || {
+            let before = cache.diagnostics().unwrap().payload_batches;
+            (0..total).for_each(|n| read_small_file(&view, n));
+            cache.diagnostics().unwrap().payload_batches - before
+        };
+        let first = demands();
+        for pass in 2..=4 {
+            let again = demands();
+            println!("{total} files, pass {pass}: {again} demands, the first pass {first}");
+            assert!(
+                again <= first,
+                "{total} files, pass {pass}: {again} > {first}"
+            );
+            larger += u64::from(again > 0);
+        }
+    }
+    // Some of these trees are larger than the cache.
+    assert!(larger > 6, "{larger}");
 }

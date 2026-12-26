@@ -765,9 +765,9 @@ What a Commit would capture now, from one bounded read of the overlay (256
 rows). `changes` is the first 20 entries read, each `{path, change}`
 (`added`, `modified`, `removed`) with `type: "dir"` for a folder; an entry is
 not a file count: a renamed or removed folder is one entry.
-`partial: true` is given when the bound was hit, or when a Commit held changes
-the read cannot list: one that runs, was refused a moment ago, left a merge
-conflict, or whose outcome is not known yet ([Status](../../engine/daemon/control-calls.md#status)).
+`partial: true` is given when the bound was hit, when a Commit was saved during
+the read, which then lists nothing, or when a Commit's merge conflicted: no list
+has that merge until a later Commit saves it ([Status](../../engine/daemon/control-calls.md#status)).
 `changes_count`, the number read, is given when more than the 20 shown were
 read or beside a `partial` list that holds any.
 `branch_moved: true` when the Branch
@@ -788,8 +788,13 @@ status: the Status is still read,
 and the long form's `drain` carries the refusal's message (null otherwise)
 ([`observe`](../../../../control/crates/layerfs-sandbox/src/route/daemon/workspace/status.rs)). `--path` narrows the answer within the same read. An inode change uses one
 visible name within the selection. Binding additions, removals and replacements
-are reported by the changed name. `partial` also marks incomplete path searches. It changes nothing, is answered while a `sandbox create` or `remove`
-holds the Sandbox, and is the read after an uncertain `exec` or `commit`.
+are reported by the changed name; one that was taken away and given back is no
+change. So after a folder was moved away and back nothing is listed, an unmount
+passes without `--discard`, and a Commit made there would keep nothing but the
+new modification times of the folders. `partial` also marks a path that was not
+found. While a Commit runs, its changes are listed until they are saved. The call
+changes nothing, is answered while a `sandbox create` or `remove` holds the
+Sandbox, and is the read after an uncertain `exec` or `commit`.
 
 Run on macOS (`macos-host`) with a debug build:
 
@@ -842,20 +847,40 @@ a ceiling and long paths give shorter pages; when even one row's entries do
 not fit, the call is refused `InvalidInput` (raised `TooLarge`: list a
 narrower `--path`); `workspace status`'s bounded read keeps the first
 entries that fit and says `partial`
-([`list_changed.rs`](../../../../engine/crates/layerfs-daemon/src/operator/list_changed.rs)). A page that
-holds only some bindings streams the rest of them (at most 262,144),
-keeping only which inode each binds, so a name whose folder was made or
-renamed on another page still has its path, and a changed inode a binding
-names is listed once, by that binding when it is in scope. A changed inode
-without an in-scope binding row is reported by one visible name under `--path`,
-including when another hard link to that inode lies outside the selected path.
-A completed search with no visible name yields no row. `partial: true` reports
-an incomplete path search, unread bindings, or changes a Commit held while the
-page was read. A base file changed and then removed can be listed twice,
-`removed` on its whiteout's page and `modified` on a later one; the first
-listed is the change. Like `status`, it is answered while a `sandbox
-create` or `remove` holds the Sandbox and starts no machine; a worker of an
-older build answers one status read with no `next_cursor`.
+([`list_changed.rs`](../../../../engine/crates/layerfs-daemon/src/operator/list_changed.rs)).
+
+Every path is that of the Workspace's tree as it is now, and a whole listing has
+none twice. What changed or was removed below a renamed folder is listed below
+its new name. What was removed with its folder is listed where that folder was,
+and only when nothing has that path now: a path that exists is never `removed`.
+So a folder that was removed and made again, or unpacked again from an archive,
+lists as `added` what is there and as `removed` what is missing; one that another
+folder was moved to the place of lists as `removed` what that one has not
+([`gone.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/gone.rs)).
+
+Neither the overlay nor the committed tree says where an inode is bound, so the
+daemon asks those who know a name and lists one only when the tree of now holds
+it
+([`places.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/places.rs)):
+
+| Names from | Say | Can be out of date after | So |
+| --- | --- | --- | --- |
+| The changed names | where a new or renamed file or folder is | never: they are the tree of now | they count as they are; those of other pages are gone through once at most, and only when the kernel has forgotten a new or moved folder; beyond 32,768 changed folders again for those left out |
+| The kernel's own links | the folders above a change, with no statement | a removal, or a merge that brought another Branch's rename | a changed name must bind the folder there, or else the committed tree |
+| The names recorded in the Store | where a file was bound in some saved tree, of any project: one statement for the newest, and at most two more for older ones, each of at most 2 MiB | a rename, a merge, another Branch; a compaction of the Store drops them all, and a damaged block counts as missing | the committed tree must hold each, and as many as the file's link count; a changed name may have taken it since |
+| A walk of the committed tree | every name it holds | never | only for what the others left open: about 256 folders after the first statement, as many as it takes after the last |
+
+A changed inode that a changed name binds is listed once, by that name when it
+is in scope. Any other is reported by one visible name, under `--path` one in
+the selection, also when another hard link to it lies outside. A base file
+changed and then removed is one entry, `removed`. While a Commit runs, its
+changes are listed with those made since, until they are saved. When it is saved
+during the read, the page is empty and `partial: true`, since what was read are
+changes no more; a path that was not found gives `partial: true` as well. So does
+a Commit whose merge conflicted: until the next one saves that merge, it is
+uncommitted and in no page. Like `status`, the call is answered while a
+`sandbox create` or `remove` holds the Sandbox and starts no machine; a worker
+of an older build answers one status read with no `next_cursor`.
 
 ### workspace.doctor
 

@@ -1,7 +1,7 @@
 //! Engine-independent two-port handle and shared bounded physical indexes.
 
 use crate::{
-    encoding::{delta::candidates::Candidates, pool::PoolReader},
+    encoding::{delta::candidates::Candidates, pool::PoolReader, GroupCache, PackCache},
     policy::SAVE_CHAIN_MEMO_BYTES,
     save::{prepare::resolved::Resolved, Save},
 };
@@ -35,6 +35,10 @@ pub struct Storage {
     /// What one Commit's Saves read, while it carries it from one Save to its
     /// reader and its next Save ([`Self::carrying_pages`]).
     pub(crate) carried: RefCell<Option<Carried>>,
+    /// The packs and decoded groups the last finished Save read, for the
+    /// reader that continues it and the next Save
+    /// ([`crate::policy::KEPT_READ_BYTES`]).
+    pub(crate) reads: RefCell<(PackCache, GroupCache)>,
     /// For tests only ([`Self::set_trial_gate`]).
     #[cfg(feature = "trial-fault")]
     pub(crate) trial_gate: RefCell<Option<TrialGate>>,
@@ -94,6 +98,7 @@ impl Storage {
             kept: Cell::new(None),
             keeps_ordinals: false,
             carried: RefCell::new(None),
+            reads: RefCell::default(),
             #[cfg(feature = "trial-fault")]
             trial_gate: RefCell::new(None),
         })
@@ -179,8 +184,9 @@ impl Storage {
     /// A reader that continues the latest Save's operation: besides its own
     /// bounded caches it may read the metadata pack bodies and inode values
     /// this handle's Saves published instead of fetching them back, and the
-    /// pages a Commit carries ([`Self::carrying_pages`]). Everything it
-    /// returns is authenticated as by [`Self::reader`].
+    /// pages a Commit carries ([`Self::carrying_pages`]). It starts with the
+    /// packs that Save read, and hands them on ([`Reader::leave`]).
+    /// Everything it returns is authenticated as by [`Self::reader`].
     pub fn reader_after_save(&self) -> StorageResult<Reader<'_>> {
         Reader::new(self, true)
     }
@@ -221,6 +227,20 @@ impl Storage {
                 pool: std::mem::take(pool).handed_on(),
             };
         }
+    }
+    /// Keeps what a finished Save, or the reader that continued it, read of
+    /// the Store's packs for the next of them on this handle, within
+    /// [`crate::policy::KEPT_READ_BYTES`] each.
+    pub(crate) fn leave_reads(&self, packs: PackCache, mut groups: GroupCache) {
+        let limit = crate::policy::KEPT_READ_BYTES;
+        let kept = groups.shrink(limit).and_then(|()| packs.handed_on(limit));
+        self.reads
+            .replace(kept.map_or_else(|_| Default::default(), |packs| (packs, groups)));
+    }
+    /// Drops the packs the last finished Save left to the next one: for an
+    /// owner that keeps the handle at rest beside many others.
+    pub fn forget_reads(&self) {
+        self.reads.take();
     }
     /// Bounded recent and cumulative save-stage wall observations.
     pub fn save_work(&self) -> crate::save::SaveHistory {

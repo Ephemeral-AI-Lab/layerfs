@@ -14,7 +14,8 @@ use crate::lookup;
 use crate::store::{Store, StorePorts};
 use crate::StoreService;
 use layerfs_content::AuthenticatedObjects;
-use layerfs_history::{ContextTarget, HistoryName, LayerStackRecord, NodeId};
+use layerfs_history::{ContextTarget, HistoryName, LayerStackRecord, NodeId, ReadContext};
+use layerfs_persistence::FirstRead;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::sync::Arc;
 
@@ -44,14 +45,7 @@ pub fn snapshot_target(
     args: &SdkValue,
 ) -> Result<(LayerStackRecord, Arc<StorePorts>, Named), SdkRefusal> {
     if let Some((project, name, target)) = context_target(args) {
-        let context = service
-            .store
-            .published(|history| history.read_context(&project, &target))
-            .map_err(crate::lookup::published)?;
-        let stack = context
-            .stack
-            .clone()
-            .ok_or_else(|| crate::lookup::no_project(project.as_str()))?;
+        let (stack, context) = context(service, &project, &target)?;
         let reader = crate::filesystem::root::reader(&service.store, &stack);
         let named = Named {
             name,
@@ -73,6 +67,47 @@ pub fn snapshot_target(
             context: None,
         },
     ))
+}
+
+/// The history context of `target` in `project`, with the project's stack.
+pub fn context(
+    service: &StoreService,
+    project: &HistoryName,
+    target: &ContextTarget,
+) -> Result<(LayerStackRecord, ReadContext), SdkRefusal> {
+    let context = service
+        .store
+        .published(|history| history.read_context(project, target))
+        .map_err(lookup::published)?;
+    let stack = context.stack.clone();
+    let stack = stack.ok_or_else(|| lookup::no_project(project.as_str()))?;
+    Ok((stack, context))
+}
+
+/// What `method` with `args` reads first, for a session's check to bring
+/// along: its history context, else its project.
+pub fn first_read(method: &str, args: &SdkValue) -> Option<FirstRead> {
+    let context = match method {
+        "file.read" | "file.list" | "file.stat" | "file.glob" | "file.grep" | "file.blame" => {
+            context_target(args).map(|(project, _, target)| (project, target))
+        }
+        "branch.list" => named_branch(args),
+        "commit.get" | "commit.list" | "commit.diff" | "file.history" => None,
+        _ => return None,
+    };
+    let project = |name| HistoryName::new(name).map(FirstRead::Project).ok();
+    match context {
+        Some((project, target)) => Some(FirstRead::Context(project, target)),
+        None => args.get_text("project").and_then(project),
+    }
+}
+
+/// The project and target of a list of the one Branch `name`: valid names,
+/// and not `main`, which is a line of Layers.
+pub fn named_branch(args: &SdkValue) -> Option<(HistoryName, ContextTarget)> {
+    let name = (args.get_text("name")).filter(|name| *name != crate::history::MAIN)?;
+    let target = ContextTarget::Branch(HistoryName::new(name).ok()?);
+    Some((HistoryName::new(args.get_text("project")?).ok()?, target))
 }
 
 /// The project and target of a read whose history context one call reads

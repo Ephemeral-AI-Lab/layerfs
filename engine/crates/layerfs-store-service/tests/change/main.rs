@@ -5,6 +5,7 @@ mod copy_at;
 mod cost;
 mod edit_hints;
 mod edit_large_text;
+mod edit_replace;
 mod fs_mode;
 mod guard;
 #[allow(dead_code)]

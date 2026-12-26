@@ -1,0 +1,204 @@
+//! How much one demand of a search asks of a SQLite Store. Every call of a
+//! host worker reads it through one reader, one demand at a time, so the calls
+//! beside a search wait for the demand in progress (#412): of a walk the pages
+//! of one folder, of a grep the texts of the 64 files it gathers. And how
+//! many demands the walk of a search on PostgreSQL makes, each a round trip.
+use crate::support;
+
+use layerfs_content::{
+    compare::{memo::Memo, EntryFacts},
+    filesystem::tree::directory::decode_directory_page,
+    object::inode_leaf::InodeKind,
+    AuthenticatedObjects, ContentResult, ObjectId,
+};
+use layerfs_protocol::sdk::SdkValue;
+use layerfs_store_service::{
+    filesystem::{cache::Cached, root, tree::walk},
+    lookup,
+};
+use std::{cell::Cell, fs, path::Path};
+use support::{Fixture, Work};
+
+/// The work of one search that finds nothing.
+fn search(fixture: &Fixture, method: &str, pattern: &str, path: &str) -> Work {
+    let call = || {
+        fixture.call(
+            method,
+            vec![
+                ("branch", SdkValue::text("main")),
+                ("pattern", SdkValue::text(pattern)),
+                ("path", SdkValue::text(path)),
+            ],
+        )
+    };
+    // The first call leaves what both read above the folders.
+    call();
+    let before = fixture.work();
+    let found = call();
+    assert!(matches!(found.get("items"), Some(SdkValue::List(items)) if items.is_empty()));
+    fixture.since(before)
+}
+
+#[test]
+fn a_demand_of_a_search_holds_one_folder_or_sixty_four_texts() {
+    let fixture = Fixture::new("sdk-search-demands", |source| {
+        for (folder, files) in [("few", 16), ("many", 64)] {
+            fs::create_dir(source.join(folder)).unwrap();
+            for n in 0..files {
+                let text = format!("{folder} {n}\n").repeat(200);
+                fs::write(source.join(format!("{folder}/f{n:02}")), text).unwrap();
+            }
+        }
+        for n in 0..64 {
+            let folder = source.join(format!("tree/d{n:02}"));
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join(format!("leaf{n}")), format!("{n}\n")).unwrap();
+        }
+        3 + 16 + 64 + 2 * 64
+    });
+    let few = search(&fixture, "file.grep", "NEVER_PRESENT", "/few");
+    let many = search(&fixture, "file.grep", "NEVER_PRESENT", "/many");
+    let tree = search(&fixture, "file.glob", "never", "/tree");
+    println!("SDK_SEARCH_DEMANDS few={few:?} many={many:?} tree={tree:?}");
+    // The 48 files more take one inode page more and no demand for texts.
+    assert_eq!(many.object_ids - few.object_ids, 48 + 1);
+    assert_eq!(many.object_batches - few.object_batches, 1);
+    // Each of the 65 folders on its own.
+    assert_eq!((tree.object_ids, tree.object_batches), (72, 71));
+    fixture.cleanup();
+}
+
+/// Counts the demands that go through it.
+struct Counted<'a>(&'a Cached<'a>, Cell<usize>);
+impl AuthenticatedObjects for Counted<'_> {
+    fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+        self.1.set(self.1.get() + 1);
+        self.0.read_canonical_batch(ids)
+    }
+    fn read_canonical_each(&self, ids: &[ObjectId]) -> ContentResult<Vec<ContentResult<Vec<u8>>>> {
+        self.1.set(self.1.get() + 1);
+        self.0.read_canonical_each(ids)
+    }
+}
+
+/// The demands of a wide walk below `path` that ends with its `names`th name:
+/// of each name it meets, those made since the name before, and whether it is
+/// a folder.
+fn walk(fixture: &Fixture, path: &str, names: usize) -> Vec<(usize, bool)> {
+    let store = &fixture.service.store;
+    let stack = lookup::project(store, "installed").unwrap();
+    let (reader, snap) = root::open(store, &stack, "main").unwrap();
+    let cached = Cached::new(&reader).unwrap();
+    let counted = Counted(&cached, Cell::new(0));
+    let memo = Memo::new(&counted);
+    let entry = root::existing(&memo, &snap, path).unwrap();
+    counted.1.set(0);
+    let mut met = Vec::new();
+    let visit = |_: &str, entry: EntryFacts| {
+        met.push((counted.1.take(), entry.value.kind == InodeKind::Directory));
+        Ok(met.len() < names)
+    };
+    walk::walk_excluding(memo, &snap, path, entry, None, true, |_| false, visit).unwrap();
+    assert_eq!(met.len(), names, "{path}");
+    met
+}
+
+/// The levels of pages below the root page of the folder at `path`.
+fn levels(fixture: &Fixture, path: &str) -> u8 {
+    let store = &fixture.service.store;
+    let stack = lookup::project(store, "installed").unwrap();
+    let (reader, snap) = root::open(store, &stack, "main").unwrap();
+    let cached = Cached::new(&reader).unwrap();
+    let entry = root::existing(&cached, &snap, path).unwrap();
+    let page = cached.read_canonical(entry.value.content_root).unwrap();
+    decode_directory_page(&page).unwrap().level()
+}
+
+/// Makes the folder `path` of `files` files, each name of `length` bytes, and
+/// answers how many entries that are.
+fn folder(source: &Path, path: &str, files: usize, length: usize) -> usize {
+    let folder = source.join(path);
+    fs::create_dir_all(&folder).unwrap();
+    for n in 0..files {
+        fs::write(folder.join(format!("{n:0length$}")), "x").unwrap();
+    }
+    1 + files
+}
+
+/// Folders of several directory pages. A walk that ends in the first asks as
+/// often as if there were no other, one that ends in a folder of one page as
+/// often as if all were such, and one that goes on asks for the pages of
+/// several with one demand, not only for the first of each.
+#[test]
+fn a_wide_walk_makes_no_demand_for_the_folders_ahead_alone() {
+    const FOLDERS: usize = 12;
+    const FILES: usize = 400;
+    let fixture = Fixture::new("sdk-walk-demands", |source| {
+        let mut made = 4 + folder(source, "one/a0", FILES, 25);
+        for n in 0..FOLDERS {
+            made += folder(source, &format!("many/a{n:02}"), FILES, 25);
+        }
+        for (path, files) in [("small", 1), ("mixed", FILES)] {
+            for (name, files) in [("a0", 1), ("a1", 1), ("b0", files), ("b1", files)] {
+                made += folder(source, &format!("{path}/{name}"), files, 25);
+            }
+        }
+        made
+    });
+    let demands = |path: &str, names| -> usize {
+        let met = walk(&fixture, path, names);
+        met.iter().map(|(demands, _)| demands).sum()
+    };
+    let (first, alone) = (demands("/many", 2), demands("/one", 2));
+    let (mixed, small) = (demands("/mixed", 4), demands("/small", 4));
+    let all = demands("/many", FOLDERS * (1 + FILES));
+    let each = demands("/one", 1 + FILES);
+    println!("SDK_WALK_DEMANDS first={first} alone={alone} mixed={mixed} small={small} all={all} each={each}");
+    assert_eq!(first, alone);
+    assert_eq!(mixed, small);
+    assert!(2 * all < FOLDERS * each, "{all} for all, {each} for each");
+    fixture.cleanup();
+}
+
+/// A folder of three levels of pages is read alone: a walk that ends in it
+/// asks as often as if no folder came after it.
+#[test]
+fn a_wide_walk_in_a_folder_of_three_levels_makes_no_demand_for_others() {
+    let fixture = Fixture::new("sdk-walk-levels", |source| {
+        let mut made = 2;
+        for (path, behind) in [("last", 0), ("deep", 4)] {
+            made += folder(source, &format!("{path}/a0"), 1, 25);
+            made += folder(source, &format!("{path}/a1"), 1_200, 250);
+            for n in 0..behind {
+                made += folder(source, &format!("{path}/b{n}"), 150, 25);
+            }
+        }
+        made
+    });
+    // Those made for its first file, which is the fourth name.
+    let demands = |path| walk(&fixture, path, 4)[3].0;
+    let (deep, last) = (demands("/deep"), demands("/last"));
+    println!("SDK_WALK_LEVELS deep={deep} last={last}");
+    assert_eq!(levels(&fixture, "/deep/a1"), 2);
+    assert_eq!(deep, last);
+    fixture.cleanup();
+}
+
+/// Between two demands a walk meets the files that one read ahead listed: the
+/// 1,000 of ten folders, as with an eleventh they would be more than 1,024.
+#[test]
+fn a_wide_walk_reads_no_more_than_1024_names_ahead_at_once() {
+    const FOLDERS: usize = 24;
+    let fixture = Fixture::new("sdk-walk-ahead", |source| {
+        let folders = (0..FOLDERS).map(|n| folder(source, &format!("many/a{n:02}"), 100, 25));
+        1 + folders.sum::<usize>()
+    });
+    let (mut files, mut most) = (0, 0);
+    for (demands, folder) in walk(&fixture, "/many", FOLDERS * (1 + 100)) {
+        files = if demands > 0 { 0 } else { files } + usize::from(!folder);
+        most = most.max(files);
+    }
+    println!("SDK_WALK_AHEAD files={most}");
+    assert_eq!(most, 1_000);
+    fixture.cleanup();
+}

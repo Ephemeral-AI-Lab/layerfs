@@ -2,6 +2,7 @@
 #[path = "../support/verify/adversary.rs"]
 mod adversary;
 mod bind_named_fault;
+mod copied_folder;
 mod counts;
 mod edit_large;
 #[allow(dead_code)]
@@ -9,6 +10,7 @@ mod edit_large;
 mod fault_proxy;
 mod kept_markers;
 mod named_refusals;
+mod planned_files;
 mod planned_paths;
 mod recursive_kinds;
 #[path = "../support/verify/round_trips.rs"]

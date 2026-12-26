@@ -1,10 +1,13 @@
 //! The lineage-based ancestry (#353) answers exactly what a walk over the
-//! whole history answers: reachability and merge base on random histories
+//! whole history answers: reachability, merge base and how two nodes stand to
+//! each other (what a merge asks once) on random histories
 //! with forks, Commits, merges (main among the sides) and publishes. Among
 //! several maximal common ancestors both apply the #353 rank.
 use crate::support;
 
-use layerfs_history::{BranchId, HistoryCatalog, HistoryName, LayerId, LayerStackId, NodeId};
+use layerfs_history::{
+    BranchId, HistoryCatalog, HistoryName, LayerId, LayerStackId, NodeId, Relation,
+};
 use layerfs_protocol::sdk::SdkValue;
 use std::cmp::Reverse;
 use std::collections::{HashSet, VecDeque};
@@ -270,8 +273,18 @@ fn random_history(seed: u64) {
         );
         related += usize::from(want && a != b);
         let base = history.merge_base(*a, *b).unwrap();
+        let held = want;
         let (want, maximal) = reference_merge_base(history, *a, *b);
         assert_eq!(base, want, "merge_base({a:?}, {b:?})");
+        let want = if reference_is_ancestor(history, *b, *a) {
+            Relation::LeftHolds
+        } else if held {
+            Relation::RightHolds
+        } else {
+            Relation::Diverged(base)
+        };
+        let relation = history.relation(*a, *b).unwrap();
+        assert_eq!(relation, want, "relation({a:?}, {b:?})");
         criss_cross += usize::from(maximal > 1);
         commit_bases += usize::from(matches!(base, Some(NodeId::Commit(_))));
         checked += 1;

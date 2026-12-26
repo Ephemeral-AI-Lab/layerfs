@@ -174,6 +174,16 @@ pub(crate) fn bind(param: Param, ty: &Type) -> Result<(Bound, u64), BackendError
     })
 }
 
+/// The type a parameter is sent with in a statement run without a prepare,
+/// for which the server named none.
+pub(super) fn type_of(param: &Param) -> Type {
+    match param {
+        Param::I64(_) => Type::INT8,
+        Param::Text(_) | Param::OptionalText(_) => Type::TEXT,
+        Param::Bytes(_) | Param::OptionalBytes(_) => Type::BYTEA,
+    }
+}
+
 trait IntoBound {
     fn into_bound(self) -> (Bound, u64);
 }

@@ -221,20 +221,33 @@ impl StoreService {
         Ok(Self::later(opened, template))
     }
 
+    /// Whether this held PostgreSQL service can serve another call, checked
+    /// in one round trip ([`OpenedStore::postgres_session_current`]) that
+    /// also brings what `next`, the call's method and arguments, reads
+    /// first. `None` for a SQLite service.
+    pub fn postgres_session_current(&self, next: Option<(&str, &SdkValue)>) -> Option<bool> {
+        let first = next.and_then(|(method, args)| crate::families::args::first_read(method, args));
+        self.opened.postgres_session_current(first.as_ref())
+    }
+
     /// Opens the CLI's PostgreSQL read path over one Full-checked session:
     /// one call's (P-A), or a host worker's held read session (P-B), which
-    /// checks `opened.postgres_session_current()` before each later call. There
-    /// is no writer or private Workspace.
+    /// checks [`Self::postgres_session_current`] before each later call. There
+    /// is no writer or private Workspace. The open's check brings what `next`,
+    /// the method and arguments of the call it is opened for, reads first.
     pub fn open_postgres_read_only(
         selection: &layerfs_persistence::PostgresSelection,
         binding: &[u8],
         cursor_key: [u8; 32],
+        next: Option<(&str, &SdkValue)>,
     ) -> Result<Self, OpenRefusal> {
+        let first = next.and_then(|(method, args)| crate::families::args::first_read(method, args));
         let opened = crate::store::open::open_postgres_read_only(
             selection,
             binding,
             cursor_key,
             CACHE_BYTES,
+            first,
         )
         .map_err(open_refusal)?;
         Ok(Self::serving(opened, Overlay::ReadOnly, 0))

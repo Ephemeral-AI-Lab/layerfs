@@ -10,6 +10,7 @@ pub(crate) mod inode_memo;
 pub(crate) mod lengths;
 pub(crate) mod link_counts;
 pub(crate) mod read;
+pub(crate) mod runs;
 pub(crate) mod streams;
 pub(crate) mod walk;
 pub(crate) use batch::BaseFiles;

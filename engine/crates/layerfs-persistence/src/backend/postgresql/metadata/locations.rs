@@ -28,17 +28,21 @@ pub(crate) fn locate(
     Ok(())
 }
 
+/// [`LOCATE`] for a verification, which only needs the first locator and
+/// whether another exists. A missing pack cannot hide a locator. The
+/// independent inventory cursor still visits all rows.
+pub(crate) fn diagnostic_sql() -> String {
+    LOCATE
+        .replace("OFFSET 0) o", "LIMIT 2) o")
+        .replace("o CROSS JOIN LATERAL", "o LEFT JOIN LATERAL")
+        + " ON true"
+}
+
 pub(crate) fn diagnostic_rows(
     tx: &Transaction<'_>,
     ids: &[ObjectId],
 ) -> crate::diagnostic::reader::LocationRows {
-    // Verification only needs the first locator and whether another
-    // exists. A missing pack cannot hide a locator. The independent
-    // inventory cursor still visits all rows.
-    let sql = LOCATE
-        .replace("OFFSET 0", "LIMIT 2")
-        .replace("o JOIN {schema}.pack p", "o LEFT JOIN {schema}.pack p");
-    locate_rows(tx, ids, &sql)?
+    locate_rows(tx, ids, &diagnostic_sql())?
         .into_iter()
         .map(|row| {
             let row = super::super::session::rows::record(&row)?;
@@ -62,8 +66,8 @@ fn locate_rows(
         .map(|id| id.as_bytes().to_vec())
         .collect();
     // Each id finds its row through the unique `object_location_object_id`
-    // key (#1417); `OFFSET 0` keeps that a probe per id rather than a hash of
-    // the whole table.
+    // key (#1417), and that row its pack through the `pack` key; `OFFSET 0`
+    // keeps each a probe per id rather than a scan of the whole table.
     let sql = sql.replace("{schema}", tx.schema);
     tx.typed(&sql, &[&ids], ids.len() as u64 * 40)
         .map_err(Into::into)

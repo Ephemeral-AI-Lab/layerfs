@@ -139,6 +139,23 @@ impl<'a> Memo<'a> {
     }
 }
 
+/// A [`Memo`] for a caller that reads ahead of its need: what the memo does
+/// not hold is read with one result per object
+/// ([`AuthenticatedObjects::read_canonical_each`]), so a provider that
+/// records an object's failure answers it where the object is needed. A
+/// demand with a failed object fails, and none of its reads is held.
+pub struct Ahead<'m, 'a>(pub &'m Memo<'a>);
+
+impl AuthenticatedObjects for Ahead<'_, '_> {
+    fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+        let Self(memo) = self;
+        memo.serve(ids, usize::MAX, |misses, _| {
+            let each = memo.inner.read_canonical_each(misses)?;
+            each.into_iter().collect()
+        })
+    }
+}
+
 impl AuthenticatedObjects for Memo<'_> {
     fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
         self.serve(ids, usize::MAX, |misses, _| {

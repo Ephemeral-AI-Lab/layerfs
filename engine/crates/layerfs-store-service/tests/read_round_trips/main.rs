@@ -12,7 +12,10 @@ mod fault_kill;
 #[allow(dead_code)]
 #[path = "../support/fault/proxy.rs"]
 mod fault_proxy;
+mod guessed_files;
+mod joined_check;
 mod large;
+mod left_caches;
 mod level_chunks;
 mod level_refusals;
 mod lww_load;
@@ -22,4 +25,5 @@ mod marker_scan;
 mod read_sweep_rh;
 #[path = "../support/verify/round_trips.rs"]
 mod rt;
+mod search_ahead;
 mod spec_cases;

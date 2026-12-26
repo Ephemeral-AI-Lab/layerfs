@@ -381,7 +381,7 @@ fn one_directory_rename_within_the_root_is_one_placement_and_no_walk() {
             .bind(ROOT, "renamed", base.top)
     });
     let work = result.counters.validation;
-    assert_eq!((work.placements, work.ancestry_steps), (1, 2));
+    assert_eq!((work.placements, work.ancestry_steps), (1, 1));
     // One point lookup of the new name in the root's base listing.
     assert_eq!(work.directory_pages_read, 1);
     assert_eq!(
@@ -404,7 +404,7 @@ fn one_directory_moved_under_a_fresh_root_directory_is_two_placements_and_no_wal
     });
     let work = result.counters.validation;
     // `sub` walks through the fresh directory to the root: two steps, twice.
-    assert_eq!((work.placements, work.ancestry_steps), (2, 4));
+    assert_eq!((work.placements, work.ancestry_steps), (2, 2));
     assert_eq!(
         (
             work.territory_directories,
@@ -423,7 +423,7 @@ fn one_directory_moved_under_a_stored_directory_lists_only_its_own_subtree() {
             .bind(base.holder, "sub", base.sub)
     });
     let work = result.counters.validation;
-    assert_eq!((work.placements, work.ancestry_steps), (1, 2));
+    assert_eq!((work.placements, work.ancestry_steps), (1, 1));
     // `sub` and `inner` are listed: three files and `inner`, then one file.
     assert_eq!(
         (
@@ -448,7 +448,7 @@ fn a_directory_moved_under_a_fresh_directory_of_a_stored_one_lists_only_its_own_
         },
     );
     let work = result.counters.validation;
-    assert_eq!((work.placements, work.ancestry_steps), (2, 4));
+    assert_eq!((work.placements, work.ancestry_steps), (2, 2));
     assert_eq!(
         (
             work.territory_directories,
@@ -534,7 +534,7 @@ fn one_directory_renamed_with_its_old_name_recreated_walks_nothing() {
         (1, 2, 1)
     );
     // The renamed directory takes no step; the fresh one climbs one, twice.
-    assert_eq!((work.placements, work.ancestry_steps), (2, 2));
+    assert_eq!((work.placements, work.ancestry_steps), (2, 1));
     assert_eq!(
         (
             work.territory_directories,
@@ -607,6 +607,6 @@ fn larger_bases_bound_the_sorted_merge_inode_reads_by_the_branch_fan_out() {
         "a value update costs no validation work at any size"
     );
     let work = rename[0].counters.validation;
-    assert_eq!((work.placements, work.ancestry_steps), (1, 2));
+    assert_eq!((work.placements, work.ancestry_steps), (1, 1));
     assert_eq!((work.territory_directories, work.entries_examined), (0, 0));
 }

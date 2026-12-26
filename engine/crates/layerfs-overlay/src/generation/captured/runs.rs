@@ -14,7 +14,7 @@ const CELL: u64 = CELL_BYTES as u64;
 const RUN: u64 = RUN_BYTES as u64;
 /// Metadata rows after which a job starts no further unit, those of one
 /// shapes-only unit and those of one statement; a fixed bound on each.
-const JOB_ROWS: usize = 64;
+pub(super) const JOB_ROWS: usize = 64;
 
 /// What the units of one job share.
 #[derive(Default)]

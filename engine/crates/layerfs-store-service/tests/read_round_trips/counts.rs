@@ -72,47 +72,51 @@ const NONE: Counts = [0, 0, 0, 0];
 /// - #287 E2: a listing's hidden count looks up the hiding direct-child
 ///   markers' bindings only and reads no hidden child's inode, so
 ///   `hidden.list.dir_100` −2 statements (the inode leaf's read).
+/// - #412: a read finds the caches the last call left: statements
+///   `grep.tree_1k.warm` 59 → 15, `read.small_depth3.warm` 23 → 15,
+///   `list.dir_100.warm` 23 → 15, `glob.tree.warm` 23 → 15,
+///   `stat.depth3.warm` 22 → 15, `stat.depth7.warm` 22 → 15 and 7 cases more.
 const SQLITE: &[Pin] = &[
     // probe stat.root: 39 statements
     pin("stat.root.cold", NONE, [0, 0, 29, 5], NONE),
-    pin("stat.root.warm", NONE, [0, 0, 21, 5], NONE),
+    pin("stat.root.warm", NONE, [0, 0, 15, 5], NONE),
     // probe stat.depth3: 95
     pin("stat.depth3.cold", NONE, [0, 0, 35, 5], NONE),
-    pin("stat.depth3.warm", NONE, [0, 0, 22, 5], NONE),
+    pin("stat.depth3.warm", NONE, [0, 0, 15, 5], NONE),
     // probe stat.depth7: 152
     pin("stat.depth7.cold", NONE, [0, 0, 39, 5], NONE),
-    pin("stat.depth7.warm", NONE, [0, 0, 22, 5], NONE),
+    pin("stat.depth7.warm", NONE, [0, 0, 15, 5], NONE),
     // probe read.small_depth3: 83
     pin("read.small_depth3.cold", NONE, [0, 0, 36, 5], NONE),
-    pin("read.small_depth3.warm", NONE, [0, 0, 23, 5], NONE),
+    pin("read.small_depth3.warm", NONE, [0, 0, 15, 5], NONE),
     // probe read.2000_lines: 68
     pin("read.2000_lines.cold", NONE, [0, 0, 33, 5], NONE),
-    pin("read.2000_lines.warm", NONE, [0, 0, 22, 5], NONE),
+    pin("read.2000_lines.warm", NONE, [0, 0, 15, 5], NONE),
     // probe read.lines_100_200: 66
     pin("read.lines_100_200.cold", NONE, [0, 0, 33, 5], NONE),
-    pin("read.lines_100_200.warm", NONE, [0, 0, 22, 5], NONE),
+    pin("read.lines_100_200.warm", NONE, [0, 0, 15, 5], NONE),
     // probe list.root: 39
     pin("list.root.cold", NONE, [0, 0, 30, 5], NONE),
-    pin("list.root.warm", NONE, [0, 0, 21, 5], NONE),
+    pin("list.root.warm", NONE, [0, 0, 15, 5], NONE),
     // probe list.dir_100: 69
     pin("list.dir_100.cold", NONE, [0, 0, 36, 5], NONE),
-    pin("list.dir_100.warm", NONE, [0, 0, 23, 5], NONE),
+    pin("list.dir_100.warm", NONE, [0, 0, 15, 5], NONE),
     // probe glob.dir_100: 66
     pin("glob.dir_100.cold", NONE, [0, 0, 34, 5], NONE),
-    pin("glob.dir_100.warm", NONE, [0, 0, 22, 5], NONE),
+    pin("glob.dir_100.warm", NONE, [0, 0, 15, 5], NONE),
     // probe glob.tree: 44
     pin("glob.tree.cold", NONE, [0, 0, 43, 5], NONE),
-    pin("glob.tree.warm", NONE, [0, 0, 23, 5], NONE),
+    pin("glob.tree.warm", NONE, [0, 0, 15, 5], NONE),
     // probe grep.one_file_dir: 49
     pin("grep.one_file_dir.cold", NONE, [0, 0, 33, 5], NONE),
-    pin("grep.one_file_dir.warm", NONE, [0, 0, 22, 5], NONE),
+    pin("grep.one_file_dir.warm", NONE, [0, 0, 15, 5], NONE),
     // probe grep.tree_1k: 131
     pin("grep.tree_1k.cold", NONE, [0, 0, 138, 5], NONE),
-    pin("grep.tree_1k.warm", NONE, [0, 0, 59, 5], NONE),
+    pin("grep.tree_1k.warm", NONE, [0, 0, 15, 5], NONE),
     // #1303: `project.stats` of the whole tree (not in the probe), the
     // level walk; the ordered walk took 150 cold, 103 warm (151 hidden).
     pin("stats.tree.cold", NONE, [0, 0, 60, 12], NONE),
-    pin("stats.tree.warm", NONE, [0, 0, 44, 12], NONE),
+    pin("stats.tree.warm", NONE, [0, 0, 37, 12], NONE),
     // Markers present (one `project.hide_path` of /src/d09/f099.txt).
     pin("hidden.stat.depth3.cold", NONE, [0, 0, 35, 5], NONE),
     pin("hidden.list.dir_100.cold", NONE, [0, 0, 34, 5], NONE),
@@ -149,50 +153,61 @@ const SQLITE: &[Pin] = &[
 ///   trip the range read cost: round trips unchanged. `.warm` unchanged.
 /// - #287 E2: the hidden count reads no hidden child's inode (see SQLITE):
 ///   `hidden.list.dir_100` −2 round trips, −2 statements.
+/// - #412: a read finds the caches the last call left: round trips
+///   `grep.tree_1k.warm` 15 → 1, `read.small_depth3.warm` 6 → 1,
+///   `list.dir_100.warm` 6 → 1, `glob.tree.warm` 6 → 1, `stat.depth3.warm` 5
+///   → 1, `stat.depth7.warm` 5 → 1 and 7 cases more.
+/// - #412: a search reads the folders it comes to next together: round trips
+///   `grep.tree_1k.cold` 62 → 33, `glob.tree.cold` 30 → 27.
+/// - #412: a grep reads its files as it comes to them: round trips
+///   `grep.tree_1k.cold` 33 → 32.
+/// - #412: a search counts the names of the folders it reads together before
+///   it lists them, so all ten go together: round trips `grep.tree_1k.cold`
+///   32 → 30, `glob.tree.cold` 27 → 25.
 const POSTGRESQL: &[Pin] = &[
     // probe stat.root: 18 trips
     pin("stat.root.cold", NONE, [1, 16, 10, 0], NONE),
-    pin("stat.root.warm", NONE, [0, 4, 4, 0], NONE),
+    pin("stat.root.warm", NONE, [0, 1, 1, 0], NONE),
     // probe stat.depth3: 50
     pin("stat.depth3.cold", NONE, [1, 22, 16, 0], NONE),
-    pin("stat.depth3.warm", NONE, [0, 5, 5, 0], NONE),
+    pin("stat.depth3.warm", NONE, [0, 1, 1, 0], NONE),
     // probe stat.depth7: 73
     pin("stat.depth7.cold", NONE, [1, 26, 20, 0], NONE),
-    pin("stat.depth7.warm", NONE, [0, 5, 5, 0], NONE),
+    pin("stat.depth7.warm", NONE, [0, 1, 1, 0], NONE),
     // probe read.small_depth3: 38
     pin("read.small_depth3.cold", NONE, [1, 23, 17, 0], NONE),
-    pin("read.small_depth3.warm", NONE, [0, 6, 6, 0], NONE),
+    pin("read.small_depth3.warm", NONE, [0, 1, 1, 0], NONE),
     // probe read.2000_lines: 32
     pin("read.2000_lines.cold", NONE, [1, 20, 14, 0], NONE),
-    pin("read.2000_lines.warm", NONE, [0, 5, 5, 0], NONE),
+    pin("read.2000_lines.warm", NONE, [0, 1, 1, 0], NONE),
     // probe read.lines_100_200: 30
     pin("read.lines_100_200.cold", NONE, [1, 20, 14, 0], NONE),
-    pin("read.lines_100_200.warm", NONE, [0, 5, 5, 0], NONE),
+    pin("read.lines_100_200.warm", NONE, [0, 1, 1, 0], NONE),
     // probe list.root: 18
     pin("list.root.cold", NONE, [1, 17, 11, 0], NONE),
-    pin("list.root.warm", NONE, [0, 4, 4, 0], NONE),
+    pin("list.root.warm", NONE, [0, 1, 1, 0], NONE),
     // probe list.dir_100: 33
     pin("list.dir_100.cold", NONE, [1, 23, 17, 0], NONE),
-    pin("list.dir_100.warm", NONE, [0, 6, 6, 0], NONE),
+    pin("list.dir_100.warm", NONE, [0, 1, 1, 0], NONE),
     // probe glob.dir_100: 30
     pin("glob.dir_100.cold", NONE, [1, 21, 15, 0], NONE),
-    pin("glob.dir_100.warm", NONE, [0, 5, 5, 0], NONE),
+    pin("glob.dir_100.warm", NONE, [0, 1, 1, 0], NONE),
     // probe glob.tree: 23
-    pin("glob.tree.cold", NONE, [1, 30, 24, 0], NONE),
-    pin("glob.tree.warm", NONE, [0, 6, 6, 0], NONE),
+    pin("glob.tree.cold", NONE, [1, 25, 19, 0], NONE),
+    pin("glob.tree.warm", NONE, [0, 1, 1, 0], NONE),
     // probe grep.one_file_dir: 23
     pin("grep.one_file_dir.cold", NONE, [1, 20, 14, 0], NONE),
-    pin("grep.one_file_dir.warm", NONE, [0, 5, 5, 0], NONE),
+    pin("grep.one_file_dir.warm", NONE, [0, 1, 1, 0], NONE),
     // probe grep.tree_1k: 78
-    pin("grep.tree_1k.cold", NONE, [1, 62, 56, 0], NONE),
-    pin("grep.tree_1k.warm", NONE, [0, 15, 15, 0], NONE),
+    pin("grep.tree_1k.cold", NONE, [1, 30, 24, 0], NONE),
+    pin("grep.tree_1k.warm", NONE, [0, 1, 1, 0], NONE),
     // #1303: `project.stats` of the whole tree (not in the probe), the
     // level walk: a chunk of up to 256 folders reads their pages in one
     // demand and their names' inodes in one more, about one chunk per
     // level here. The ordered walk, two demands per folder window, took
     // 92 trips cold (80 statements), 74 warm, 93 hidden.
     pin("stats.tree.cold", NONE, [1, 42, 30, 0], NONE),
-    pin("stats.tree.warm", NONE, [0, 16, 16, 0], NONE),
+    pin("stats.tree.warm", NONE, [0, 13, 13, 0], NONE),
     // Markers present.
     pin("hidden.stat.depth3.cold", NONE, [1, 22, 16, 0], NONE),
     pin("hidden.list.dir_100.cold", NONE, [1, 21, 15, 0], NONE),

@@ -231,8 +231,7 @@ impl BoundWorkspace {
                     owner,
                 )
                 .with_digests(&digests)
-                .with_inode_read_ahead(planned_reads)
-                .with_logical_transitions(planned_reads);
+                .with_inode_read_ahead(planned_reads);
                 if !recording {
                     let attempt =
                         namespace.construct_untimed(policy, &capacities, objects, consumer);

@@ -2,9 +2,9 @@
 //! job is woken by it, and what a job did is counted once, in the totals and
 //! in the receipt of the call that asks for one.
 use crate::{live, support};
-use layerfs_overlay::{DatabaseWork, OverlayError, Publication};
+use layerfs_overlay::{DatabaseWork, OverlayError, Publication, PAGE_ROWS};
 use layerfs_store_service::{store::BoundWorkspace, OwnerClient, OwnerError, ServiceClass};
-use layerfs_vfs::{Operation, Outcome, Route, Time};
+use layerfs_vfs::{Operation, Outcome, OverlayCapturedNamespace, Route, Time};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -136,6 +136,71 @@ fn a_job_is_counted_once_and_a_receipt_holds_that_job_alone() {
         after.hold_ns[general] - before.hold_ns[general],
         receipt.hold_ns
     );
+    workspace.close().unwrap();
+    fixture.cleanup();
+}
+
+/// A captured page is read in short jobs, so that whoever waits for the
+/// Workspace comes in between them. It has the rows that one job would read.
+#[test]
+fn a_captured_page_is_read_in_short_jobs() {
+    const FILES: usize = 600;
+    let fixture = support::Fixture::new("jobs-pages", one_file);
+    fixture.fork("lane");
+    let workspace = live::bind(&fixture, 97, "lane");
+    live::change(&workspace, &[support::Change::Mkdir("/new")]);
+    for file in 0..FILES {
+        let path = format!("/new/n{file:04}");
+        live::change(&workspace, &[support::Change::Create(&path, b"x")]);
+    }
+    let route = workspace.route();
+    let client = fixture.owner.client();
+    let capture = client.capture(route).unwrap();
+    let reader = client.acquire_captured_reader(route, capture, 97).unwrap();
+    let port = client.workspace_client(route).unwrap();
+    let jobs = |read: &mut dyn FnMut()| {
+        let before = general_jobs(&client);
+        read();
+        general_jobs(&client) - before
+    };
+    // The files, their directory and the root; three jobs of at most 256.
+    let all = client.reader_inodes(route, reader, 0, PAGE_ROWS).unwrap();
+    assert_eq!(all.len(), FILES + 2);
+    let read = jobs(&mut || assert_eq!(port.captured_inode_page(reader, 0).unwrap(), all));
+    assert_eq!(read, 3);
+    let after = all[FILES].serial;
+    let read = jobs(&mut || assert_eq!(port.captured_inode_page(reader, after).unwrap().len(), 1));
+    assert_eq!(read, 1, "a page of few rows is one job");
+
+    let all = client.reader_directory_entries(route, reader, None, PAGE_ROWS);
+    let all = all.unwrap();
+    assert_eq!(all.len(), FILES + 1);
+    for (limit, expected) in [(PAGE_ROWS, 3), (512, 2), (128, 1)] {
+        let read = jobs(&mut || {
+            let page = port.captured_directory_entry_page(reader, None, limit);
+            assert_eq!(page.unwrap(), all[..limit.min(all.len())]);
+        });
+        assert_eq!(read, expected, "{limit}");
+    }
+    let new = all
+        .iter()
+        .find_map(|name| name.serial.filter(|_| name.name == b"new"));
+    let new = new.unwrap();
+    let names: Vec<_> = all
+        .iter()
+        .filter(|name| name.parent == new)
+        .cloned()
+        .collect();
+    assert_eq!(names.len(), FILES);
+    let read = jobs(&mut || {
+        let page = port.captured_directory_entries(reader, new, None);
+        assert_eq!(page.unwrap(), names);
+        let page = port.captured_directory_entries(reader, new, Some(names[599].name.clone()));
+        assert!(page.unwrap().is_empty());
+    });
+    assert_eq!(read, 3 + 1);
+    client.release_captured_reader(route, reader).unwrap();
+    client.resolve_failed(route, capture).unwrap();
     workspace.close().unwrap();
     fixture.cleanup();
 }

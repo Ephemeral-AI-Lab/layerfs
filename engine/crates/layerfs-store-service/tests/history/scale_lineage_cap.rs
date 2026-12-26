@@ -240,7 +240,8 @@ fn a_commits_since_the_layer() {
     );
     flat("ancestry", &walks);
     flat("merge", &merges);
-    flat("publish", &publishes);
+    // The first loads what the Store's idle handle keeps for those after it.
+    flat("publish", &publishes[1..]);
     fixture.cleanup();
 }
 

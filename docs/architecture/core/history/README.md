@@ -117,7 +117,8 @@ database. `HistoryCatalogConfig` holds `binding_key` (1–128 bytes, hashed into
 | --- | --- |
 | Point reads | `layer_stack[_named]`, `branch[_named]`, `branch_snapshot`, `commit`, `layer`, `published_layer` (the Layer a Branch's Commit was published as) |
 | Paged reads | `layer_stacks`, `branches`, `commit_history`, `layer_history`, `overwritten` |
-| Ancestry | `merge_base`, `is_ancestor` |
+| Ancestry | `merge_base`, `is_ancestor`; `relation`: which of two nodes holds the other, or their merge base, in one read |
+| Main's publications | `publications`: a window of Layers from one along parents, each with its Branch's name and its Commit's message; a provider without one statement for them answers none, and the caller reads the Layers one by one |
 | Writes | `initialize_layerstack`, `fork`, `commit_branch`, `add_layer`, `add_layer_with_root`, `merge_branch`, `remove_layerstack`, `reserve_inodes` |
 | Lane | `publish_lane`: a `PublishLane` hold released on drop |
 | Facts and hints | `statistics`, `record_init`, `record_bindings`, `bindings_of`, `record_file_digests`, `file_roots` (≤ `FILE_DIGEST_WINDOW` 1,024 pairs) |
@@ -147,7 +148,11 @@ fits 16,208 bytes: at most 90 stacks, 81 Branches, 92 Layers or 3 Commits
 follow Commit parents and second parents, base Layers, Layer parents and
 source Commits, exactly and with no history-size bound; among several best
 common ancestors, the newest Layer ancestry wins, then the deepest first
-parent, then the smallest identity. The provider answers from lineage records
+parent, then the smallest identity. A merge asks both questions at once
+(`relation`): the provider answers them from one snapshot and reads what both
+need once. It asks first whether one side holds the other, which costs the
+same however many Branches were merged before, and looks for a merge base only
+when neither does. The provider answers from lineage records
 ([`records.rs`](../../../../engine/crates/layerfs-persistence/src/history/lineage/records.rs)).
 
 ### Identities

@@ -13,16 +13,34 @@ use layerfs_storage::{
     StoragePolicy,
 };
 use postgres::types::ToSql;
+use std::borrow::Cow;
+
+/// History statement `key` as it is sent in `tx`.
+fn text(tx: &Transaction<'_>, key: &str) -> Result<Cow<'static, str>, BackendError> {
+    Ok(match history::statements::qualified(key) {
+        Some(sql) => Cow::Owned(sql.replace("{s}", tx.schema)),
+        None => Cow::Borrowed(history::statements::statement(key)?),
+    })
+}
 
 impl HistoryStatements for Transaction<'_> {
     fn mechanics(&self) -> &dyn Mechanics {
         self
     }
     fn history(&self, key: &str, params: Vec<Param>) -> Result<Vec<Record>, BackendError> {
-        match history::statements::qualified(key) {
-            Some(sql) => self.query(&sql.replace("{s}", self.schema), params),
-            None => self.query(history::statements::statement(key)?, params),
-        }
+        self.query(&text(self, key)?, params)
+    }
+    fn sends_ahead(&self) -> bool {
+        true
+    }
+    fn history_ahead(
+        &self,
+        statements: Vec<(&'static str, Vec<Param>)>,
+    ) -> Result<(), BackendError> {
+        let texts = statements
+            .into_iter()
+            .map(|(key, params)| Ok((text(self, key)?.into_owned(), params)));
+        self.send_ahead(texts.collect::<Result<_, BackendError>>()?)
     }
     fn history_arrays(
         &self,

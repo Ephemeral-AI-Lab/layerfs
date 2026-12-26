@@ -291,9 +291,10 @@ fn directory_rewrites_are_batched_postgresql() {
     shapes(
         &store,
         Pins {
-            add: (4, 19),
-            again: (4, 24),
-            remove: (4, 16),
+            // #412: a Save's small transactions take one message each: 19, 24 and 16 before.
+            add: (4, 15),
+            again: (4, 20),
+            remove: (4, 14),
         },
     );
 }

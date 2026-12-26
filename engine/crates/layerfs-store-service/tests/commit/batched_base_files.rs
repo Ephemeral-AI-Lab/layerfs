@@ -132,30 +132,34 @@ const HIDDEN: &[Pin] = &[Pin {
 // trip, one statement), its first preparation of the pack and row
 // statements (one trip) and the wave's second flight (one trip). Writer
 // 13 to 16 trips, 25 to 26 statements; construct 9 to 12.
+// #412: a new session prepares what its call sends with its check:
+// `commit.warm` 20 to 18, `commit.metadata` 11 to 10.
+// #412: a Save's small transactions take one message each: `commit.warm` 18 to
+// 13, `commit.metadata` 10 to 8, `commit.edits` 16 to 14.
 const POSTGRESQL: &[Wire] = &[
     Wire {
         scenario: "commit.warm",
         // #1409: the logical count reads the pages the Save carried: 22, 25
-        // before, one trip of it in `logical.count`.
-        writer: [0, 21, 24, 3],
+        // before, one trip of it in `logical.count`. #412: the bindings find
+        // the packs the Save read (`KEPT_READ_BYTES`): 21, 24 before.
+        writer: [0, 13, 26, 2],
         workspace: [0, 0, 0, 0],
         phases: &[
-            ("begin", 3),
-            ("bindings", 1),
-            ("construct", 9),
-            ("finish", 5),
-            ("logical.known", 2),
+            ("begin", 1),
+            ("construct", 8),
+            ("finish", 2),
+            ("logical.known", 1),
             ("publish.fused", 1),
         ],
         wave: 0,
     },
     Wire {
         scenario: "commit.metadata",
-        writer: [0, 11, 17, 2],
+        writer: [0, 8, 20, 2],
         workspace: [0, 0, 0, 0],
         phases: &[
-            ("construct", 2),
-            ("finish", 5),
+            ("construct", 1),
+            ("finish", 3),
             ("logical.count", 3),
             ("publish.fused", 1),
         ],
@@ -163,9 +167,9 @@ const POSTGRESQL: &[Wire] = &[
     },
     Wire {
         scenario: "commit.edits",
-        writer: [1, 16, 26, 3],
+        writer: [1, 14, 29, 3],
         workspace: [0, 3, 3, 0],
-        phases: &[("construct", 12), ("finish", 6), ("publish.fused", 1)],
+        phases: &[("construct", 12), ("finish", 4), ("publish.fused", 1)],
         wave: 3,
     },
 ];

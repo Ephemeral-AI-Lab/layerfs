@@ -6,7 +6,9 @@ use layerfs_content::{
     file::mapping::FILE_STATE_CANONICAL_BYTES, policy::WHOLE_FILE_CANONICAL_OVERHEAD,
 };
 use layerfs_storage::policy::READ_CANONICAL_BYTES_LIMIT;
-use layerfs_store_service::filesystem::cache::{batches, root_bound, ROOTS, ROOT_BYTES};
+use layerfs_store_service::filesystem::cache::{
+    batches, root_bound, wide_batches, ROOTS, ROOT_BYTES, WIDE_BYTES, WIDE_ROOTS,
+};
 
 // The batch bound is well inside the storage reader's demand limit.
 const _: () = assert!(ROOT_BYTES <= READ_CANONICAL_BYTES_LIMIT / 8);
@@ -58,4 +60,34 @@ fn batches_stay_within_their_bounds() {
     assert!(runs.contains(&(4..5)));
     // Many empty files fit the count bound.
     check(&vec![0; 1000]);
+}
+
+/// A grep of a Store that is a round trip away reads up to 256 files in one
+/// demand of 4 MiB, and more of them only within 1 MiB.
+#[test]
+fn wide_batches_hold_no_more_than_fewer_files_did() {
+    let check = |lengths: &[u64]| {
+        let (runs, mut next) = (wide_batches(lengths), 0);
+        for run in &runs {
+            assert_eq!(run.start, next, "runs are consecutive");
+            let bytes: usize = lengths[run.clone()].iter().map(|&l| root_bound(l)).sum();
+            let most = if run.len() > WIDE_ROOTS {
+                WIDE_BYTES
+            } else {
+                ROOT_BYTES
+            };
+            assert!(run.len() == 1 || bytes <= most, "run {run:?}: {bytes}");
+            next = run.end;
+        }
+        assert_eq!(next, lengths.len(), "every file in one run");
+        runs
+    };
+    assert!(check(&[]).is_empty());
+    assert_eq!(check(&vec![100; 1024]).len(), 1, "small files in one");
+    let some = check(&vec![2_500; 1024]);
+    assert!(some[0].len() > WIDE_ROOTS && some.len() == 3, "{some:?}");
+    let larger = check(&vec![10_000; 1024]);
+    assert_eq!(larger[0], 0..WIDE_ROOTS, "past 1 MiB, 256 files");
+    assert!(check(&vec![100_000; 1024])[0].len() < WIDE_ROOTS);
+    check(&[1 << 40, 5, 4 << 20, 3]);
 }

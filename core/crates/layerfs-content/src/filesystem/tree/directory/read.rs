@@ -365,17 +365,19 @@ pub(crate) fn visit_after(
     }
 }
 
-/// Leaf pages one demand of [`visit_serials`] reads: at most 256 KiB of
+/// Leaf pages one demand of [`visit_ahead`] reads: at most 256 KiB of
 /// canonical bytes.
 const LEAVES_AHEAD: usize = 32;
 
-/// Visits the serial of every binding in name order, for a caller that needs
-/// them all: neighbouring leaf pages are read [`LEAVES_AHEAD`] at a time. No
-/// more pages wait than the branches above one leaf name.
-pub fn visit_serials(
+/// Visits the bindings after `after` in name order until the first false, for
+/// a caller that mostly needs them all: neighbouring leaf pages are read
+/// [`LEAVES_AHEAD`] at a time. No more pages wait than the branches above one
+/// leaf name.
+pub(crate) fn visit_ahead(
     reader: &dyn AuthenticatedObjects,
     root: DirectoryRoot,
-    mut each: impl FnMut(u64) -> ContentResult<()>,
+    after: Option<&PathName>,
+    mut each: impl FnMut(&PathName, u64) -> ContentResult<bool>,
 ) -> ContentResult<()> {
     type Page = (ObjectId, Option<(u8, PathName)>);
     let leaf = |page: &Page| matches!(page, (_, Some((0, _))));
@@ -390,13 +392,19 @@ pub fn visit_serials(
         let pages = decoded::pages(reader, &ids, Role::Directory)?;
         for ((_, expected), decoded) in group.iter().zip(pages) {
             let wire = checked_binding(&decoded, expected.as_ref(), None)?;
+            // A row at or before `after` is passed, and so is the page it names.
+            let from = after.map_or(0, |after| {
+                wire.entries.partition_point(|entry| entry.key <= *after)
+            });
             if wire.level == 0 {
-                for entry in &wire.entries {
-                    each(entry.value.expect("directory leaf value"))?;
+                for entry in &wire.entries[from..] {
+                    if !each(&entry.key, entry.value.expect("directory leaf value"))? {
+                        return Ok(());
+                    }
                 }
                 continue;
             }
-            for entry in wire.entries.iter().rev() {
+            for entry in wire.entries[from..].iter().rev() {
                 let child = entry
                     .child
                     .ok_or(ContentError::InvalidRecord("directory child"))?;
@@ -405,6 +413,16 @@ pub fn visit_serials(
         }
     }
     Ok(())
+}
+
+/// Visits the serial of every binding, for a caller that needs them all. The
+/// order is that of the names.
+pub fn visit_serials(
+    reader: &dyn AuthenticatedObjects,
+    root: DirectoryRoot,
+    mut each: impl FnMut(u64) -> ContentResult<()>,
+) -> ContentResult<()> {
+    visit_ahead(reader, root, None, |_, serial| each(serial).map(|()| true))
 }
 
 /// The checks a read applies to one decoded page where it found it: the

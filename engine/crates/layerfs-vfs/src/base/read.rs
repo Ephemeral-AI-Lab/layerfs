@@ -18,7 +18,7 @@ use layerfs_content::{
     AuthenticatedObjects, ContentError, ContentResult, FileView, ObjectId, SharedSlice,
 };
 use layerfs_telemetry::timer::Timing;
-use std::{io::Write, sync::Arc};
+use std::{io::Write, ops::Range, sync::Arc};
 
 /// Directory entries after a looked-up file whose lengths one demand
 /// remembers with its own (#356 F-032), and the files a file's length is
@@ -261,6 +261,33 @@ impl BaseView {
             .take(SIBLING_LENGTHS)
             .collect();
         let _ = self.client.provide_lengths(&roots);
+    }
+    /// The regular files with these inode numbers, in order, their lengths
+    /// remembered, asked for in one demand where they were not. Their rows are
+    /// on the pages the reads of a run come to next. Both only guess: an object
+    /// they cannot read is no failure of the read they are asked for with.
+    fn numbered(&self, numbers: Range<u64>) -> Vec<(u64, ObjectId)> {
+        let client = self.client.guessing();
+        let work = &mut InodeReadWork::default();
+        let mut files = Vec::new();
+        let mut next = numbers.start;
+        while next < numbers.end {
+            let after = next.checked_sub(1);
+            let Ok(rows) = rows_after(client.as_ref(), self.table(), after, work) else {
+                return Vec::new();
+            };
+            let Some((last, _)) = rows.last() else {
+                break;
+            };
+            next = last + 1;
+            let regular = rows.iter().filter(|(serial, value)| {
+                *serial < numbers.end && value.kind == InodeKind::RegularFile
+            });
+            files.extend(regular.map(|(serial, value)| (*serial, value.content_root)));
+        }
+        let roots: Vec<ObjectId> = files.iter().map(|(_, root)| *root).collect();
+        let _ = client.provide_lengths(&roots);
+        files
     }
     fn link_length(&self, value: InodeValue) -> ContentResult<u64> {
         let target = self.client.read_canonical_shared(value.content_root)?;
@@ -510,8 +537,10 @@ impl BaseView {
         length: u32,
     ) -> ContentResult<BaseRead> {
         let batched = if value.kind == InodeKind::RegularFile && offset == 0 && length > 0 {
+            let binding = (self.identity.0, serial);
+            let numbered = |numbers| self.numbered(numbers);
             self.client
-                .sibling_file_root((self.identity.0, serial), value.content_root)?
+                .sibling_file_root(binding, value.content_root, numbered)?
         } else {
             None
         };

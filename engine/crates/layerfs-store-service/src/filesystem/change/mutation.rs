@@ -296,16 +296,12 @@ impl<'a> Mutation<'a> {
     pub fn write(&mut self, path: &str, bytes: &[u8], mode: Option<u32>) -> Result<()> {
         let (serial, existing) = self.target(path, mode)?;
         let same = existing == Some(bytes.len() as u64);
-        let mut changed = !same;
         let mut offset = 0;
         for piece in bytes.chunks(layerfs_protocol::duplex::MAX_PLAINTEXT_BYTES) {
-            changed |= self.put(serial, same, offset, piece)?;
+            self.put(serial, same, offset, piece)?;
             offset += piece.len() as u64;
         }
-        if changed {
-            self.truncate(serial, bytes.len() as u64)?;
-        }
-        Ok(())
+        self.cut(serial, existing, offset)
     }
     /// Writes the file at `path` from `next`'s pieces, read one at a time as
     /// they are needed, so only one piece is held whatever the file's size.
@@ -328,10 +324,7 @@ impl<'a> Mutation<'a> {
                 offset = end;
             }
         }
-        if changed || existing != Some(offset) {
-            self.truncate(serial, offset)?;
-        }
-        Ok(())
+        self.cut(serial, existing, offset)
     }
     /// Writes `piece` at `offset` unless the file, of the same length, holds
     /// it already; true when written. Pieces are at most one record, so a
@@ -368,9 +361,7 @@ impl<'a> Mutation<'a> {
                 offset = end;
             }
         }
-        if changed || existing != offset {
-            self.truncate(target.serial, offset)?;
-        }
+        self.cut(target.serial, Some(existing), offset)?;
         if target.metadata.mode != mode {
             self.set_mode(target.serial, mode)?;
         }
@@ -391,7 +382,12 @@ impl<'a> Mutation<'a> {
         let mode = permitted(path, stat.kind, mode)?;
         self.set_mode(stat.serial, mode)
     }
-    fn truncate(&mut self, serial: u64, size: u64) -> Result<()> {
+    /// Cuts the file to the `size` its writes gave it, when it was longer
+    /// before them; `existing` is `None` for a file they made.
+    pub(super) fn cut(&mut self, serial: u64, existing: Option<u64>, size: u64) -> Result<()> {
+        if existing.is_none_or(|existing| existing <= size) {
+            return Ok(());
+        }
         self.apply(Operation::SetAttributes {
             serial,
             mode: None,

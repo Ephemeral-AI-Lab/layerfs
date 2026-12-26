@@ -638,7 +638,9 @@ frame the worker decodes, `{"change": …}` included (one more level and
 it, fits too). A change larger than a 64
 KiB frame is sent spilled; the worker builds it from its data frames under
 that budget, holding one frame and the value, and refuses one past it
-`InvalidInput` before any effect. The caller checks before sending
+`InvalidInput` before any effect. The Store call of an apply on PostgreSQL
+takes changes ahead, up to 512 KiB of them and the last one whole
+([file changes](../../engine/store-calls/README.md#file-changes)). The caller checks before sending
 anything: it reads the list once (from its regular file or its spool),
 holding one element at a time and measuring it without printing it, and,
 if any change is past the budget, routes the whole call direct (a route,

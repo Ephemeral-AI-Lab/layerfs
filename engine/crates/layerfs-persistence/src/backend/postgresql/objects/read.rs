@@ -18,6 +18,27 @@ fn info(r: &Record) -> Result<PackInfo, BackendError> {
     pack_info(r.get(0)?, r.get(1)?, &r.get::<Vec<u8>>(2)?, r.get(3)?)
 }
 
+/// The pack of `id` for a `LATERAL` join: one probe of the key, whatever size
+/// the table had when the plan was made (`session::prepare`).
+fn pack_by(schema: &str, id: &str) -> String {
+    format!(
+        "(SELECT * FROM {schema}.pack x WHERE x.pack_id={id} \
+         AND (x.pack_id>0 OR to_tsvector('') IS NULL) OFFSET 0)"
+    )
+}
+
+/// The text of [`read`].
+pub(crate) fn read_sql(schema: &str) -> String {
+    let packs = "p.pack_id=ANY((SELECT $1::bigint[])::bigint[]) \
+                 AND (p.pack_id>0 OR to_tsvector('') IS NULL)";
+    format!(
+        "WITH d AS (SELECT count(*) AS n, coalesce(sum(p.length),0) AS total FROM {schema}.pack p WHERE {packs}) \
+         SELECT p.pack_id,p.domain,CASE WHEN octet_length(p.digest)=32 THEN p.digest END,p.length,\
+         CASE WHEN d.n = cardinality($1::bigint[]) AND (d.total <= $2::bigint OR (d.n = 1 AND d.total <= $3::bigint)) AND octet_length(p.body)=p.length AND p.length BETWEEN 32 AND $3::bigint THEN p.body END \
+         FROM {schema}.pack p, d WHERE {packs} ORDER BY p.pack_id"
+    )
+}
+
 pub(crate) fn read(
     tx: &Transaction<'_>,
     ids: &[i64],
@@ -32,13 +53,7 @@ pub(crate) fn read(
     // only when every id is present and their total is within the read
     // budget, so the budget is still checked before any body is read.
     let found = tx.typed(
-        &format!(
-            "WITH d AS (SELECT count(*) AS n, coalesce(sum(length),0) AS total FROM {s}.pack WHERE pack_id = ANY($1::bigint[])) \
-             SELECT p.pack_id,p.domain,CASE WHEN octet_length(p.digest)=32 THEN p.digest END,p.length,\
-             CASE WHEN d.n = cardinality($1::bigint[]) AND (d.total <= $2::bigint OR (d.n = 1 AND d.total <= $3::bigint)) AND octet_length(p.body)=p.length AND p.length BETWEEN 32 AND $3::bigint THEN p.body END \
-             FROM {s}.pack p, d WHERE p.pack_id = ANY($1::bigint[]) ORDER BY p.pack_id",
-            s = tx.schema
-        ),
+        &read_sql(tx.schema),
         &[&ids, &budget, &singleton],
         ids.len() as u64 * 8 + 16,
     )?;
@@ -183,6 +198,18 @@ impl HeldPacks {
     }
 }
 
+/// The text of [`expect`]. The running sum is over the bytes each row would
+/// carry, in the order the packs were announced; a body is fetched only for a
+/// row it admits.
+pub(crate) fn expect_sql(schema: &str) -> String {
+    let pack = pack_by(schema, "i.pack_id");
+    format!(
+        "SELECT {HEAD_COLUMNS} FROM (SELECT q.*,sum(least(q.length,($2::int4)::bigint)) OVER (ORDER BY i.n) AS held \
+         FROM unnest((SELECT $1::bigint[])) WITH ORDINALITY AS i(pack_id,n) \
+         CROSS JOIN LATERAL {pack} q) p WHERE p.held <= $3::bigint"
+    )
+}
+
 /// Reads ahead, in one statement, the rows that scoped reads of `ids` would
 /// each fetch on their own: the packs from the front of `ids` that are not
 /// held yet, in order, as long as their rows together stay within
@@ -208,15 +235,8 @@ pub(crate) fn expect(tx: &Transaction<'_>, ids: &[i64]) -> Result<(), Persistenc
     if ids.is_empty() {
         return Ok(());
     }
-    // The running sum is over the bytes each row would carry, in the order
-    // the packs were announced; a body is fetched only for a row it admits.
     let rows = tx.typed(
-        &format!(
-            "SELECT {HEAD_COLUMNS} FROM (SELECT q.*,sum(least(q.length,($2::int4)::bigint)) OVER (ORDER BY i.n) AS held \
-             FROM unnest($1::bigint[]) WITH ORDINALITY AS i(pack_id,n) JOIN {}.pack q ON q.pack_id=i.pack_id) p \
-             WHERE p.held <= $3::bigint",
-            tx.schema
-        ),
+        &expect_sql(tx.schema),
         &[&ids, &HEAD_BYTES, &AHEAD_BYTES],
         ids.len() as u64 * 8 + 12,
     )?;
@@ -229,6 +249,11 @@ pub(crate) fn expect(tx: &Transaction<'_>, ids: &[i64]) -> Result<(), Persistenc
         }
     }
     Ok(())
+}
+
+/// The text of a scoped or selected read: one pack's descriptor and head.
+pub(crate) fn head_sql(schema: &str) -> String {
+    format!("SELECT {HEAD_COLUMNS} FROM {schema}.pack p WHERE p.pack_id=$1")
 }
 
 /// Exact ranges of one body: the body is stored uncompressed out of line
@@ -248,14 +273,7 @@ fn read_with<T>(
     let pack = match held {
         Some(pack) => pack,
         None => {
-            let mut found = tx.typed(
-                &format!(
-                    "SELECT {HEAD_COLUMNS} FROM {}.pack p WHERE p.pack_id=$1",
-                    tx.schema
-                ),
-                &[&id, &HEAD_BYTES],
-                12,
-            )?;
+            let mut found = tx.typed(&head_sql(tx.schema), &[&id, &HEAD_BYTES], 12)?;
             if found.len() > 1 {
                 return Err(PersistenceError::Malformed);
             }
@@ -335,6 +353,16 @@ pub(crate) fn prefix(
     Ok(Some((length, body)))
 }
 
+/// The text of [`prefixes`].
+pub(crate) fn prefixes_sql(schema: &str) -> String {
+    let pack = pack_by(schema, "i.pack_id");
+    format!(
+        "SELECT p.length,substring(p.body FROM 1 FOR $2) \
+         FROM unnest((SELECT $1::bigint[])) WITH ORDINALITY AS i(pack_id,n) \
+         CROSS JOIN LATERAL {pack} p ORDER BY i.n"
+    )
+}
+
 /// [`prefix`] for several packs in one statement, in `ids` order. A pack that
 /// is absent is an error.
 pub(crate) fn prefixes(
@@ -352,12 +380,7 @@ pub(crate) fn prefixes(
     let limit = i32::try_from(limit).map_err(|_| PersistenceError::Malformed)?;
     let ids = ids.to_vec();
     let rows = tx.typed(
-        &format!(
-            "SELECT p.length,substring(p.body FROM 1 FOR $2) \
-             FROM unnest($1::bigint[]) WITH ORDINALITY AS i(pack_id,n) \
-             JOIN {}.pack p ON p.pack_id=i.pack_id ORDER BY i.n",
-            tx.schema
-        ),
+        &prefixes_sql(tx.schema),
         &[&ids, &limit],
         ids.len() as u64 * 8 + 4,
     )?;
@@ -399,15 +422,11 @@ pub(crate) fn ranges(
     requests: &[(i64, Vec<PackRange>)],
     out: &mut Vec<Vec<Vec<u8>>>,
 ) -> Result<(), PersistenceError> {
-    let rows = range_rows(tx, requests, false)?;
-    if rows.len() != requests.iter().map(|(_, ranges)| ranges.len()).sum() {
-        return Err(PersistenceError::Missing);
-    }
-    let mut rows = rows.into_iter();
+    let mut rows = range_rows(tx, requests, false)?.into_iter();
     for (_, ranges) in requests {
         let mut bodies = Vec::with_capacity(ranges.len());
         for (range, row) in ranges.iter().zip(rows.by_ref()) {
-            let body: Vec<u8> = row.try_get(0).map_err(|e| rows::error(&e))?;
+            let body: Vec<u8> = row.try_get(1).map_err(|e| rows::error(&e))?;
             if body.len() != range.length {
                 return Err(PersistenceError::Malformed);
             }
@@ -426,24 +445,19 @@ pub(crate) fn classified_ranges(
     requests: &[(i64, Vec<PackRange>)],
     reads: &[GroupRead],
 ) -> Result<Vec<ClassifiedRanges>, PersistenceError> {
-    let rows = range_rows(tx, requests, true)?;
-    if rows.len() != requests.iter().map(|(_, ranges)| ranges.len()).sum() {
-        return Err(PersistenceError::Malformed);
-    }
-    let mut rows = rows.into_iter().enumerate();
+    let mut rows = range_rows(tx, requests, true)?.into_iter();
     requests
         .iter()
         .zip(reads)
         .map(|((id, ranges), read)| {
             let mut pack = Ok(Vec::with_capacity(ranges.len()));
-            for (range, (index, row)) in ranges.iter().zip(rows.by_ref()) {
-                let ordinal: i32 = row.try_get(0).map_err(|e| rows::error(&e))?;
-                let pack_id: Option<i64> = row.try_get(1).map_err(|e| rows::error(&e))?;
-                if ordinal as usize != index + 1 || pack_id.is_some_and(|actual| actual != *id) {
+            for (range, row) in ranges.iter().zip(rows.by_ref()) {
+                let body: Option<&[u8]> = row.try_get(1).map_err(|e| rows::error(&e))?;
+                let pack_id: Option<i64> = row.try_get(2).map_err(|e| rows::error(&e))?;
+                if pack_id.is_some_and(|actual| actual != *id) {
                     return Err(PersistenceError::Malformed);
                 }
-                let width: Option<i32> = row.try_get(2).map_err(|e| rows::error(&e))?;
-                let body: Option<&[u8]> = row.try_get(3).map_err(|e| rows::error(&e))?;
+                let width: Option<i32> = row.try_get(3).map_err(|e| rows::error(&e))?;
                 match (pack_id, width, body, &mut pack) {
                     (None, None, None, Ok(_)) => pack = Err(PersistenceError::Missing),
                     (None, Some(_), _, _) | (None, _, Some(_), _) => {
@@ -465,6 +479,8 @@ pub(crate) fn classified_ranges(
 
 pub(crate) type ClassifiedRanges = Result<Vec<Vec<u8>>, PersistenceError>;
 
+/// One row per range of `requests`, in order. A range the reply lacks is
+/// `Missing`, or `Malformed` in a `classified` one, which has a row for each.
 fn range_rows(
     tx: &Transaction<'_>,
     requests: &[(i64, Vec<PackRange>)],
@@ -515,32 +531,76 @@ fn range_rows(
         return Ok(Vec::new());
     }
     let sql = range_query(tx.schema, classified);
-    tx.typed(
+    let rows = tx.typed(
         &sql,
         &[&ids, &starts, &lengths, &firsts, &counts, &from, &count],
         ids.len() as u64 * 24 + total as u64 * 8,
-    )
-    .map_err(Into::into)
+    )?;
+    let rows = rows.into_iter().map(|row| {
+        let ordinal = row.try_get(0).map_err(|e| rows::error(&e))?;
+        Ok((ordinal, row))
+    });
+    placed(rows, total)?.ok_or(match classified {
+        true => PersistenceError::Malformed,
+        false => PersistenceError::Missing,
+    })
+}
+
+/// `rows` in the order of their ordinals, which count from 1 to `total`;
+/// `None` when one is absent. One that comes twice or is out of that range
+/// is `Malformed`.
+pub fn placed<T>(
+    rows: impl Iterator<Item = Result<(i32, T), PersistenceError>>,
+    total: usize,
+) -> Result<Option<Vec<T>>, PersistenceError> {
+    let mut places: Vec<Option<T>> = (0..total).map(|_| None).collect();
+    for row in rows {
+        let (ordinal, row) = row?;
+        let place = usize::try_from(i64::from(ordinal) - 1)
+            .ok()
+            .and_then(|at| places.get_mut(at))
+            .filter(|place| place.is_none())
+            .ok_or(PersistenceError::Malformed)?;
+        *place = Some(row);
+    }
+    Ok(places.into_iter().collect())
 }
 
 /// The multi-range reader's text ([`ranges`]): `OFFSET 0` keeps the span a
 /// value computed once per span row; the ranges are then cut from that value
-/// in memory.
+/// in memory, unless the span is its one range. The other `OFFSET 0` keeps
+/// each span's pack one probe of the `pack` key. Each row has its range's
+/// ordinal first and is sent as it is made: a sort would hold every body of
+/// the reply once more in the server.
 pub(crate) fn ranges_sql(schema: &str) -> String {
     range_query(schema, false)
 }
 
+/// The text of a reply that answers each pack on its own ([`classified_ranges`]).
+pub(crate) fn classified_sql(schema: &str) -> String {
+    range_query(schema, true)
+}
+
 fn range_query(schema: &str, classified: bool) -> String {
     let (columns, join) = if classified {
-        ("k,p.pack_id,octet_length(p.body),", "LEFT JOIN")
+        (",p.pack_id,octet_length(p.body)", "LEFT JOIN")
     } else {
         ("", "JOIN")
     };
+    let arrays = super::super::session::prepare::hidden(&[
+        "$1::bigint[]",
+        "$2::int4[]",
+        "$3::int4[]",
+        "$4::int4[]",
+        "$5::int4[]",
+    ]);
+    let pack = pack_by(schema, "g.pack_id");
     format!(
-        "SELECT {columns}substring(s.span FROM ($6::int4[])[k] FOR ($7::int4[])[k]) \
-         FROM unnest($1::bigint[],$2::int4[],$3::int4[],$4::int4[],$5::int4[]) AS g(pack_id,o,l,first,n) \
-         {join} {schema}.pack p ON p.pack_id=g.pack_id \
+        "SELECT k,CASE WHEN g.n=1 THEN s.span \
+         ELSE substring(s.span FROM ($6::int4[])[k] FOR ($7::int4[])[k]) END{columns} \
+         FROM unnest({arrays}) AS g(pack_id,o,l,first,n) \
+         {join} LATERAL {pack} p ON true \
          CROSS JOIN LATERAL (SELECT substring(p.body FROM g.o FOR g.l) AS span OFFSET 0) s \
-         CROSS JOIN LATERAL generate_series(g.first,g.first+g.n-1) AS k ORDER BY k"
+         CROSS JOIN LATERAL generate_series(g.first,g.first+g.n-1) AS k"
     )
 }

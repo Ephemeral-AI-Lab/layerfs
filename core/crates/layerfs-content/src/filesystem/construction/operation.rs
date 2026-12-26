@@ -349,12 +349,20 @@ fn run_body<'b>(
         check_operation_input(input)?;
     }
     state.begin(input)?;
-    unreachable_parents(input, state)?;
-    let dropped = state.dropped_view(input);
+    if !state.backed() {
+        unreachable_parents(input, state)?;
+    }
     let mut validation = ValidationWork::default();
     let topology = phases.phase("validate", || {
         checked::check_operation(objects.base_reader(), input, state, &mut validation)
     })?;
+    // Validation met every name and refused a directory bound twice. Only where
+    // it met fewer new directories than there are is one left out, and only
+    // then do records say which.
+    if state.backed() && state.parent_left_out() {
+        unreachable_parents(input, state)?;
+    }
+    let dropped = state.dropped_view(input);
     let reader = objects.base_reader();
     let mut counters = FilesystemUpdateCounters {
         validation,
@@ -376,9 +384,9 @@ fn run_body<'b>(
         state.initial_counts(input)?;
     }
     let mut reducer = OperationReducer::new(state, input, &dropped, backing);
-    if !initial {
-        reducer.check_backing_capacity()?;
-        register_values(&mut reducer, input, &dropped)?;
+    if let (false, Some(memory)) = (initial, reducer.memory()) {
+        memory.check_backing_capacity()?;
+        register_values(memory, input, &dropped)?;
     }
     let batch = resources.base_read_batch.min(MAXIMUM_READ_DEMANDS);
     let mut contents = RebuiltRoots::new(state);
@@ -564,19 +572,19 @@ fn run_body<'b>(
                 }
             }
         }
-        Ok(())
+        contents.settle()
     })?;
-    // Keep the reducer's original all-effects-before-values insertion order:
-    // interleaving values with later effects can increase spill quota demands.
-    // Reuse the final parent batch; earlier omitted values are read in bounded
-    // groups rather than retaining a record for every directory in the input.
-    if !initial {
-        let mut contents_iter = contents.rows(input)?;
+    // Only the resident reducer holds the values too. With backed state the
+    // final rows read them, and the rebuilt roots, where an inode is written.
+    if let (false, Some(memory)) = (initial, reducer.memory()) {
+        // Keep the reducer's original all-effects-before-values insertion
+        // order: interleaving values with later effects can increase spill
+        // quota demands. Reuse the final parent batch; earlier omitted values
+        // are read in bounded groups rather than retaining a record for every
+        // directory in the input.
+        let mut rebuilt = contents.resident();
         loop {
-            let wave = contents_iter
-                .by_ref()
-                .take(batch)
-                .collect::<ContentResult<Vec<_>>>()?;
+            let wave = rebuilt.by_ref().take(batch).collect::<Vec<_>>();
             if wave.is_empty() {
                 break;
             }
@@ -589,66 +597,48 @@ fn run_body<'b>(
                 }
             }
             let bases = lookup_many(reader, table, &missing, &mut InodeReadWork::default())?;
-            for (serial, content_root) in &wave {
-                let value = match input.value_for(*serial)? {
+            for (serial, content_root) in wave {
+                let value = match input.value_for(serial)? {
                     Some(value) => Some(value),
                     None => retained_parents
-                        .binary_search(serial)
+                        .binary_search(&serial)
                         .ok()
                         .and_then(|index| retained_bases[index])
                         .or_else(|| {
                             missing
-                                .binary_search(serial)
+                                .binary_search(&serial)
                                 .ok()
                                 .and_then(|index| bases[index])
                         }),
                 };
                 let value = value.ok_or(ContentError::InvalidRecord("directory value missing"))?;
-                reducer.note_value(
-                    *serial,
+                memory.note_value(
+                    serial,
                     InodeValue {
-                        content_root: *content_root,
+                        content_root,
                         ..value
                     },
                 )?;
             }
         }
-    }
-    // Every other supplied value keeps the content root the caller named, unless
-    // this operation rebuilt that inode's own directory.
-    if !initial {
+        // Every other supplied value keeps the content root the caller named,
+        // unless this operation rebuilt that inode's own directory.
         let mut values = input.inodes()?;
         while let Some(update) = values.next_row()? {
-            // Only a directory with a header has a rebuilt root to ask for.
-            let header = input.directory_for(update.serial)?.is_some();
-            if (header && contents.get(update.serial)?.is_some())
-                || dropped.contains(update.serial)?
-            {
-                // A directory this batch drops is not part of the result at all: its
-                // value is never a final row, so it must not enter the reduction.
+            if contents.get(update.serial)?.is_some() || dropped.contains(update.serial)? {
+                // A directory this batch drops is not part of the result at all:
+                // its value is never a final row, so it must not enter the
+                // reduction.
                 continue;
             }
-            if state.backed() && header {
-                // A sealed header declared the rebuilt root already inserted
-                // above. Losing it cannot turn this supplied value into a
-                // metadata-only update or overwrite the constructed root.
-                return Err(ContentError::InvalidRecord(
-                    "filesystem rebuilt root missing",
-                ));
-            }
-            reducer.note_value(update.serial, update.value)?;
+            memory.note_value(update.serial, update.value)?;
         }
     }
     if topology.table.is_some() {
         // Only an update can release descendants: a new filesystem has no base
         // binding to lose, and its root is never released.
         if state.backed() {
-            let (release, reads) = reducer.release_indexed(
-                objects,
-                table,
-                resources.base_read_batch,
-                input.root_serial(),
-            )?;
+            let (release, reads) = reducer.release_indexed(objects, table, input.root_serial())?;
             counters.release = release;
             counters.base_records_read = counters.base_records_read.saturating_add(reads);
         } else {
@@ -703,6 +693,7 @@ fn run_body<'b>(
                 table,
                 resources.base_read_batch.max(1),
                 input.root_serial(),
+                &contents,
             )
         })?;
         let changes = std::iter::from_fn(|| match rows.next_change() {
@@ -795,7 +786,7 @@ fn unreachable_parents(input: &dyn OperationInput, state: &SerialState<'_>) -> C
 }
 
 fn register_values(
-    reducer: &mut OperationReducer<'_, '_, '_, '_>,
+    reducer: &mut ReferenceReducer<'_, '_>,
     input: &dyn OperationInput,
     unreachable: &dyn DroppedParents,
 ) -> ContentResult<()> {

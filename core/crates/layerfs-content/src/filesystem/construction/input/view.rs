@@ -22,6 +22,13 @@ pub(crate) trait OperationInput {
     fn inodes(&self) -> ContentResult<Box<dyn InodeRowSource + '_>>;
     fn new_inodes(&self) -> ContentResult<Box<dyn SerialRowSource + '_>>;
     fn value_for(&self, serial: u64) -> ContentResult<Option<InodeValue>>;
+    /// The typed values of at most 64 serials, in the order asked.
+    fn values_for(&self, serials: &[u64]) -> ContentResult<Vec<Option<InodeValue>>> {
+        serials
+            .iter()
+            .map(|serial| self.value_for(*serial))
+            .collect()
+    }
     fn new_position(&self, serial: u64) -> ContentResult<Option<usize>>;
     fn is_new(&self, serial: u64) -> ContentResult<bool> {
         Ok(self.new_position(serial)?.is_some())
@@ -303,6 +310,9 @@ impl OperationInput for StreamedInput<'_> {
     }
     fn new_position(&self, serial: u64) -> ContentResult<Option<usize>> {
         self.input.new_position(serial)
+    }
+    fn values_for(&self, serials: &[u64]) -> ContentResult<Vec<Option<InodeValue>>> {
+        self.input.values_for(serials)
     }
     fn are_new(&self, serials: &[u64]) -> ContentResult<Vec<bool>> {
         self.input.are_new(serials)

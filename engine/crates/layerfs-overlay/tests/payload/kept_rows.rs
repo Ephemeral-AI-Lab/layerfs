@@ -135,6 +135,49 @@ fn digest() -> Option<[u8; 32]> {
 }
 
 #[test]
+fn the_predecessors_of_a_page_are_answered_with_one_statement_over_their_serials() {
+    let (_temp, db) = opened(223);
+    // Every file but each fifth is put in place of a base file by a rename.
+    let files = 10_000..11_500_u64;
+    let replaced = |serial: u64| (serial % 5 != 0).then_some(serial - 9_000);
+    for serial in files.clone() {
+        apply(
+            &db,
+            Changes {
+                created: Some(serial),
+                inodes: vec![directory(), file(serial, 0)],
+                directory_entries: vec![bound(&format!("n{serial}"), serial)],
+                ..Changes::default()
+            },
+        );
+        if let Some(base) = replaced(serial) {
+            let (from, to) = (format!("n{serial}"), format!("b{base}"));
+            rename_over(&db, serial, &from, base, &to);
+        }
+    }
+    let capture = db.capture().unwrap();
+    let reader = db.acquire_captured_reader(capture, 1).unwrap();
+    // Between the first and the last file asked for lie 819 records, or all
+    // 1,200: more than one page of them.
+    for (step, statements) in [(1, 1), (2, 2), (64, 2)] {
+        let asked: Vec<u64> = files.clone().step_by(step).take(PAGE_ROWS).collect();
+        let before = db.diagnostics();
+        let answer = db.captured_predecessors(reader, &asked).unwrap();
+        let work = db.diagnostics().since(&before);
+        let expected: Vec<_> = asked.iter().map(|serial| replaced(*serial)).collect();
+        assert_eq!(answer, expected, "each {step}. file");
+        let executed = work.statements[StatementKind::Capture as usize].executions;
+        assert_eq!(executed, statements, "each {step}. file");
+    }
+    assert!(db.captured_predecessors(reader, &[]).unwrap().is_empty());
+    assert!(matches!(
+        db.captured_predecessors(reader, &[10_002, 10_001]),
+        Err(OverlayError::Invalid("captured predecessor window"))
+    ));
+    db.release_captured_reader(reader).unwrap();
+}
+
+#[test]
 fn repeated_commits_and_cleanup_leave_no_digest_or_predecessor() {
     let (_temp, db) = opened(221);
     let mut current = BASE;

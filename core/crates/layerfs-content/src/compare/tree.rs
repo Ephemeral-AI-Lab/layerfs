@@ -14,7 +14,9 @@ use super::pages::{difference, DifferenceWork};
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::name::path::PathName;
 use crate::filesystem::root::{FilesystemRoot, FilesystemRootId};
-use crate::filesystem::tree::directory::read::{list_after, visit_after, DirectoryReadWork};
+use crate::filesystem::tree::directory::read::{
+    list_after, lookup_directories, visit_after, DirectoryReadWork,
+};
 use crate::filesystem::tree::inode::read::{lookup_many, InodeReadWork, InodeTable};
 use crate::filesystem::tree::pages::format::{CompactDirectory, CompactInodes};
 use crate::filesystem::tree::pages::DirectoryRoot;
@@ -24,7 +26,7 @@ use crate::object::{AuthenticatedObjects, ObjectId};
 /// Names one listing request returns.
 const LISTING_WINDOW: usize = 256;
 /// At most sixteen name windows (4,096 names) share one batched child-kind lookup.
-const KIND_WINDOW: usize = LISTING_WINDOW * 16;
+pub(super) const KIND_WINDOW: usize = LISTING_WINDOW * 16;
 
 /// One checked root's inode table, decoded once.
 #[derive(Clone, Copy, Debug)]
@@ -94,6 +96,34 @@ impl TreeTable {
             }
             _ => Ok(None),
         }
+    }
+
+    /// The bindings of many names, each in its own directory serial, in
+    /// demand order: one inode wave, then one wave per directory level.
+    pub fn lookups(
+        &self,
+        reader: &dyn AuthenticatedObjects,
+        names: &[(u64, PathName)],
+    ) -> ContentResult<Vec<Option<u64>>> {
+        let mut parents: Vec<u64> = names.iter().map(|(parent, _)| *parent).collect();
+        parents.sort_unstable();
+        parents.dedup();
+        let values = self.values(reader, &parents)?;
+        let mut demands = Vec::with_capacity(names.len());
+        let mut asked = Vec::with_capacity(names.len());
+        for (index, (parent, name)) in names.iter().enumerate() {
+            let value = parents.binary_search(parent).ok().and_then(|at| values[at]);
+            if let Some(value) = value.filter(|value| value.kind == InodeKind::Directory) {
+                demands.push((DirectoryRoot(value.content_root), name.clone()));
+                asked.push(index);
+            }
+        }
+        let mut bound = vec![None; names.len()];
+        let found = lookup_directories(reader, &demands, &mut DirectoryReadWork::default())?;
+        for (index, serial) in asked.into_iter().zip(found) {
+            bound[index] = serial;
+        }
+        Ok(bound)
     }
 }
 
@@ -189,7 +219,9 @@ pub fn inode_differences(
 /// Most changed directories retained for reuse after logical counting.
 /// Larger changes stream bindings from their immutable roots.
 const RETAINED_DIRECTORIES: usize = 4096;
-type ChangedDirectory = (u64, Option<ObjectId>, ObjectId);
+/// A directory whose listing changed: its serial, the listing it had (`None`:
+/// it was not there) and the one it has.
+pub type ChangedDirectory = (u64, Option<ObjectId>, ObjectId);
 
 /// Bounded reuse of the directory changes found during logical counting.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -260,19 +292,17 @@ pub fn new_bindings(
     stream_bindings(reader, left, right, None, visit)
 }
 
-/// Directories one [`directory_bindings`] window reads together: both root
-/// pages of each fit one read-ahead demand.
-pub(crate) const DIRECTORY_WINDOW: usize = 128;
+/// Directories one [`listing_changes`] window reads together: both root pages
+/// of each fit one read-ahead demand.
+pub const DIRECTORY_WINDOW: usize = 128;
 const _: () = assert!(
     DIRECTORY_WINDOW * 2 * crate::filesystem::limits::MAXIMUM_PAGE_BYTES <= 2 * 1024 * 1024
 );
 
 /// The new bindings of every noted directory, as [`new_bindings`] visits
-/// them, in the same order. The directories are taken a window at a time:
-/// the root pages of a window's two listings are read in one demand (#810
-/// F1), and each directory's difference then reads only its deeper changed
-/// pages, with its own read-ahead. A directory the left lacks is compared
-/// with the empty listing: all of its bindings.
+/// them, in the same order, read as [`listing_changes`] reads them. A
+/// directory the left lacks is compared with the empty listing: all of its
+/// bindings.
 pub fn directory_bindings(
     reader: &dyn AuthenticatedObjects,
     directories: &ChangedDirectories,
@@ -337,11 +367,31 @@ fn visit_directories(
     start: Option<(u64, &PathName)>,
     visit: &mut impl FnMut(u64, u64, &PathName) -> ContentResult<()>,
 ) -> ContentResult<()> {
-    let mut work = DifferenceWork::default();
     let first = start.map_or(0, |(parent, _)| {
         directories.partition_point(|entry| entry.0 < parent)
     });
-    for window in directories[first..].chunks(DIRECTORY_WINDOW) {
+    listing_changes(reader, &directories[first..], |parent, name, _, child| {
+        let early = start.is_some_and(|(from, first)| parent == from && name < first);
+        match child {
+            Some(child) if !early => visit(child, parent, name),
+            _ => Ok(()),
+        }
+    })
+}
+
+/// Every name whose binding differs between the two listings of each
+/// directory, as `(parent, name, before, after)`, directory by directory as
+/// they are given. They are taken a window at a time: the root pages of a
+/// window's listings are read in one demand (#810 F1), and each directory's
+/// difference then reads only its deeper changed pages, with its own
+/// read-ahead.
+pub fn listing_changes(
+    reader: &dyn AuthenticatedObjects,
+    directories: &[ChangedDirectory],
+    mut visit: impl FnMut(u64, &PathName, Option<u64>, Option<u64>) -> ContentResult<()>,
+) -> ContentResult<()> {
+    let mut work = DifferenceWork::default();
+    for window in directories.chunks(DIRECTORY_WINDOW) {
         let mut ids = Vec::with_capacity(window.len() * 2);
         for (_, was, now) in window {
             for id in was.iter().chain(std::iter::once(now)) {
@@ -352,13 +402,8 @@ fn visit_directories(
         }
         let held = Held::read(reader, &ids)?;
         for (parent, was, now) in window {
-            binding_changes(&held, *was, Some(*now), &mut work, |name, _, child| {
-                if start.is_some_and(|(from_parent, from_name)| {
-                    *parent == from_parent && name < from_name
-                }) {
-                    return Ok(());
-                }
-                child.map_or(Ok(()), |child| visit(child, *parent, name))
+            binding_changes(&held, *was, Some(*now), &mut work, |name, before, after| {
+                visit(*parent, name, before, after)
             })?;
         }
     }
@@ -367,13 +412,16 @@ fn visit_directories(
 
 /// One window's root pages, read in one demand and kept for the window; any
 /// other page is read from `inner`, one demand per request as asked.
-struct Held<'a> {
+pub(super) struct Held<'a> {
     inner: &'a dyn AuthenticatedObjects,
     pages: HashMap<ObjectId, Vec<u8>>,
 }
 
 impl<'a> Held<'a> {
-    fn read(inner: &'a dyn AuthenticatedObjects, ids: &[ObjectId]) -> ContentResult<Self> {
+    pub(super) fn read(
+        inner: &'a dyn AuthenticatedObjects,
+        ids: &[ObjectId],
+    ) -> ContentResult<Self> {
         let bodies = inner.read_canonical_batch(ids)?;
         if bodies.len() != ids.len() {
             return Err(ContentError::BatchCardinality {

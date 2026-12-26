@@ -3,6 +3,13 @@ use crate::{
     db::{integer, unsigned},
     Capture, CapturedReader, Overlay, OverlayError, OverlayResult, StatementKind,
 };
+/// The limit of a window of sealed rows: 1 to PAGE_ROWS.
+pub(super) fn window(limit: usize) -> OverlayResult<i64> {
+    match limit {
+        1..=crate::PAGE_ROWS => Ok(limit as i64),
+        _ => Err(OverlayError::Invalid("captured window")),
+    }
+}
 impl Overlay {
     /// Acquire before construction/read passes. The exact captured root/floor
     /// are stored, and a lost result can be observed by its request identity.
@@ -77,18 +84,24 @@ impl Overlay {
         }
         Ok(())
     }
-    /// Fixed sealed metadata pages remain valid after install/definite failure.
+    /// At most `limit` sealed inodes, no more than PAGE_ROWS, after serial
+    /// `after`. They remain valid after install/definite failure.
     pub fn reader_inodes(
         &self,
         reader: CapturedReader,
         after: u64,
+        limit: usize,
     ) -> OverlayResult<Vec<crate::Inode>> {
         self.check_captured_reader(reader)?;
         self.query(
             StatementKind::Capture,
-            crate::sql::INODE_CAPTURE,
-            &[&reader.capture.generation.0, &integer(after)?],
-            24,
+            crate::sql::SEALED_INODES,
+            &[
+                &reader.capture.generation.0,
+                &integer(after)?,
+                &window(limit)?,
+            ],
+            32,
             crate::inode::decode,
         )
     }
@@ -116,21 +129,30 @@ impl Overlay {
         )
         .map(|mut rows| rows.pop())
     }
+    /// At most `limit` sealed names, no more than PAGE_ROWS, strictly after
+    /// `after` by directory and name, whiteouts included.
     pub fn reader_directory_entries(
         &self,
         reader: CapturedReader,
         after: Option<(u64, &[u8])>,
+        limit: usize,
     ) -> OverlayResult<Vec<crate::DirectoryEntry>> {
         self.check_captured_reader(reader)?;
+        let limit = window(limit)?;
         let (parent, name) = after.unwrap_or((0, &[]));
         if name.len() > 255 {
             return Err(OverlayError::Invalid("captured name cursor"));
         }
         self.query(
             StatementKind::Capture,
-            crate::sql::DIRECTORY_ENTRY_CAPTURE,
-            &[&reader.capture.generation.0, &integer(parent)?, &name],
-            24 + name.len() as u64,
+            crate::sql::SEALED_NAMES,
+            &[
+                &reader.capture.generation.0,
+                &integer(parent)?,
+                &name,
+                &limit,
+            ],
+            32 + name.len() as u64,
             |r| {
                 Ok(crate::DirectoryEntry {
                     parent: unsigned(r, 0)?,

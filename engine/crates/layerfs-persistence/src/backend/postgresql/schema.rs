@@ -15,7 +15,7 @@
 //! compatibility; `store upgrade` converts versions 3, 4 and 5).
 //! A merge's records never reach the server: they stay in the merging
 //! process and spill to a private local file (`storage/merge_spill.rs`).
-use super::session::{connection::Session, transaction::Transaction};
+use super::session::{connection::Session, first::Ahead, transaction::Transaction};
 use crate::backend::error::BackendError;
 use crate::backend::seam::Param;
 use crate::PostgresCheck;
@@ -202,12 +202,18 @@ pub(crate) struct Checked {
 }
 
 fn meta_columns(s: &str) -> String {
-    meta_columns_probed(s, None)
+    meta_columns_probed(s, None, BACKEND_START)
 }
 
+/// The start of the connection's backend, in microseconds since the epoch.
+const BACKEND_START: &str = "(SELECT (extract(epoch FROM a.backend_start)*1000000)::bigint \
+     FROM pg_catalog.pg_stat_activity a WHERE a.pid=pg_backend_pid())";
+/// In its place on a held session, whose open read it ([`serves_within`]).
+const NO_START: &str = "NULL::bigint";
+
 /// The `history_meta` columns both checks read, then the policy row, the
-/// server's version and the connection's backend (its pid and start, in
-/// microseconds since the epoch; the start is NULL when the session's role
+/// server's version and the connection's backend (its pid and `start`,
+/// [`BACKEND_START`] or none; that is NULL when the session's role
 /// may not see its own login's activity row); `{s}.` names the schema for a statement
 /// outside the search path. `trace_salt` is read through the row's JSON form, so a Store
 /// written before the column existed yields NULL instead of failing the
@@ -215,7 +221,7 @@ fn meta_columns(s: &str) -> String {
 /// When `probe` is given (a writable open), appends a session-scoped
 /// `set_config('layerfs.session_probe', ..., false)` so a second short-lived
 /// probe connection can detect a transaction pooler (#813).
-fn meta_columns_probed(s: &str, probe: Option<&str>) -> String {
+fn meta_columns_probed(s: &str, probe: Option<&str>, start: &str) -> String {
     let probe_col = match probe {
         Some(nonce) => format!(",set_config('layerfs.session_probe','{nonce}',false)"),
         None => String::new(),
@@ -225,9 +231,7 @@ fn meta_columns_probed(s: &str, probe: Option<&str>) -> String {
          h.identity_format,h.schema_version,p.format_profile,p.small_file_threshold_bytes,\
          p.whole_file_delta_max_depth,p.chunk_delta_max_depth,p.metadata_delta_max_depth,\
          p.schema_version,current_setting('server_version'),\
-         substr(to_jsonb(p)->>'trace_salt',3),pg_backend_pid(),\
-         (SELECT (extract(epoch FROM a.backend_start)*1000000)::bigint \
-            FROM pg_catalog.pg_stat_activity a WHERE a.pid=pg_backend_pid()){probe_col} \
+         substr(to_jsonb(p)->>'trace_salt',3),pg_backend_pid(),{start}{probe_col} \
          FROM {s}history_meta h, {s}store_policy p WHERE h.id=1 AND p.id=1"
     )
 }
@@ -237,10 +241,13 @@ fn meta_columns_probed(s: &str, probe: Option<&str>) -> String {
 /// recorded one; with none (a reach check) the recorded binding is returned
 /// for the caller to compare. Every mismatch is `Integrity`, or `Malformed`
 /// for a policy row that does not validate, as the separate reads were.
+/// `ahead` goes in the same message; nothing of it is used when the check
+/// refuses the session.
 pub(crate) fn check(
     session: &Session,
     check: PostgresCheck,
     binding: Option<&[u8]>,
+    ahead: Ahead,
 ) -> Result<Checked, PersistenceError> {
     let s = &session.settings.schema;
     let observational = session
@@ -256,9 +263,9 @@ pub(crate) fn check(
                 "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL search_path TO {s}; \
                  {TABLE_NAMES}; {COLUMNS}; \
                  SELECT h.schema_source,h.schema_definition,{} ; COMMIT",
-                meta_columns_probed("", probe.as_deref())
+                meta_columns_probed("", probe.as_deref(), BACKEND_START)
             );
-            let mut groups = session.simple(&sql, true)?;
+            let mut groups = session.simple(&sql, true, ahead)?;
             if groups.len() != 6 {
                 return Err(BackendError::Integrity.into());
             }
@@ -284,7 +291,8 @@ pub(crate) fn check(
             (row, acquisition)
         }
         PostgresCheck::Light => {
-            let groups = session.simple(&light_sql(s, probe.as_deref()), false)?;
+            let sql = light_sql(s, probe.as_deref(), BACKEND_START);
+            let groups = session.simple(&sql, false, ahead)?;
             light_row(single(groups.into_iter().next().unwrap_or_default())?)?
         }
     };
@@ -292,7 +300,7 @@ pub(crate) fn check(
 }
 
 /// The Light check's one statement over schema `s`.
-fn light_sql(s: &str, probe: Option<&str>) -> String {
+fn light_sql(s: &str, probe: Option<&str>, start: &str) -> String {
     let present = ACQUISITION_TABLES
         .iter()
         .map(|t| format!("(to_regclass('{s}.{t}') IS NOT NULL)::int"))
@@ -300,7 +308,7 @@ fn light_sql(s: &str, probe: Option<&str>) -> String {
         .join("+");
     format!(
         "SELECT octet_length(h.schema_source),{present},{}",
-        meta_columns_probed(&format!("{s}."), probe)
+        meta_columns_probed(&format!("{s}."), probe, start)
     )
 }
 
@@ -319,19 +327,27 @@ fn light_row(row: SimpleQueryRow) -> Result<(SimpleQueryRow, bool), PersistenceE
     Ok((row, acquisition))
 }
 
-/// The Light check on a held session's connection (#819 P-B), its one
-/// round trip answered within `timeout`: what [`check`] with
-/// [`PostgresCheck::Light`] and `binding` reads, or `None` for no answer in
-/// time, a closed connection or any mismatch.
-pub(crate) fn light_within(
+/// Whether a held session (#819 P-B) serves one more call: the Light check
+/// on its connection, one round trip answered within `timeout`, reads what
+/// [`check`] with [`PostgresCheck::Light`] and `binding` does, and `same`
+/// takes it. False for no answer in time, a closed connection or any
+/// mismatch. It runs before every call the
+/// session serves and leaves out the backend's start, which the open read:
+/// the server plans the activity view for longer than all the rest. The
+/// call's own `first` statement travels with it ([`super::session::first`]).
+pub(crate) fn serves_within(
     client: &mut super::session::driver::Driver,
-    schema: &str,
-    binding: &[u8],
+    (schema, binding): (&str, &[u8]),
     timeout: std::time::Duration,
-) -> Option<Checked> {
-    let (row, acquisition) =
-        light_row(client.first_row(&light_sql(schema, None), timeout)?).ok()?;
-    checked(row, acquisition, Some(binding), None).ok()
+    first: Option<super::session::first::First>,
+    same: impl FnOnce(&Checked) -> bool,
+) -> bool {
+    let sql = light_sql(schema, None, NO_START);
+    client.serves(&sql, timeout, first, |row| {
+        let checked = light_row(row)
+            .and_then(|(row, acquisition)| checked(row, acquisition, Some(binding), None));
+        checked.is_ok_and(|checked| same(&checked))
+    })
 }
 
 /// What the check columns of `row` hold, after the two check columns,
@@ -409,12 +425,29 @@ fn refuse_pre_2_0(row: &SimpleQueryRow, at: usize) -> Result<(), BackendError> {
     }
 }
 
-const TABLE_NAMES: &str = "SELECT table_name::text FROM information_schema.tables \
-     WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' ORDER BY table_name";
-const COLUMNS: &str =
-    "SELECT table_name::text, column_name::text, data_type::text, is_nullable::text \
-     FROM information_schema.columns WHERE table_schema = current_schema() \
-     ORDER BY table_name, ordinal_position";
+/// The names of the schema's tables, and the columns of its tables and views:
+/// the rows of `information_schema.tables` and `.columns` for the role, from
+/// the catalog those are views of. An open reads both; the views join a dozen
+/// catalog tables for what it does not ask, a third of all that a first file
+/// read cost the server.
+pub(crate) const TABLE_NAMES: &str = "SELECT c.relname::text FROM pg_catalog.pg_class c \
+     WHERE c.relnamespace=(SELECT oid FROM pg_catalog.pg_namespace WHERE nspname=current_schema()) \
+     AND c.relkind IN ('r','p') AND (pg_has_role(c.relowner,'USAGE') \
+     OR has_table_privilege(c.oid,'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') \
+     OR has_any_column_privilege(c.oid,'SELECT, INSERT, UPDATE, REFERENCES')) ORDER BY c.relname";
+pub(crate) const COLUMNS: &str = "SELECT c.relname::text,a.attname::text,\
+     CASE WHEN b.typelem<>0 AND b.typlen=-1 THEN 'ARRAY' \
+      WHEN b.typnamespace='pg_catalog'::regnamespace THEN format_type(b.oid,NULL) \
+      ELSE 'USER-DEFINED' END,\
+     CASE WHEN a.attnotnull OR (t.typtype='d' AND t.typnotnull) THEN 'NO' ELSE 'YES' END \
+     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid \
+     JOIN pg_catalog.pg_type t ON t.oid=a.atttypid \
+     JOIN pg_catalog.pg_type b ON b.oid=CASE WHEN t.typtype='d' THEN t.typbasetype ELSE t.oid END \
+     WHERE c.relnamespace=(SELECT oid FROM pg_catalog.pg_namespace WHERE nspname=current_schema()) \
+     AND c.relkind IN ('r','v','f','p') AND a.attnum>0 AND NOT a.attisdropped \
+     AND (pg_has_role(c.relowner,'USAGE') \
+     OR has_column_privilege(c.oid,a.attnum,'SELECT, INSERT, UPDATE, REFERENCES')) \
+     ORDER BY c.relname,a.attnum";
 
 fn single(rows: Vec<SimpleQueryRow>) -> Result<SimpleQueryRow, BackendError> {
     let mut rows = rows.into_iter();

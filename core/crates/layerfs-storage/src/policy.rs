@@ -249,6 +249,18 @@ pub const POOLED_VALUE_CACHE_BYTES: usize = 512 * 1024;
 /// cannot go stale within a wave. Visibility is checked before the cache is
 /// consulted, never after (see `encoding::delta::read::Resolver::decode_at`).
 pub const DECODED_GROUP_CACHE_BYTES: usize = 512 * 1024;
+/// Bytes a finished Save leaves of the packs it read, and as many of the
+/// groups it decoded, to the next Save of its handle.
+///
+/// Owner: the Storage handle. Bound: this many bytes of each, the least
+/// recently used released first. Live multiplicity: one per handle whose
+/// owner does not drop them ([`crate::Storage::forget_reads`]): of the Store
+/// service only its one idle handle keeps them, between file calls.
+/// Lifetime: until the next Save, or the reader that continues this one,
+/// takes them; a Save that does not finish drops its own. Small Commits write
+/// against the same few packs again and again. A released body is read again,
+/// so the bound costs work and never correctness.
+pub const KEPT_READ_BYTES: usize = 256 * 1024;
 /// Default pooled-metadata dependency depth.
 pub const DEFAULT_METADATA_DELTA_MAX_DEPTH: u8 = 8;
 /// Canonical bytes one pooled-metadata chain may reconstruct.

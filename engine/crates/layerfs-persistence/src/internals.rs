@@ -13,6 +13,7 @@ pub use crate::backend::postgresql::compact::{
 pub use crate::backend::postgresql::objects::probe::{
     reads as postgresql_reads, Outcome as PostgresReadOutcome, Read as PostgresRead,
 };
+pub use crate::backend::postgresql::objects::read::placed as postgresql_placed;
 pub use crate::backend::postgresql::session::pipeline::{
     Refusal as PipelineRefusal, Reply as PipelineReply, Request as PipelineRequest, UnitStatements,
 };
@@ -121,6 +122,11 @@ pub fn decode_value_block(
     crate::storage::blocks::values::decode(first, last, body)
 }
 
+/// The sum that ends a block's body (`blocks::frame::crc32c`).
+pub fn block_sum(body: &[u8]) -> u32 {
+    crate::storage::blocks::frame::crc32c(body)
+}
+
 /// One binding hint block's hints (`blocks::hints::decode`).
 pub fn decode_hint_block(
     group: i64,
@@ -141,6 +147,91 @@ pub fn postgresql_barrier_key(schema: &str) -> (i32, i32) {
 /// explain its plans and run it against an oracle.
 pub fn postgresql_values_sql(schema: &str) -> String {
     crate::backend::postgresql::metadata::values::values_sql(schema)
+}
+
+/// The two statements of a full open check that read the schema's tables
+/// (`postgresql::schema`), so a test can compare them with the information
+/// schema's views.
+pub fn postgresql_open_texts() -> [&'static str; 2] {
+    use crate::backend::postgresql::schema::{COLUMNS, TABLE_NAMES};
+    [TABLE_NAMES, COLUMNS]
+}
+
+/// Statements that a connection may run by one plan for any values, as the
+/// sessions of a Store send them ([`postgresql_kept_texts`]).
+pub struct KeptTexts {
+    /// The reads by key that show the planner no array, each by a short name.
+    pub reads: Vec<(&'static str, String)>,
+    /// The history's reads of many rows by key, whose values the planner sees.
+    pub history: Vec<(&'static str, String)>,
+    /// What begins the transaction of a publish, a fused Commit or a mount,
+    /// and what each sends in it.
+    pub publish_begin: String,
+    pub publish: Vec<(&'static str, String)>,
+}
+
+/// The [`KeptTexts`] of the Store of `handles`, so a test can explain them.
+pub fn postgresql_kept_texts(handles: &crate::PostgresHandles) -> KeptTexts {
+    use crate::backend::postgresql::{history, metadata, objects, session::prepare::fenced};
+    use metadata::{chains, locations};
+    use objects::{publish, publish_flight, read};
+    let settings = &handles.storage.session.settings;
+    let schema = &settings.schema;
+    let alone = |sql: &str| fenced(&sql.replace("{schema}", schema), schema);
+    let names = ["chains", "chains and packs", "ranges", "values", "packs"];
+    let mut reads: Vec<_> = names
+        .into_iter()
+        .zip(history::mount::reader_texts(schema))
+        .collect();
+    reads.extend([
+        ("locate", alone(locations::LOCATE)),
+        ("locate twice", alone(&locations::diagnostic_sql())),
+        (
+            "chains and base packs",
+            history::mount::with_roots(chains::WHOLE_PACKS, schema),
+        ),
+        ("ranges each", alone(&read::classified_sql(schema))),
+        ("whole packs", alone(&read::read_sql(schema))),
+        ("heads ahead", read::expect_sql(schema)),
+        ("prefixes", read::prefixes_sql(schema)),
+    ]);
+    let named = |key| {
+        let sql = history::statements::arrays(key).or(history::statements::qualified(key));
+        alone(&sql.expect("a shipped statement").replace("{s}", schema))
+    };
+    let names = [
+        "packs", "rows", "head", "hints", "Commit", "line", "new line", "advance", "epoch",
+    ];
+    let mut writes: Vec<_> = names
+        .into_iter()
+        .zip(history::fused::texts(schema))
+        .collect();
+    let mount = history::mount::insert_sql().expect("a shipped statement");
+    writes.extend([
+        ("plain rows", publish::ROWS.to_owned()),
+        ("lists to clear", publish_flight::r5_clear_sql(schema)),
+        ("mount", mount),
+    ]);
+    KeptTexts {
+        reads,
+        history: vec![
+            ("hint blocks", named("hint_blocks_of_groups")),
+            ("newest hint blocks", named("hint_blocks_recent")),
+            ("publications", named("layerstack_publications")),
+            ("Commits by prefix", named("commit_identity_range")),
+            ("Layers by prefix", named("layerstack_identity_range")),
+        ],
+        publish_begin: settings.publish_begin(),
+        publish: writes,
+    }
+}
+
+/// The statements of the Store in `schema` that are sent as a transaction of
+/// one message (`postgresql::session::alone`), so a test can run them outside
+/// of one.
+pub fn postgresql_alone_texts(schema: &str) -> [String; 2] {
+    use crate::backend::postgresql::metadata::allocation::{alone_sql, give_back_sql};
+    [alone_sql(schema), give_back_sql(schema)]
 }
 
 /// One pipelined flight on the session of `handles`

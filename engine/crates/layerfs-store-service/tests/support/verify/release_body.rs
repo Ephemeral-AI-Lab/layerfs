@@ -150,7 +150,9 @@ fn run(rig: &Rig, lost: &mut Lost, name: &str, reverse: bool, target: Option<(u6
 }
 
 /// The release transaction's window positions in a clean flight: the
-/// writer transaction whose requests run the publication statement.
+/// writer transaction whose requests run the publication statement, or the
+/// one message that returns the ordinals alone, with the prepare of its
+/// statement. That message ends in a `COMMIT` that reads its attempt token.
 fn release_positions(run: &Run) -> Vec<u64> {
     let annotated = annotate(&run.window, &run.taps);
     let mut dump = String::new();
@@ -161,7 +163,8 @@ fn release_positions(run: &Run) -> Vec<u64> {
     for (n, (conn, reply)) in annotated.iter().enumerate() {
         dump.push_str(&format!("{n} c{conn} {} {}\n", reply.kind, reply.sql));
         let upper = reply.sql.to_ascii_uppercase();
-        if upper.starts_with("BEGIN")
+        let gives_back = reply.sql.contains("store_policy SET next_ordinal");
+        if (upper.starts_with("BEGIN") || gives_back)
             && current.iter().all(|(_, c)| c != conn)
             && connection.is_none()
         {
@@ -173,11 +176,14 @@ fn release_positions(run: &Run) -> Vec<u64> {
             continue;
         }
         current.push((n as u64, *conn));
-        if reply.sql.contains("inode_value_block") || reply.sql.contains("WITH RECURSIVE src") {
+        let rows = ["inode_value_block", "WITH RECURSIVE src"];
+        if gives_back || rows.iter().any(|text| reply.sql.contains(text)) {
             publishes = true;
         }
         let ends = reply.kind == 'Z'
-            && (upper.trim_end().ends_with("COMMIT") || upper.trim_end().ends_with("ROLLBACK"));
+            && (upper.trim_end().ends_with("COMMIT")
+                || upper.trim_end().ends_with("ROLLBACK")
+                || upper.starts_with("SELECT CURRENT_SETTING('LAYERFS.ATTEMPT'"));
         if ends {
             if publishes && found.is_empty() {
                 found = current.iter().map(|(n, _)| *n).collect();

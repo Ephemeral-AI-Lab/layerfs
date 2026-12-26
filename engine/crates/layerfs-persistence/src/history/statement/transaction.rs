@@ -1,22 +1,82 @@
 //! Shared history transaction facade; backend owns acknowledgement and errors.
 use super::{super::provider::HistoryProvider, bindings::Parameters};
-use crate::backend::seam::Record;
+use crate::backend::seam::{Param, Record};
 use crate::backend::{Column, Engine, HistoryStatements, Mechanics};
 use layerfs_history::HistoryResult;
+use std::{cell::RefCell, collections::HashMap};
+/// A statement [`Transaction::ahead`] announces: its key and parameters.
+pub(crate) type Asked = (&'static str, Vec<Param>);
+/// Answers by statement and parameters.
+type Seen = RefCell<HashMap<(String, Vec<Param>), Vec<Record>>>;
 pub(crate) struct Transaction<'a> {
     backend: &'a dyn HistoryStatements,
+    /// The answers so far, when the caller asked to keep them.
+    seen: Option<Seen>,
 }
 impl<'a> Transaction<'a> {
     pub(crate) fn new(backend: &'a dyn HistoryStatements) -> Self {
-        Self { backend }
+        let seen = None;
+        Self { backend, seen }
+    }
+    /// This read transaction for one question whose parts read the same
+    /// rows: a statement asked again answers what it answered, as it would
+    /// from the transaction's one snapshot. For reads only.
+    pub(crate) fn remembering(&self) -> Self {
+        let seen = Some(Seen::default());
+        Self {
+            backend: self.backend,
+            seen,
+        }
     }
     pub(crate) fn query(&self, key: &str, params: impl Parameters) -> HistoryResult<Vec<Record>> {
-        self.backend
-            .history(key, params.into_params())
-            .map_err(Into::into)
+        let params = params.into_params();
+        let Some(seen) = &self.seen else {
+            return self.backend.history(key, params).map_err(Into::into);
+        };
+        let asked = (key.to_owned(), params);
+        if let Some(rows) = seen.borrow().get(&asked) {
+            return Ok(rows.clone());
+        }
+        let rows = self.backend.history(key, asked.1.clone())?;
+        seen.borrow_mut().insert(asked, rows.clone());
+        Ok(rows)
     }
     pub(crate) fn execute(&self, key: &str, params: impl Parameters) -> HistoryResult<usize> {
         self.query(key, params).map(|r| r.len())
+    }
+    /// Announces the statements the caller asks next, in their order
+    /// ([`HistoryStatements::history_ahead`]). `statements` is built only for
+    /// an engine that then sends them in one message.
+    pub(crate) fn ahead(&self, statements: impl FnOnce() -> Vec<Asked>) -> HistoryResult<()> {
+        if self.backend.sends_ahead() {
+            self.backend.history_ahead(statements())?;
+        }
+        Ok(())
+    }
+    /// Reads `statements` in one message and keeps their answers, for one
+    /// question ([`Self::remembering`]) that asks each of them, but not one
+    /// after the other. Nothing where every statement goes alone.
+    pub(crate) fn learn<I>(&self, statements: impl FnOnce() -> I) -> HistoryResult<()>
+    where
+        I: Iterator<Item = Asked>,
+    {
+        let Some(seen) = self.seen.as_ref().filter(|_| self.backend.sends_ahead()) else {
+            return Ok(());
+        };
+        let mut new: Vec<Asked> = Vec::new();
+        for (key, params) in statements() {
+            let known = seen
+                .borrow()
+                .contains_key(&(key.to_owned(), params.clone()));
+            if !known && !new.contains(&(key, params.clone())) {
+                new.push((key, params));
+            }
+        }
+        self.backend.history_ahead(new.clone())?;
+        for (key, params) in new {
+            self.query(key, params)?;
+        }
+        Ok(())
     }
     /// The same transaction's physical object and metadata access.
     pub(crate) fn mechanics(&self) -> &dyn Mechanics {
@@ -44,8 +104,8 @@ impl HistoryProvider {
         match &self.engine {
             Engine::Sqlite(session) => self
                 .sqlite_read_session(session)
-                .run(false, |b| f(&Transaction { backend: b })),
-            Engine::Postgres(session) => session.run(false, |b| f(&Transaction { backend: b })),
+                .run(false, |b| f(&Transaction::new(b))),
+            Engine::Postgres(session) => session.run(false, |b| f(&Transaction::new(b))),
         }
     }
     /// One read statement in its own snapshot. On PostgreSQL it runs alone,
@@ -59,8 +119,8 @@ impl HistoryProvider {
         match &self.engine {
             Engine::Sqlite(session) => self
                 .sqlite_read_session(session)
-                .run(false, |b| f(&Transaction { backend: b })),
-            Engine::Postgres(session) => session.read_statement(|b| f(&Transaction { backend: b })),
+                .run(false, |b| f(&Transaction::new(b))),
+            Engine::Postgres(session) => session.read_statement(|b| f(&Transaction::new(b))),
         }
     }
     /// Migrate a read to a single autocommit statement without extending the
@@ -73,7 +133,7 @@ impl HistoryProvider {
 
         match &self.engine {
             Engine::Postgres(session) => {
-                session.run_as(Mode::Statement, |b| f(&Transaction { backend: b }))
+                session.run_as(Mode::Statement, |b| f(&Transaction::new(b)))
             }
             Engine::Sqlite(_) => self.read(f),
         }
@@ -90,7 +150,7 @@ impl HistoryProvider {
         match &self.engine {
             Engine::Postgres(session) if session.writable => session
                 .mount_session()?
-                .read_statement(|b| f(&Transaction { backend: b })),
+                .read_statement(|b| f(&Transaction::new(b))),
             _ => self.read_statement(f),
         }
     }
@@ -105,7 +165,7 @@ impl HistoryProvider {
             Engine::Sqlite(session) => {
                 let mut deleted = Vec::new();
                 let written = self.sqlite_write_session(session)?.run(true, |b| {
-                    let tx = Transaction { backend: b };
+                    let tx = Transaction::new(b);
                     // Read and shortened under the writer lane: outside it,
                     // another write could register a listed op again, or miss
                     // one that this write failed to delete.
@@ -124,7 +184,7 @@ impl HistoryProvider {
                 }
                 written
             }
-            Engine::Postgres(session) => session.run(true, |b| f(&Transaction { backend: b })),
+            Engine::Postgres(session) => session.run(true, |b| f(&Transaction::new(b))),
         }
     }
     /// The mark's write: one fixed repeatable-read snapshot on PostgreSQL
@@ -139,8 +199,8 @@ impl HistoryProvider {
         match &self.engine {
             Engine::Sqlite(session) => self
                 .sqlite_write_session(session)?
-                .run(true, |b| f(&Transaction { backend: b })),
-            Engine::Postgres(session) => session.run_snapshot(|b| f(&Transaction { backend: b })),
+                .run(true, |b| f(&Transaction::new(b))),
+            Engine::Postgres(session) => session.run_snapshot(|b| f(&Transaction::new(b))),
         }
     }
 }

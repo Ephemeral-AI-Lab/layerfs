@@ -1,7 +1,8 @@
 //! One call's storage read caches over its Store ports (#352 F-035): the
 //! pack bodies, decoded groups and decode arena a demand leaves behind serve
 //! the call's next demands, instead of each demand starting cold. The caches
-//! keep the storage reader's byte bounds and are dropped with the call.
+//! keep the storage reader's byte bounds; the control reader hands them from
+//! one call to the next, and a call that met a failure leaves none.
 use crate::lookup as args;
 use crate::store::{PortError, StorePorts};
 use layerfs_content::{
@@ -19,7 +20,7 @@ use layerfs_content::{
 use layerfs_protocol::sdk::SdkRefusal;
 use layerfs_storage::ReadCache;
 use std::{
-    cell::{RefCell, RefMut},
+    cell::{Cell, RefCell, RefMut},
     collections::HashMap,
     sync::Arc,
 };
@@ -49,6 +50,8 @@ use std::{
 pub struct Cached<'a> {
     ports: &'a StorePorts,
     cache: RefCell<Option<ReadCache>>,
+    /// Whether a read through the caches failed.
+    spoiled: Cell<bool>,
     directories: RefCell<DirectoryMemo>,
     failed: RefCell<HashMap<ObjectId, ContentError>>,
     lengths: RefCell<HashMap<ObjectId, Result<u64, Arc<PortError>>>>,
@@ -72,6 +75,7 @@ impl<'a> Cached<'a> {
         Ok(Self {
             ports,
             cache: RefCell::new(None),
+            spoiled: Cell::new(false),
             directories: RefCell::new(DirectoryMemo::new(MEMO)),
             failed: RefCell::new(HashMap::new()),
             lengths: RefCell::new(HashMap::new()),
@@ -107,6 +111,9 @@ impl<'a> Cached<'a> {
             .map_err(args::failed)?;
         if each.len() != wanted.len() {
             return Err(args::failed("file length cardinality"));
+        }
+        if each.iter().any(Result::is_err) {
+            self.spoiled.set(true);
         }
         self.lengths
             .borrow_mut()
@@ -221,36 +228,28 @@ impl<'a> Cached<'a> {
         let mut slot = self.cache.borrow_mut();
         let cache = match &mut *slot {
             Some(cache) => cache,
-            empty => {
-                empty.insert(ReadCache::new().map_err(|error| Arc::new(PortError::Storage(error)))?)
-            }
+            empty => empty.insert(
+                ReadCache::over(self.ports.left())
+                    .map_err(|error| Arc::new(PortError::Storage(error)))?,
+            ),
         };
-        demand(cache)
+        demand(cache).inspect_err(|_| self.spoiled.set(true))
     }
 
-    /// The regular files `ids` opened as views, their roots read [`ROOTS`] at
-    /// a time in demands of at most [`ROOT_BYTES`], so their delta chains are
-    /// resolved level by level together instead of file by file. A root's
-    /// canonical size is bounded from its file length, read first: a
-    /// whole-file root is its payload plus a fixed overhead, a chunked or
-    /// empty file's root is its fixed-size state.
-    pub fn roots(
-        &self,
-        ids: &[ObjectId],
-        count: usize,
-    ) -> Result<HashMap<ObjectId, FileView>, SdkRefusal> {
+    /// The regular files `ids` in the batches [`Self::open`] takes, in order:
+    /// each one demand ([`wide_batches`]). A root's canonical size is bounded
+    /// from its file length, read here: a whole-file root is its payload plus
+    /// a fixed overhead, a chunked or empty file's root is its fixed-size
+    /// state.
+    pub fn batched(&self, ids: &[ObjectId]) -> Result<Vec<std::ops::Range<usize>>, SdkRefusal> {
         if ids.is_empty() {
-            return Ok(HashMap::new());
+            return Ok(Vec::new());
         }
         let lengths = self.lengths(ids)?;
         if lengths.len() != ids.len() {
             return Err(args::failed("file length cardinality"));
         }
-        let mut views = HashMap::with_capacity(ids.len());
-        for batch in batches_of(&lengths, count) {
-            self.open(&ids[batch], &mut views)?;
-        }
-        Ok(views)
+        Ok(wide_batches(&lengths))
     }
 
     /// Regular files' lengths through the call's caches (#818 R4).
@@ -273,11 +272,10 @@ impl<'a> Cached<'a> {
         }
     }
 
-    fn open(
-        &self,
-        ids: &[ObjectId],
-        views: &mut HashMap<ObjectId, FileView>,
-    ) -> Result<(), SdkRefusal> {
+    /// The regular files `ids` opened as views, in order, their roots read in
+    /// one demand, so their delta chains are resolved level by level together
+    /// instead of file by file.
+    pub fn open(&self, ids: &[ObjectId]) -> Result<Vec<FileView>, SdkRefusal> {
         let canonical = crate::telemetry::timed("sdk.lines", |timing| {
             timing
                 .child("content.read")
@@ -287,13 +285,18 @@ impl<'a> Cached<'a> {
         if canonical.len() != ids.len() {
             return Err(args::failed("root cardinality"));
         }
-        for (id, canonical) in ids.iter().zip(canonical) {
-            views.insert(
-                *id,
-                FileView::from_canonical(*id, canonical).map_err(args::content)?,
-            );
+        ids.iter()
+            .zip(canonical)
+            .map(|(id, canonical)| FileView::from_canonical(*id, canonical).map_err(args::content))
+            .collect()
+    }
+}
+
+impl Drop for Cached<'_> {
+    fn drop(&mut self) {
+        if let (Some(cache), false) = (self.cache.take(), self.spoiled.get()) {
+            self.ports.leave(cache.into_kept());
         }
-        Ok(())
     }
 }
 
@@ -301,10 +304,16 @@ impl<'a> Cached<'a> {
 /// of the storage reader's per-demand limit, so a batch holds little.
 pub const ROOTS: usize = 64;
 pub const ROOT_BYTES: usize = 4 * 1024 * 1024;
-/// A wide window's files and roots a demand at most (#818 R6): where the
-/// Store pays a round trip per demand (PostgreSQL), `file.grep` lets
-/// [`ROOT_BYTES`] decide, up to this many.
+/// Files `file.grep` gathers at most before it reads them, [`ROOT_BYTES`] a
+/// demand, where a demand costs a round trip (PostgreSQL). It begins with
+/// [`ROOTS`], all it takes elsewhere, then takes four times as many each
+/// time: a page that is full early has read few files past its last line.
+pub const GATHERED: usize = 1_024;
+/// Folders a count's walk reads together (#1303), and files whose roots one
+/// demand of a grep reads up to [`ROOT_BYTES`]; more files only within
+/// [`WIDE_BYTES`].
 pub const WIDE_ROOTS: usize = 256;
+pub const WIDE_BYTES: usize = 1024 * 1024;
 
 /// The most canonical bytes a regular file's root of `length` has.
 pub fn root_bound(length: u64) -> usize {
@@ -318,15 +327,26 @@ pub fn root_bound(length: u64) -> usize {
 /// most [`ROOTS`] files and [`ROOT_BYTES`] of bounded root bytes, except a
 /// single file over that bound, which goes alone.
 pub fn batches(lengths: &[u64]) -> Vec<std::ops::Range<usize>> {
-    batches_of(lengths, ROOTS)
+    runs(lengths, |files, bytes| files > ROOTS || bytes > ROOT_BYTES)
 }
 
-/// [`batches`] of at most `count` files each.
-pub fn batches_of(lengths: &[u64], count: usize) -> Vec<std::ops::Range<usize>> {
+/// [`batches`] for a Store that is a round trip away: of any number of files,
+/// at most [`ROOT_BYTES`] for the first [`WIDE_ROOTS`] of a run and
+/// [`WIDE_BYTES`] with more.
+pub fn wide_batches(lengths: &[u64]) -> Vec<std::ops::Range<usize>> {
+    runs(lengths, |files, bytes| match files > WIDE_ROOTS {
+        true => bytes > WIDE_BYTES,
+        false => bytes > ROOT_BYTES,
+    })
+}
+
+/// Consecutive runs of files, by their lengths, each ending before the file
+/// with which its count and its root bytes would be `over`.
+fn runs(lengths: &[u64], over: impl Fn(usize, usize) -> bool) -> Vec<std::ops::Range<usize>> {
     let (mut runs, mut from, mut bytes) = (Vec::new(), 0, 0usize);
     for (at, &length) in lengths.iter().enumerate() {
         let size = root_bound(length);
-        if at > from && (at - from == count || bytes.saturating_add(size) > ROOT_BYTES) {
+        if at > from && over(at - from + 1, bytes.saturating_add(size)) {
             runs.push(from..at);
             (from, bytes) = (at, 0);
         }
@@ -396,6 +416,7 @@ impl AuthenticatedObjects for Cached<'_> {
                     }
                     Err(error) => {
                         failed.insert(id, error.object_demand());
+                        self.spoiled.set(true);
                     }
                 }
             }

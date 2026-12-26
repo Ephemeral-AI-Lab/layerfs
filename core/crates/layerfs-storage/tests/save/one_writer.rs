@@ -190,6 +190,9 @@ fn asked_after(first: Option<bool>) -> (u64, String) {
         assert_eq!(save(&objects).reused, u64::from(loses));
         let read_back = storage.diagnostics().read_back;
         assert_eq!(read_back > 0, loses, "{read_back} records read back");
+        // Not counted here: the packs a Save leaves to the next one
+        // (`kept_reads.rs`), which a new handle has not.
+        storage.forget_reads();
     }
     let before = storage.diagnostics();
     let mut objects = Vec::new();

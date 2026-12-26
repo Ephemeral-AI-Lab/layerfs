@@ -76,16 +76,22 @@ since another opener can retain WAL frames.
 
 A PostgreSQL read service (`StoreService::open_postgres_read_only`) holds
 one Full-checked read-only session and no writer. The host worker may keep
-it open between CLI reads (#819 P-B); `OpenedStore::postgres_session_current`
+it open between CLI reads (#819 P-B); `StoreService::postgres_session_current`
 runs the Light check in one round trip and answers whether the session
 still serves the Store it opened (binding, catalog id, schema version,
-generation and policy) before it serves another call. The host worker also
+generation and policy) before it serves another call. It is given that call
+and brings what the call asks for first, in the same round trip: a file
+read's history context, else its project. The check alone decides; the
+answer to that read is waited for on the same session, however long it
+takes. The host worker also
 keeps writable PostgreSQL services (`StoreService::open_postgres`) open
 between CLI writes (#819 P-B writes); for one of those the same check runs
 on its writer session, and its readers check themselves when used.
-The writable open prepares the writer's create statements in one flight
-(`prepare_sdk_writes`, #818 W4), once per held service; the read service
-sends no writes and prepares none. The read service's Store has no writer,
+The first file-changing call of such a service prepares what its writer
+sends for a change of files in one flight (`prepare_sdk_writes`, #818 W4),
+once per held service; a write that changes no file (`branch.*`,
+`project.hide_path`) prepares none of it, and the read service sends no
+writes. The read service's Store has no writer,
 but its session pays a round trip per demand, so its reads plan as a
 PostgreSQL writer's Store plans them (`Store::batched_reads`, #818 R/H).
 
@@ -97,13 +103,14 @@ StoreService::open_direct(store, binding, cursor_key, template)
        validated read-only control reader
        writer opens on the first mutation or explicit writer maintenance
        overlay owner starts at the first file-changing call
-StoreService::bind / bind_named (the first file-changing call only)
-  Owner::start(template, pager 4096 KiB, namespaces 64)
-                                            -> that call fails "overlay template: .."
 StoreService::open_postgres(selection, binding, cursor_key, template)
   1 open_store_observed(PostgreSQL)         writer, shared readers
-  2 OpenedStore::prepare_sdk_writes          one flight (#818 W4)
        overlay owner starts at the first file-changing call
+StoreService::bind / bind_named (the first file-changing call only)
+  1 OpenedStore::prepare_sdk_writes         PostgreSQL: one flight (#818 W4)
+                                            -> that call fails "prepare sdk writes: .."
+  2 Owner::start(template, pager 4096 KiB, namespaces 64)
+                                            -> that call fails "overlay template: .."
 ```
 
 The overlay owner and its template file start at the first file-changing call
@@ -130,7 +137,7 @@ See [SQLite open](../store/sqlite.md) and
 | Field or constant | Meaning | Source |
 | --- | --- | --- |
 | `CALLS` = 64 | Private Workspaces one open Store binds at once (per `StoreService`, not per process): the admission of the SDK binding's concurrent Workspace binds (the Node front end runs a thread per call); `bind` refuses `Failed` with `Capacity: …` at the limit. | [`service.rs`](../../../../engine/crates/layerfs-store-service/src/service.rs) |
-| `CACHE_BYTES` = 16 MiB | The Store's shared immutable-object cache, as large as the VFS needs for sequential read-ahead (`READ_AHEAD_CACHE`); speculative small-file sibling prefetches are capped in its probation segment (`<= 4 MiB`, `1/4` of the allowance) and sibling-group metadata at `<= 1 MiB` (`1/16`); it fills only as calls read. | same |
+| `CACHE_BYTES` = 16 MiB | The Store's shared immutable-object cache, as large as the VFS needs for sequential read-ahead (`READ_AHEAD_CACHE`); speculative small-file sibling prefetches use its free room and keep at most `1/4` of it (4 MiB) once it is full, and sibling-group metadata is capped at `<= 1 MiB` (`1/16`); it fills only as calls read. | same |
 | `PAGER_KIB` = 4096 | Each private overlay's page cache, so one write window's transaction does not spill. | same |
 | `retained` | Private Workspaces whose Commit outcome is uncertain, kept with their failure until `close`. | same |
 | `opened` | The Store plus writer and reader SQL observations (`SqlSessions::totals`, `diagnostics`). | [`open.rs`](../../../../engine/crates/layerfs-store-service/src/store/open.rs) |
@@ -161,12 +168,15 @@ byte lengths is refused, since no route sends them
 `fs.apply` with its content or changes pulled from a `methods::Source`
 (#819 S2.2, the host worker's streamed writes). `Source::next` returns the
 next change and `Source::piece` the next piece of a write marked
-`streamed: true`. The call holds one change and one piece at a time. The
-source returns `None` only after its whole input was received, so an input
-that stops early is a refusal at that point, the private Workspace is closed
-and nothing commits. A refused change stops pulling: the rest of the input
-is never read. Without a source a `streamed: true` write is `InvalidInput`.
-Other methods ignore the source and run as `methods::call`.
+`streamed: true`. The call holds one change and one piece at a time; an
+`fs.apply` on PostgreSQL takes the next ones together, to plan their reads:
+at most 128 changes and 512 KiB with the contents among them, the last one
+whole ([`change/ahead.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/ahead.rs)).
+The source returns `None` only after its whole input was received, so an
+input that stops early is a refusal at that point, the private Workspace is
+closed and nothing commits. A refused change stops pulling: input the call
+has not taken is never read. Without a source a `streamed: true` write is
+`InvalidInput`. Other methods ignore the source and run as `methods::call`.
 
 **Refusal order.** A method reads each argument just before the engine step
 that first uses it; an argument needed only after a lookup travels as
@@ -184,9 +194,10 @@ files::commit(service, project, branch, changes, message)
   resolve  only when the bind cannot run by name or refused before reading:
            project, branch argument, "main" -> ReadOnly, Branch by name
   hidden   bound node's serial + markers kept by the bind; else read them
-  plan     PostgreSQL, listed changes: before each 1,024 (PLAN_PATHS),
-           their paths' base reads level by level, one page demand + one
-           inode wave; streamed changes are not planned
+  plan     PostgreSQL: before each 1,024 listed changes (PLAN_PATHS), or
+           those a streamed call took together, their paths' base reads
+           level by level, one page demand + one inode wave; then one demand
+           for the lengths of the files named, one for the contents read
   change   Mutation per change, in order; first refusal stops, {index}
   commit   commit_captured_via(message, CommitVia::Files)
            head moved -> merged in the same Save; conflict -> Conflict
@@ -197,8 +208,8 @@ files::commit(service, project, branch, changes, message)
 | Change | Fields | Effect | Source |
 | --- | --- | --- | --- |
 | `write` | `path`, `content` or `bytes`, `mode?` | Replace bytes; a new file is 0o644, an existing one keeps its mode. Applied in pieces of `MAX_PLAINTEXT_BYTES` (65,519); an equal piece is not rewritten. | [`change/mutation.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/mutation.rs) |
-| `write`, streamed | `path`, `streamed: true`, `mode?` | The same, its bytes from the source (`Mutation::write_stream`). Its length is known only at the end: a piece within the old length is compared while every byte before it was equal; after the first difference the rest is written; the file is truncated to the streamed length when anything differed. | same |
-| `edit` | `path`, `oldText`, `newText` | Replace the one occurrence; scans and shifts in 128 KiB windows (`READ_WINDOW`). `NoMatch`, `AmbiguousMatch`, `Binary`, `NotFile`. | [`change/edit.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/edit.rs) |
+| `write`, streamed | `path`, `streamed: true`, `mode?` | The same, its bytes from the source (`Mutation::write_stream`). Its length is known only at the end: a piece within the old length is compared while every byte before it was equal; after the first difference the rest is written; a file that was longer is cut to the streamed length. | same |
+| `edit` | `path`, `oldText`, `newText` | Replace the one occurrence. A text of at most one window (`READ_WINDOW`, 128 KiB) is read once, to search it and to show the changed lines, and what changed is written once; a longer file is searched and its tail shifted window by window. The time of the search grows with the file's length only, however long `oldText` is and however often it nearly occurs. `NoMatch`, `AmbiguousMatch`, `Binary`, `NotFile`. | [`change/edit.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/edit.rs) |
 | `mkdir` | `path`, `mode?` | Create with missing parents; `mode` default 0o755, parents 0o755. | [`change/mutation.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/mutation.rs) |
 | `chmod` | `path`, `mode` | Set permission bits. | same |
 | `rm`, `cp`, `mv` | `path` / `from`, `to` | Recursive remove; recursive copy keeping hard links; one rename. Overlap and an existing `to` are refused. | [`change/recursive.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/recursive.rs) |
@@ -216,8 +227,8 @@ matches and checking for binary data. Replace-all keeps the offsets for
 rewriting and skips line counting.
 
 On `NoMatch`, [closest.rs](../../../../engine/crates/layerfs-store-service/src/filesystem/change/closest.rs)
-borrows the current edit's [preview](../../../../engine/crates/layerfs-store-service/src/filesystem/change/preview.rs)
-if present. Its single [VFS read](../../../../engine/crates/layerfs-vfs/src/operations/file/read.rs)
+borrows the text the [edit](../../../../engine/crates/layerfs-store-service/src/filesystem/change/edit.rs)
+holds to show its changed lines, if any. Its single [VFS read](../../../../engine/crates/layerfs-vfs/src/operations/file/read.rs)
 is limited to 128 KiB, even though the text comparison limit is 1 MiB.
 There is no further Store read. For 6–256 Unicode scalar values,
 the edit distance limit *k* is one fifth of the length rounded down, at
@@ -237,7 +248,10 @@ file are refused ([`change/run.rs`](../../../../engine/crates/layerfs-store-serv
 Recursive walks hold one directory page per level and take the page's
 kinds in one demand (`SourceView::kinds`: the overlay's own inodes, then one
 `BaseView::values` inode lookup for the rest; no metadata or length, #818
-W5); the copy still stats each entry it copies. The copy's hard-link
+W5); the copy still stats each entry it copies. On PostgreSQL it first
+brings the lengths and contents of the page's files that come next
+together, one batch at a time (`BaseView::provide_next`). The copy's
+hard-link
 map lives in the private overlay's indexed operation records (kind
 `0x53444b43`), not in memory. Each change runs as short locked jobs on the
 private overlay; serials come from the Store's pooled reservation
@@ -291,11 +305,17 @@ read first, but it might have read only paths that answer, and then
 refused or applied itself. A fault can therefore move a failure to an
 earlier change, or replace a change's later refusal; the plan is read once
 and never retried (an order change approved by the owner, 2026-11-27).
-SQLite plans nothing. Nor does a streamed call (`Changes::Streamed`, the
-host worker's streamed writes): a plan needs the window's paths ahead, and
-a stream gives one change at a time, so each streamed change walks its own
-paths with per-level reads. Answers are the same; only its round trips on
-PostgreSQL differ.
+SQLite plans nothing. A streamed call (`Changes::Streamed`, the host
+worker's streamed writes) plans the changes its source took together
+(`Source::ahead`) before the first of them; a lost input among them refuses
+the call only when it comes to that place. After the walks the plan sends
+two more demands for the base files at those paths
+(`BaseView::provide_files`): one for the lengths not yet remembered, and one
+for the contents of those a change reads (an edit, a patch, a copy, a
+streamed write), as many as fit one batch (4 MiB, at most a quarter of the
+cache's allowance); the others are read by the change that needs them. A
+path at or below one that an earlier change of the plan names is left out,
+because that change decides what is there.
 
 **Binding by name.** A call on a named Branch other than `main` without
 `expected` or `unchangedSince` binds through `Store::bind_named_private`: on PostgreSQL the
