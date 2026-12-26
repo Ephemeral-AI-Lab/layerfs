@@ -54,7 +54,8 @@ fn reads(handles: &PostgresHandles) -> Result<(), PersistenceError> {
     let (mut rows, mut chains) = (Vec::new(), Default::default());
     let storage = &handles.storage;
     storage.locate_chains(&[id], &mut rows, &mut chains)?;
-    storage.locate_chains_with_all_packs(&[id], &[], &mut rows, &mut chains, &mut Vec::new())?;
+    let packs = &mut Vec::new();
+    storage.locate_chains_with_all_packs(&[id], &[], &mut rows, &mut chains, packs, None)?;
     match storage.inode_values(&[7], &mut Vec::new()) {
         Err(PersistenceError::Missing) | Ok(()) => Ok(()),
         Err(error) => Err(error),

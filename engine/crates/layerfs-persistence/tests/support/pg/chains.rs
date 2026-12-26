@@ -13,7 +13,7 @@ use layerfs_persistence::{PostgresHandles, PostgresSelection, SqlWork};
 use layerfs_storage::{
     encoding::{delta::read::ChainBases, DecompressionWorkspace, PackCache},
     location::{ObjectLocation, SignatureRow, Source},
-    Diagnostics, Storage, StorageError, StoragePolicy, StorageResult,
+    Diagnostics, KeptReads, Storage, StorageError, StoragePolicy, StorageResult,
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -468,6 +468,19 @@ pub fn cold_read(
     storage.set_strict_hints(strict);
     let before = handles.diagnostics().unwrap();
     let read = storage.reader().unwrap().read_objects(ids);
+    let after = handles.diagnostics().unwrap();
+    (read, Cost::of(&before, &after, &storage.diagnostics()))
+}
+
+/// [`cold_read`] as a mount's reader demands it, strict about hints.
+pub fn mounted_read(
+    handles: &PostgresHandles,
+    ids: &[ObjectId],
+) -> (StorageResult<Vec<Vec<u8>>>, Cost) {
+    let storage = Storage::new(handles.storage.clone()).unwrap();
+    storage.set_strict_hints(true);
+    let before = handles.diagnostics().unwrap();
+    let read = storage.read_kept(&mut KeptReads::new(), ids, usize::MAX);
     let after = handles.diagnostics().unwrap();
     (read, Cost::of(&before, &after, &storage.diagnostics()))
 }

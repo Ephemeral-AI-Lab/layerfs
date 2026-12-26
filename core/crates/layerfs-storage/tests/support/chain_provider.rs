@@ -12,18 +12,25 @@ use layerfs_storage::{
         PackDomain, SignatureRow,
     },
     pack::layout,
-    policy::{StoragePolicy, DEPENDENCY_PACK_CACHE_BYTES, GROUP_READ_BYTES, PACK_LIMIT},
+    policy::{
+        located_group_bytes, StoragePolicy, DEPENDENCY_PACK_CACHE_BYTES, GROUP_READ_BYTES,
+        PACK_LIMIT,
+    },
     port::*,
     Storage,
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
 
 type Edit = Box<dyn FnMut(&mut LocatedChains) + Send>;
 type Step = Box<dyn FnOnce() + Send>;
 type ClassifiedFault = Result<Vec<(i64, PersistenceError)>, PersistenceError>;
+/// One pack's groups a joined locate lends: the pack, where they start in it
+/// and their bytes.
+pub type Lent = (i64, usize, Vec<u8>);
+type EditLent = Box<dyn FnMut(&mut Vec<Lent>) + Send>;
 
 /// Chains follow the `base` the memory engine stored with each published row.
 pub struct ChainProvider {
@@ -48,6 +55,8 @@ pub struct ChainProvider {
     pub chains: bool,
     /// The `batched_chain_reads` knob.
     pub batched: bool,
+    /// The catalog generation the provider names, if it does.
+    pub generation: Option<u64>,
     /// The roots of every chain locate, in call order.
     pub asked: Mutex<Vec<Vec<ObjectId>>>,
     /// Runs before the next publication, as another writer would.
@@ -63,6 +72,11 @@ pub struct ChainProvider {
     /// Joined locates return the whole eligible packs their rows name that
     /// are not resident, as the PostgreSQL provider does.
     pub joined: bool,
+    /// A read's joined locate also lends the groups its FULL chunks lie in,
+    /// as PostgreSQL does: one run of a pack all of whose rows are FULL.
+    pub carries: bool,
+    /// Rewrites what a read's joined locate lends before it is lent.
+    pub edit_lent: Mutex<Option<EditLent>>,
     /// The resident list of every joined locate, in call order.
     pub residents: Mutex<Vec<Vec<i64>>>,
     /// Every pack whose body it sent, by any read or a joined locate.
@@ -82,6 +96,7 @@ impl ChainProvider {
             classified_fault: Mutex::new(None),
             chains: true,
             batched: false,
+            generation: None,
             asked: Mutex::new(Vec::new()),
             before_publish: Mutex::new(None),
             fail_locate: Mutex::new(None),
@@ -89,6 +104,8 @@ impl ChainProvider {
             fail_pack: Mutex::new(None),
             gone: Mutex::new(None),
             joined: false,
+            carries: false,
+            edit_lent: Mutex::new(None),
             residents: Mutex::new(Vec::new()),
             sent: Mutex::new(Vec::new()),
         }
@@ -138,16 +155,23 @@ impl ChainProvider {
             let body = pack.body.as_ref().clone();
             return PersistedPack::authenticate(pack.info, body).map(GroupReadAnswer::Whole);
         }
-        let mut bodies: Vec<Vec<u8>> = read
-            .ranges
-            .iter()
-            .map(|range| pack.body[range.offset..range.offset + range.length].to_vec())
-            .collect();
+        // A range that reaches past its body comes back short.
+        let mut bodies = Vec::new();
+        for range in &read.ranges {
+            let end = pack.body.len().min(range.offset + range.length);
+            let bytes = pack.body.get(range.offset..end).unwrap_or_default();
+            if bytes.len() < range.length && !read.short {
+                return Err(PersistenceError::Malformed);
+            }
+            bodies.push(bytes.to_vec());
+        }
         if let Some((pack, at)) = *self.corrupt_range.lock().unwrap() {
             for (range, body) in read.ranges.iter().zip(&mut bodies) {
                 let inside = range.offset <= at && at < range.offset + range.length;
                 if pack == read.pack.pack_id && inside {
-                    body[at - range.offset] ^= 0x5a;
+                    if let Some(byte) = body.get_mut(at - range.offset) {
+                        *byte ^= 0x5a;
+                    }
                 }
             }
         }
@@ -197,6 +221,66 @@ impl ChainProvider {
             total += info.length;
             self.sent.lock().unwrap().push(info.pack_id);
             bodies.push(PersistedPack::authenticate(info, body.as_ref().clone())?);
+        }
+        Ok(())
+    }
+    /// Sends what the reply to a locate of `roots` objects carries.
+    fn lend(
+        &self,
+        roots: usize,
+        rows: &[LocatedObject],
+        resident: &[i64],
+        groups: GroupTaker<'_>,
+    ) -> Result<(), PersistenceError> {
+        if !self.carries {
+            return Ok(());
+        }
+        let state = self.inner.state.lock().unwrap();
+        let mut wanted: BTreeMap<i64, (BTreeSet<usize>, bool)> = BTreeMap::new();
+        for row in rows {
+            let group = (row.pack.pack_id, row.location.group_number);
+            if groups.held.contains(&group) {
+                continue;
+            }
+            let (numbers, full) = wanted
+                .entry(row.pack.pack_id)
+                .or_insert((BTreeSet::new(), true));
+            numbers.insert(row.location.group_number);
+            *full &= row.location.base.is_none();
+        }
+        let (mut lent, mut total) = (Vec::new(), 0);
+        for (id, (numbers, full)) in wanted {
+            let body = &state.packs[&id].body;
+            let header = layout::parse_header(body).unwrap();
+            let (low, high) = (*numbers.first().unwrap(), *numbers.last().unwrap());
+            if header.lane != layout::PackLane::Chunk
+                || !full
+                || resident.contains(&id)
+                || numbers.len() != high - low + 1
+            {
+                continue;
+            }
+            let views = layout::directory_group_views(body, header).unwrap();
+            let (start, end) = (views[low].start, views[high].end);
+            total += end - start;
+            if total > located_group_bytes(roots) {
+                break;
+            }
+            lent.push((id, start, body[start..end].to_vec()));
+        }
+        if let Some(edit) = self.edit_lent.lock().unwrap().as_mut() {
+            edit(&mut lent);
+        }
+        for (id, offset, bytes) in &lent {
+            let pack = &state.packs[id];
+            let header = layout::parse_header(&pack.body).unwrap();
+            self.sent.lock().unwrap().push(*id);
+            groups.groups.push(LocatedGroups {
+                pack: pack.info,
+                directory: pack.body[..header.body_offset].to_vec(),
+                offset: *offset,
+                bytes: bytes.clone(),
+            });
         }
         Ok(())
     }
@@ -290,8 +374,12 @@ impl PackPersistence for ChainProvider {
         rows: &mut Vec<LocatedObject>,
         chains: &mut LocatedChains,
         bodies: &mut Vec<PersistedPack>,
+        groups: Option<GroupTaker<'_>>,
     ) -> Result<(), PersistenceError> {
         self.locate_chains(roots, rows, chains)?;
+        if let Some(groups) = groups {
+            self.lend(roots.len(), rows, resident, groups)?;
+        }
         self.joined_packs(rows, resident, true, bodies)
     }
     fn read_groups(
@@ -312,6 +400,9 @@ impl PackPersistence for ChainProvider {
     fn batched_chain_reads(&self) -> bool {
         self.batched
     }
+    fn captured_locator_generation(&self) -> Option<u64> {
+        self.generation
+    }
     fn read_groups_classified(
         &self,
         reads: &[GroupRead],
@@ -324,7 +415,17 @@ impl PackPersistence for ChainProvider {
             if let Some(error) = self.fail_read.lock().unwrap().take() {
                 return Err(error);
             }
-            out.extend(reads.iter().map(|read| self.group_answer(read)));
+            // As PostgreSQL's: a pack of another length than its descriptor's
+            // fails whole, whatever its read asks for.
+            let whole = |read: &GroupRead| {
+                let state = self.inner.state.lock().unwrap();
+                let pack = state.packs.get(&read.pack.pack_id);
+                pack.is_none_or(|pack| pack.body.len() == read.pack.length)
+            };
+            out.extend(reads.iter().map(|read| match whole(read) {
+                true => self.group_answer(read),
+                false => Err(PersistenceError::Malformed),
+            }));
             if self.reverse {
                 out.reverse();
             }

@@ -194,6 +194,8 @@ pub(super) fn since(after: Diagnostics, before: Diagnostics) -> Diagnostics {
         joined_pack_locates: after.joined_pack_locates - before.joined_pack_locates,
         joined_packs: after.joined_packs - before.joined_packs,
         joined_pack_bytes: after.joined_pack_bytes - before.joined_pack_bytes,
+        located_group_packs: after.located_group_packs - before.located_group_packs,
+        located_group_bytes: after.located_group_bytes - before.located_group_bytes,
         pack_read_bytes: after.pack_read_bytes - before.pack_read_bytes,
         pack_write_bytes: after.pack_write_bytes - before.pack_write_bytes,
         pooled_packs: after.pooled_packs - before.pooled_packs,

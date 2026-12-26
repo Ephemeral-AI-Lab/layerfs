@@ -16,6 +16,13 @@ struct Entry {
     )>,
     touched: Cell<u64>,
 }
+impl Entry {
+    /// One group of a chunk pack, retained by itself.
+    fn is_chunk_group(&self) -> bool {
+        self.unit
+            .is_some_and(|(header, _)| header.lane == crate::pack::layout::PackLane::Chunk)
+    }
+}
 /// Actual body-cache work over one owning reader/save lifetime.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PackCacheWork {
@@ -55,9 +62,35 @@ impl PackCache {
     pub fn contains_key(&self, id: &i64) -> bool {
         self.entries.contains_key(&(*id, None))
     }
-    /// Pack IDs with any retained body or group.
+    /// Pack IDs with any retained body or group, except those of which only
+    /// chunk groups are retained ([`Self::chunk_groups`]).
     pub(crate) fn resident_ids(&self) -> impl Iterator<Item = i64> + '_ {
-        self.entries.keys().map(|(pack, _)| *pack)
+        let other = self.entries.iter().filter(|(_, e)| !e.is_chunk_group());
+        other.map(|((pack, _), _)| *pack)
+    }
+    /// The chunk groups retained by themselves, as (pack, group) in order.
+    pub(crate) fn chunk_groups(&self) -> impl Iterator<Item = (i64, usize)> + '_ {
+        let chunks = self.entries.iter().filter(|(_, e)| e.is_chunk_group());
+        chunks.filter_map(|((pack, group), _)| Some((*pack, (*group)?)))
+    }
+    /// Keeps a chunk group a locate carried, as [`Self::admit_groups`] keeps one
+    /// that a group read returned.
+    pub(crate) fn keep_carried(
+        &mut self,
+        source: &dyn crate::location::Source,
+        info: crate::location::PackInfo,
+        number: usize,
+        group: crate::encoding::GroupSlice<'_>,
+    ) -> StorageResult<()> {
+        self.check_descriptor(info)?;
+        let before = self.work;
+        let body = group.bytes.to_vec();
+        self.admit_unit(info, number, group.header, group.view, body)?;
+        source.note_pack_evictions(
+            self.work.evictions - before.evictions,
+            self.work.evicted_bytes - before.evicted_bytes,
+        );
+        Ok(())
     }
 
     /// Borrows an immutable retained body and records its recency.

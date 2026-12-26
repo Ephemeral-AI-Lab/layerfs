@@ -1,4 +1,5 @@
 //! Bounded pack publication, reads and allocation over one PostgreSQL session.
+use super::super::metadata::chains::Joined;
 use super::super::session::{
     connection::Session,
     transaction::{Mode, Transaction},
@@ -46,7 +47,7 @@ impl PostgresStorage {
         roots: &[ObjectId],
         rows: &mut Vec<LocatedObject>,
         chains: &mut LocatedChains,
-        joined: Option<(&[i64], &mut Vec<PersistedPack>, bool)>,
+        joined: Option<Joined<'_, '_>>,
         unpacked: Option<&mut Vec<ObjectId>>,
     ) -> Result<(), PersistenceError> {
         rows.clear();
@@ -224,7 +225,13 @@ impl PackPersistence for PostgresStorage {
         bodies: &mut Vec<PersistedPack>,
     ) -> Result<(), PersistenceError> {
         bodies.clear();
-        self.locate_root_packs(roots, rows, chains, Some((resident, bodies, false)), None)
+        let joined = Joined {
+            resident,
+            bodies,
+            read: false,
+            groups: None,
+        };
+        self.locate_root_packs(roots, rows, chains, Some(joined), None)
     }
     fn locate_chains_with_all_packs(
         &self,
@@ -233,9 +240,16 @@ impl PackPersistence for PostgresStorage {
         rows: &mut Vec<LocatedObject>,
         chains: &mut LocatedChains,
         bodies: &mut Vec<PersistedPack>,
+        groups: Option<GroupTaker<'_>>,
     ) -> Result<(), PersistenceError> {
         bodies.clear();
-        self.locate_root_packs(roots, rows, chains, Some((resident, bodies, true)), None)
+        let joined = Joined {
+            resident,
+            bodies,
+            read: true,
+            groups,
+        };
+        self.locate_root_packs(roots, rows, chains, Some(joined), None)
     }
     /// The same statements as `locate_chains`; a located root whose pack row
     /// is gone is listed in `unpacked` instead of refusing the call (#818 H5).
@@ -253,7 +267,8 @@ impl PackPersistence for PostgresStorage {
     /// returned bytes, through the multi-range `substring` reader
     /// (`objects::read::ranges`): a ranged read's ranges, and a whole read's
     /// body as one range, authenticated against the descriptor it named.
-    /// Answers come in request order; an absent pack is `Missing`.
+    /// Answers come in request order; an absent pack is `Missing`, whatever
+    /// its read takes ([`GroupRead::short`]).
     fn read_groups(
         &self,
         reads: &[GroupRead],
@@ -288,8 +303,9 @@ impl PackPersistence for PostgresStorage {
                 })
                 .collect();
             let mut bodies = Vec::new();
-            self.session
-                .read_immutable(|tx| super::read::ranges(tx, &requests, &mut bodies))?;
+            self.session.read_immutable(|tx| {
+                super::read::ranges_or_short(tx, &requests, |at| rest[at].short, &mut bodies)
+            })?;
             for (read, mut body) in rest[..take].iter().zip(bodies) {
                 out.push(match read.ranges.is_empty() {
                     true => GroupReadAnswer::Whole(PersistedPack::authenticate(

@@ -91,7 +91,7 @@ impl<'a> Reader<'a> {
         };
         if kept.iter().all(Option::is_none) {
             return self.rebuilt(state, |state| {
-                state.read(workspace, source, &capacities, ids, budget)
+                state.read(workspace, source, &capacities, ids, budget, false)
             });
         }
         let missing: Vec<ObjectId> = (ids.iter().zip(&kept))
@@ -112,7 +112,7 @@ impl<'a> Reader<'a> {
             let left = limit.saturating_sub(held);
             let read = self
                 .rebuilt(state, |state| {
-                    state.read(workspace, source, &capacities, &missing, left)
+                    state.read(workspace, source, &capacities, &missing, left, false)
                 })
                 .map_err(|error| match error {
                     StorageError::CapacityExceeded {
@@ -282,12 +282,14 @@ impl Storage {
             &self.capacities(),
             ids,
             budget,
+            false,
         )?))
     }
     /// [`Reader::canonical_lengths`] for any reader of this Storage: it
     /// keeps no caches of its own.
     pub fn canonical_lengths(&self, ids: &[ObjectId]) -> StorageResult<Option<Vec<usize>>> {
         super::length::canonical(self, ids, true, |_| None)
+            .inspect_err(|error| self.source.doubt(ids, error))
     }
     /// [`Reader::file_lengths`] through caller-kept caches, so a length's
     /// state object can come from a pack the caller's demands already hold.
@@ -307,20 +309,37 @@ impl Storage {
     }
     /// [`Self::read_kept`], each object carrying the identity its bytes were
     /// hashed to in this read, as [`Reader::read_objects_within_verified`].
+    /// A mount's own demand: it keeps what it is given, so these objects'
+    /// locators are the first to make room for others. The chunk groups it
+    /// needs may come with its locate ([`crate::port::LocatedGroups`]). No
+    /// other read asks for them: a Save's session is every Workspace's.
     pub fn read_kept_verified(
         &self,
         kept: &mut KeptReads,
         ids: &[ObjectId],
         budget: usize,
     ) -> StorageResult<Vec<VerifiedObject>> {
+        let objects = self.read_through(kept, ids, budget, true)?;
+        self.source.spend_locators(ids, kept.0.packs());
+        Ok(objects)
+    }
+    fn read_through(
+        &self,
+        kept: &mut KeptReads,
+        ids: &[ObjectId],
+        budget: usize,
+        carries: bool,
+    ) -> StorageResult<Vec<VerifiedObject>> {
         let mut workspace = Decoder::new()?;
-        kept.0.read(
+        let read = kept.0.read(
             &mut workspace,
             &self.source,
             &self.capacities(),
             ids,
             budget,
-        )
+            carries,
+        );
+        read.inspect_err(|error| self.source.doubt(ids, error))
     }
     /// A captured construction demand can pair two ready, bounded ordinal
     /// reads through its existing read-only Store session.
@@ -348,11 +367,14 @@ impl Storage {
         let _locators = self
             .source
             .scoped_locators(Some(LocatorMode::Record(locators.clone())));
-        self.read_kept_verified(kept, ids, budget)
+        self.read_through(kept, ids, budget, false)
     }
     /// [`Reader::file_lengths`] through kept caches and a fresh arena.
     pub fn lengths_kept(&self, kept: &mut KeptReads, ids: &[ObjectId]) -> StorageResult<Vec<u64>> {
-        super::length::read(self, ids, |states| self.read_kept(kept, states, usize::MAX))
+        let lengths = super::length::read(self, ids, |states| {
+            Ok(bytes(self.read_through(kept, states, usize::MAX, false)?))
+        });
+        lengths.inspect_err(|error| self.source.doubt(ids, error))
     }
 }
 impl Storage {
@@ -394,8 +416,15 @@ impl Storage {
         ids: &[ObjectId],
     ) -> StorageResult<Vec<StorageResult<VerifiedObject>>> {
         let mut workspace = Decoder::new()?;
-        kept.0
-            .read_each(&mut workspace, &self.source, &self.capacities(), ids)
+        let read = (kept.0).read_each(&mut workspace, &self.source, &self.capacities(), ids);
+        let objects = read.inspect_err(|error| self.source.doubt(ids, error))?;
+        for (id, object) in ids.iter().zip(&objects) {
+            if let Err(error) = object {
+                self.source.doubt(&[*id], error);
+            }
+        }
+        self.source.spend_locators(ids, kept.0.packs());
+        Ok(objects)
     }
 }
 impl AuthenticatedObjects for Reader<'_> {
