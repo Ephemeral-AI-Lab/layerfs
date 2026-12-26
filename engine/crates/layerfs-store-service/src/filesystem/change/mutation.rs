@@ -94,8 +94,7 @@ pub fn not_folder(at: &str) -> SdkRefusal {
     )
 }
 /// A refused view read. A read changes nothing in the overlay, so an engine
-/// error is a known `Failed`, never the uncertain `Unknown` that keeps the
-/// call's Workspace.
+/// error is a known `Failed`, never the uncertain `Unknown`.
 pub fn read_failure(e: WorkspaceError) -> SdkRefusal {
     let mut refusal = failure(e);
     if refusal.code == "Unknown" {
@@ -103,7 +102,7 @@ pub fn read_failure(e: WorkspaceError) -> SdkRefusal {
     }
     refusal
 }
-/// Only a definite port refusal lets the call close its private Workspace.
+/// A definite port refusal's code; any other port failure is `Unknown`.
 fn store_refusal(error: &WorkspaceError) -> Option<(&'static str, &'static str)> {
     use crate::store::PortError;
     use layerfs_history::HistoryError;

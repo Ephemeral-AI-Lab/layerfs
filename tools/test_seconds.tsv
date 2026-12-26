@@ -950,6 +950,7 @@ layerfs-store-service	write_round_trips	edit_large::postgresql_edit_large_counts
 layerfs-store-service	write_round_trips	edit_large::sqlite_edit_large_counts	2.9
 layerfs-store-service	write_round_trips	kept_markers::postgresql_hidden_check_from_kept_markers_and_fallback	2.2
 layerfs-store-service	write_round_trips	named_refusals::postgresql_named_bind_keeps_the_refusal_order	1.2
+layerfs-store-service	write_round_trips	lost_slots::postgresql_calls_that_lose_their_connection_give_their_slots_back	1.7
 layerfs-store-service	write_round_trips	planned_files::postgresql_edits_in_twelve_directories_cost_the_trips_of_four	3.1
 layerfs-store-service	write_round_trips	planned_files::postgresql_streamed_changes_answer_as_listed_ones	4.1
 layerfs-store-service	write_round_trips	planned_files::sqlite_streamed_changes_answer_as_listed_ones	1.0
