@@ -8,8 +8,9 @@ use layerfs_protocol::provision::daemon_setup::DaemonSetup;
 use layerfs_protocol::KernelRoute;
 use std::{path::Path, sync::Arc};
 
-/// Optional helper command lines (`{port}`, `{dir}` replaced) overriding the
-/// host client's defaults for the NFS route.
+/// Optional helper command lines (`{port}`, `{export}`, `{dir}` replaced)
+/// overriding the host client's defaults for the NFS route. A mount line must
+/// mount `127.0.0.1:{export}`: the export refuses every other path.
 pub const NFS_MOUNT: &str = "LAYERFS_NFS_MOUNT";
 pub const NFS_UNMOUNT: &str = "LAYERFS_NFS_UNMOUNT";
 pub const NFS_FORCE: &str = "LAYERFS_NFS_FORCE";

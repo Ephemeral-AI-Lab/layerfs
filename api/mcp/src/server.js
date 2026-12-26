@@ -43,8 +43,9 @@ const USAGE = `usage: layerfs-mcp [--profile work|admin] [--root DIR]
   --scope-project  the folder scope's project, with --scope-folder
   --scope-folder   the folder scope; the library checks every scoped call
   --scope-branch   the scope's Branch namespace; Branch and file calls need it
-  --export-root    a directory project_export may write under; repeat for more.
-                   With none, project_export is refused.
+  --export-root    a directory project_export may write beneath, to a new or
+                   empty folder and never to the directory itself; repeat for
+                   more. With none, project_export is refused.
 
 while serving, stdout carries the MCP protocol only; logs go to stderr.
 `;

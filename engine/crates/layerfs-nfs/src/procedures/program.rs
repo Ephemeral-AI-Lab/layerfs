@@ -269,6 +269,10 @@ pub fn call(
         _ => Err(Accept::ProcedureUnavailable),
     }
 }
+/// Whether a call of `procedure` begins with a handle this export encoded.
+pub fn names_handle(kernel: &Kernel, procedure: u32, arguments: &mut Reader<'_>) -> bool {
+    procedure != 0 && (arguments.opaque(FHSIZE)).is_ok_and(|bytes| kernel.encoded(bytes))
+}
 /// The serial of the call's handle argument; a handle that is not accepted is
 /// the procedure's own failure status, not an RPC refusal.
 fn handle(kernel: &Kernel, arguments: &mut Reader<'_>) -> Result<Result<u64, Status>, Garbage> {

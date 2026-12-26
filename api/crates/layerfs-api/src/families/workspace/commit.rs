@@ -1,6 +1,5 @@
 //! `workspace.commit`: commit a Workspace's changes to its Branch.
-use crate::dispatch::guard::scope::Rule;
-use crate::dispatch::guard::scope::IN_PROJECT;
+use crate::dispatch::guard::scope::{bound_workspaces, Rule};
 use crate::dispatch::table::Kind::{Bool, Name, Text};
 use crate::dispatch::table::{a, call, opt, Call, MESSAGE};
 use crate::dispatch::{Context, Form, Policy};
@@ -70,7 +69,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         expected: args.get_text("expected").map(str::to_owned),
         caller: args.get_text(crate::dispatch::CALLER).map(str::to_owned),
         detail: context.detail(),
-        scope: args.get_text(IN_PROJECT).map(str::to_owned),
+        scope: bound_workspaces(args),
     };
     let (home, events) = context.parts();
     Ok(committed(&commit(home, events, &request)?))

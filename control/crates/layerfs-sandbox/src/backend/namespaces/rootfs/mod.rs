@@ -69,9 +69,13 @@
 //! # Extraction safety
 //!
 //! Every layer is applied in order, with the archive's own whiteouts
-//! (`.wh.<name>` removes that name, `.wh..wh..opq` empties its directory).
+//! (`.wh.<name>` removes that name, `.wh..wh..opq` empties its directory). A
+//! flat root filesystem tar ([`ensure_flat`]) has no layer below it to hide, so
+//! a `.wh.` name in it is an ordinary file's.
 //! Entries are refused, not repaired, when they are
 //! - an absolute path or one with a `.`/`..` component,
+//! - a whiteout whose `<name>` is empty, `.` or `..` (`.wh.`, `.wh..`,
+//!   `.wh...`): it names no entry of its directory,
 //! - reachable only through a symbolic link or a non-directory (so a symlink
 //!   in an early entry cannot redirect a later entry's write outside the root),
 //! - a device node, a FIFO or any other entry type this runtime does not

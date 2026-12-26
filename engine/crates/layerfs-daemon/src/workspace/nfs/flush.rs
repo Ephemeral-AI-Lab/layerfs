@@ -8,7 +8,7 @@ use super::{
         Failure, Service,
     },
     export::{kernel_failure, ExportServing},
-    helper::{Helper, Ran},
+    helper::{Address, Helper, Ran},
 };
 use layerfs_protocol::daemon::{Activity, ControlCode, DirtyReport, WorkspaceToken};
 use std::path::Path;
@@ -31,7 +31,7 @@ impl Service {
         };
         if let Some(serving) = self.export.as_ref() {
             let helper = serving.config.mounter.flush.as_ref();
-            serving.flush(helper, server.local_addr().port(), &directory, PHASE)?;
+            serving.flush(helper, &Address::of(&server), &directory, PHASE)?;
         }
         server
             .close_files()
@@ -54,7 +54,7 @@ impl Service {
         phase: &'static str,
         idle_only: bool,
     ) -> Result<(), Failure> {
-        let (port, directory) = {
+        let (address, directory) = {
             let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
             let value = bound(&entries, token)?;
             if idle_only {
@@ -62,7 +62,7 @@ impl Service {
             }
             match &value.kernel {
                 Kernel::Exported(exported) if value.activity == Activity::Idle => (
-                    exported.server.local_addr().port(),
+                    Address::of(&exported.server),
                     exported.ready.directory.clone(),
                 ),
                 _ => return Ok(()),
@@ -76,7 +76,7 @@ impl Service {
         let own = (serving.config.write_back.as_ref())
             .filter(|helper| (helper.0.first()).is_some_and(|file| Path::new(file).exists()));
         let helper = serving.config.mounter.flush.as_ref().or(own);
-        serving.flush(helper, port, &directory, phase)
+        serving.flush(helper, &address, &directory, phase)
     }
     /// Before a normal unmount's dirty check: the client's held writes are
     /// changes too, and the client unmount would send them only after that
@@ -125,13 +125,13 @@ impl ExportServing {
     fn flush(
         &self,
         helper: Option<&Helper>,
-        port: u16,
+        address: &Address,
         directory: &str,
         phase: &'static str,
     ) -> Result<(), Failure> {
         let flushed = match helper {
             None => flush_volume(Path::new(directory)),
-            Some(helper) => match self.helpers.run(helper, port, directory) {
+            Some(helper) => match self.helpers.run(helper, address, directory) {
                 Ran::Done => Ok(()),
                 Ran::Busy(detail)
                 | Ran::Failed(detail)

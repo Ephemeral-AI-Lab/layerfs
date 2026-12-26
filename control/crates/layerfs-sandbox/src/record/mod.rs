@@ -36,4 +36,4 @@ pub use sandbox::{
 pub use tombstone::{
     drop_retired, retire, retire_in, retire_reported, unretired, SandboxTombstone,
 };
-pub use workspace::WorkspaceRecord;
+pub use workspace::{WorkspaceRecord, WorkspaceScope};

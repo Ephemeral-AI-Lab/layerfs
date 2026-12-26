@@ -61,7 +61,11 @@ impl Served {
             Duration::from_secs(60),
         );
         let mounter = Mounter {
-            mount: shell(format!("echo {{dir}} > {}", table.display())),
+            mount: shell(format!(
+                "echo {{dir}} > {}; echo {{export}} > {}",
+                table.display(),
+                base.join("export-path").display()
+            )),
             unmount: shell(format!(": > {}", table.display())),
             force: shell(format!(": > {}", table.display())),
             flush: None,
@@ -103,7 +107,8 @@ impl Served {
     /// Sends the held WRITE.
     fn write_back(&self) {
         let mut nfs = self.client.lock().unwrap();
-        let root = nfs.mnt("/");
+        let path = fs::read_to_string(self.base.join("export-path")).unwrap();
+        let root = nfs.mnt(path.trim());
         let (file, _) = nfs.lookup(&root, b"data.txt").unwrap();
         nfs.write_all(&file, 0, HELD, HELD.len());
     }

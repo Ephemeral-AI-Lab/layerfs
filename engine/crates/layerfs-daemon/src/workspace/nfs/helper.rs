@@ -1,4 +1,5 @@
 //! One bounded NFS client helper attempt, including post-KILL observation.
+use layerfs_nfs::Server;
 use layerfs_os::process::Retained;
 use nix::fcntl::{fcntl, FcntlArg, OFlag};
 use std::{
@@ -14,8 +15,21 @@ pub const HELPER_WAIT: Duration = Duration::from_secs(60);
 pub const REAP_WAIT: Duration = Duration::from_secs(5);
 const PAUSE: Duration = Duration::from_millis(5);
 const OUTPUT: usize = 2048;
+/// What a helper's reported output shows in place of its export's path.
+const HIDDEN: &str = "<hidden>";
 
-/// One helper command; `{port}` and `{dir}` in its words are replaced.
+/// A fresh path for one export: `/` and 128 bits of the operating system's
+/// randomness in hexadecimal. This path is what admits a client. The daemon
+/// gives it to the helpers and writes it to no log, record, receipt or error.
+pub(super) fn export_path() -> io::Result<String> {
+    let mut bytes = [0; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(format!("/{:032x}", u128::from_ne_bytes(bytes)))
+}
+
+/// One helper command; `{port}`, `{export}` (the export's path, with its
+/// leading `/`) and `{dir}` in its words are replaced. A mount helper must
+/// mount `127.0.0.1:{export}`: the export refuses every other path.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Helper(pub Vec<String>);
 impl Helper {
@@ -34,14 +48,32 @@ impl Helper {
                 || (word.starts_with('-') && !word.starts_with("--") && word.contains('l'))
         })
     }
-    fn command(&self, port: u16, directory: &str) -> Option<Command> {
+    fn command(&self, address: &Address, directory: &str) -> Option<Command> {
+        let port = address.port.to_string();
         let mut words = self.0.iter().map(|word| {
-            word.replace("{port}", &port.to_string())
+            word.replace("{port}", &port)
+                .replace("{export}", &address.path)
                 .replace("{dir}", directory)
         });
         let mut command = Command::new(words.next()?);
         command.args(words);
         Some(command)
+    }
+}
+
+/// Where a helper finds an export. It keeps no hold on the [`Server`], which a
+/// teardown needs to itself, also while a flush runs. No `Debug`: it would
+/// print the path.
+pub(super) struct Address {
+    port: u16,
+    path: String,
+}
+impl Address {
+    pub fn of(server: &Server) -> Self {
+        Self {
+            port: server.local_addr().port(),
+            path: server.path().to_owned(),
+        }
     }
 }
 
@@ -103,9 +135,9 @@ impl Helpers {
     pub fn reaped(&self) -> Vec<(u32, String)> {
         self.retained.exits()
     }
-    pub fn run(self: &Arc<Self>, helper: &Helper, port: u16, directory: &str) -> Ran {
+    pub fn run(self: &Arc<Self>, helper: &Helper, address: &Address, directory: &str) -> Ran {
         self.reap();
-        let Some(mut command) = helper.command(port, directory) else {
+        let Some(mut command) = helper.command(address, directory) else {
             return Ran::Failed("empty helper command".into());
         };
         let mut child = match command
@@ -187,7 +219,7 @@ impl Helpers {
             }
         };
         drain(&mut pipes, &mut output);
-        let output = String::from_utf8_lossy(&output);
+        let output = without_path(&String::from_utf8_lossy(&output), &address.path);
         match status {
             Ok(status) if status.success() => Ran::Done,
             Ok(status) => {
@@ -259,6 +291,21 @@ pub(super) fn mounted_under(home: &Path, table: Option<&Path>) -> io::Result<Vec
     found.sort_by_key(|point| std::cmp::Reverse(point.components().count()));
     found.dedup();
     Ok(found)
+}
+
+/// A helper's output with [`HIDDEN`] in place of its export's path, which a
+/// mount helper prints when it fails. Output that filled [`OUTPUT`] may end
+/// inside the path: that beginning of it goes too.
+fn without_path(output: &str, path: &str) -> String {
+    let secret = path.trim_start_matches('/');
+    let mut said = output.replace(secret, HIDDEN);
+    if output.len() >= OUTPUT {
+        let cut = (1..secret.len())
+            .rev()
+            .find(|&cut| said.ends_with(&secret[..cut]));
+        said.truncate(said.len() - cut.unwrap_or(0));
+    }
+    said
 }
 
 /// The advice macOS `umount` ends a busy answer with. `diskutil` would
