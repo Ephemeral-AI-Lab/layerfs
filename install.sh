@@ -12,11 +12,13 @@ usage() {
     cat <<'EOF'
 Usage: sh install.sh [options]
   --version TAG     Install this release (default: newest nightly prerelease)
-  --bundle ARCH     Linux bundle: auto (host CPU), x86_64, aarch64, or none
+  --bundle ARCH     Linux bundle: auto (default) or this CPU's x86_64 or aarch64, or none
   --no-bundle       Same as --bundle none
   --prefix DIR      Release directory (default: ~/.local/share/layerfs)
   --repo OWNER/REPO Trusted GitHub repository (default: Ephemeral-AI-Lab/layerfs)
+  --prune           Remove the managed releases that are not current
   --uninstall       Remove managed releases and ~/.local/bin/layerfs, keeping data
+                    Stop machines first: one may still run from a release removed here
   --help            Show this help
 EOF
 }
@@ -80,10 +82,12 @@ fetch_archive() {
 # with a different bundle must also be a single rename, even on macOS.
 replace_link() {
     ln -s "$1" "$tmp/link"
-    case $os in
-        darwin) mv -fh "$tmp/link" "$2" ;;
-        linux)  mv -fT "$tmp/link" "$2" ;;
-    esac
+    # A Mac may have GNU mv first on its PATH.
+    if mv --version >/dev/null 2>&1; then
+        mv -fT "$tmp/link" "$2"
+    else
+        mv -fh "$tmp/link" "$2"
+    fi
 }
 
 managed() {
@@ -98,6 +102,26 @@ managed() {
         [ "$(cat "$1/.layerfs-install")" = "${1##*/}" ]
 }
 
+# Remove every managed release but the one named (empty: all of them).
+remove_releases() {
+    for release in "$releases"/*; do
+        if [ "releases/${release##*/}" != "$1" ] && managed "$release"; then
+            rm "$release"
+            rm -rf "${releases:?}/${dest:?}"
+            printf 'Removed %s\n' "${release##*/}"
+        fi
+    done
+    # Folders no release names: a repaired release, or an install that was killed.
+    for folder in "$releases"/.layerfs.????????; do
+        if [ ! -d "$folder" ] || [ -L "$folder" ]; then continue; fi
+        named=false
+        for release in "$releases"/*; do
+            if [ "$(readlink "$release" || :)" = "${folder##*/}" ]; then named=true; fi
+        done
+        if [ "$named" = false ]; then rm -rf "$folder"; fi
+    done
+}
+
 uninstall() {
     if [ "$(readlink "$cli" 2>/dev/null || :)" = "$current/bin/layerfs" ]; then
         rm "$cli"
@@ -105,12 +129,7 @@ uninstall() {
     if [ -L "$current" ]; then
         rm "$current"
     fi
-    for release in "$releases"/*; do
-        if managed "$release"; then
-            rm "$release"
-            rm -rf "${releases:?}/${dest:?}"
-        fi
-    done
+    remove_releases ""
     rmdir "$releases" 2>/dev/null || :
     printf 'Removed LayerFS from %s. Your home and Stores are unchanged.\n' "$prefix"
 }
@@ -120,10 +139,22 @@ cleanup() {
         rm -rf "$stage"
     fi
     rm -rf "$tmp"
+    if [ "$remove" = all ]; then rmdir "$prefix" 2>/dev/null || :; fi
+}
+
+# Point current and the command at the release, which is complete by now.
+activate() {
+    mkdir -p "$HOME/.local/bin"
+    if [ "$active" != "releases/$tag" ]; then replace_link "releases/$tag" "$current"; fi
+    if [ ! -L "$cli" ]; then ln -s "$current/bin/layerfs" "$cli"; fi
 }
 
 diagnostics() {
     printf 'Installed %s at %s (Linux bundle: %s).\n' "$tag" "$cli" "$bundle"
+    if [ -n "$active" ] && [ "$active" != "releases/$tag" ]; then
+        echo "Kept ${active#releases/}: a running machine may still use it. 'layerfs machine start docker' moves"
+        echo "the docker machine to this build and closes its Sandboxes. Then --prune removes older releases."
+    fi
     found=$(command -v layerfs || :)
     if [ "$found" != "$cli" ] || [ -z "${LAYERFS_CALLER:-}" ]; then
         echo 'Add the following to ~/.zshrc or ~/.bashrc and run it in this shell:'
@@ -152,12 +183,13 @@ main() {
     prefix=$HOME/.local/share/layerfs
     tag=
     bundle=auto
-    remove=false
+    remove=
     while [ "$#" -gt 0 ]; do
         case $1 in
             --help|-h) usage; exit 0 ;;
             --no-bundle) bundle=none ;;
-            --uninstall) remove=true ;;
+            --prune) remove=old ;;
+            --uninstall) remove=all ;;
             --version|--prefix|--repo|--bundle)
                 case ${2:-} in ''|--*) die "$1 needs a value" ;; esac
                 case $1 in
@@ -195,25 +227,34 @@ main() {
         *) die 'supported systems: macOS, Linux and Windows inside WSL2' ;;
     esac
     case $(uname -m) in
-        x86_64|amd64) arch=x86_64 ;;
+        x86_64|amd64)
+            arch=x86_64
+            # A shell under Rosetta says x86_64 on Apple silicon.
+            if [ "$os" = darwin ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || :)" = 1 ]; then
+                arch=aarch64
+            fi ;;
         aarch64|arm64) arch=aarch64 ;;
         *) die 'supported CPUs: x86_64 and aarch64' ;;
     esac
     case $bundle in
         auto) bundle=$arch ;;
-        x86_64|aarch64|none) ;;
+        "$arch"|none) ;;
+        # The command looks for its own CPU's bundle only.
+        x86_64|aarch64) die "this CPU needs the $arch bundle, not $bundle" ;;
         *) die '--bundle must be auto, x86_64, aarch64 or none' ;;
     esac
 
+    if [ "$remove" = old ] && [ ! -d "$prefix" ]; then return; fi
+    mkdir -p "$prefix"
+    # One spelling of the folder, which the command link is compared with.
+    prefix=$(cd "$prefix" && pwd)
     releases=$prefix/releases
     current=$prefix/current
     cli=$HOME/.local/bin/layerfs
     tmp=$prefix/.layerfs-install.lock
     stage=
     active=
-    if [ "$remove" = true ] && [ ! -d "$prefix" ]; then return; fi
-    mkdir -p "$prefix"
-    mkdir -m 700 "$tmp" || die "cannot acquire $tmp (another install running?)"
+    mkdir -m 700 "$tmp" || die "another install is running, or one was killed: if none is running, delete $tmp"
     trap cleanup EXIT
     trap 'exit 1' HUP INT TERM
     [ ! -L "$releases" ] || die "refusing symlink $releases"
@@ -221,23 +262,41 @@ main() {
         active=$(readlink "$current") || die "refusing to replace $current"
         case $active in
             releases/*/*) die "unmanaged $current" ;;
-            releases/*) managed "$prefix/$active" || die "unmanaged $current" ;;
+            releases/*)
+                # A release folder deleted by hand leaves a dangling link, which is ours to replace.
+                if [ -e "$prefix/$active" ] || [ -L "$prefix/$active" ]; then
+                    managed "$prefix/$active" || die "unmanaged $current"
+                fi ;;
             *) die "unmanaged $current" ;;
         esac
     fi
-    if [ "$remove" = true ]; then
-        uninstall
-        return
-    fi
+    case $remove in
+        all) uninstall; return ;;
+        old)
+            [ -n "$active" ] && [ -e "$prefix/$active" ] || die "no current release in $prefix"
+            remove_releases "$active"
+            return ;;
+    esac
     if [ -e "$cli" ] || [ -L "$cli" ]; then
         [ "$(readlink "$cli" || :)" = "$current/bin/layerfs" ] || die "refusing to replace $cli"
     fi
     [ -n "$tag" ] || nightly
     release=$releases/$tag
     old=
+    have=none
     if [ -e "$release" ] || [ -L "$release" ]; then
         managed "$release" || die "refusing to replace $release"
-        old=$releases/$dest
+        # A machine may be running from this bundle, and would not notice a new
+        # copy of the same build: keep a release that has what was asked for.
+        if [ -s "$release/bundle/linux-$arch/bundle.json" ]; then have=$arch; fi
+        if [ "$bundle" = none ]; then bundle=$have; fi
+        if [ "$bundle" = "$have" ] && "$release/bin/layerfs" --version; then
+            activate
+            diagnostics
+            return
+        fi
+        # --prune removes the folder a repair replaces, once no machine uses it.
+        if [ "$have" = none ]; then old=$releases/$dest; fi
     fi
     base=https://github.com/$repo/releases/download/$tag
     host=layerfs-$tag-$os-$arch.tar.gz
@@ -246,15 +305,16 @@ main() {
     fetch_archive "$host"
     if [ "$bundle" != none ]; then fetch_archive "$guest"; fi
 
-    mkdir -p "$releases" "$HOME/.local/bin"
+    mkdir -p "$releases"
     stage=$(mktemp -d "$releases/.layerfs.XXXXXXXX")
-    tar -xzf "$tmp/$host" -C "$stage"
+    # As root, tar would give the files to the build machine's user id.
+    tar --no-same-owner -xzf "$tmp/$host" -C "$stage"
     [ -x "$stage/bin/layerfs-daemon" ] || die 'host archive lacks layerfs-daemon'
     if [ "$os" = linux ]; then
         [ -x "$stage/bin/layerfs-sandbox-helper" ] || die 'host archive lacks layerfs-sandbox-helper'
     fi
     if [ "$bundle" != none ]; then
-        tar -xzf "$tmp/$guest" -C "$stage"
+        tar --no-same-owner -xzf "$tmp/$guest" -C "$stage"
         sealed=$stage/bundle/linux-$bundle
         [ -s "$sealed/bundle.json" ] && [ -x "$sealed/layerfs-daemon" ] &&
             [ -x "$sealed/layerfs" ] && [ -x "$sealed/layerfs-sandbox-helper" ] &&
@@ -263,9 +323,12 @@ main() {
     "$stage/bin/layerfs" --version || die 'new CLI failed its version check'
     printf '%s\n' "$tag" > "$stage/.layerfs-install"
     replace_link "${stage##*/}" "$release"
-    if [ "$active" != "releases/$tag" ]; then replace_link "releases/$tag" "$current"; fi
-    if [ ! -L "$cli" ]; then ln -s "$current/bin/layerfs" "$cli"; fi
-    if [ -n "$old" ]; then rm -rf "$old"; fi
+    activate
+    if [ -n "$old" ]; then
+        rm -rf "$old"
+    elif [ "$have" != none ]; then
+        echo "Repaired $tag. Before --prune, run 'layerfs machine stop docker' and start it again: it may use the old folder."
+    fi
     diagnostics
 }
 

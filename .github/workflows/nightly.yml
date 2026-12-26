@@ -73,7 +73,7 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - platform: linux
             arch: aarch64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
           - platform: darwin
             arch: aarch64
@@ -91,7 +91,7 @@ jobs:
             runner: ubuntu-24.04-arm
     name: ${{ matrix.platform }}-${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
       LAYERFS_BUILD_COMMIT: ${{ needs.plan.outputs.commit }}
       LAYERFS_BUILD_DIRTY: 'false'
@@ -145,8 +145,18 @@ jobs:
         run: |
           docker pull rust:1.85.1-bookworm
           docker pull node:24-bookworm
+          # A step stops at 300 s, its most, and goes on when run again. So does sources after a
+          # download error, keeping the files it has. Any other refusal ends the job.
           for step in fetch daemon worker helper runtime seal sources; do
-            python3 tools/linux_bundle.py "$step" --profile release --timeout 300 --dest "$PWD/target"
+            for run in 1 2 3 4; do
+              if python3 tools/linux_bundle.py "$step" --profile release --timeout 300 --dest "$PWD/target" 2> refusal.txt; then break; fi
+              cat refusal.txt
+              if (( run == 4 )) || { [[ $step != sources ]] && ! grep -q "time limit" refusal.txt; }; then
+                find target/linux-bundle/logs -name "*.log" -mmin -10 -exec tail -n 40 {} +
+                exit 1
+              fi
+              if [[ $step == sources ]]; then sleep 30; fi
+            done
           done
           jq -e --arg sha "$LAYERFS_BUILD_COMMIT" --arg platform "linux-$ARCH" \
             '.source.head == $sha and .source.dirty == false and .platform == $platform' \
@@ -199,5 +209,5 @@ jobs:
           if [[ -n $PREVIOUS ]]; then notes+=(--notes-start-tag "$PREVIOUS"); fi
           # gh stages the assets on a draft, then publishes with prerelease: true, make_latest: false.
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$COMMIT" \
-            --prerelease --latest=false --title "LayerFS $TAG" --notes "Built from main at $COMMIT." \
+            --prerelease --latest=false --title "LayerFS $TAG" --notes "Built from main at $COMMIT. No test suite ran on this build." \
             "${notes[@]}" dist/*

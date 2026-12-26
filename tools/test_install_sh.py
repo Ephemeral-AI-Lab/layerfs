@@ -41,6 +41,7 @@ class InstallTests(unittest.TestCase):
         self.stub(
             "curl",
             r"""
+            case " $* " in *" -fsSL --proto =https "*) ;; *) exit 2 ;; esac
             while [ "$1" != -o ]; do shift; done
             echo "$3" >> "$MOCK/requests"
             case $3 in
@@ -51,11 +52,6 @@ class InstallTests(unittest.TestCase):
             """,
         )
         self.stub("sudo", 'touch "$MOCK/sudo"; exit 1')
-        if sys.platform != "darwin":
-            # Exercise the BSD arguments on GNU mv.
-            self.stub("mv", 'if [ "$1" = -fh ]; then shift; set -- -fT "$@"; fi; exec /bin/mv "$@"')
-        else:
-            self.stub("mv", 'if [ "$1" = -fT ]; then shift; set -- -fh "$@"; fi; exec /bin/mv "$@"')
         releases = [
             {"tag_name": "v2.0.0", "prerelease": False, "body": '{"tag_name":"nightly-wrong","prerelease":true}'},
             {"tag_name": NEXT, "prerelease": True, "draft": True},
@@ -70,7 +66,7 @@ class InstallTests(unittest.TestCase):
         path.write_text("#!/bin/sh\nset -eu\n" + program + "\n")
         path.chmod(0o755)
 
-    def release(self, tag, system="linux", arch="x86_64", broken=False):
+    def release(self, tag, system="linux", arch="x86_64", broken=False, missing=None):
         folder = self.root / tag
         folder.mkdir(exist_ok=True)
         cli = '#!/bin/sh\n[ "$1" = --version ] || exit 2\n' + ("exit 1\n" if broken else f"echo {tag}\n")
@@ -91,6 +87,8 @@ class InstallTests(unittest.TestCase):
                 path = folder / f"layerfs-{tag}-{platform}.tar.gz"
                 with tarfile.open(path, "w:gz") as archive:
                     for name, data in files.items():
+                        if name == missing:
+                            continue
                         info = tarfile.TarInfo(name)
                         info.size = len(data)
                         info.mode = 0o755
@@ -132,23 +130,59 @@ class InstallTests(unittest.TestCase):
         ]:
             self.assertIn(expected, output)
 
-    def test_same_tag_bundle_switch_and_opt_out(self):
-        self.install("--bundle", "x86_64")
+    def test_no_bundle_then_bundle_for_the_same_tag(self):
         current = self.prefix / "current"
         for option in [("--no-bundle",), ("--bundle", "none")]:
-            (self.root / "requests").unlink()
             self.install(*option)
             self.assertFalse((current / "bundle").exists())
             self.assertNotIn("bundle-linux", (self.root / "requests").read_text())
-            self.install("--bundle", "aarch64")
-            self.assertTrue((current / "bundle/linux-aarch64/bundle.json").is_file())
-            self.assertFalse((current / "bundle/linux-x86_64").exists())
+        self.install("--bundle", "x86_64")
+        self.assertTrue((current / "bundle/linux-x86_64/bundle.json").is_file())
         self.assertEqual(len(list((self.prefix / "releases").glob(".layerfs.*"))), 1)
+
+    def test_complete_release_is_never_replaced(self):
+        # A running machine has this folder mounted.
+        self.install()
+        original = self.cli.resolve(strict=True)
+        for option in [(), ("--version", TAG), ("--no-bundle",)]:
+            (self.root / "requests").write_text("")
+            self.assertIn("(Linux bundle: x86_64)", self.install(*option))
+            self.assertNotIn("/download/", (self.root / "requests").read_text())
+            self.assertEqual(self.cli.resolve(strict=True), original)
+        original.write_text("#!/bin/sh\nexit 1\n")
+        self.assertIn("Before --prune", self.install())
+        self.assertNotEqual(self.cli.resolve(strict=True), original)
+        self.assertTrue((self.prefix / "current/bundle/linux-x86_64/bundle.json").is_file())
+        self.assertTrue(original.exists())
+        self.install("--prune")
+        self.assertFalse(original.exists())
+        self.assertTrue(self.cli.resolve(strict=True).is_file())
+
+    def test_upgrade_keeps_older_releases_until_prune(self):
+        self.install("--prune")
+        self.assertFalse(self.prefix.exists())
+        self.install()
+        self.release(NEXT)
+        output = self.install("--version", NEXT)
+        self.assertIn(f"Kept {TAG}", output)
+        unrelated = self.prefix / "releases/keep"
+        unrelated.write_text("keep")
+        # Back to a kept release, and forward again, without a download.
+        for tag in (TAG, NEXT):
+            (self.root / "requests").write_text("")
+            self.install("--version", tag)
+            self.assertEqual((self.root / "requests").read_text(), "")
+            self.assertEqual((self.prefix / "current").readlink(), Path("releases") / tag)
+        self.assertIn(f"Removed {TAG}", self.install("--prune"))
+        self.assertEqual(sorted(p.name for p in (self.prefix / "releases").glob("[!.]*")), ["keep", NEXT])
+        self.assertEqual(len(list((self.prefix / "releases").glob(".layerfs.*"))), 1)
+        self.assertTrue(self.cli.resolve(strict=True).is_file())
 
     def test_pagination_and_shasum_without_gnu_coreutils(self):
         (self.root / "page-1").rename(self.root / "page-2")
         (self.root / "page-1").write_text(json.dumps([{"tag_name": "v1", "prerelease": False}] * 10, indent=2))
-        for program in ["awk", "cat", "cp", "grep", "gzip", "ln", "mkdir", "mktemp", "readlink", "rm", "shasum", "tar"]:
+        tools = ["awk", "cat", "cp", "grep", "gzip", "ln", "mkdir", "mktemp", "mv", "readlink", "rm", "shasum", "tar"]
+        for program in tools:
             (self.tools / program).symlink_to(shutil.which(program))
         self.env["PATH"] = str(self.tools)
         self.assertIn(TAG, self.install())
@@ -241,9 +275,84 @@ class InstallTests(unittest.TestCase):
         self.install(error="WSL2")
         self.assertFalse((self.root / "requests").exists())
 
+    def test_what_the_installer_did_not_make_is_refused(self):
+        releases = self.prefix / "releases"
+        for name in ("folder", "marker", "current"):
+            with self.subTest(name):
+                other = releases / ".layerfs.abcdefgh"
+                other.mkdir(parents=True)
+                (other / "mine").write_text("mine")
+                if name == "folder":
+                    (releases / TAG).mkdir()
+                    (releases / TAG / "mine").write_text("mine")
+                else:
+                    (releases / TAG).symlink_to(other.name)
+                if name == "current":
+                    (self.prefix / "current").symlink_to(f"releases/{TAG}")
+                    self.install(error="unmanaged")
+                    self.install("--uninstall", error="unmanaged")
+                else:
+                    self.install(error="refusing to replace")
+                self.assertEqual((other / "mine").read_text(), "mine")
+                self.assertTrue((releases / TAG).exists())
+                shutil.rmtree(self.prefix)
+
+    def test_lock_and_leftovers_of_a_killed_install(self):
+        self.install()
+        lock = self.prefix / ".layerfs-install.lock"
+        lock.mkdir()
+        for option in ((), ("--prune",), ("--uninstall",)):
+            self.install(*option, error=f"delete {lock}")
+        self.assertTrue(lock.exists())
+        self.assertTrue(self.cli.resolve(strict=True).is_file())
+        lock.rmdir()
+        leftover = self.prefix / "releases/.layerfs.abcdefgh"
+        leftover.mkdir()
+        self.install("--prune")
+        self.assertFalse(leftover.exists())
+        self.assertTrue(self.cli.resolve(strict=True).is_file())
+        self.install("--uninstall")
+        self.assertFalse(self.prefix.exists())
+        self.assertFalse(self.cli.is_symlink())
+
+    def test_incomplete_archives_leave_nothing(self):
+        for platform, missing in [
+            ("linux", "bin/layerfs-daemon"),
+            ("linux", "bin/layerfs-sandbox-helper"),
+            ("bundle-linux", "bundle/linux-x86_64/bundle.json"),
+            ("bundle-linux", "bundle/linux-x86_64/sandbox-image.tar"),
+        ]:
+            with self.subTest(missing):
+                self.release(TAG, missing=missing)
+                self.install(error="lacks" if platform == "linux" else "incomplete")
+                self.assertFalse(self.cli.is_symlink())
+                self.assertEqual(list((self.prefix / "releases").iterdir()), [])
+
+    def test_prefix_spelling_and_folders_deleted_by_hand(self):
+        prefix = self.home / "custom"
+        self.install("--prefix", f"{prefix}/")
+        self.install("--prefix", str(prefix))
+        self.assertEqual(self.cli.readlink(), prefix / "current/bin/layerfs")
+        shutil.rmtree(prefix / "releases")
+        self.install("--prune", "--prefix", str(prefix), error="no current release")
+        self.install("--prefix", str(prefix))
+        self.assertTrue(self.cli.resolve(strict=True).is_file())
+        shutil.rmtree(prefix)
+        self.install("--uninstall", "--prefix", str(prefix))
+        self.assertFalse(self.cli.is_symlink())
+        self.assertFalse(prefix.exists())
+
+    def test_rosetta_shell_gets_the_arm_build(self):
+        self.stub("sysctl", '[ "$2" = sysctl.proc_translated ] && echo 1')
+        self.env["SYSTEM"] = "Darwin"
+        self.release(TAG, "darwin", "aarch64")
+        self.install()
+        self.assertTrue((self.prefix / "current/bundle/linux-aarch64/bundle.json").is_file())
+
     def test_argument_validation(self):
         self.assertIn("--bundle", self.install("--help"))
         self.install("--bundle", "invalid", error="--bundle must be")
+        self.install("--bundle", "aarch64", error="needs the x86_64 bundle")
         self.install("--version", "../other", error="invalid release tag")
         self.install("--prefix", error="needs a value")
         self.install("--prefix", "--no-bundle", error="needs a value")
