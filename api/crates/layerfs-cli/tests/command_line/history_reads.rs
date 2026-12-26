@@ -250,3 +250,113 @@ fn a_fork_of_a_task_branch_lists_only_its_own_commits() {
     std::fs::remove_dir_all(source).unwrap();
     remove_home(&home);
 }
+
+/// Added and removed empty files emit a zero-line hunk so `commit diff --with patch`
+/// round-trips through `file apply --patch`, while 1-byte `"\n"` files keep a normal
+/// hunk and `--with patch --detail` on an added folder stays on the metadata message
+/// (issue #1577).
+#[test]
+fn empty_added_and_removed_files_round_trip_patch() {
+    let source = tempdir("history-empty-src");
+    let home = tempdir("history-empty-home");
+    std::fs::write(source.join("seed.txt"), "seed\n").unwrap();
+    std::fs::write(source.join("existing-empty.txt"), "").unwrap();
+    std::fs::write(source.join("existing-newline.txt"), "\n").unwrap();
+    ok(call(&home, &["store", "create", "s"]));
+    ok(call(
+        &home,
+        &["project", "init", "s/p", source.to_str().unwrap()],
+    ));
+    ok(call(&home, &["branch", "fork", "s/p", "dev"]));
+    write(&home, "dev", "/added-empty.txt", b"");
+    ok(call(
+        &home,
+        &["file", "rm", "s/p", "dev", "/existing-empty.txt"],
+    ));
+    write(&home, "dev", "/added-newline.txt", b"\n");
+    ok(call(
+        &home,
+        &["file", "rm", "s/p", "dev", "/existing-newline.txt"],
+    ));
+    write(&home, "dev", "/seed.txt", b"seed\nmore\n");
+
+    let diff_out = call(&home, &["commit", "diff", "s/p", "dev", "--with", "patch"]);
+    assert!(diff_out.status.success(), "{}", text(&diff_out.stderr));
+    assert_eq!(text(&diff_out.stderr), "");
+    let patch = text(&diff_out.stdout);
+    assert!(
+        patch.contains("--- /dev/null\n+++ b/added-empty.txt\n@@ -0,0 +0,0 @@\n"),
+        "{patch}"
+    );
+    assert!(
+        patch.contains("--- a/existing-empty.txt\n+++ /dev/null\n@@ -0,0 +0,0 @@\n"),
+        "{patch}"
+    );
+    assert!(
+        patch.contains("--- /dev/null\n+++ b/added-newline.txt\n@@ -0,0 +1,1 @@\n+\n"),
+        "{patch}"
+    );
+    assert!(
+        !patch.contains("+++ b/added-newline.txt\n@@ -0,0 +0,0 @@"),
+        "{patch}"
+    );
+    assert!(
+        patch.contains("--- a/existing-newline.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-\n"),
+        "{patch}"
+    );
+    assert!(patch.contains("--- a/seed.txt\n+++ b/seed.txt\n@@ "), "{patch}");
+
+    // Round-trip through `file apply --patch` on a fresh fork from main.
+    ok(call(&home, &["branch", "fork", "s/p", "replay", "main"]));
+    ok(run_with_stdin(
+        &mut bare_layerfs(&home, &["file", "apply", "s/p", "replay", "--patch", "-"]),
+        patch.as_bytes(),
+    ));
+    let added_empty = json::parse(&ok(call(
+        &home,
+        &["file", "read", "s/p", "replay", "/added-empty.txt", "--json"],
+    )))
+    .unwrap();
+    assert_eq!(added_empty.get_text("text"), Some(""));
+    assert!(
+        !call(&home, &["file", "stat", "s/p", "replay", "/existing-empty.txt"])
+            .status
+            .success()
+    );
+    let added_nl = json::parse(&ok(call(
+        &home,
+        &["file", "read", "s/p", "replay", "/added-newline.txt", "--json"],
+    )))
+    .unwrap();
+    assert_eq!(added_nl.get_text("text"), Some("\n"));
+    assert!(
+        !call(&home, &["file", "stat", "s/p", "replay", "/existing-newline.txt"])
+            .status
+            .success()
+    );
+    let seed = json::parse(&ok(call(
+        &home,
+        &["file", "read", "s/p", "replay", "/seed.txt", "--json"],
+    )))
+    .unwrap();
+    assert_eq!(seed.get_text("text"), Some("seed\nmore\n"));
+
+    // `--with patch --detail` on an added directory must keep the folder/link message.
+    ok(call(&home, &["file", "mkdir", "s/p", "dev", "/added-dir"]));
+    let detail_out = call(
+        &home,
+        &["commit", "diff", "s/p", "dev", "--with", "patch", "--detail"],
+    );
+    assert!(detail_out.status.success(), "{}", text(&detail_out.stderr));
+    let detail_err = text(&detail_out.stderr);
+    assert!(
+        detail_err.contains(
+            "layerfs: no text diff for /added-dir: no lines changed (a folder, a link, or only its mode or time changed)"
+        ),
+        "{detail_err}"
+    );
+    assert!(!detail_err.contains("empty file"), "{detail_err}");
+
+    std::fs::remove_dir_all(source).unwrap();
+    remove_home(&home);
+}
