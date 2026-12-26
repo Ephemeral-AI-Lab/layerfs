@@ -696,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "layerfs-api"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "layerfs-content",
  "layerfs-history",
@@ -723,7 +723,7 @@ dependencies = [
 
 [[package]]
 name = "layerfs-cli"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "layerfs-api",
  "layerfs-home",
@@ -737,7 +737,7 @@ dependencies = [
 
 [[package]]
 name = "layerfs-content"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "blake3",
  "layerfs-telemetry",
@@ -745,7 +745,7 @@ dependencies = [
 
 [[package]]
 name = "layerfs-daemon"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "blake3",
  "layerfs-content",
@@ -767,7 +767,7 @@ dependencies = [
 
 [[package]]
 name = "layerfs-fuse"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "fuser",
  "layerfs-content",
@@ -780,7 +780,7 @@ dependencies = [
 
 [[package]]
 name = "layerfs-history"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "blake3",
  "layerfs-content",
@@ -788,7 +788,7 @@ dependencies = [
 
 [[package]]
 name = "layerfs-home"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "layerfs-os",
  "layerfs-protocol",
@@ -798,7 +798,7 @@ dependencies = [
 
 [[package]]
 name = "layerfs-inspect"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "layerfs-content",
  "layerfs-daemon",
@@ -822,7 +822,7 @@ dependencies = [
 
 [[package]]
 name = "layerfs-machine"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "layerfs-home",
  "layerfs-os",
@@ -833,7 +833,7 @@ dependencies = [
 
 [[package]]
 name = "layerfs-nfs"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "layerfs-content",
  "layerfs-daemon",
@@ -851,7 +851,7 @@ dependencies = [
 
 [[package]]
 name = "layerfs-node"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "layerfs-api",
  "napi",
@@ -861,14 +861,14 @@ dependencies = [
 
 [[package]]
 name = "layerfs-os"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "nix",
 ]
 
 [[package]]
 name = "layerfs-overlay"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "blake3",
  "nix",
@@ -877,7 +877,7 @@ dependencies = [
 
 [[package]]
 name = "layerfs-persistence"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "blake3",
  "futures-core",
@@ -897,7 +897,7 @@ dependencies = [
 
 [[package]]
 name = "layerfs-project"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "layerfs-content",
  "layerfs-history",
@@ -912,7 +912,7 @@ dependencies = [
 
 [[package]]
 name = "layerfs-protocol"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "layerfs-content",
  "layerfs-history",
@@ -921,7 +921,7 @@ dependencies = [
 
 [[package]]
 name = "layerfs-sandbox"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "layerfs-content",
  "layerfs-daemon",
@@ -947,7 +947,7 @@ dependencies = [
 
 [[package]]
 name = "layerfs-storage"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "blake3",
  "layerfs-content",
@@ -958,7 +958,7 @@ dependencies = [
 
 [[package]]
 name = "layerfs-store"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "layerfs-content",
  "layerfs-history",
@@ -980,7 +980,7 @@ dependencies = [
 
 [[package]]
 name = "layerfs-store-service"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "blake3",
  "layerfs-content",
@@ -1001,7 +1001,7 @@ dependencies = [
 
 [[package]]
 name = "layerfs-telemetry"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "libproc",
  "nix",
@@ -1009,7 +1009,7 @@ dependencies = [
 
 [[package]]
 name = "layerfs-vfs"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "layerfs-content",
  "layerfs-daemon",
@@ -1020,7 +1020,7 @@ dependencies = [
 
 [[package]]
 name = "layerfs-workspace"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "layerfs-content",
  "layerfs-history",

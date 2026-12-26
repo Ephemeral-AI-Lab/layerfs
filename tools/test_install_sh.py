@@ -14,6 +14,7 @@ from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "install.sh"
 REPO = "Ephemeral-AI-Lab/layerfs"
+STABLE = "v2.0.1"
 TAG = "nightly-20261226-2300"
 NEXT = "nightly-20261227-2300"
 
@@ -46,6 +47,7 @@ class InstallTests(unittest.TestCase):
             echo "$3" >> "$MOCK/requests"
             case $3 in
                 "https://api.github.com/repos/$REPO/releases?per_page=10&page="*) cp "$MOCK/page-${3##*=}" "$2" ;;
+                "https://api.github.com/repos/$REPO/releases/latest") cp "$MOCK/latest" "$2" ;;
                 "https://github.com/$REPO/releases/download/"*) cp "$MOCK/${3#*/download/}" "$2" ;;
                 *) exit 22 ;;
             esac
@@ -59,6 +61,9 @@ class InstallTests(unittest.TestCase):
             {"prerelease": True, "assets": [{"tag_name": NEXT}], "draft": False, "tag_name": TAG},
         ]
         (self.root / "page-1").write_text(json.dumps(releases))
+        latest = {"author": {"tag_name": NEXT}, "tag_name": STABLE, "prerelease": False, "draft": False}
+        latest |= {"assets": [{"tag_name": NEXT}], "body": '"tag_name": "v9", "prerelease": true}'}
+        (self.root / "latest").write_text(json.dumps(latest, indent=2))
         self.release(TAG)
 
     def stub(self, name, program):
@@ -96,6 +101,12 @@ class InstallTests(unittest.TestCase):
                 print(hashlib.sha256(path.read_bytes()).hexdigest(), path.name, sep="  ", file=sums)
 
     def install(self, *args, error=None):
+        """Install the newest nightly, unless `args` name another release or act on what is there."""
+        if not {"--version", "--prune", "--uninstall", "--help"} & set(args):
+            args = ("--nightly", *args)
+        return self.run_script(*args, error=error)
+
+    def run_script(self, *args, error=None):
         result = subprocess.run(
             ["/bin/sh", "-s", "--", *args],
             check=False,
@@ -129,6 +140,18 @@ class InstallTests(unittest.TestCase):
             "DOCKER-USER",
         ]:
             self.assertIn(expected, output)
+
+    def test_the_latest_stable_release_is_the_default(self):
+        self.run_script(error="does this release have prebuilt assets?")
+        self.release(STABLE)
+        self.assertIn(f"Installed {STABLE}", self.run_script())
+        self.assertIn(f"Kept {STABLE}", self.run_script("--nightly"))
+        self.assertEqual((self.prefix / "current").readlink(), Path("releases") / TAG)
+        self.run_script()
+        self.assertEqual((self.prefix / "current").readlink(), Path("releases") / STABLE)
+        for page in ({}, {"tag_name": "evidence-1"}, {"tag_name": STABLE, "prerelease": True}):
+            (self.root / "latest").write_text(json.dumps(page))
+            self.run_script(error="no published release")
 
     def test_no_bundle_then_bundle_for_the_same_tag(self):
         current = self.prefix / "current"
@@ -354,6 +377,7 @@ class InstallTests(unittest.TestCase):
         self.install("--bundle", "invalid", error="--bundle must be")
         self.install("--bundle", "aarch64", error="needs the x86_64 bundle")
         self.install("--version", "../other", error="invalid release tag")
+        self.run_script("--nightly", "--version", TAG, error="not both")
         self.install("--prefix", error="needs a value")
         self.install("--prefix", "--no-bundle", error="needs a value")
         self.install("--repo", "bad/repo/url", error="owner/repo")

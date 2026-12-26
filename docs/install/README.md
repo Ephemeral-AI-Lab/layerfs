@@ -2,19 +2,14 @@
 
 > **Status:** Current general guide.
 
-Choose a nightly prerelease or [build from source](#1-prerequisites) on macOS,
-Linux or Windows inside WSL2. The stable
-[`v2.0.0`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0)
-release is source-only.
+Install the latest release or [build from source](#1-prerequisites) on macOS,
+Linux or Windows inside WSL2.
 
-## Install a nightly prerelease
+## Install a release
 
-The [nightly workflow](../../.github/workflows/nightly.yml) checks `main` daily
-at 23:00 UTC+8 and publishes a prerelease when the commit changes. Once the
-first nightly is available, run this in a terminal (inside the Linux home
-on WSL2, with `LAYERFS_ROOT` and the install folder outside `/mnt`). A nightly
-is a build of `main` that no test suite ran on. The Linux tools need glibc 2.35
-or newer (Ubuntu 22.04, Debian 12).
+Run this in a terminal (inside the Linux home on WSL2, with `LAYERFS_ROOT` and
+the install folder outside `/mnt`). The Linux tools need glibc 2.35 or newer
+(Ubuntu 22.04, Debian 12).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Ephemeral-AI-Lab/layerfs/main/install.sh | sh
@@ -32,8 +27,11 @@ To pass options, replace `| sh` with `| sh -s -- --no-bundle`, for example.
 - `--bundle auto` matches the host CPU. `--bundle none` or `--no-bundle` skips
   the large image. Linux host mounts and Docker Sandboxes need the bundle.
   A release installed with its bundle keeps it.
-- `--version TAG` picks a dated nightly or a stable release with the same
-  assets. Use `--repo OWNER/REPO` only for a fork you trust to supply code.
+- `--nightly` installs the newest nightly prerelease instead. The
+  [release workflow](../../.github/workflows/nightly.yml) builds one from
+  `main` at 23:00 UTC+8 on a day `main` changed, and no test suite runs on it.
+- `--version TAG` picks one release, stable (`v2.0.1` or later: `v2.0.0` is
+  source-only) or nightly. Use `--repo OWNER/REPO` only for a fork you trust to supply code.
 - `--prefix DIR` puts `releases/<tag>/` and `current` under DIR.
 - Rerun to upgrade. The older release stays (about 1.4 GB with its bundle),
   because a running machine still uses it. `layerfs machine start docker`

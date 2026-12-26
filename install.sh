@@ -11,7 +11,8 @@ die() {
 usage() {
     cat <<'EOF'
 Usage: sh install.sh [options]
-  --version TAG     Install this release (default: newest nightly prerelease)
+  --version TAG     Install this release (default: the latest stable release)
+  --nightly         Install the newest nightly prerelease instead
   --bundle ARCH     Linux bundle: auto (default) or this CPU's x86_64 or aarch64, or none
   --no-bundle       Same as --bundle none
   --prefix DIR      Release directory (default: ~/.local/share/layerfs)
@@ -28,13 +29,19 @@ download() {
         -o "$2" "$1" </dev/null || die "could not download $1 (does this release have prebuilt assets?)"
 }
 
-# GitHub's /latest excludes prereleases. Read only top-level release fields.
-# Consume quoted strings whole so notes and nested assets cannot supply keys.
-nightly() {
+# Read only top-level release fields. Consume quoted strings whole so notes
+# and nested assets cannot supply keys.
+newest() {
     page=1
     while :; do
-        download "https://api.github.com/repos/$repo/releases?per_page=10&page=$page" "$tmp/page"
-        result=$(awk '
+        if [ "$nightly" = 1 ]; then
+            download "https://api.github.com/repos/$repo/releases?per_page=10&page=$page" "$tmp/page"
+        else
+            # The release marked Latest, never a prerelease or a draft.
+            download "https://api.github.com/repos/$repo/releases/latest" "$tmp/page"
+        fi
+        result=$(awk -v nightly="$nightly" '
+            BEGIN { wanted = (nightly == 1 ? "^\"nightly-" : "^\"v") "[a-zA-Z0-9._-]+\"$" }
             {
                 gsub(/\\./, "_")
                 while (match($0, /"[^"]*"|[{}]|true|false/)) {
@@ -43,9 +50,9 @@ nightly() {
                     if (token == "{") {
                         if (++depth == 1) { count++; tag = key = ""; pre = draft = 0 }
                     } else if (token == "}") {
-                        if (--depth == 0 && pre && !draft && tag > latest) latest = tag
+                        if (--depth == 0 && pre == nightly && !draft && tag > latest) latest = tag
                     } else if (depth == 1) {
-                        if (key == "\"tag_name\"" && token ~ /^"nightly-[a-zA-Z0-9._-]+"$/)
+                        if (key == "\"tag_name\"" && token ~ wanted)
                             tag = substr(token, 2, length(token)-2)
                         if (key == "\"prerelease\"") pre = token == "true"
                         if (key == "\"draft\"") draft = token == "true"
@@ -57,7 +64,7 @@ nightly() {
         ' "$tmp/page")
         case $result in
             more) page=$((page + 1)) ;;
-            '') die "no published nightly prerelease in $repo" ;;
+            '') die "no published release to install in $repo" ;;
             *) tag=$result; return ;;
         esac
     done
@@ -182,12 +189,14 @@ main() {
     repo=Ephemeral-AI-Lab/layerfs
     prefix=$HOME/.local/share/layerfs
     tag=
+    nightly=0
     bundle=auto
     remove=
     while [ "$#" -gt 0 ]; do
         case $1 in
             --help|-h) usage; exit 0 ;;
             --no-bundle) bundle=none ;;
+            --nightly) nightly=1 ;;
             --prune) remove=old ;;
             --uninstall) remove=all ;;
             --version|--prefix|--repo|--bundle)
@@ -211,6 +220,7 @@ main() {
     case $tag in
         .*|-*|*[!A-Za-z0-9._+-]*) die 'invalid release tag' ;;
     esac
+    if [ "$nightly" = 1 ] && [ -n "$tag" ]; then die 'choose --nightly or --version, not both'; fi
     case $prefix in /*) ;; *) prefix=$PWD/$prefix ;; esac
     case $(uname -s) in
         Darwin) os=darwin ;;
@@ -280,7 +290,7 @@ main() {
     if [ -e "$cli" ] || [ -L "$cli" ]; then
         [ "$(readlink "$cli" || :)" = "$current/bin/layerfs" ] || die "refusing to replace $cli"
     fi
-    [ -n "$tag" ] || nightly
+    [ -n "$tag" ] || newest
     release=$releases/$tag
     old=
     have=none

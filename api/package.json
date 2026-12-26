@@ -1,6 +1,6 @@
 {
   "name": "layerfs-js",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "The LayerFS JavaScript package (#533): `layerfs` under node/, which loads its native addon (api/crates/layerfs-node). `npm install` here links it; it downloads nothing.",
   "private": true,
   "type": "module",
