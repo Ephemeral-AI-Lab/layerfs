@@ -14,17 +14,29 @@ use crate::dispatch::table::Call;
 use layerfs_home::disk::with_field;
 use layerfs_home::reply::outcome::refused;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_sandbox::record::WorkspaceScope;
 use std::path::Path;
 
-/// The argument a scoped `branch.list` carries to its family: the Branch
-/// namespace, which only a scope sets (the table has no such argument).
+/// The argument a scoped `branch.list`, and a scoped call on a Workspace,
+/// carries to its family: the Branch namespace, which only a scope sets
+/// (the table has no such argument).
 pub const NAMESPACE: &str = "namespace";
 
 /// The argument a scoped call on a Workspace carries to its family: the
 /// scope's project, which only a scope sets. A machine's worker keeps the
 /// Workspace records of its Sandboxes and refuses a Workspace of another
-/// project there, before any effect (records layout 4, D4).
+/// project, or on a Branch outside [`NAMESPACE`], there, before any effect
+/// (records layout 4, D4).
 pub const IN_PROJECT: &str = "in_project";
+
+/// The Workspaces a scope binds a call to, from the [`IN_PROJECT`] and
+/// [`NAMESPACE`] it set in `args`; `None` for a call with no scope.
+pub(crate) fn bound_workspaces(args: &SdkValue) -> Option<WorkspaceScope> {
+    Some(WorkspaceScope {
+        project: args.get_text(IN_PROJECT)?.to_owned(),
+        namespace: args.get_text(NAMESPACE).map(str::to_owned),
+    })
+}
 
 /// The minimum directory a scoped file write may create.
 pub const FILE_PARENT_FLOOR: &str = "file_parent_floor";
@@ -55,11 +67,13 @@ pub enum Rule {
     /// One Branch of the namespace, published.
     BranchPublish,
     /// A mount of the namespace's `main` of the scope's project, in any
-    /// Sandbox (records layout 4: a Sandbox is bound to no project).
+    /// Sandbox (records layout 4: a Sandbox is bound to no project), never
+    /// with `force`, which closes Workspaces of others.
     WorkspaceMount,
     /// A command, started in the scope's folder of its Workspace.
     WorkspaceExec,
-    /// Any other call on a Workspace of a Sandbox of the project.
+    /// Any other call on a Workspace of the project and, with a namespace,
+    /// on a Branch of it.
     Workspace,
 }
 
@@ -198,6 +212,23 @@ impl Scope {
         }
     }
 
+    /// The Workspaces this scope holds.
+    fn workspaces(&self) -> WorkspaceScope {
+        WorkspaceScope {
+            project: self.project.clone(),
+            namespace: self.branch.clone(),
+        }
+    }
+
+    /// `args` of a call on a Workspace, with what [`bound_workspaces`] reads.
+    fn bind(&self, args: SdkValue) -> SdkValue {
+        let args = with_field(args, IN_PROJECT, SdkValue::text(&self.project));
+        match &self.branch {
+            Some(namespace) => with_field(args, NAMESPACE, SdkValue::text(namespace)),
+            None => args,
+        }
+    }
+
     /// The arguments of `call` under this scope, or its refusal.
     pub fn apply(&self, call: &Call, args: SdkValue) -> Result<SdkValue, SdkRefusal> {
         let mut args = args;
@@ -311,6 +342,11 @@ impl Scope {
                 if args.get_text("branch").is_some_and(|b| b != "main") {
                     return Err(out("branch"));
                 }
+                // it would end the Store's daemon with every Workspace it
+                // serves, those outside the scope too
+                if args.get_bool("force") {
+                    return Err(out("force"));
+                }
                 set(&mut args, "branch", self.compose("main")?);
             }
             Rule::WorkspaceExec => {
@@ -318,9 +354,9 @@ impl Scope {
                 let command = args.get_text("command").unwrap_or("").to_owned();
                 let folder = format!(".{}", self.folder).replace('\'', "'\\''");
                 set(&mut args, "command", format!("cd '{folder}' && {command}"));
-                set(&mut args, IN_PROJECT, self.project.clone());
+                args = self.bind(args);
             }
-            Rule::Workspace => set(&mut args, IN_PROJECT, self.project.clone()),
+            Rule::Workspace => args = self.bind(args),
         }
         Ok(args)
     }
@@ -343,13 +379,14 @@ impl Scope {
     }
 
     /// A `workspace` call's Workspace must be one of the scope's project
-    /// (records layout 4, D4): its record in the home names that project.
+    /// (records layout 4, D4) and, when the scope has a Branch namespace, on
+    /// a Branch `<namespace>.<name>`: its record in the home names both.
     /// A Workspace with no record here, in a Sandbox on a machine other
     /// than the host, is its machine's worker's: admitted when the Sandbox
     /// runs a daemon of the scope's Store, and the worker checks its record
-    /// against the call's [`IN_PROJECT`] before any effect. A mount names
-    /// its project itself ([`Rule::WorkspaceMount`]). Checked in `home`
-    /// before dispatch; other calls pass.
+    /// against the call's [`IN_PROJECT`] and [`NAMESPACE`] before any
+    /// effect. A mount names its project itself ([`Rule::WorkspaceMount`]).
+    /// Checked in `home` before dispatch; other calls pass.
     pub fn owns(&self, home: &Path, call: &Call, args: &SdkValue) -> Result<(), SdkRefusal> {
         let (sandbox, workspace) = match call.scope {
             // a host mount (`--host`) is in the built-in host environment
@@ -374,7 +411,7 @@ impl Scope {
         };
         let folder = record.dir(home);
         match layerfs_sandbox::record::discovery::workspace_at(&folder, workspace)? {
-            Some(found) if found.qualified().as_deref() == Some(self.project.as_str()) => Ok(()),
+            Some(found) if self.workspaces().holds(&found) => Ok(()),
             Some(_) => Err(out("workspace")),
             // the host machine's Workspace records are this home's
             None if record.machine() == layerfs_home::names::HOST_MACHINE => Err(out("workspace")),

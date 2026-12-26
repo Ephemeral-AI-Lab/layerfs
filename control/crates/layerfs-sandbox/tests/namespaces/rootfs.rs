@@ -102,6 +102,72 @@ fn a_whiteout_with_nothing_below_it_creates_nothing() {
 }
 
 #[test]
+fn a_whiteout_that_names_no_entry_of_its_directory_is_refused() {
+    let scratch = Scratch::new("whiteout-name");
+    // another image in the same cache, with its lock file
+    let other = archive(&scratch.base, "other", OTHER, two_layers());
+    let other = unpacked(&scratch, &other, OTHER);
+    let lock = scratch.cache.join(format!("{}.2.lock", hex(OTHER)));
+    assert!(lock.exists());
+    for (name, whiteout) in [
+        // what follows `.wh.` is `..`
+        ("dots", ".wh..."),
+        // `.`
+        ("dot", ".wh.."),
+        // `..` one directory down
+        ("nested", "a/.wh..."),
+        // nothing
+        ("empty", "a/.wh."),
+        // refused by its name alone, whether its directory is there or not
+        ("missing", "missing/.wh..."),
+    ] {
+        let layer = Tar::new()
+            .directory("a/", 0o755)
+            .file("a/kept", 0o644, b"kept\n")
+            .file(whiteout, 0o644, b"")
+            .finish();
+        let path = archive(&scratch.base, name, DIGEST, vec![layer]);
+        let error = rootfs::ensure(&path, &image(DIGEST), &scratch.cache).unwrap_err();
+        assert!(
+            format!("{error}").contains("whiteout names no entry of its directory"),
+            "{name}: {error}"
+        );
+        assert_eq!(
+            read(&other.directory().join("etc/marker")),
+            "layer one\n",
+            "{name}"
+        );
+        assert!(lock.exists(), "{name} removed the other image's lock");
+        assert!(!unpacked_at(&scratch.cache, DIGEST).exists(), "{name}");
+        assert_eq!(temporaries(&scratch.cache).len(), 0, "{name}");
+    }
+}
+
+#[test]
+fn a_flat_tars_whiteout_names_are_ordinary_files() {
+    let scratch = Scratch::new("flat-whiteout");
+    let files = [
+        ("etc/kept", "kept\n"),
+        // in a layer these would hide what is above, or be refused
+        ("etc/.wh.kept", "one\n"),
+        ("etc/.wh..wh..opq", "two\n"),
+        ("etc/.wh...", "three\n"),
+        (".wh...", "four\n"),
+    ];
+    let mut tar = Tar::new().directory("etc/", 0o755);
+    for (name, body) in files {
+        tar = tar.file(name, 0o644, body.as_bytes());
+    }
+    let path = scratch.base.join("flat.tar");
+    fs::write(&path, tar.finish()).unwrap();
+    let (root, unpacked) = rootfs::ensure_flat(&path, &image(DIGEST), &scratch.cache).unwrap();
+    assert!(unpacked);
+    for (name, body) in files {
+        assert_eq!(read(&root.directory().join(name)), body, "{name}");
+    }
+}
+
+#[test]
 fn a_digest_the_archive_is_not_refuses_the_start_and_unpacks_nothing() {
     let scratch = Scratch::new("digest");
     let path = archive(&scratch.base, "image", DIGEST, two_layers());

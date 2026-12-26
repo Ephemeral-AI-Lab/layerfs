@@ -4,6 +4,7 @@
 use layerfs_home::json::{parse, print};
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_sandbox::deploy::Choice;
+use layerfs_sandbox::record::WorkspaceScope;
 use layerfs_sandbox::route::machine::{decode, encode, Call, Message, Op, Sent, OPS};
 use layerfs_store::admin::record::store::StoreRecord;
 use layerfs_store::data::project::record::project::ProjectRecord;
@@ -347,7 +348,42 @@ fn an_older_host_frame_with_a_machine_field_still_decodes() {
     );
 }
 
-/// Whether the worker's runner ran ([`a_worker_refuses_a_scoped_call_on_another_project`]).
+fn scope(namespace: Option<&str>) -> WorkspaceScope {
+    WorkspaceScope {
+        project: "shop/api".to_owned(),
+        namespace: namespace.map(str::to_owned),
+    }
+}
+
+/// A folder scope travels as one text, with its namespace when it has one,
+/// and reads back as sent. A frame whose scope cannot be read is refused,
+/// never run unchecked.
+#[test]
+fn a_frame_carries_the_scope() {
+    let status = Call::Status {
+        path: Some("w".to_owned()),
+        under: None,
+        after: None,
+        limit: None,
+    };
+    for (namespace, text) in [(None, "shop/api"), (Some("a.b"), "shop/api/a.b")] {
+        let mut scoped = sent(status.clone(), Message::Absent);
+        scoped.scope = Some(scope(namespace));
+        let frame = encode(&scoped).unwrap();
+        assert_eq!(frame.get_text("scope"), Some(text));
+        assert_eq!(decode(&frame).unwrap().scope, Some(scope(namespace)));
+    }
+    let plain = encode(&sent(status, Message::Absent)).unwrap();
+    assert_eq!(plain.get("scope"), None);
+    assert_eq!(decode(&plain).unwrap().scope, None);
+    for unread in [r#""api""#, r#""""#, "null", r#"{"project":"shop/api"}"#] {
+        let frame = format!(r#"{{"op":"workspace.commit","scope":{unread},"more":{{}}}}"#);
+        let refusal = decode(&parse(&frame).unwrap()).err().unwrap();
+        assert_eq!(refusal.code, "InvalidInput", "{unread}");
+    }
+}
+
+/// Whether the worker's runner ran ([`a_worker_refuses_a_scoped_call_outside_its_scope`]).
 static RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn runner(
@@ -359,11 +395,12 @@ fn runner(
 }
 
 /// Records layout 4, D4: a folder-scoped call on a Workspace of a Sandbox
-/// on a worker machine carries the scope's project (`scope`), and the
-/// worker, which keeps that Workspace's record, refuses one of another
-/// project, or one with no record, before any effect.
+/// on a worker machine carries the scope's project and Branch namespace
+/// (`scope`), and the worker, which keeps that Workspace's record, refuses
+/// one of another project, one on a Branch outside the namespace, or one
+/// with no record, before any effect.
 #[test]
-fn a_worker_refuses_a_scoped_call_on_another_project() {
+fn a_worker_refuses_a_scoped_call_outside_its_scope() {
     use layerfs_sandbox::route::machine::send::in_worker;
     let root = std::env::temp_dir().join(format!("lfs-scope-worker-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -371,55 +408,129 @@ fn a_worker_refuses_a_scoped_call_on_another_project() {
     let name = layerfs_home::names::SandboxName::parse("t1").unwrap();
     let records = layerfs_home::disk::paths::sandbox_dir(&root, &name).join("workspace");
     std::fs::create_dir_all(&records).unwrap();
-    for (n, workspace, project) in [(1u8, "w", "api"), (2, "o", "other")] {
+    for (n, workspace, project, branch) in [
+        (1u8, "w", "api", "agent.main"),
+        (2, "o", "other", "agent.main"),
+        (3, "other", "api", "other"),
+        (4, "main", "api", "main"),
+        (5, "prefix", "api", "agentx.main"),
+        (6, "bare", "api", "agent"),
+    ] {
         let id = format!("{n:064x}");
         layerfs_sandbox::record::WorkspaceRecord::mounted(
             id.clone(),
             Some(workspace),
             (project, "shop"),
-            ("main", &format!("/w/{n}")),
+            (branch, &format!("/w/{n}")),
             i64::from(n),
         )
         .write(&records.join(format!("{id}.json")))
         .unwrap();
     }
+    // `n` is recorded with no Branch
+    let id = format!("{:064x}", 7);
+    std::fs::write(
+        records.join(format!("{id}.json")),
+        format!(r#"{{"v":1,"id":"{id}","name":"n","project":"api","store":"shop","path":"/w/7"}}"#),
+    )
+    .unwrap();
     let status = |path: &str| Call::Status {
         path: Some(path.to_owned()),
         under: None,
         after: None,
         limit: None,
     };
-    // the scope travels in the frame
-    let mut scoped = sent(status("o"), Message::Absent);
-    scoped.scope = Some("shop/api".to_owned());
-    let read = decode(&encode(&scoped).unwrap()).unwrap();
-    assert_eq!(read.scope.as_deref(), Some("shop/api"));
+    // every operation a scoped call on a Workspace sends
+    let operations = |path: &str| {
+        let path = Some(path.to_owned());
+        [
+            Call::Exec {
+                path: path.clone(),
+                directory: None,
+                command: Some("true".to_owned()),
+                cwd: None,
+                env: Vec::new(),
+                stdin: None,
+                exec_id: None,
+                workspace: None,
+                tag: None,
+                caller: None,
+            },
+            Call::ExecCancel {
+                path: path.clone(),
+                exec_id: None,
+                grace_ms: None,
+                workspace: None,
+            },
+            Call::Commit {
+                path: path.clone(),
+                force: None,
+                expected: None,
+                caller: None,
+                detail: false,
+            },
+            Call::Unmount {
+                path: path.clone(),
+                discard: None,
+                force: None,
+            },
+            Call::Status {
+                path,
+                under: None,
+                after: None,
+                limit: None,
+            },
+        ]
+    };
     let mut none = |_| {};
-    for workspace in ["o", "unrecorded"] {
-        let mut asked = sent(status(workspace), Message::Absent);
-        asked.scope = Some("shop/api".to_owned());
-        let refused = in_worker(&root, asked, &mut none, runner).unwrap_err();
-        assert_eq!(
-            (refused.code.as_str(), refused.message.as_str()),
-            ("InvalidInput", "out of scope: workspace"),
-            "{workspace}"
-        );
-        assert!(
-            !RAN.load(std::sync::atomic::Ordering::SeqCst),
-            "{workspace} ran"
-        );
+    let outside = [
+        (None, "o"),
+        (None, "unrecorded"),
+        (Some("agent"), "o"),
+        (Some("agent"), "unrecorded"),
+        (Some("agent"), "other"),
+        (Some("agent"), "main"),
+        (Some("agent"), "prefix"),
+        (Some("agent"), "bare"),
+        (Some("agent"), "n"),
+        (Some("agent"), "/w/3"),
+    ];
+    for (namespace, workspace) in outside {
+        for call in operations(workspace) {
+            let op = call.op().name();
+            let mut asked = sent(call, Message::Absent);
+            asked.scope = Some(scope(namespace));
+            let refused = in_worker(&root, asked, &mut none, runner).unwrap_err();
+            assert_eq!(
+                (refused.code.as_str(), refused.message.as_str()),
+                ("InvalidInput", "out of scope: workspace"),
+                "{op} {workspace} {namespace:?}"
+            );
+            assert!(
+                !RAN.load(std::sync::atomic::Ordering::SeqCst),
+                "{op} {workspace} ran"
+            );
+        }
     }
     // nothing was written: no Store or project record on this side
     assert!(!layerfs_home::disk::paths::store_record(&root, "shop").exists());
     // the scope's own Workspace passes the check (this bare side then
-    // refuses the sent Store record, which names no binding)
-    let mut ours = sent(status("w"), Message::Absent);
-    ours.scope = Some("shop/api".to_owned());
-    let ran = in_worker(&root, ours, &mut none, runner);
-    assert!(
-        ran.as_ref()
-            .is_err_and(|r| r.message != "out of scope: workspace"),
-        "{ran:?}"
-    );
+    // refuses the sent Store record, which names no binding); with no
+    // namespace any Branch of the project does
+    for (namespace, workspace) in [
+        (Some("agent"), "w"),
+        (None, "w"),
+        (None, "other"),
+        (None, "n"),
+    ] {
+        let mut ours = sent(status(workspace), Message::Absent);
+        ours.scope = Some(scope(namespace));
+        let ran = in_worker(&root, ours, &mut none, runner);
+        assert!(
+            ran.as_ref()
+                .is_err_and(|r| r.message != "out of scope: workspace"),
+            "{workspace} {namespace:?}: {ran:?}"
+        );
+    }
     std::fs::remove_dir_all(&root).unwrap();
 }
