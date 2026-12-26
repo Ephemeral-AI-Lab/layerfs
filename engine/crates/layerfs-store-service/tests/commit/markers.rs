@@ -285,3 +285,59 @@ fn an_oversized_resolved_file_is_accepted() {
     workspace.close().unwrap();
     fixture.cleanup();
 }
+
+#[test]
+fn hard_linked_conflict_reports_every_path_and_refuses_until_all_resolved() {
+    let fixture = support::Fixture::new("markers-hardlink", |source| {
+        std::fs::create_dir_all(source.join("h")).unwrap();
+        std::fs::write(source.join("h/one"), b"base line\n").unwrap();
+        std::fs::hard_link(source.join("h/one"), source.join("h/two")).unwrap();
+        3
+    });
+    fixture.fork("lane");
+    let workspace = live::bind(&fixture, 101, "lane");
+    live::change(&workspace, &[Change::Write("/h/one", b"our line\n")]);
+    fixture.workspace_commit(
+        "lane",
+        &[Change::Write("/h/two", b"their line\n")],
+        102,
+        || {},
+    );
+    let (merged, _, _) = commit(&workspace);
+    let merged = merged.unwrap_or_else(|failure| panic!("{failure:?}"));
+    assert!(merged.history.is_none(), "{:?}", merged.history);
+    let report = merged.merge.as_ref().expect("a merge ran");
+    let conflict_paths: Vec<&str> = report.conflicts.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(conflict_paths, ["/h/one", "/h/two"]);
+    assert_eq!(report.written, ["/h/one", "/h/two"]);
+    assert!(!report.written_truncated);
+    // Resolving `/h/one` by replacing it leaves `/h/two` with conflict markers:
+    // the next Commit must still be refused on `/h/two`.
+    live::change(
+        &workspace,
+        &[
+            Change::Unlink("/h/one"),
+            Change::Create("/h/one", b"resolved line\n"),
+        ],
+    );
+    let (result, _, _) = commit(&workspace);
+    assert_eq!(refused(result), ["/h/two"]);
+    // Resolving `/h/two` allows the Commit to publish.
+    live::change(
+        &workspace,
+        &[
+            Change::Unlink("/h/two"),
+            Change::Create("/h/two", b"resolved line\n"),
+        ],
+    );
+    let (result, _, _) = commit(&workspace);
+    let published = result.unwrap_or_else(|failure| panic!("{failure:?}"));
+    assert!(
+        matches!(published.history, Some(CommitOutcome::Committed { .. })),
+        "{:?}",
+        published.history
+    );
+    assert_eq!(workspace.pending_conflicts().unwrap(), None);
+    workspace.close().unwrap();
+    fixture.cleanup();
+}

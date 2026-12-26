@@ -162,6 +162,59 @@ fn smaller_side(
     }
 }
 
+/// Adds a conflict entry for every hard-linked path pointing to a conflicted
+/// inode in the merged root, so callers and marker checks see all paths that
+/// received conflict markers.
+fn expand_hardlink_conflicts(
+    reader: &dyn AuthenticatedObjects,
+    root: FilesystemRootId,
+    conflicts: &mut Vec<super::Conflict>,
+) -> ContentResult<()> {
+    if conflicts.is_empty() {
+        return Ok(());
+    }
+    let mut resolver = entries::Resolver::new(reader, [root; 3])?;
+    let mut wanted = std::collections::BTreeMap::new();
+    let mut by_serial: std::collections::BTreeMap<u64, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (idx, conflict) in conflicts.iter().enumerate() {
+        let Some(entry) = resolver.entry(0, &conflict.path)? else {
+            continue;
+        };
+        if entry.value.kind != crate::object::inode_leaf::InodeKind::Directory
+            && entry.value.namespace_ref_count > 1
+        {
+            wanted.insert(entry.serial, entry.value.namespace_ref_count);
+            by_serial.entry(entry.serial).or_default().push(idx);
+        }
+    }
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let (located, _) =
+        crate::compare::tree::locate_all(reader, &resolver.trees[0], &wanted, usize::MAX)?;
+    let mut seen: std::collections::BTreeSet<(String, ConflictKind)> =
+        conflicts.iter().map(|c| (c.path.clone(), c.kind)).collect();
+    let mut extra = Vec::new();
+    for (serial, indices) in by_serial {
+        let Some(paths) = located.get(&serial) else {
+            continue;
+        };
+        for idx in indices {
+            let base = &conflicts[idx];
+            for path in paths {
+                if seen.insert((path.clone(), base.kind)) {
+                    let mut dup = base.clone();
+                    dup.path = path.clone();
+                    extra.push(dup);
+                }
+            }
+        }
+    }
+    conflicts.extend(extra);
+    Ok(())
+}
+
 /// The decider of one walk.
 fn decider<'a>(
     input: &MergeInput<'a>,
@@ -264,6 +317,7 @@ impl Walk<'_, '_> {
             plan,
             writer.timing,
         )?;
+        expand_hardlink_conflicts(reader, outcome.root, &mut decider.conflicts)?;
         // Path, then kind with the metadata conflicts last, then hunks:
         // several conflicts at one path keep one order whichever side the
         // merge walks, and today's (the content decision, then the metadata
