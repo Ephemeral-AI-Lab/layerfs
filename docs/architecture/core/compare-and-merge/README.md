@@ -261,6 +261,7 @@ deletion spends no table cells and remains exact.
 | `/.lww` files per load | `MAXIMUM_RULE_FILES` 16, includes counted | [`rule/lww.rs`](../../../../core/crates/layerfs-content/src/merge/rule/lww.rs) |
 | Changed serials a bounded merge decides | the caller's `bound`, else `BoundedCapacityExceeded { what: "merge.bound" }`; the publication lane passes `LANE_MERGE_PATHS` = 1,024. Files whose inline mode or time alone the walked side changed are held to 8 times the bound | [`serial/walk.rs`](../../../../core/crates/layerfs-content/src/merge/serial/walk.rs), [`merge.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/merge.rs) |
 | Merge state in memory | `HELD_BYTES` 8 MiB, then the caller's records | [`plan/spill.rs`](../../../../core/crates/layerfs-content/src/merge/plan/spill.rs) |
+| Decoded tree pages one merge keeps | `MERGE_PAGE_BYTES` 1 MiB, least recently used go first | [`merge/pages.rs`](../../../../core/crates/layerfs-content/src/merge/pages.rs) |
 | Ours and theirs in different scopes | `InvalidRecord("merge scope")` | [`merge/roots.rs`](../../../../core/crates/layerfs-content/src/merge/roots.rs) |
 | Malformed merge unit | `Units::new` error naming the unit or pattern | [`rule/units.rs`](../../../../core/crates/layerfs-content/src/merge/rule/units.rs) |
 

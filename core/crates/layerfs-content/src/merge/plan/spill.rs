@@ -13,6 +13,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::error::{ContentError, ContentResult};
+use crate::filesystem::name::path::PathName;
 use crate::{
     EditRecordApply, EditRecordChange, EditRecordExpected, EditRecordKey, IndexedEditBacking,
 };
@@ -35,17 +36,18 @@ pub(super) const VALUE: u32 = 0x4D47_0007;
 pub(super) const FRESH: u32 = 0x4D47_0008;
 /// Source serial to the values given to it and the serial each received.
 pub(super) const ASSIGNED: u32 = 0x4D47_0009;
-/// A deleted `from` serial whose binding the merge keeps.
-pub(crate) const CANCEL_REMOVE: u32 = 0x4D47_000B;
-/// A directory whose `from` move the merge cancels.
-pub(crate) const CANCEL_MOVE: u32 = 0x4D47_000C;
+/// An entry the merge binds where one side holds it, against what the other
+/// side did there: that side.
+pub(crate) const HELD: u32 = 0x4D47_000B;
+/// (directory, name) to settle with the folders: what it lost, and the name.
+pub(crate) const SETTLE: u32 = 0x4D47_000C;
 /// A directory `from` deleted that keeps some of its names.
 pub(crate) const SURVIVE: u32 = 0x4D47_000D;
 /// A serial `into` lacks, revived with only what it keeps.
 pub(crate) const REVIVE: u32 = 0x4D47_000E;
 /// A serial `into` deleted that `from` bound: resurrected as `from` holds it.
 pub(crate) const REVIVE_ALL: u32 = 0x4D47_000F;
-/// Bindings of one directory outside its name points.
+/// (directory, name) to a binding its name points do not give.
 pub(crate) const EXTRA: u32 = 0x4D47_0010;
 /// A directory `from` moved: its new parent and name.
 pub(crate) const MOVED: u32 = 0x4D47_0011;
@@ -53,14 +55,21 @@ pub(crate) const MOVED: u32 = 0x4D47_0011;
 pub(crate) const ABSORB: u32 = 0x4D47_0012;
 /// A directory that absorbed another: the absorbed one and the base's.
 pub(crate) const TARGET: u32 = 0x4D47_0013;
-/// One name's decided binding.
+/// (directory, name) to its decided binding.
 pub(crate) const NAMED: u32 = 0x4D47_0014;
 /// A directory whose header is written.
 pub(crate) const DONE: u32 = 0x4D47_0015;
-/// A serial new on `from` that the merge leaves unbound.
+/// A serial one side alone holds that the merge leaves unbound.
 pub(crate) const DROP: u32 = 0x4D47_0016;
 /// A file new on `from` with several links: how many the merge lost.
 pub(crate) const LOST: u32 = 0x4D47_0017;
+/// A resurrected serial that a written directory binds.
+pub(crate) const BOUND: u32 = 0x4D47_0018;
+/// A directory one side deleted and the other changed: that side, and its
+/// entries in the base and there.
+pub(crate) const LEFT: u32 = 0x4D47_0019;
+/// (side, serial) to a path named before.
+pub(crate) const PATH: u32 = 0x4D47_001A;
 
 /// Bytes of one chunk record.
 pub(super) const CHUNK_BYTES: usize = 60 * 1024;
@@ -71,7 +80,7 @@ pub(super) const HELD_BYTES: usize = 8 << 20;
 const HELD_ENTRY: usize = 64;
 
 /// Two numbers as an order-preserving record key.
-pub(super) fn pair(a: u64, b: u64) -> [u8; 32] {
+pub(crate) fn pair(a: u64, b: u64) -> [u8; 32] {
     let mut key = [0; 32];
     key[..8].copy_from_slice(&a.to_be_bytes());
     key[8..16].copy_from_slice(&b.to_be_bytes());
@@ -81,6 +90,13 @@ pub(super) fn pair(a: u64, b: u64) -> [u8; 32] {
 /// One number as an order-preserving record key.
 pub(crate) fn single(a: u64) -> [u8; 32] {
     pair(a, 0)
+}
+
+/// One name of a directory as a record key, in the order of directories.
+pub(crate) fn placed(directory: u64, name: &PathName) -> [u8; 32] {
+    let mut key = single(directory);
+    key[8..].copy_from_slice(&blake3::hash(name.as_bytes()).as_bytes()[..24]);
+    key
 }
 
 /// The first number of a key.

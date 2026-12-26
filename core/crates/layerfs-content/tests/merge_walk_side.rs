@@ -14,7 +14,12 @@
 //! the walk. Each case also runs mirrored, so the change that matters is on
 //! ours in one run and on theirs in the other.
 
-use std::cell::RefCell;
+#[path = "merge_walk_side/generated.rs"]
+mod generated;
+#[path = "merge_walk_side/places.rs"]
+mod places;
+
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -52,12 +57,14 @@ const TIME: (i64, u32) = (2_000_000_000, 0);
 /// A message only a walk-side difference panics with.
 const DIFFERS: &str = "walking theirs changed the merge";
 
-/// Every object any tree or merge of one case emitted.
+/// Every object any tree or merge of one case emitted, and how often some of
+/// them were asked for.
 #[derive(Clone, Default)]
-struct Pool(Rc<RefCell<BTreeMap<ObjectId, Vec<u8>>>>);
+struct Pool(Rc<RefCell<BTreeMap<ObjectId, Vec<u8>>>>, Rc<Cell<u64>>);
 
 impl AuthenticatedObjects for Pool {
     fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+        self.1.set(self.1.get() + 1);
         let objects = self.0.borrow();
         ids.iter()
             .map(|id| objects.get(id).cloned().ok_or(ContentError::MissingObject))
@@ -606,10 +613,8 @@ fn roots(pool: &Pool, base: &Model, ours: &Model, theirs: &Model) -> [Filesystem
     ]
 }
 
-/// One line per path of a tree, sorted: kind, mode, mtime, metadata form,
-/// bytes or target, and the first path of a file's hard-link group.
-fn dump(pool: &Pool, root: FilesystemRootId) -> Vec<String> {
-    let mut read = FilesystemRead::new(pool, root).expect("reader");
+/// Every path of a tree with the serial bound there, sorted.
+fn entries(read: &mut FilesystemRead<'_>) -> Vec<(String, u64)> {
     let mut entries: Vec<(String, u64)> = Vec::new();
     let mut stack = vec![("/".to_owned(), ROOT)];
     while let Some((path, serial)) = stack.pop() {
@@ -631,11 +636,19 @@ fn dump(pool: &Pool, root: FilesystemRootId) -> Vec<String> {
         }
         entries.push((path, serial));
     }
+    entries.sort();
+    entries
+}
+
+/// One line per path of a tree, sorted: kind, mode, mtime, metadata form,
+/// bytes or target, and the first path of a file's hard-link group.
+fn dump(pool: &Pool, root: FilesystemRootId) -> Vec<String> {
+    let mut read = FilesystemRead::new(pool, root).expect("reader");
+    let entries = entries(&mut read);
     let mut groups: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
     for (path, serial) in &entries {
         groups.entry(*serial).or_default().insert(path.clone());
     }
-    entries.sort();
     entries
         .iter()
         .map(|(path, serial)| {
@@ -847,11 +860,6 @@ fn compare(
     let theirs = merge(pool, roots, WalkSide::Theirs, rules_from);
     let (ours, theirs) = match (ours, theirs) {
         (Ok(ours), Ok(theirs)) => (ours, theirs),
-        // Today's merge refuses these inputs: walking theirs must refuse alike.
-        (Err(ours), Err(theirs)) if ours == theirs => {
-            eprintln!("{name}: both walks: {ours}");
-            return Ok(None);
-        }
         (ours, theirs) => {
             return Err(format!(
                 "{name}: {DIFFERS}: walking ours {:?}, walking theirs {:?}\n{}",
