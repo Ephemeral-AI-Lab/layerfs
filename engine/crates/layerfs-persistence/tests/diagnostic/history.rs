@@ -212,3 +212,72 @@ fn a_retained_commit_branch_reference_must_exist_in_its_stack() {
     let out = f.audit(true);
     failure(&out, "store.history.branches");
 }
+
+/// The multi-agent flow: a child forks at X and Commits B first, the parent
+/// Commits C on X, merges B and publishes, then once more after the child
+/// continues. The first publication records run X at depths 1 and 2 with one
+/// height, so run X has rows (1, 1), (2, 1) and (3, 2).
+fn merged_after_fork() -> Fixture {
+    let f = Fixture::new();
+    let s = init(&f, 1);
+    let a = fork(&f, s.id, 1, ForkSource::Layer(s.head_layer));
+    let x = commit(&f, a, 10, None);
+    let b = fork(
+        &f,
+        s.id,
+        2,
+        ForkSource::Commit {
+            branch: a,
+            commit: x.id,
+        },
+    );
+    let right = commit(&f, b, 11, None);
+    commit(&f, a, 12, None);
+    commit(&f, a, 13, Some(NodeId::Commit(right.id)));
+    publish(&f, s.id, a);
+    clean(&f.audit(true));
+    let right = commit(&f, b, 14, None);
+    commit(&f, a, 15, Some(NodeId::Commit(right.id)));
+    publish(&f, s.id, a);
+    let rows: Vec<(i64, i64)> = f
+        .raw()
+        .prepare("SELECT depth,height FROM absorbed WHERE run=?1 ORDER BY depth")
+        .unwrap()
+        .query_map([x.id.as_slice()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(rows, [(1, 1), (2, 1), (3, 2)]);
+    f
+}
+#[test]
+fn a_merge_of_a_branch_forked_at_a_parent_commit_verifies_clean() {
+    let f = merged_after_fork();
+    clean(&f.audit(true));
+    // The redundant row is optional: the readers answer the same without it.
+    let x = "(SELECT run FROM absorbed GROUP BY run HAVING count(*)=3)";
+    let sql = format!("DELETE FROM absorbed WHERE run={x} AND depth=1");
+    assert_eq!(f.raw().execute(&sql, []).unwrap(), 1);
+    clean(&f.audit(true));
+}
+#[test]
+fn absorbed_rows_answering_a_wrong_height_or_run_still_fail() {
+    let x = "(SELECT run FROM absorbed GROUP BY run HAVING count(*)=3)";
+    let c = "(SELECT run FROM absorbed GROUP BY run HAVING count(*)=2)";
+    for sql in [
+        // Inside the (run, height 2) group by its maximum depth, but X itself
+        // was absorbed at height 1.
+        format!("UPDATE absorbed SET height=2 WHERE run={x} AND depth=1"),
+        format!("UPDATE absorbed SET height=2 WHERE run={x} AND depth=2"),
+        format!("UPDATE absorbed SET height=3 WHERE run={x} AND depth=3"),
+        format!("DELETE FROM absorbed WHERE run={x} AND depth=2"),
+        format!("INSERT INTO absorbed SELECT run,4,2 FROM absorbed WHERE run={x} AND depth=3"),
+        // Run C starts at depth 2: no Commit of it sits at depth 1.
+        format!("INSERT INTO absorbed SELECT run,1,1 FROM absorbed WHERE run={c} AND depth=3"),
+        "INSERT INTO absorbed SELECT commit_id,1,1 FROM commit_lineage WHERE commit_id NOT IN (SELECT run FROM absorbed) LIMIT 1".to_owned(),
+    ] {
+        let f = merged_after_fork();
+        assert_eq!(f.raw().execute(&sql, []).unwrap(), 1, "{sql}");
+        failure(&f.audit(true), "store.history.lineage");
+    }
+}
