@@ -6,7 +6,6 @@ use super::state::{Cookie, Held, Kernel, Table, DIRECTORIES_HELD, FILES_HELD, RE
 use crate::kernel::wait::wait;
 use crate::protocol::attributes::Status;
 use layerfs_vfs::{ports::mount::ServiceError, KernelReadOperation, ViewStat};
-use std::collections::HashSet;
 use std::hash::BuildHasher;
 
 /// The largest client cookie: below 2^62, so no client's signed or 63-bit
@@ -36,7 +35,11 @@ pub struct DirectoryClaim<'a> {
 }
 impl<'a> DirectoryClaim<'a> {
     fn take(kernel: &'a Kernel, table: &mut Table, handle: u64) -> Self {
-        *table.directory_claims.entry(handle).or_default() += 1;
+        let users = table.directory_claims.entry(handle).or_default();
+        *users += 1;
+        if *users == 1 {
+            table.directories.set_evictable(handle, false);
+        }
         Self { kernel, handle }
     }
     /// The claimed descriptor.
@@ -51,6 +54,7 @@ impl Drop for DirectoryClaim<'_> {
             *users -= 1;
             if *users == 0 {
                 table.directory_claims.remove(&self.handle);
+                table.directories.set_evictable(self.handle, true);
             }
         }
     }
@@ -70,25 +74,32 @@ impl Kernel {
     /// a client that reads, writes or looks the name up then gets the removal.
     pub(crate) fn held_stat(&self, serial: u64) -> Option<ViewStat> {
         let mut table = self.table();
-        let tick = table.tick();
         let live = table.names.contains_key(&serial) || table.pinned(serial);
         if !live {
             return None;
         }
-        let held = table.files.get_mut(&serial)?;
-        held.tick = tick;
-        Some(held.stat.clone())
+        let stat = table.files.get(&serial)?.stat.clone();
+        table.files.touch(serial);
+        Some(stat)
+    }
+    /// Borrows the export's open implicit descriptor for `serial`, if one is
+    /// currently held.
+    pub(crate) fn claim_file(&self, serial: u64) -> Option<FileClaim<'_>> {
+        let mut table = self.table();
+        let claim = FileClaim::acquire(self, serial, table.files.get(&serial)?);
+        table.files.touch(serial);
+        Some(claim)
     }
     /// A claim on the implicit descriptor of this serial, opening a suitable
     /// descriptor when the cache does not already offer it.
     pub(crate) fn open_file(&self, serial: u64, writable: bool) -> Result<FileClaim<'_>, Status> {
         {
             let mut table = self.table();
-            let tick = table.tick();
-            if let Some(held) = table.files.get_mut(&serial) {
+            if let Some(held) = table.files.get(&serial) {
                 if held.writable || !writable {
-                    held.tick = tick;
-                    return Ok(FileClaim::acquire(self, serial, held));
+                    let claim = FileClaim::acquire(self, serial, held);
+                    table.files.touch(serial);
+                    return Ok(claim);
                 }
             }
         }
@@ -115,42 +126,34 @@ impl Kernel {
         let limit = FILES_HELD.min((self.lookups_held / 2).max(1));
         let (evicted, closed, claim) = {
             let mut table = self.table();
-            let tick = table.tick();
             let current = table.files.get(&serial);
             if let Some(theirs) = current.filter(|held| held.writable || !writable) {
                 // Another connection installed a suitable open. Even this
                 // losing descriptor is visible to a concurrent Commit drain.
                 let claim = borrow.then(|| FileClaim::acquire(self, serial, theirs));
+                table.files.touch(serial);
                 table.retiring_files.insert(handle, serial);
                 (None, Some((serial, handle)), claim)
             } else {
                 let evicted = if current.is_none() && table.files.len() >= limit {
-                    let pinned: HashSet<u64> = table.pinned_files().collect();
-                    oldest(
-                        table
-                            .files
-                            .iter()
-                            .filter(|(serial, _)| !pinned.contains(serial))
-                            .map(|(serial, held)| (*serial, held.tick)),
-                    )
-                    .and_then(|victim| {
-                        let file = table.files.remove(&victim)?;
-                        table.retire_file(victim, file)
-                    })
+                    table
+                        .files
+                        .pop_oldest()
+                        .and_then(|(victim, file)| table.retire_file(victim, file))
                 } else {
                     None
                 };
                 let held = Held {
                     handle,
                     stat: stat.clone(),
-                    tick,
                     writable,
                     users: Default::default(),
                 };
                 let claim = borrow.then(|| FileClaim::acquire(self, serial, &held));
+                let evictable = !table.file_pinned(serial);
                 let closed = table
                     .files
-                    .insert(serial, held)
+                    .insert(serial, held, evictable)
                     .and_then(|old| table.retire_file(serial, old));
                 (evicted, closed, claim)
             }
@@ -182,23 +185,14 @@ impl Kernel {
         self.observed(&answer.stat);
         let (claim, evicted) = {
             let mut table = self.table();
-            let tick = table.tick();
             let mut evicted = Vec::new();
             while table.directories.len() >= DIRECTORIES_HELD {
-                let Some(oldest) = oldest(
-                    table
-                        .directories
-                        .iter()
-                        .filter(|(handle, _)| !table.directory_claims.contains_key(*handle))
-                        .map(|(handle, entry)| (*handle, entry.1)),
-                ) else {
+                let Some((oldest, old_serial)) = table.directories.pop_oldest() else {
                     break;
                 };
-                if let Some(entry) = table.directories.remove(&oldest) {
-                    evicted.push((entry.0, oldest));
-                }
+                evicted.push((old_serial, oldest));
             }
-            table.directories.insert(handle, (serial, tick));
+            table.directories.insert(handle, serial, true);
             (DirectoryClaim::take(self, &mut table, handle), evicted)
         };
         for (old, descriptor) in evicted {
@@ -439,12 +433,10 @@ impl Kernel {
         serial: u64,
         handle: u64,
     ) -> Option<DirectoryClaim<'a>> {
-        let tick = table.tick();
-        let entry = table
+        table
             .directories
-            .get_mut(&handle)
-            .filter(|entry| entry.0 == serial)?;
-        entry.1 = tick;
+            .get(&handle)
+            .filter(|entry| **entry == serial)?;
         Some(DirectoryClaim::take(self, table, handle))
     }
     /// The client cookie a name's hash gives it in directory `serial`.
@@ -462,27 +454,19 @@ impl Kernel {
     pub fn close_files(&self) -> Result<usize, super::FileCloseFailure> {
         let (selected, closing, pending) = {
             let mut table = self.table();
-            let pinned: HashSet<u64> = table.pinned_files().collect();
-            let selected: Vec<u64> = table
-                .files
-                .keys()
-                .filter(|serial| !pinned.contains(serial))
-                .copied()
-                .collect();
+            let mut selected = 0usize;
             let mut pending: Vec<u64> = table.retiring_files.keys().copied().collect();
-            let closing: Vec<_> = selected
-                .iter()
-                .filter_map(|serial| {
-                    let file = table.files.remove(serial)?;
-                    let handle = file.handle;
-                    let ready = table.retire_file(*serial, file);
-                    if ready.is_none() {
-                        pending.push(handle);
-                    }
-                    ready
-                })
-                .collect();
-            (selected.len(), closing, pending)
+            let mut closing = Vec::new();
+            while let Some((serial, file)) = table.files.pop_oldest() {
+                selected += 1;
+                let handle = file.handle;
+                if let Some(pair) = table.retire_file(serial, file) {
+                    closing.push(pair);
+                } else {
+                    pending.push(handle);
+                }
+            }
+            (selected, closing, pending)
         };
         for (serial, handle) in closing {
             self.close_retired_file(serial, handle);
@@ -516,7 +500,7 @@ impl Kernel {
             // its name on a fresh descriptor.
             std::mem::take(&mut table.directories)
                 .into_iter()
-                .map(|(handle, (serial, _))| (serial, handle))
+                .map(|(handle, serial)| (serial, handle))
                 .collect()
         };
         for (serial, handle) in &closing {
@@ -524,9 +508,6 @@ impl Kernel {
         }
         closing.len()
     }
-}
-fn oldest(entries: impl Iterator<Item = (u64, u64)>) -> Option<u64> {
-    entries.min_by_key(|(_, tick)| *tick).map(|(key, _)| key)
 }
 /// The value a name probes after `cookie`: the next one, wrapping to 3.
 fn following(cookie: u64) -> u64 {

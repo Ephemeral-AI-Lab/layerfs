@@ -191,11 +191,8 @@ pub fn call(
             let serial = handle(kernel, arguments).map_err(garbage)?;
             let offset = arguments.u64().map_err(garbage)?;
             let count = arguments.u32().map_err(garbage)?;
-            match serial.and_then(|serial| read(kernel, serial, offset, count)) {
-                Ok((data, eof)) => {
-                    out.u32(Status::Ok.code()).bool(false);
-                    out.u32(data.len() as u32).bool(eof).opaque(&data);
-                }
+            match serial {
+                Ok(serial) => read_into_xdr(kernel, serial, offset, count, out),
                 Err(status) => {
                     out.u32(status.code()).bool(false);
                 }
@@ -279,34 +276,65 @@ fn handle(kernel: &Kernel, arguments: &mut Reader<'_>) -> Result<Result<u64, Sta
     let bytes = arguments.opaque(FHSIZE)?;
     Ok(kernel.decode(bytes))
 }
-/// READ of up to one transfer window: consecutive engine windows fill it, so
-/// one call carries `TRANSFER_WINDOW` (256 KiB) while the engine reads and holds one `READ_WINDOW`
-/// at a time. The last window may be short (its file ended, or its engine call
-/// failed after earlier windows were read), which is the short read RFC 1813
-/// allows.
-fn read(kernel: &Kernel, serial: u64, offset: u64, count: u32) -> Result<(Vec<u8>, bool), Status> {
+/// READ of up to one transfer window written directly into the XDR reply
+/// buffer: consecutive `READ_WINDOW` engine windows fill it in place without
+/// an intermediate transfer-sized buffer. A window failure after earlier bytes
+/// were read answers a short read (`eof = false`) per RFC 1813.
+fn read_into_xdr(kernel: &Kernel, serial: u64, offset: u64, count: u32, out: &mut Writer) {
+    read_windows_into_xdr(offset, count, out, |at, want, buf| {
+        kernel.read_into(serial, at, want, buf)
+    });
+}
+pub fn read_windows_into_xdr<F>(offset: u64, count: u32, out: &mut Writer, mut read_window: F)
+where
+    F: FnMut(u64, u32, &mut Vec<u8>) -> Result<bool, Status>,
+{
     let target = count.min(TRANSFER_WINDOW) as usize;
-    let mut data = Vec::with_capacity(target);
-    loop {
-        let want = (target - data.len()).min(READ_WINDOW) as u32;
-        let at = offset.checked_add(data.len() as u64).ok_or(Status::FBig)?;
-        let (window, eof) = match kernel.read(serial, at, want) {
-            Ok(read) => read,
-            Err(status) => {
-                // A window the file did serve is answered as a short read.
-                if !data.is_empty() {
-                    return Ok((data, false));
-                }
-                return Err(status);
+    let saved = out.len();
+    out.reserve(target + 24);
+    out.u32(Status::Ok.code()).bool(false);
+    let count_pos = out.len();
+    out.u32(0); // count placeholder
+    let eof_pos = out.len();
+    out.bool(false); // eof placeholder
+    let len_pos = out.len();
+    out.u32(0); // opaque length placeholder
+    let data_start = out.len();
+    let eof = loop {
+        let filled_so_far = out.len() - data_start;
+        let want = (target - filled_so_far).min(READ_WINDOW) as u32;
+        let Some(at) = offset.checked_add(filled_so_far as u64) else {
+            if filled_so_far > 0 {
+                break false;
             }
+            out.truncate(saved);
+            out.u32(Status::FBig.code()).bool(false);
+            return;
         };
-        let filled = window.len();
-        data.extend_from_slice(&window);
-        // A window short of what was asked ends the file or the fill.
-        if eof || filled < want as usize || data.len() >= target {
-            return Ok((data, eof));
+        let before = out.len();
+        match read_window(at, want, out.raw_mut()) {
+            Ok(window_eof) => {
+                let got = out.len() - before;
+                if window_eof || got < want as usize || (out.len() - data_start) >= target {
+                    break window_eof;
+                }
+            }
+            Err(status) => {
+                if filled_so_far > 0 {
+                    out.truncate(before);
+                    break false;
+                }
+                out.truncate(saved);
+                out.u32(status.code()).bool(false);
+                return;
+            }
         }
-    }
+    };
+    let total = out.len() - data_start;
+    out.patch_u32(count_pos, total as u32);
+    out.patch_u32(eof_pos, u32::from(eof));
+    out.patch_u32(len_pos, total as u32);
+    out.finish_pad(total);
 }
 /// FSSTAT, FSINFO and PATHCONF results after the object's attributes.
 fn filesystem(procedure: u32, out: &mut Writer) {

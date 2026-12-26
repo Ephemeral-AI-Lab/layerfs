@@ -127,6 +127,8 @@ pub(crate) struct OpenState {
     pub replaced: JournalMap<(), ()>,
     /// Descriptors by owner; requests are (kernel mount owner or 0, request).
     pub files: OwnerTable<(u64, i64), OpenFile>,
+    /// Open descriptors of a kernel mount, counted by (mount, serial).
+    pub kernel_files: JournalMap<(u64, u64), u64>,
     /// Writable descriptors of a writeback mount, counted by (mount, serial).
     pub kernel_writers: JournalMap<(u64, u64), u64>,
     pub reads: OwnerTable<i64, FileRead>,
@@ -163,6 +165,7 @@ impl OpenState {
         self.naming.commit();
         self.replaced.commit();
         self.files.commit();
+        self.kernel_files.commit();
         self.kernel_writers.commit();
         self.reads.commit();
         self.lookups.commit();
@@ -186,6 +189,7 @@ impl OpenState {
         self.naming.rollback();
         self.replaced.rollback();
         self.files.rollback();
+        self.kernel_files.rollback();
         self.kernel_writers.rollback();
         self.reads.rollback();
         self.lookups.rollback();

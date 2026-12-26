@@ -50,16 +50,7 @@ pub(super) struct PendingSilly<'a> {
 
 impl Drop for PendingSilly<'_> {
     fn drop(&mut self) {
-        let mut table = self.kernel.table();
-        if let std::collections::hash_map::Entry::Occupied(mut entry) =
-            table.pending_silly.entry(self.serial)
-        {
-            if *entry.get() == 1 {
-                entry.remove();
-            } else {
-                *entry.get_mut() -= 1;
-            }
-        }
+        self.kernel.table().release_pending_silly(self.serial);
     }
 }
 
@@ -99,7 +90,7 @@ impl Table {
 
 impl Kernel {
     pub(super) fn reserve_silly(&self, serial: u64) -> PendingSilly<'_> {
-        *self.table().pending_silly.entry(serial).or_default() += 1;
+        self.table().reserve_pending_silly(serial);
         PendingSilly {
             kernel: self,
             serial,
