@@ -186,6 +186,12 @@ pub(crate) fn rename(
         ],
         cell: None,
         write: None,
+        #[cfg(all(target_os = "linux", feature = "smb-acl"))]
+        smb: None,
+        #[cfg(windows)]
+        windows_acl: None,
+        #[cfg(windows)]
+        windows_flags: None,
         claims: None,
         predecessor,
     })))

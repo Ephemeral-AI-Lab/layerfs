@@ -58,6 +58,29 @@ pub struct Time {
 /// default-permissions identity, not to this layer.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Operation {
+    #[cfg(all(target_os = "linux", feature = "smb-acl"))]
+    SmbSet {
+        serial: u64,
+        dos: bool,
+        value: Vec<u8>,
+    },
+    #[cfg(windows)]
+    WindowsCreate {
+        parent: u64,
+        name: PathName,
+        directory: bool,
+        mode: u32,
+        descriptor: Option<Vec<u8>>,
+        flags: u32,
+    },
+    #[cfg(windows)]
+    WindowsSet {
+        serial: u64,
+        mode: Option<u32>,
+        mtime: Option<Time>,
+        descriptor: Option<Vec<u8>>,
+        flags: Option<u32>,
+    },
     Create {
         parent: u64,
         name: PathName,
@@ -72,6 +95,15 @@ pub enum Operation {
         parent: u64,
         name: PathName,
         target: SymlinkTarget,
+    },
+    /// Convert the empty placeholder created by Windows into a new
+    /// symlink in a single publication, conditional on its exact serial.
+    #[cfg(windows)]
+    ReplacePlaceholder {
+        parent: u64,
+        name: PathName,
+        target: SymlinkTarget,
+        expected: u64,
     },
     /// Add a name to a file or symlink inode without following its target.
     Link {
@@ -146,6 +178,13 @@ impl Operation {
     }
     /// Whether preparation needs one serial from the Workspace's allocator.
     pub const fn creates(&self) -> bool {
+        #[cfg(windows)]
+        if matches!(
+            self,
+            Self::ReplacePlaceholder { .. } | Self::WindowsCreate { .. }
+        ) {
+            return true;
+        }
         matches!(
             self,
             Self::Create { .. } | Self::Mkdir { .. } | Self::Symlink { .. }

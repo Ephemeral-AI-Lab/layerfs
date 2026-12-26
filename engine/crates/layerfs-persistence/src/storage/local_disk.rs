@@ -44,7 +44,9 @@ impl std::fmt::Display for NotLocal {
 #[cfg(target_os = "linux")]
 pub const LOCAL_NAMES: &str = "ext4, xfs or btrfs";
 /// The filesystems [`local_filesystem`] accepts, for messages.
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+pub const LOCAL_NAMES: &str = "local NTFS";
+#[cfg(not(any(target_os = "linux", windows)))]
 pub const LOCAL_NAMES: &str = "apfs or hfs";
 
 /// The name of the local disk filesystem holding `directory`, from an
@@ -78,7 +80,13 @@ pub fn local_filesystem(directory: &Path) -> Result<&'static str, NotLocal> {
             other => Err(NotLocal::Other(other.to_owned())),
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        layerfs_win32::ntfs::local(directory)
+            .map(|_| "ntfs")
+            .map_err(|e| NotLocal::Unexamined(e.to_string()))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = directory;
         Err(NotLocal::Other("of an unsupported platform".to_owned()))

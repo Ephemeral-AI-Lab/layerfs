@@ -2,6 +2,8 @@
 
 > **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
 
+The [experimental native Windows host](../kernel-routes/winfsp.md#persistence) uses a protected NTFS directory and a byte-range writer lock.
+
 The SQLite backend of the [Store](README.md): one WAL file every opener shares through one kernel.
 
 | | |

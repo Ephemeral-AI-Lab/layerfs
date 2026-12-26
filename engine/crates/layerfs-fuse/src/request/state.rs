@@ -36,6 +36,14 @@ pub(super) struct Shared {
     pub room: DirectoryRoom,
 }
 impl Shared {
+    #[cfg(all(target_os = "linux", feature = "smb-acl"))]
+    pub(super) fn smb_value(
+        &self,
+        serial: u64,
+        dos: bool,
+    ) -> Result<Option<Vec<u8>>, ServiceError> {
+        self.services.smb_value(serial, dos)
+    }
     /// One request's own services.
     pub fn request(&self) -> Result<Arc<dyn RequestServices>, ServiceError> {
         self.services.request(&self.fence)

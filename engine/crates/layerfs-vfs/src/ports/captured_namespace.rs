@@ -13,6 +13,23 @@ use layerfs_overlay::{CapturedReader, DirectoryEntry, Inode};
 /// query refreshes the capture or releases custody. Replaying a sealed pass is
 /// distinct from retrying a failed original operation, which is never allowed.
 pub trait OverlayCapturedNamespace: OverlayCapturedRuns {
+    #[cfg(all(target_os = "linux", feature = "smb-acl"))]
+    fn captured_smb(
+        &self,
+        _reader: CapturedReader,
+        _serial: u64,
+        _dos: bool,
+    ) -> WorkspaceResult<Option<Vec<u8>>> {
+        Err(crate::WorkspaceError::Service(
+            "SMB capture unavailable".into(),
+        ))
+    }
+    #[cfg(windows)]
+    fn captured_windows_metadata(
+        &self,
+        reader: CapturedReader,
+        serial: u64,
+    ) -> WorkspaceResult<(Option<Vec<u8>>, Option<u32>)>;
     fn captured_inode_page(
         &self,
         reader: CapturedReader,
@@ -63,6 +80,27 @@ pub trait OverlayCapturedNamespace: OverlayCapturedRuns {
 }
 
 impl OverlayCapturedNamespace for layerfs_overlay::Overlay {
+    #[cfg(all(target_os = "linux", feature = "smb-acl"))]
+    fn captured_smb(
+        &self,
+        reader: CapturedReader,
+        serial: u64,
+        dos: bool,
+    ) -> WorkspaceResult<Option<Vec<u8>>> {
+        self.smb_value(serial, dos, Some(reader))
+            .map_err(Into::into)
+    }
+    #[cfg(windows)]
+    fn captured_windows_metadata(
+        &self,
+        reader: CapturedReader,
+        serial: u64,
+    ) -> WorkspaceResult<(Option<Vec<u8>>, Option<u32>)> {
+        Ok((
+            self.windows_acl(serial, Some(reader))?,
+            self.windows_flags(serial, Some(reader))?,
+        ))
+    }
     fn captured_inode_page(
         &self,
         reader: CapturedReader,

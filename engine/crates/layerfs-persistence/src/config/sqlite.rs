@@ -93,7 +93,7 @@ impl SqliteHandles {
         policy: StoragePolicy,
         history: &HistoryCatalogConfig,
     ) -> Result<Self, PersistenceError> {
-        if !cfg!(any(target_os = "macos", target_os = "linux")) {
+        if !cfg!(any(target_os = "macos", target_os = "linux", windows)) {
             return Err(PersistenceError::BackendUnavailable);
         }
         let policy = policy
@@ -102,6 +102,14 @@ impl SqliteHandles {
         history.check().map_err(|_| PersistenceError::Malformed)?;
         let catalog_id =
             CatalogId::derive(&history.binding_key).map_err(|_| PersistenceError::Malformed)?;
+        #[cfg(windows)]
+        layerfs_win32::private::check(
+            config
+                .path
+                .parent()
+                .ok_or(PersistenceError::BackendUnavailable)?,
+        )
+        .map_err(|_| PersistenceError::BackendUnavailable)?;
         OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -132,7 +140,7 @@ impl SqliteHandles {
         binding: &[u8],
         cursor_key: [u8; 32],
     ) -> Result<Self, PersistenceError> {
-        if !cfg!(any(target_os = "macos", target_os = "linux")) {
+        if !cfg!(any(target_os = "macos", target_os = "linux", windows)) {
             return Err(PersistenceError::BackendUnavailable);
         }
         Ok(Self::open(config, binding, cursor_key, true, None)?)
@@ -143,7 +151,7 @@ impl SqliteHandles {
         binding: &[u8],
         cursor_key: [u8; 32],
     ) -> Result<Self, PersistenceError> {
-        if !cfg!(any(target_os = "macos", target_os = "linux")) {
+        if !cfg!(any(target_os = "macos", target_os = "linux", windows)) {
             return Err(PersistenceError::BackendUnavailable);
         }
         Ok(Self::open(config, binding, cursor_key, false, None)?)

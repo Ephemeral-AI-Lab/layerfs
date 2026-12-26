@@ -273,6 +273,57 @@ impl BaseView {
         let work = &mut InodeReadWork::default();
         lookup_many(self.client.as_ref(), self.table(), serials, work)
     }
+    /// Read the optional Windows descriptor from this exact immutable root.
+    #[cfg(windows)]
+    pub fn windows_acl(&self, serial: u64) -> ContentResult<Option<Vec<u8>>> {
+        self.windows_field(serial, b"security.v1", 65536)
+    }
+
+    #[cfg(windows)]
+    pub fn windows_flags(&self, serial: u64) -> ContentResult<u32> {
+        let Some(bytes) = self.windows_field(serial, b"attributes.v1", 4)? else {
+            return Ok(0);
+        };
+        let flags = u32::from_le_bytes(
+            bytes
+                .try_into()
+                .map_err(|_| ContentError::InvalidRecord("Windows attribute length"))?,
+        );
+        if flags & !0x2026 != 0 {
+            return Err(ContentError::InvalidRecord("Windows attribute bits"));
+        }
+        Ok(flags)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "smb-acl"))]
+    pub fn smb_value(&self, serial: u64, dos: bool) -> ContentResult<Option<Vec<u8>>> {
+        self.windows_field(
+            serial,
+            if dos { b"smb.dos.v1" } else { b"smb.ntacl.v1" },
+            65536,
+        )
+    }
+    #[cfg(any(windows, all(target_os = "linux", feature = "smb-acl")))]
+    fn windows_field(
+        &self,
+        serial: u64,
+        key: &[u8],
+        limit: usize,
+    ) -> ContentResult<Option<Vec<u8>>> {
+        use layerfs_content::filesystem::tree::attribute::{
+            read_opaque, AttributeKey, AttributeReadWork,
+        };
+        let Some(root) = self.values(&[serial])?[0].and_then(|v| v.metadata_root.root()) else {
+            return Ok(None);
+        };
+        read_opaque(
+            self.client.as_ref(),
+            root,
+            &AttributeKey::new("windows".into(), key.to_vec())?,
+            limit,
+            &mut AttributeReadWork::default(),
+        )
+    }
     /// [`Self::values`] that lends each value it finds with the index of its
     /// serial, in serial order.
     pub(crate) fn visit_values(

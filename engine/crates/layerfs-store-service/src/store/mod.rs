@@ -1,6 +1,7 @@
 //! The Store: opening it (`open`), its in-process handle and ports shared
 //! by one daemon's Workspaces, its install and the kernel guard.
 pub mod handle;
+#[cfg(unix)]
 pub mod install;
 pub mod kernel_guard;
 pub mod open;

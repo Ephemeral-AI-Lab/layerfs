@@ -1,0 +1,138 @@
+[PG-Qb] SHA256=aa77ee8a1a27ac554ab78ad0a6b4101f32cf452bb144a413494038febf0abd84 LF-SHA256=e9ab629ae58e80e9063e06fc0c2c0585ecaea85e1b32cd1af1f2fe824b79cdf2
+BINARY ED05E8B466BBE5AEE0D48D677D1DC4F01D37193940DC1A3343BC56D163970FA5
+HOST Qb 2026-12-26T05:34:54.2552447Z load=6 freeKiB=5410016 QPC=10000000
+PG EVICT 0
+ALLOC qd-b 15421440 413 15704591
+BEFORE mincore pages resident 3836 3836
+COLD mincore pages resident 3836 0
+PG READY shared_buffers=0
+SAMPLE action=PerfQ total=288364400 mount=215838800 read=0 edit=34550700 publish=37974900 ws=25731072 peak=28254208 workspace=1048576 export=0
+WALL action=PerfQ ns=1267366200 exit=0
+AFTER ALLOC qd-b 15691776 415 15972019
+PROOF action=VerifyQ restored=False files=16384 probes=64 clean=1
+WALL action=VerifyQ ns=1401663700 exit=0
+
+[PG-Qc] SHA256=37728bfbc489ab8465f9db4106390e4f7c92ac11864c535d6d9f54002965876b LF-SHA256=68b1175c3eb3708c8fb45d2f5b630a5c70ce5c673109fc460fa0457d8cd594a7
+BINARY D3E027F61A600DD1D27D097B7AC18DC9E190E384340A07E4737491CA523C6479
+HOST Qc 2026-12-26T05:35:04.3025809Z load=2 freeKiB=7008976 QPC=10000000
+PG EVICT 0
+ALLOC qd-c 15421440 413 15704591
+BEFORE mincore pages resident 3836 3836
+COLD mincore pages resident 3836 0
+PG READY shared_buffers=0
+SAMPLE action=PerfQ total=270292900 mount=196569200 read=0 edit=34215900 publish=39507800 ws=25833472 peak=29315072 workspace=1114112 export=0
+WALL action=PerfQ ns=1235740600 exit=0
+AFTER ALLOC qd-c 15691776 415 15972019
+PROOF action=VerifyQ restored=False files=16384 probes=64 clean=1
+WALL action=VerifyQ ns=1374137900 exit=0
+
+[SQL-Qb] SHA256=d95432fcb2562ed07001efc1d0a4fa6321af9ead9023c0b65ca5c851c7e756d5 LF-SHA256=d95432fcb2562ed07001efc1d0a4fa6321af9ead9023c0b65ca5c851c7e756d5
+BINARY 82BB7F109A86B3513C2E32B2D384232F3C5E74F75B07DEACC26E7736DF4FD60A
+READY 2026-12-26T06:07:03 media=D:\
+BEGIN Health
+HEALTH OS=10.0.20348 Defender=True/True AVversion=1.321.69.0 SysMain=Running Prefetch= freeKiB=1417160 cpu=21 QPC=100000000
+ERROR 53 No MSFT_Volume objects found with property 'DriveLetter' equal to 'S'.  Verify the value of the property and retry.
+BEGIN SetupVolume
+TESTDISK serial=LFS1552PERF online=True readOnly=False size=1073741824
+LETTER_BEFORE 69
+VERIFIED S 16777216 LFS1217PERF
+END SetupVolume
+BEGIN Health
+HEALTH OS=10.0.20348 Defender=True/True AVversion=1.321.69.0 SysMain=Running Prefetch= freeKiB=1276852 cpu=0 QPC=100000000
+DRIVE LFS1552PERF LFS1217PERF
+END Health
+BEGIN PerfQ
+SAMPLE action=PerfQ total=743651200 mount=587874380 read=0 edit=91444740 publish=64332080 ws=21811200 peak=22085632 workspace=1048576 export=0  STORE allocated=3325952
+WALL action=PerfQ ns=3240498900 exit=0
+END PerfQ
+SERIAL PerfQ ns=3302434559
+BEGIN VerifyQ
+PROOF action=VerifyQ restored=False files=16384 probes=64 clean=1  STORE allocated=3325952
+WALL action=VerifyQ ns=3941319500 exit=0
+END VerifyQ
+SERIAL VerifyQ ns=3966940419
+BYE
+TRACE SHA256=4711f67ba09ce39351b944df48fcefeb2d32572a74d756c7e9f87b06471be80c
+{"when":"before","rd_bytes":799744,"ops":68,"trace_to":14233071,"streams":[[158829,1042726912],[69,800256],[304,19435520]],"eligible":true,"store_hits":0,"hits_sample":[]}
+{"when":"after","rd_bytes":2020352,"ops":264,"trace_to":14289996,"streams":[[159263,1053986304],[265,2020864],[307,19456000]],"eligible":true,"store_hits":193,"hits_sample":[[24981504,4096],[25354240,28672],[42840064,32768],[25411584,32768]]}
+
+[SQL-Qc] SHA256=447bc973e1f3beea92ca84db974d237de32feac7552339313a86dcba9f1c4d97 LF-SHA256=447bc973e1f3beea92ca84db974d237de32feac7552339313a86dcba9f1c4d97
+BINARY C24E9986B784C65E9306461B2DE720E9D357C1895522B05A567EA3964EE4B383
+READY 2026-12-26T06:11:38 media=D:\
+BEGIN SetupVolume
+TESTDISK serial=LFS1552PERF online=True readOnly=False size=1073741824
+LETTER_BEFORE 69
+VERIFIED S 16777216 LFS1217PERF
+END SetupVolume
+BEGIN Health
+HEALTH OS=10.0.20348 Defender=True/True AVversion=1.321.69.0 SysMain=Running Prefetch= freeKiB=1246580 cpu=1 QPC=100000000
+DRIVE LFS1552PERF LFS1217PERF
+END Health
+BEGIN PerfQ
+SAMPLE action=PerfQ total=762816170 mount=600109390 read=0 edit=92696240 publish=70010540 ws=21770240 peak=22630400 workspace=1048576 export=0  STORE allocated=3325952
+WALL action=PerfQ ns=3312659700 exit=0
+END PerfQ
+SERIAL PerfQ ns=3376157396
+BEGIN VerifyQ
+PROOF action=VerifyQ restored=False files=16384 probes=64 clean=1  STORE allocated=3325952
+WALL action=VerifyQ ns=4221855000 exit=0
+END VerifyQ
+SERIAL VerifyQ ns=4253358886
+BYE
+TRACE SHA256=918506da339fbe90615e8d3f3eadabdde2844f71f0706b46c696bb216e36d143
+{"when":"before","rd_bytes":786944,"ops":61,"trace_to":13978470,"streams":[[156016,993637376],[62,787456],[304,19429376]],"eligible":true,"store_hits":0,"hits_sample":[]}
+{"when":"after","rd_bytes":2011648,"ops":258,"trace_to":14039660,"streams":[[156496,1006021120],[259,2012160],[307,19449856]],"eligible":true,"store_hits":194,"hits_sample":[[24981504,4096],[25354240,28672],[42840064,32768],[25411584,32768]]}
+
+[SQL-Xc] SHA256=581eb1a11698a1ef7a0044f8f744169bdad33cd14959ccf5e77017da09d57983 LF-SHA256=581eb1a11698a1ef7a0044f8f744169bdad33cd14959ccf5e77017da09d57983
+BINARY C24E9986B784C65E9306461B2DE720E9D357C1895522B05A567EA3964EE4B383
+READY 2026-12-26T06:14:57 media=D:\
+BEGIN SetupVolume
+TESTDISK serial=LFS1552PERF online=True readOnly=False size=1073741824
+LETTER_BEFORE 69
+VERIFIED S 16777216 LFS1217PERF
+END SetupVolume
+BEGIN Health
+HEALTH OS=10.0.20348 Defender=True/True AVversion=1.321.69.0 SysMain=Running Prefetch= freeKiB=1246672 cpu=1 QPC=100000000
+DRIVE LFS1552PERF LFS1217PERF
+END Health
+BEGIN PerfX
+SAMPLE action=PerfX total=733135150 mount=589700120 read=0 edit=103740500 publish=39694530 ws=17416192 peak=18112512 workspace=1048576 export=790528  STORE allocated=3325952
+WALL action=PerfX ns=3293398100 exit=0
+END PerfX
+SERIAL PerfX ns=3370350749
+BEGIN VerifyX
+PROOF action=VerifyX restored=False files=16384 probes=64 clean=1  STORE allocated=3325952  PROOF action=VerifyX restored=True files=16384 probes=64 clean=1
+WALL action=VerifyX ns=6478663000 exit=0
+END VerifyX
+SERIAL VerifyX ns=6513010317
+BYE
+TRACE SHA256=2b6757018d17c36979d88950245afd28196e5ee2e0d5f6928e59a5a40cd3c9e3
+{"when":"before","rd_bytes":786944,"ops":61,"trace_to":13995247,"streams":[[156180,997087232],[62,787456],[325,19363840]],"eligible":true,"store_hits":0,"hits_sample":[]}
+{"when":"after","rd_bytes":1827328,"ops":213,"trace_to":14069359,"streams":[[156846,1014392832],[214,1827840],[328,19384320]],"eligible":true,"store_hits":149,"hits_sample":[[24981504,4096],[25354240,28672],[42840064,32768],[25411584,32768]]}
+
+[SQL-Xb] SHA256=0424bca0f79c01de28b1c0c0e33ff356554ccb997dd77d2519162e9e82b5aff5 LF-SHA256=0424bca0f79c01de28b1c0c0e33ff356554ccb997dd77d2519162e9e82b5aff5
+BINARY 82BB7F109A86B3513C2E32B2D384232F3C5E74F75B07DEACC26E7736DF4FD60A
+READY 2026-12-26T06:18:45 media=D:\
+BEGIN SetupVolume
+TESTDISK serial=LFS1552PERF online=True readOnly=False size=1073741824
+LETTER_BEFORE 69
+VERIFIED S 16777216 LFS1217PERF
+END SetupVolume
+BEGIN Health
+HEALTH OS=10.0.20348 Defender=True/True AVversion=1.321.69.0 SysMain=Running Prefetch= freeKiB=1292476 cpu=1 QPC=100000000
+DRIVE LFS1552PERF LFS1217PERF
+END Health
+BEGIN PerfX
+SAMPLE action=PerfX total=732529340 mount=602164680 read=0 edit=93954280 publish=36410380 ws=17248256 peak=17997824 workspace=1048576 export=790528  STORE allocated=3325952
+WALL action=PerfX ns=3228066100 exit=0
+END PerfX
+SERIAL PerfX ns=3288203111
+BEGIN VerifyX
+PROOF action=VerifyX restored=False files=16384 probes=64 clean=1  STORE allocated=3325952  PROOF action=VerifyX restored=True files=16384 probes=64 clean=1
+WALL action=VerifyX ns=6536312200 exit=0
+END VerifyX
+SERIAL VerifyX ns=6578566180
+BYE
+TRACE SHA256=a59605b8877497393587459915c1a61139119defdc6264fb32edf172876896e6
+{"when":"before","rd_bytes":786944,"ops":61,"trace_to":14018698,"streams":[[156463,1005845504],[62,787456],[300,19429376]],"eligible":true,"store_hits":0,"hits_sample":[]}
+{"when":"after","rd_bytes":1827328,"ops":213,"trace_to":14077456,"streams":[[156960,1018663936],[214,1827840],[303,19449856]],"eligible":true,"store_hits":149,"hits_sample":[[24981504,4096],[25354240,28672],[42840064,32768],[25411584,32768]]}

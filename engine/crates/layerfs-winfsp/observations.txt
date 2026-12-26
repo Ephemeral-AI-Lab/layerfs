@@ -1,0 +1,240 @@
+[PG-Ma] SHA256=92f7d45cdde2d02c024ce591efdaa41c940e93040a39eac24bbbf2a3777ab3a9 LF-SHA256=ce7ebcdb80a883538c72885e9deaec5c018204f59978acca9c11586370df9104
+HOST Ma 2026-12-26T04:25:15.4735204Z load=5 freeKiB=2522060 QPC=10000000
+PG EVICT 0
+ALLOC md-a 15437824 413 15720975
+BEFORE mincore pages resident 3840 3840
+COLD mincore pages resident 3840 0
+PG READY shared_buffers=0
+SAMPLE action=PerfM total=225089200 mount=225089200 read=0 edit=0 publish=0 ws=17506304 peak=17506304 workspace=180224 export=0
+WALL action=PerfM ns=1345053800 exit=0
+AFTER ALLOC md-a 15601664 414 15881907
+PROOF action=VerifyM restored=False files=16384 probes=64 clean=1
+WALL action=VerifyM ns=1324027100 exit=0
+[PG-Mb] SHA256=469e1c77d4bb888786be56014fb59dd3ea64eed68ef82a2864309962470de76f LF-SHA256=59d5ccc47a0891409c41b3ba16c6ecb566539ffd0dd87152db6334f9e52052ec
+HOST Mb 2026-12-26T04:25:27.0531974Z load=2 freeKiB=2452000 QPC=10000000
+PG EVICT 0
+ALLOC md-b 15437824 413 15720975
+BEFORE mincore pages resident 3840 3840
+COLD mincore pages resident 3840 0
+PG READY shared_buffers=0
+SAMPLE action=PerfM total=209888000 mount=209888000 read=0 edit=0 publish=0 ws=17596416 peak=17596416 workspace=180224 export=0
+WALL action=PerfM ns=1091043400 exit=0
+AFTER ALLOC md-b 15601664 414 15881907
+PROOF action=VerifyM restored=False files=16384 probes=64 clean=1
+WALL action=VerifyM ns=1289996800 exit=0
+[PG-Ra] SHA256=7693db6e76409f50a095666324ba885c9b569ce2fc872c712a2a5d4732aea0da LF-SHA256=5aa85ac08491f8c74af730f798dddcb761e5c27e2558deab9d601b5bd4686ce7
+HOST Ra 2026-12-26T04:25:37.0266431Z load=5 freeKiB=2443576 QPC=10000000
+PG EVICT 0
+ALLOC rd-a 15437824 413 15720975
+BEFORE mincore pages resident 3840 3840
+COLD mincore pages resident 3840 0
+PG READY shared_buffers=0
+SAMPLE action=PerfR total=618736900 mount=169171800 read=449565100 edit=0 publish=0 ws=36065280 peak=36065280 workspace=180224 export=0
+WALL action=PerfR ns=1522897800 exit=0
+AFTER ALLOC rd-a 15601664 414 15881907
+PROOF action=VerifyR restored=False files=16384 probes=64 clean=1
+WALL action=VerifyR ns=1254623600 exit=0
+[PG-Rb] SHA256=053b20d5c3f55f91f4a0d6822266d57e3f7cd406846679b57c3999724dbc511e LF-SHA256=2f6a03a2013c77fbf75f74ee34eaf8b2877c74fc50cffe411c2268406d3647d9
+HOST Rb 2026-12-26T04:25:47.5172628Z load=7 freeKiB=2379048 QPC=10000000
+PG EVICT 0
+ALLOC rd-b 15437824 413 15720975
+BEFORE mincore pages resident 3840 3840
+COLD mincore pages resident 3840 0
+PG READY shared_buffers=0
+SAMPLE action=PerfR total=634042700 mount=168536300 read=465506400 edit=0 publish=0 ws=36139008 peak=36139008 workspace=180224 export=0
+WALL action=PerfR ns=1562915400 exit=0
+AFTER ALLOC rd-b 15601664 414 15881907
+PROOF action=VerifyR restored=False files=16384 probes=64 clean=1
+WALL action=VerifyR ns=1261350700 exit=0
+[PG-Ca] SHA256=d7b88b0d480f9c944f3aae8847468100daa12cb0f923390ba92f01d77b955a0f LF-SHA256=0d8b90766a52df94918c92fd41f08c25e918ab3af0d4c34f151ab990435233f3
+HOST Ca 2026-12-26T04:25:59.1765396Z load=6 freeKiB=2503860 QPC=10000000
+PG EVICT 0
+ALLOC cd-a 15437824 413 15720975
+BEFORE mincore pages resident 3840 3840
+COLD mincore pages resident 3840 0
+PG READY shared_buffers=0
+SAMPLE action=PerfC total=275507900 mount=197255400 read=0 edit=31322700 publish=46929800 ws=26124288 peak=30224384 workspace=1249280 export=0
+WALL action=PerfC ns=1195823200 exit=0
+AFTER ALLOC cd-a 15724544 415 16004787
+PROOF action=VerifyC restored=False files=16384 probes=64 clean=1
+WALL action=VerifyC ns=1377654500 exit=0
+[PG-Cb] SHA256=860871cf7087a64b8104c4ac5b37cf4f669fe510379103a03fe776a78365428f LF-SHA256=4752b7c73b024fd059833c8197b53247c9f3434f0377e1f7d449cba0a5934822
+HOST Cb 2026-12-26T04:26:11.1981235Z load=3 freeKiB=2524136 QPC=10000000
+PG EVICT 0
+ALLOC cd-b 15437824 413 15720975
+BEFORE mincore pages resident 3840 3840
+COLD mincore pages resident 3840 0
+PG READY shared_buffers=0
+SAMPLE action=PerfC total=289414900 mount=212694400 read=0 edit=31739100 publish=44981400 ws=26202112 peak=30347264 workspace=1249280 export=0
+WALL action=PerfC ns=1180672600 exit=0
+AFTER ALLOC cd-b 15724544 415 16004787
+PROOF action=VerifyC restored=False files=16384 probes=64 clean=1
+WALL action=VerifyC ns=1318509300 exit=0
+[SQL-Ma] SHA256=78f9cf2717da02981509cdb88765dfca664e4e22ceb02581f88387147b8fceda LF-SHA256=78f9cf2717da02981509cdb88765dfca664e4e22ceb02581f88387147b8fceda
+BINARY 5199EF9048273CE94BD0F9645886870D564FB2F8B6C5DB0C1298CC967BFFCE2A
+READY 2026-12-26T04:28:34 media=D:\
+BEGIN Health
+HEALTH OS=10.0.20348 Defender=True/True AVversion=1.321.69.0 SysMain=Running Prefetch= freeKiB=1420328 cpu=8 QPC=100000000
+DRIVE LFS1552PERF LFS1217PERF
+END Health
+BEGIN PerfM
+SAMPLE action=PerfM total=660543870 mount=660543870 read=0 edit=0 publish=0 ws=13365248 peak=13365248 workspace=180352 export=0  STORE allocated=3326016
+WALL action=PerfM ns=3087598800 exit=0
+END PerfM
+SERIAL PerfM ns=3199243967
+BEGIN VerifyM
+PROOF action=VerifyM restored=False files=16384 probes=64 clean=1  STORE allocated=3326016
+WALL action=VerifyM ns=4655180000 exit=0
+END VerifyM
+SERIAL VerifyM ns=4688869997
+BYE
+{"when": "before", "rd_bytes": 786944, "ops": 61, "trace_to": 13924146, "streams": [[155440, 974542848], [62, 787456], [299, 19167232]], "eligible": true, "store_hits": 0, "hits_sample": []}
+{"when": "after", "rd_bytes": 1319424, "ops": 109, "trace_to": 13980372, "streams": [[156011, 987172352], [110, 1319936], [301, 19179520]], "eligible": true, "store_hits": 45, "hits_sample": [[24981504, 4096], [25354240, 28672], [42852352, 32768], [25411584, 32768]]}
+39e64a0b864e39d34b6ebd2eaf8f39d2908cd82f2f2558a52f655e94373fafff  perf-ma.trace
+[SQL-Mb] SHA256=3aacb0eadafd12d5c4d0ede246aa2152c73eee5307f1653e5b27441eb8ca7010 LF-SHA256=3aacb0eadafd12d5c4d0ede246aa2152c73eee5307f1653e5b27441eb8ca7010
+BINARY 82BB7F109A86B3513C2E32B2D384232F3C5E74F75B07DEACC26E7736DF4FD60A
+READY 2026-12-26T04:31:51 media=D:\
+BEGIN Health
+HEALTH OS=10.0.20348 Defender=True/True AVversion=1.321.69.0 SysMain=Running Prefetch= freeKiB=1430096 cpu=27 QPC=100000000
+DRIVE LFS1552PERF LFS1217PERF
+END Health
+BEGIN PerfM
+SAMPLE action=PerfM total=686131150 mount=686131150 read=0 edit=0 publish=0 ws=13422592 peak=13422592 workspace=180352 export=0  STORE allocated=3326016
+WALL action=PerfM ns=3192414800 exit=0
+END PerfM
+SERIAL PerfM ns=3329926196
+BEGIN VerifyM
+PROOF action=VerifyM restored=False files=16384 probes=64 clean=1  STORE allocated=3326016
+WALL action=VerifyM ns=4432983000 exit=0
+END VerifyM
+SERIAL VerifyM ns=4467093203
+BYE
+{"when": "before", "rd_bytes": 786944, "ops": 61, "trace_to": 13924264, "streams": [[155491, 976723456], [62, 787456], [248, 19482624]], "eligible": true, "store_hits": 0, "hits_sample": []}
+{"when": "after", "rd_bytes": 1319424, "ops": 109, "trace_to": 13992721, "streams": [[156197, 992532992], [110, 1319936], [250, 19494912]], "eligible": true, "store_hits": 45, "hits_sample": [[24981504, 4096], [25354240, 28672], [42852352, 32768], [25411584, 32768]]}
+265c5b22a7ac67c831317e6c8133b64500ce966c5fb59111fc0431079111f446  perf-mb.trace
+[SQL-Ra] SHA256=3a388561fad59948e87443c340793d9924b1f26de57c565952f71cc9f505875e LF-SHA256=3a388561fad59948e87443c340793d9924b1f26de57c565952f71cc9f505875e
+BINARY 5199EF9048273CE94BD0F9645886870D564FB2F8B6C5DB0C1298CC967BFFCE2A
+READY 2026-12-26T04:34:24 media=D:\
+BEGIN Health
+HEALTH OS=10.0.20348 Defender=True/True AVversion=1.321.69.0 SysMain=Running Prefetch= freeKiB=1432284 cpu=10 QPC=100000000
+DRIVE LFS1552PERF LFS1217PERF
+END Health
+BEGIN PerfR
+SAMPLE action=PerfR total=2627226020 mount=719984430 read=1907241590 edit=0 publish=0 ws=35106816 peak=35106816 workspace=180352 export=0  STORE allocated=3326016
+WALL action=PerfR ns=5133494200 exit=0
+END PerfR
+SERIAL PerfR ns=5265164568
+BEGIN VerifyR
+PROOF action=VerifyR restored=False files=16384 probes=64 clean=1  STORE allocated=3326016
+WALL action=VerifyR ns=3864616800 exit=0
+END VerifyR
+SERIAL VerifyR ns=3892837391
+BYE
+{"when": "before", "rd_bytes": 786944, "ops": 61, "trace_to": 13915762, "streams": [[155349, 972324352], [62, 787456], [298, 19167232]], "eligible": true, "store_hits": 0, "hits_sample": []}
+{"when": "after", "rd_bytes": 3219968, "ops": 424, "trace_to": 14014938, "streams": [[156088, 988843008], [425, 3220480], [300, 19179520]], "eligible": true, "store_hits": 360, "hits_sample": [[24981504, 4096], [25354240, 28672], [42852352, 32768], [25411584, 32768]]}
+90e74eb73bddc6b5c7ba4f22fa7d054a3c2db05a39cd3f99d3d4119d45f5400e  perf-ra.trace
+[SQL-Rb] SHA256=add8c7ee9596ed6ae4957779f8a88e51c07236623403f86e8b6afebba72c1580 LF-SHA256=add8c7ee9596ed6ae4957779f8a88e51c07236623403f86e8b6afebba72c1580
+BINARY 82BB7F109A86B3513C2E32B2D384232F3C5E74F75B07DEACC26E7736DF4FD60A
+READY 2026-12-26T04:37:28 media=D:\
+BEGIN Health
+HEALTH OS=10.0.20348 Defender=True/True AVversion=1.321.69.0 SysMain=Running Prefetch= freeKiB=1434412 cpu=12 QPC=100000000
+DRIVE LFS1552PERF LFS1217PERF
+END Health
+BEGIN PerfR
+SAMPLE action=PerfR total=2610653310 mount=701537830 read=1909115480 edit=0 publish=0 ws=34627584 peak=34627584 workspace=180352 export=0  STORE allocated=3326016
+WALL action=PerfR ns=5073260000 exit=0
+END PerfR
+SERIAL PerfR ns=5179870077
+BEGIN VerifyR
+PROOF action=VerifyR restored=False files=16384 probes=64 clean=1  STORE allocated=3326016
+WALL action=VerifyR ns=3808428800 exit=0
+END VerifyR
+SERIAL VerifyR ns=3845461380
+BYE
+{"when": "before", "rd_bytes": 786944, "ops": 61, "trace_to": 13903627, "streams": [[155231, 974841344], [62, 787456], [280, 19384320]], "eligible": true, "store_hits": 0, "hits_sample": []}
+{"when": "after", "rd_bytes": 3219968, "ops": 424, "trace_to": 13989851, "streams": [[155827, 987916288], [425, 3220480], [282, 19396608]], "eligible": true, "store_hits": 360, "hits_sample": [[24981504, 4096], [25354240, 28672], [42852352, 32768], [25411584, 32768]]}
+0a280ffccda9cbcbf14ac09eabea4fdea20aaed914584b85cdb562a0b6109d57  perf-rb.trace
+[SQL-Ca] SHA256=2e2415dba367ce56552f6605e8c1c2c15ffef35fcb2aeddf3322786ff963c383 LF-SHA256=2e2415dba367ce56552f6605e8c1c2c15ffef35fcb2aeddf3322786ff963c383
+BINARY 5199EF9048273CE94BD0F9645886870D564FB2F8B6C5DB0C1298CC967BFFCE2A
+READY 2026-12-26T04:40:24 media=D:\
+BEGIN Health
+HEALTH OS=10.0.20348 Defender=True/True AVversion=1.321.69.0 SysMain=Running Prefetch= freeKiB=1434564 cpu=33 QPC=100000000
+DRIVE LFS1552PERF LFS1217PERF
+END Health
+BEGIN PerfC
+SAMPLE action=PerfC total=847686890 mount=665613510 read=0 edit=42372230 publish=139701150 ws=22888448 peak=23633920 workspace=1249408 export=0  STORE allocated=3326016
+WALL action=PerfC ns=3178331500 exit=0
+END PerfC
+SERIAL PerfC ns=3303105842
+BEGIN VerifyC
+PROOF action=VerifyC restored=False files=16384 probes=64 clean=1  STORE allocated=3326016
+WALL action=VerifyC ns=3938187200 exit=0
+END VerifyC
+SERIAL VerifyC ns=3969359558
+BYE
+{"when": "before", "rd_bytes": 786944, "ops": 61, "trace_to": 13889573, "streams": [[155057, 968282112], [62, 787456], [300, 19171328]], "eligible": true, "store_hits": 0, "hits_sample": []}
+{"when": "after", "rd_bytes": 1995264, "ops": 252, "trace_to": 13966818, "streams": [[155721, 982983680], [253, 1995776], [302, 19183616]], "eligible": true, "store_hits": 188, "hits_sample": [[24981504, 4096], [25354240, 28672], [42852352, 32768], [25411584, 32768]]}
+1d83b500e1c4bf2c18f08bdd320debb703405288508ddec145c0a407e09bb929  perf-ca.trace
+[SQL-Cb] SHA256=132ef81971cc5fcb66315c17eb6544479380eae14d52aa6bbb4ccdfe8521f341 LF-SHA256=132ef81971cc5fcb66315c17eb6544479380eae14d52aa6bbb4ccdfe8521f341
+BINARY 82BB7F109A86B3513C2E32B2D384232F3C5E74F75B07DEACC26E7736DF4FD60A
+READY 2026-12-26T04:43:15 media=D:\
+BEGIN Health
+HEALTH OS=10.0.20348 Defender=True/True AVversion=1.321.69.0 SysMain=Running Prefetch= freeKiB=1433464 cpu=30 QPC=100000000
+DRIVE LFS1552PERF LFS1217PERF
+END Health
+BEGIN PerfC
+SAMPLE action=PerfC total=827712740 mount=639830130 read=0 edit=45917450 publish=141965160 ws=22990848 peak=23846912 workspace=1249408 export=0  STORE allocated=3326016
+WALL action=PerfC ns=3284161900 exit=0
+END PerfC
+SERIAL PerfC ns=3397792830
+BEGIN VerifyC
+PROOF action=VerifyC restored=False files=16384 probes=64 clean=1  STORE allocated=3326016
+WALL action=VerifyC ns=4046561500 exit=0
+END VerifyC
+SERIAL VerifyC ns=4077707637
+BYE
+{"when": "before", "rd_bytes": 786944, "ops": 61, "trace_to": 13899373, "streams": [[155184, 972877824], [62, 787456], [281, 19384320]], "eligible": true, "store_hits": 0, "hits_sample": []}
+{"when": "after", "rd_bytes": 1999360, "ops": 253, "trace_to": 13981767, "streams": [[155904, 988795904], [254, 1999872], [283, 19396608]], "eligible": true, "store_hits": 189, "hits_sample": [[24981504, 4096], [25354240, 28672], [42852352, 32768], [25411584, 32768]]}
+e39f97d9417f4a6d5bdc67a5a5a3c88b3d05ab54762db43b15774e78690ff294  perf-cb.trace
+[SQL-Eb] SHA256=1ae8c9da2b1b7f7fd17c5bb1e17991c57a7aa9a5e0b9ca902f0e3bb473a117d2 LF-SHA256=1ae8c9da2b1b7f7fd17c5bb1e17991c57a7aa9a5e0b9ca902f0e3bb473a117d2
+BINARY 82BB7F109A86B3513C2E32B2D384232F3C5E74F75B07DEACC26E7736DF4FD60A
+READY 2026-12-26T04:45:47 media=D:\
+BEGIN Health
+HEALTH OS=10.0.20348 Defender=True/True AVversion=1.321.69.0 SysMain=Running Prefetch= freeKiB=1446628 cpu=18 QPC=100000000
+DRIVE LFS1552PERF LFS1217PERF
+END Health
+BEGIN PerfE
+SAMPLE action=PerfE total=756226690 mount=717396610 read=0 edit=38830080 publish=0 ws=16953344 peak=17698816 workspace=1249408 export=0  STORE allocated=3326016
+WALL action=PerfE ns=3182116400 exit=0
+END PerfE
+SERIAL PerfE ns=3293285493
+BEGIN VerifyE
+PROOF action=VerifyE restored=False files=16384 probes=64 clean=1  STORE allocated=3326016
+WALL action=VerifyE ns=4070035600 exit=0
+END VerifyE
+SERIAL VerifyE ns=4102572947
+BYE
+{"when": "before", "rd_bytes": 786944, "ops": 61, "trace_to": 13856559, "streams": [[154712, 960882688], [62, 787456], [279, 19384320]], "eligible": true, "store_hits": 0, "hits_sample": []}
+{"when": "after", "rd_bytes": 1458688, "ops": 122, "trace_to": 13912737, "streams": [[155270, 973165056], [123, 1459200], [281, 19396608]], "eligible": true, "store_hits": 58, "hits_sample": [[24981504, 4096], [25354240, 28672], [42852352, 32768], [25411584, 32768]]}
+66d3d5fa7178c507e4ad8f783958226e02caadf554276f9ee496a097f4d892d7  perf-eb.trace
+[SQL-Pb] SHA256=eb93053abf572a02ccd8cf6c9aa918998c94bf41d6da2678952f929fcb8c63ae LF-SHA256=eb93053abf572a02ccd8cf6c9aa918998c94bf41d6da2678952f929fcb8c63ae
+BINARY 82BB7F109A86B3513C2E32B2D384232F3C5E74F75B07DEACC26E7736DF4FD60A
+READY 2026-12-26T04:48:11 media=D:\
+BEGIN Health
+HEALTH OS=10.0.20348 Defender=True/True AVversion=1.321.69.0 SysMain=Running Prefetch= freeKiB=1437672 cpu=12 QPC=100000000
+DRIVE LFS1552PERF LFS1217PERF
+END Health
+BEGIN PerfP
+SAMPLE action=PerfP total=748462170 mount=675745630 read=0 edit=36442180 publish=36274360 ws=17031168 peak=17731584 workspace=1249408 export=1051018  STORE allocated=3326016
+WALL action=PerfP ns=3198067700 exit=0
+END PerfP
+SERIAL PerfP ns=3317225062
+BEGIN VerifyP
+PROOF action=VerifyP restored=False files=16384 probes=64 clean=1  STORE allocated=3326016  PROOF action=VerifyP restored=True files=16384 probes=64 clean=1
+WALL action=VerifyP ns=5797420600 exit=0
+END VerifyP
+SERIAL VerifyP ns=5833525125
+BYE
+{"when": "before", "rd_bytes": 786944, "ops": 61, "trace_to": 13879090, "streams": [[154963, 966518784], [62, 787456], [278, 19384320]], "eligible": true, "store_hits": 0, "hits_sample": []}
+{"when": "after", "rd_bytes": 1462784, "ops": 122, "trace_to": 13939358, "streams": [[155566, 979552256], [123, 1463296], [280, 19396608]], "eligible": true, "store_hits": 58, "hits_sample": [[24981504, 4096], [25354240, 28672], [42852352, 32768], [25411584, 32768]]}
+f573412370c5408248c918f11becaa987fd81ea335b81ae9d9a592acafca9e54  perf-pb.trace

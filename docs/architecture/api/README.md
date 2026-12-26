@@ -2,6 +2,8 @@
 
 > **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
 
+The [experimental Windows CLI](../engine/kernel-routes/winfsp.md#route-and-ownership) exposes a subset through `layerfs_api::windows`. The default WinFsp route accepts `--ignore-case` and the drive-letter option `--network-volume`. Explicit `workspace recover --pending` validates and restores its uncommitted overlay. The separate [SMB CLI](../../../tools/windows-smb/cli.md) requires `--backend smb` at Store creation and mount. It adds SID-based join and leave, optional per-file DACLs with `store create --file-acls`, server-side link queries, Windows-only visible-name enumeration and an owner execute-bit command. On SMB, `workspace recover --pending` reconnects only to the original live Linux Workspace. The call table below describes the released clients.
+
 The public surface: the `layerfs-api` call table with its one dispatcher, and the front ends (the `layerfs` command, Node and a local MCP server) that expose its 92 calls in ten families with the same names and arguments (the MCP server lists 17 of them in its `work` profile and all 92 in `admin`).
 
 | | |
