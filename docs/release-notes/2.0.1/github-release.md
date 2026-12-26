@@ -30,7 +30,7 @@ Every change is listed in the [comparison with v2.0.0](https://github.com/Epheme
 
 ## Known problems
 
-- A Linux mount can fail every request with an I/O error after a very large parallel delete, such as pnpm removing `node_modules`, until it is mounted again ([#1426](https://github.com/Ephemeral-AI-Lab/layerfs/issues/1426)).
+- A Linux mount can fail every request with an I/O error after a very large parallel delete, such as pnpm removing `node_modules`. That mount does not recover, and its uncommitted changes can be lost: commit before such a delete, and mount the Branch again as a new Workspace if it happens ([#1426](https://github.com/Ephemeral-AI-Lab/layerfs/issues/1426)).
 - A Commit can publish unresolved conflict markers through a hard link ([#1565](https://github.com/Ephemeral-AI-Lab/layerfs/issues/1565)).
 - `commit diff --with patch` leaves out added and removed empty files ([#1577](https://github.com/Ephemeral-AI-Lab/layerfs/issues/1577)).
 - No power-loss guarantee is claimed. Keep data you cannot rebuild somewhere else too.
@@ -41,4 +41,4 @@ Run the installer again. `layerfs machine start docker` then moves the `docker` 
 
 ## Tested
 
-The full build and the quick, slow and mount test sets ran on Linux arm64, with SQLite and PostgreSQL 17. Four PostgreSQL login tests could not run against our password-checking server. The test suite did not run on macOS or x86_64, and no benchmarks were run. Details are in the [release record](https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.1/docs/release-notes/2.0.1/README.md).
+The full build, the quick and mount test sets and one of the five parts of the slow set ran on Linux arm64, with SQLite and PostgreSQL 17. Four PostgreSQL login tests failed because they need a server that accepts any password, so what they cover is not verified. The test suite did not run on macOS or x86_64, and no benchmarks were run. Details are in the [release record](https://github.com/Ephemeral-AI-Lab/layerfs/blob/v2.0.1/docs/release-notes/2.0.1/README.md).

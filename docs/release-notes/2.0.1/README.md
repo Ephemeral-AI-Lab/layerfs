@@ -56,7 +56,7 @@ of each change has its own measurements.
 
 ## Known problems
 
-- [#1426](https://github.com/Ephemeral-AI-Lab/layerfs/issues/1426): a Linux mount can answer every request with an I/O error after a very large parallel delete, until it is mounted again.
+- [#1426](https://github.com/Ephemeral-AI-Lab/layerfs/issues/1426): a Linux mount can answer every request with an I/O error after a very large parallel delete. That mount does not recover and refuses even a forced unmount, so its uncommitted changes can be lost. Mount the Branch again as a new Workspace.
 - [#1565](https://github.com/Ephemeral-AI-Lab/layerfs/issues/1565): a Commit can publish unresolved conflict markers through a hard link.
 - [#1577](https://github.com/Ephemeral-AI-Lab/layerfs/issues/1577): `commit diff --with patch` leaves out added and removed empty files.
 - [#1264](https://github.com/Ephemeral-AI-Lab/layerfs/issues/1264), [#1549](https://github.com/Ephemeral-AI-Lab/layerfs/issues/1549), [#1550](https://github.com/Ephemeral-AI-Lab/layerfs/issues/1550): work repeated in Saves, small-file reads and lookups, which costs time.
