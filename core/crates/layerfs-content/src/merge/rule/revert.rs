@@ -23,7 +23,7 @@ use crate::merge::branch_time::with_time;
 use crate::merge::decide::entries::{split, Resolver, BASE};
 use crate::merge::plan::build::{self, Writer};
 use crate::merge::plan::rows::ChangeWriter;
-use crate::merge::plan::spill::{single, Resident, Spill, UNIT_MOVE};
+use crate::merge::plan::spill::{single, Resident, Spill, UNIT_KEEP, UNIT_MOVE};
 use crate::merge::serial::walk::built;
 use crate::merge::{ConflictKind, Side, UnitChecks};
 use crate::object::inode_leaf::InodeValue;
@@ -116,8 +116,9 @@ struct Frame {
 enum Listing {
     /// A directory outside the lost units, including the root.
     Outside,
-    /// A lost directory with its original base serial.
-    Existing,
+    /// A lost directory with its original serial. Defer restoring metadata
+    /// until we know whether a retained deletion needs the original time.
+    Existing(Option<EntryFacts>),
     /// The directory's listing starts empty.
     Rebuilt,
     /// A moved directory detached from a still-needed original path.
@@ -236,7 +237,7 @@ pub fn revert_units_with_peer(
         None => &mut resident,
     });
     let has_wins = peer.lost.contains(&true);
-    let moves = peer.local.created && peer.local.removed && has_wins;
+    let moves = peer.local.created && peer.local.removed;
     if moves {
         revert.mark_moves(reader, &spill, input, peer.lost)?;
     }
@@ -288,6 +289,16 @@ pub fn revert_units_with_peer(
             }
         }
         let Some(unit) = lost else {
+            // An ordinary deletion takes its time from its parent. Restore
+            // the other metadata once, keeping that time for all siblings.
+            if s.is_none() && !won {
+                if let Listing::Existing(pending) = &mut parent.listing {
+                    if let Some(dir) = pending.take() {
+                        let value = revert.deleted_directory(&mut objects, path, dir.value)?;
+                        changes.value(dir.serial, value)?;
+                    }
+                }
+            }
             // Outside a lost unit: the side's entry, below which a lost
             // unit may still lie.
             if parent.kept != Kept::Outside {
@@ -428,11 +439,12 @@ pub fn revert_units_with_peer(
                 let moved = revert.resolver.value(BASE, dir.serial)?.is_some();
                 // A losing move with no retained child must not reserve
                 // a serial. Its original name may be visited later.
-                let replacement = if moved && revert.has_survivor(reader, input, path, dir)? {
-                    Some(revert.fresh_serial(&changes, fresh)?)
-                } else {
-                    None
-                };
+                let replacement =
+                    if moved && revert.has_survivor(reader, &spill, input, path, dir)? {
+                        Some(revert.fresh_serial(&changes, fresh)?)
+                    } else {
+                        None
+                    };
                 frames.push(Frame {
                     path: path.clone(),
                     listing: Listing::Conditional {
@@ -478,8 +490,14 @@ pub fn revert_units_with_peer(
         };
         let (serial, listing) = match revert.resolver.value(SIDE, b.serial)? {
             Some(value) if here => {
-                directory_metadata(&mut changes, b.serial, value, b.value)?;
-                (b.serial, Listing::Existing)
+                let dir = EntryFacts {
+                    serial: b.serial,
+                    value,
+                };
+                (
+                    b.serial,
+                    Listing::Existing(directory_metadata(dir, b.value)),
+                )
             }
             None => {
                 changes.fresh(b.serial)?;
@@ -531,22 +549,12 @@ pub fn revert_units_with_peer(
 }
 
 /// Copy only metadata. The walk decides each name in this directory.
-fn directory_metadata(
-    changes: &mut build::Plan<'_, '_>,
-    serial: u64,
-    value: InodeValue,
-    source: InodeValue,
-) -> ContentResult<()> {
-    if value.metadata_root != source.metadata_root {
-        changes.value(
-            serial,
-            InodeValue {
-                content_root: value.content_root,
-                ..source
-            },
-        )?;
+fn directory_metadata(mut dir: EntryFacts, source: InodeValue) -> Option<EntryFacts> {
+    if dir.value.metadata_root == source.metadata_root {
+        return None;
     }
-    Ok(())
+    dir.value.metadata_root = source.metadata_root;
+    Some(dir)
 }
 
 struct Revert<'r, 'records> {
@@ -645,25 +653,48 @@ impl Revert<'_, '_> {
         Ok(())
     }
 
-    /// This side's new directory is a move. Check whether it needs a
-    /// distinct serial before reserving one for its rebuilt listing.
+    /// Check a losing move before reserving a fresh serial. Each directory
+    /// has a single path on this side. Save the answers for nested directories
+    /// as well, so their later visits never repeat the same descendant walk.
     fn has_survivor(
         &self,
         reader: &dyn AuthenticatedObjects,
+        spill: &Spill<'_>,
         input: &RevertInput<'_>,
         path: &str,
         dir: EntryFacts,
     ) -> ContentResult<bool> {
+        if let Some(kept) = spill.get(UNIT_KEEP, single(dir.serial))? {
+            return Ok(!kept.is_empty());
+        }
         let mut walk = ChangeWalk::descendants(reader, &self.resolver.trees[SIDE], path, dir)?;
+        let mut open: Vec<(String, u64)> = Vec::new();
+        let mut found = false;
         while let Some(pair) = walk.next_pair()? {
+            while open.last().is_some_and(|(path, _)| !below(&pair.0, path)) {
+                let (_, serial) = open.pop().expect("open directory");
+                spill.insert(UNIT_KEEP, single(serial), Vec::new())?;
+            }
             let Some(unit) = input.units.unit_of(&pair.0).filter(|&i| input.lost[i]) else {
-                return Ok(true);
+                found = true;
+                break;
             };
-            if is_directory(pair.2) && input.units.may_keep_below(unit, input.lost) {
-                walk.enter(&pair)?;
+            if let Some(child) = pair.2.filter(|entry| is_directory(Some(*entry))) {
+                if input.units.may_keep_below(unit, input.lost) {
+                    walk.enter(&pair)?;
+                    open.push((pair.0, child.serial));
+                }
             }
         }
-        Ok(false)
+        // Only ancestors of the first survivor are still open at a hit.
+        for (_, serial) in open {
+            spill.insert(
+                UNIT_KEEP,
+                single(serial),
+                if found { vec![1] } else { Vec::new() },
+            )?;
+        }
+        Ok(found)
     }
 
     /// Only an actual descendant in a separate unit needs the directory.
@@ -755,6 +786,9 @@ impl Revert<'_, '_> {
         objects: &mut FilesystemObjects<'_>,
     ) -> ContentResult<()> {
         let frame = frames.pop().expect("an open directory");
+        if let Listing::Existing(Some(dir)) = frame.listing {
+            changes.value(dir.serial, dir.value)?;
+        }
         if let Listing::Missing {
             serial,
             value,
@@ -837,8 +871,8 @@ impl Revert<'_, '_> {
             if let Some(serial) = fresh {
                 changes.fresh(serial)?;
                 changes.value(serial, built(source.value)?)?;
-            } else {
-                directory_metadata(changes, dir.serial, dir.value, source.value)?;
+            } else if let Some(update) = directory_metadata(dir, source.value) {
+                changes.value(update.serial, update.value)?;
             }
         }
         Ok(())

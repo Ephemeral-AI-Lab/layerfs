@@ -921,6 +921,113 @@ fn a_restored_directory_preserves_the_deletion_time_of_excluded_children() {
 }
 
 #[test]
+fn a_move_outside_the_only_decided_group_keeps_the_winning_path() {
+    let fixture = seeded("f057-only-lost-move");
+    sides(
+        &fixture,
+        ("l", vec![mv("/src", "/dst"), write("/marker", "early\n")]),
+        ("r", vec![write("/src/new", "kept\n")]),
+    );
+    let rules = SdkValue::List(vec![group("child", &["/src/new", "/marker"])]);
+    let moved = view(&fixture, &root_of(&fixture, "l"));
+    for (name, branch, with, winner) in [("lr", "l", "r", "theirs"), ("rl", "r", "l", "ours")] {
+        let reply = fixture.call(
+            "branch.merge",
+            vec![
+                ("branch", text(branch)),
+                ("with", text(with)),
+                ("name", text(name)),
+                ("units", rules.clone()),
+            ],
+        );
+        assert_eq!(units_of(&reply).len(), 1);
+        assert_eq!(units_of(&reply)[0].get_text("kept"), Some(winner));
+        let tree = view(&fixture, reply.get_text("root").unwrap());
+        assert_eq!(
+            read(&fixture, name, "/src/new").as_deref(),
+            Some("kept\n"),
+            "{tree:?}"
+        );
+        assert_eq!(under(&tree, "/src").len(), 2, "{tree:?}");
+        assert_eq!(under(&tree, "/dst"), under(&moved, "/dst"));
+        assert!(under(&tree, "/marker").is_empty());
+    }
+    fixture.cleanup();
+}
+
+#[test]
+fn a_surviving_lost_directory_keeps_the_time_of_an_excluded_deletion() {
+    let fixture = seeded("f057-existing-excluded-time");
+    // Each orientation loads /.lww from its own destination.
+    sides(
+        &fixture,
+        (
+            "r",
+            vec![write("/.lww", "/src/t\n"), write("/src/t", "earlier\n")],
+        ),
+        ("l", vec![rm("/src/t"), write("/.lww", "/src/t\n")]),
+    );
+    fixture.apply("r", vec![write("/src/s", "latest\n")]);
+    let rules = SdkValue::List(vec![group("outer", &["/src", "!/src/t"])]);
+    for (name, branch, with, winner, deleter) in [
+        ("lr", "l", "r", "theirs", "ours"),
+        ("rl", "r", "l", "ours", "theirs"),
+    ] {
+        let reply = fixture.call(
+            "branch.merge",
+            vec![
+                ("branch", text(branch)),
+                ("with", text(with)),
+                ("name", text(name)),
+                ("units", rules.clone()),
+            ],
+        );
+        assert_eq!(units_of(&reply)[0].get_text("kept"), Some(winner));
+        assert_eq!(read(&fixture, name, "/src/s").as_deref(), Some("latest\n"));
+        let Some(SdkValue::List(lww)) = reply.get("lww") else {
+            panic!("{reply:?}")
+        };
+        assert_eq!(lww.len(), 1);
+        assert_eq!(lww[0].get_text("path"), Some("/src/t"));
+        assert_eq!(lww[0].get_text("kept"), Some(deleter), "{lww:?}");
+        assert_eq!(lww[0].get("deleted"), Some(&SdkValue::Bool(true)));
+        assert!(under(&view(&fixture, reply.get_text("root").unwrap()), "/src/t").is_empty());
+    }
+    fixture.cleanup();
+}
+
+#[test]
+fn nested_losing_moves_keep_only_directories_with_a_surviving_child() {
+    let fixture = Fixture::new("f057-nested-lost-move", |source| {
+        for d in ["a", "z"] {
+            let path = source.join("src").join(d);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(path.join("keep"), d).unwrap();
+        }
+        5
+    });
+    sides(
+        &fixture,
+        ("l", vec![mv("/src", "/pkg")]),
+        ("r", vec![write("/pkg/outer", "later\n")]),
+    );
+    let outer = group("outer", &["/src", "/pkg"]);
+    let rules = SdkValue::List(vec![text("/pkg/z/keep"), outer]);
+    let reply = merge(&fixture, "m", Some(rules)).unwrap();
+    assert_eq!(units_of(&reply)[0].get_text("kept"), Some("theirs"));
+    assert_eq!(read(&fixture, "m", "/src/a/keep").as_deref(), Some("a"));
+    assert_eq!(read(&fixture, "m", "/src/z/keep").as_deref(), Some("z"));
+    assert_eq!(read(&fixture, "m", "/pkg/z/keep").as_deref(), Some("z"));
+    assert_eq!(
+        read(&fixture, "m", "/pkg/outer").as_deref(),
+        Some("later\n")
+    );
+    let tree = view(&fixture, reply.get_text("root").unwrap());
+    assert!(under(&tree, "/pkg/a").is_empty(), "{tree:?}");
+    fixture.cleanup();
+}
+
+#[test]
 fn a_winning_directory_move_does_not_redirect_a_separate_new_child() {
     let fixture = seeded("f057-move-away");
     sides(

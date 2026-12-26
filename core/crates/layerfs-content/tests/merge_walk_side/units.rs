@@ -13,20 +13,26 @@ fn unit(path: &str) -> MergeUnit {
     }
 }
 
-// The side wins the first pattern, the peer wins the second. Count only the actual
-// reversion, excluding tree setup, classification and reading the result.
-fn run(base: &Model, left: &Model, right: &Model, patterns: [&str; 2]) -> (u64, usize, usize) {
+// Count only reversion, excluding setup, classification and reading the result.
+fn run(
+    base: &Model,
+    left: &Model,
+    right: &Model,
+    patterns: [&str; 2],
+    lost: [bool; 2],
+    peer_lost: [bool; 2],
+) -> (u64, usize, usize) {
     let pool = Pool::default();
     let [base, side, peer] = roots(&pool, base, left, right);
     // A child unit has priority over the pattern for its parent.
-    let units = Units::new(&[unit(patterns[1]), unit(patterns[0])]).unwrap();
+    let units = Units::new(&[unit(patterns[0]), unit(patterns[1])]).unwrap();
     let local = classify_units(&pool, None, base, side, &units).unwrap().1;
     let directories = classify_units(&pool, None, base, peer, &units).unwrap().1;
     let input = RevertInput {
         base,
         side,
         units: &units,
-        lost: &[true, false],
+        lost: &lost,
         hints: None,
         policy: POLICY,
         capacities: &POLICY.capacities(),
@@ -39,7 +45,7 @@ fn run(base: &Model, left: &Model, right: &Model, patterns: [&str; 2]) -> (u64, 
         root: peer,
         directories,
         local,
-        lost: &[false, true],
+        lost: &peer_lost,
     };
     let mut next = 1_000_000;
     let mut records = Records::default();
@@ -79,13 +85,54 @@ fn moving_an_unrelated_chain_does_not_rescan_each_suffix() {
         let mut right = base.fork(20_000, 2_000_000);
         left.mv("/old", "/new").write("/y", "l").write("/x", "l");
         right.write("/x", "r").write("/y", "r");
-        let (reads, total, _) = run(&base, &left, &right, ["/x", "/y"]);
+        let (reads, total, _) = run(
+            &base,
+            &left,
+            &right,
+            ["/y", "/x"],
+            [true, false],
+            [false, true],
+        );
         assert_eq!(total, 0);
         reads
     };
     let small = count(32);
     let large = count(128);
     println!("canonical read batches for 32 and 128 levels: {small}, {large}");
+    assert!(
+        large <= 6 * small,
+        "four times the depth: {small} -> {large}"
+    );
+}
+
+#[test]
+fn moving_a_chain_into_a_lost_unit_does_not_rescan_each_suffix() {
+    let count = |depth: usize| {
+        let mut base = Model::new();
+        let mut path = String::from("/old");
+        base.mkdir(&path);
+        for _ in 1..depth {
+            path.push_str("/d");
+            base.mkdir(&path);
+        }
+        let mut left = base.fork(10_000, 2_000_000);
+        let mut right = base.fork(20_000, 2_000_000);
+        left.mv("/old", "/pkg");
+        right.mkdir("/pkg").write("/pkg/latest", "r");
+        let (reads, total, _) = run(
+            &base,
+            &left,
+            &right,
+            ["/pkg/keep", "/pkg"],
+            [false, true],
+            [false, false],
+        );
+        assert_eq!(total, 0);
+        reads
+    };
+    let small = count(32);
+    let large = count(128);
+    println!("losing move read batches for 32 and 128 levels: {small}, {large}");
     assert!(
         large <= 6 * small,
         "four times the depth: {small} -> {large}"
@@ -106,7 +153,14 @@ fn unit_conflicts_keep_a_bounded_prefix_and_the_exact_total() {
     }
     right.clock += 2000;
     right.write("/child", "late");
-    let (_, total, held) = run(&base, &left, &right, ["/item*", "child"]);
+    let (_, total, held) = run(
+        &base,
+        &left,
+        &right,
+        ["child", "/item*"],
+        [true, false],
+        [false, true],
+    );
     println!("distinct conflicts: {total}, retained entries: {held}");
     assert_eq!(total, 256);
     assert!(held <= 64, "retained {held} paths");

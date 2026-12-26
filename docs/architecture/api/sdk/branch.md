@@ -230,10 +230,13 @@ With `--units '["/pkg/inner.txt","/pkg"]'`, the first rule decides
 `inner.txt` separately, even when both sides just created `/pkg`.
 The directory and its other files can come from the opposite side.
 If that side deletes the directory, a separately retained `inner.txt`
-keeps the directory it needs. Other deleted files stay deleted. A file
+keeps the directory it needs. A move outside the decided units also leaves
+that child at its selected path. Other deleted files stay deleted. A file
 or symlink blocking that child causes a `Conflict` at the blocking path
 before `/.lww` is read. No result Branch is created. A path excluded
 by `!` and in no other unit still follows the ordinary merge rules.
+When the excluded path was deleted, `/.lww` uses the time of its
+original surviving parent even if that parent loses its unit.
 An excluded addition cannot replace a file selected by a unit. If
 different units require different values for two names of the same
 hard-linked file, the merge also returns `Conflict`. This holds even if
