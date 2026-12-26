@@ -6,6 +6,9 @@ For the subsequent experimental **Windows CLI and native SQLite Store**, see [Bu
 
 See the [registered PostgreSQL and SQLite results](measurement-results.md)
 for mount, cold reads, Commit and pending-edit export on the draft.
+The [Windows verification record](verification.md) also covers the
+[recovery comparison](measurement-recovery.md), permission checks,
+virtual machine faults and builds on both backends.
 
 ## Open the existing fixture on the test machine
 
