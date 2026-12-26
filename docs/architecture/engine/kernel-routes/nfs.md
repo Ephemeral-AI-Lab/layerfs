@@ -22,7 +22,7 @@ The daemon starts it and has the host's own NFS client mount it.
  +----v-----------------------------------------------------------+
  | Server                                                         |
  |  thread layerfs-nfs-accept                                     |
- |  thread layerfs-nfs-connection (one per TCP connection)        |
+ |  thread layerfs-nfs-connection (one per TCP connection, <= 16) |
  |    Records::read -> answer(call) -> write_record -> Tickets::replied
  |  Kernel (synthetic kernel, shared by all connections)          |
  |    lookups, parents, files, directories, silly names,          |
@@ -35,8 +35,9 @@ The daemon starts it and has the host's own NFS client mount it.
 | Item | Meaning | Source |
 | --- | --- | --- |
 | `Server::start` | Starts the accept thread; one connection serves one call at a time, in arrival order | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
-| `ExportConfig` | `path` (normally `/`), `uid`/`gid` shown on every inode, `read_only`, `refuse_apple_double`, `lookups_held`, `companion_spill_dir`, `companion_resident_bytes`, `companions_held`; `writable(uid, gid)` is the default | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
-| `Server::stop` | Stop accepting, shut down and join every connection, then `Kernel::release`: descriptors first, then lookup references. The engine mount stays with the caller | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| `ExportConfig` | `path` (what MNT accepts: [Who can reach an export](#who-can-reach-an-export)), `uid`/`gid` shown on every inode, `read_only`, `refuse_apple_double`, `lookups_held`, `companion_spill_dir`, `companion_resident_bytes`, `companions_held`; `writable(path, uid, gid)` is the default. It has no `Debug`, which would print the path | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| `Server::stop` | Stop accepting, shut down and join every connection, then `Kernel::release`: descriptors first, then lookup references. The engine mount stays with the caller. The accept thread is woken by a connection of the export's own, for which it keeps one spare descriptor; the wake is repeated until that thread has ended, so a connect that fails for a moment does not leave the stop waiting | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
+| `CONNECTIONS_HELD` | 16 connections at once, counted after the ended ones are forgotten; one more is closed as soon as it is accepted, with no thread. The host's client keeps one for NFS, opens a short one for MNT and UMNT, and may leave an old one behind for a moment when it reconnects. When an accept or the copy of a connection's descriptor fails (the process is out of descriptors), the ended connections are forgotten too, and the next accept waits 50 ms | `accept_loop` in [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | `Kernel` | What a FUSE kernel would hold for a stateless client: one lookup reference per handed-out serial, implicit file and directory descriptors with the facts last published through them, a parent index for `..` | [`references.rs`](../../../../engine/crates/layerfs-nfs/src/kernel/references.rs) |
 | Verifier | One WRITE/COMMIT verifier per export, from the clock and process id under a random key | [`server.rs`](../../../../engine/crates/layerfs-nfs/src/server.rs) |
 | Futures | Run to completion on the connection thread; not ready parks the thread until woken | [`wait.rs`](../../../../engine/crates/layerfs-vfs/src/ports/wait.rs) |
@@ -394,9 +395,9 @@ or container, where the environment is passed differently.
 ## Mount (`mount.rs`, daemon `export.rs`)
 
 ```text
- Attach:       bind 127.0.0.1:0 -> Server::start -> port P
-               helper mount_nfs -o vers=3,tcp,port=P,mountport=P,... <dir>
-               client MOUNT MNT "/" -> root handle, AUTH_UNIX
+ Attach:       draw path X = /<32 hex>; bind 127.0.0.1:0 -> Server::start -> port P
+               helper mount_nfs -o vers=3,tcp,port=P,mountport=P,... 127.0.0.1:X <dir>
+               client MOUNT MNT X -> root handle, AUTH_UNIX
                read host mount table once -> tracked: is <dir> listed?
  Commit:       flush helper (else the export volume's own flush: sync_volume_np
                on macOS, sync(2) elsewhere), close_files, Commit
@@ -409,7 +410,7 @@ or container, where the environment is passed differently.
 | Mount-table and helper rule | Source |
 | --- | --- |
 | Every step above is one attempt; the mount table is the only witness for a failed or timed-out unmount helper. | [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs) |
-| A helper that exits non-zero saying `busy` is `Busy`; any other non-zero exit is a failure. Its answer keeps its exit status and what it printed, except that a line ending in macOS `umount`'s advice ` -- try 'diskutil unmount'` loses that suffix: `diskutil` would unmount around the daemon. Other text is kept, ` -- try ` included; a helper that ran out of time is reported as it printed. A busy unmount leaves the export serving and the Workspace Ready (`Busy` at `unmount:kernel`); the caller's `fix` is the forced unmount with `--discard`. A failure with a line ending in macOS `umount`'s kernel refusal, `unmount(<path>): Operation not permitted`, also says where its cause is: a macOS policy that refused the unmount is named in the kernel log (`log show --last 1h --predicate 'sender == "Sandbox" AND eventMessage CONTAINS "file-unmount"'`), and a `System Policy` refusal judges the helper as the app that started the daemon (#1243, below). | `without_advice`, `refused_cause` in [`helper.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/helper.rs), `unmount_export` in [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs) |
+| A helper that exits non-zero saying `busy` is `Busy`; any other non-zero exit is a failure. Its answer keeps its exit status and what it printed, except that a line ending in macOS `umount`'s advice ` -- try 'diskutil unmount'` loses that suffix: `diskutil` would unmount around the daemon. Other text is kept, ` -- try ` included, except the export's path, which reads `<hidden>`; a helper that ran out of time is reported as it printed, its path hidden the same way. A busy unmount leaves the export serving and the Workspace Ready (`Busy` at `unmount:kernel`); the caller's `fix` is the forced unmount with `--discard`. A failure with a line ending in macOS `umount`'s kernel refusal, `unmount(<path>): Operation not permitted`, also says where its cause is: a macOS policy that refused the unmount is named in the kernel log (`log show --last 1h --predicate 'sender == "Sandbox" AND eventMessage CONTAINS "file-unmount"'`), and a `System Policy` refusal judges the helper as the app that started the daemon (#1243, below). | `without_path`, `without_advice`, `refused_cause` in [`helper.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/helper.rs), `unmount_export` in [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs) |
 | Attach reads the host's mount table once after the mount helper returns: one `/sbin/mount` run (macOS) or `/proc/self/mountinfo` read (Linux) per Attach; unmount timing is unaffected. The macOS run is bounded (500 ms, then killed and read as an unreadable table) by the listing the driver's inspection reads share, [`process::mount_table`](../../../../engine/crates/layerfs-os/src/mount_table.rs). | `Exported::tracked` in [`custody.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/custody.rs) |
 | The mount point itself is never resolved (a lookup through a wedged mount can block or fail); `listed` compares the configured path and the same name below the canonical mount home. | [`helper.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/helper.rs) `listed` |
 | A failed or timed-out unmount helper completes teardown only when Attach saw it listed, the helper has ended, and the table no longer lists it; a still-listed mount, an unreadable table, a helper that detaches lazily (`-l`), or a killed helper whose exit was not observed keeps `Retained(Detach)` and the export serving. A plain Linux `umount` drops the table entry before the superblock's shutdown, which flushes the client's writes through this export, so only an ended helper lets the table witness the end (`Ran::ended`). | `detached_export` in [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs) |
@@ -420,10 +421,11 @@ or container, where the environment is passed differently.
 | MOUNT procedure | Answer |
 | --- | --- |
 | 0 `NULL`, 4 `UMNTALL` | Empty success |
-| 1 `MNT` | The configured path (trailing slashes ignored): `MNT3_OK`, root handle, `AUTH_UNIX`; else `MNT3ERR_NOENT` |
-| 2 `DUMP`; 3 `UMNT`; 5 `EXPORT` | Empty list; success; one export with no groups |
+| 1 `MNT` | The export's path (trailing slashes ignored): `MNT3_OK`, root handle, `AUTH_UNIX`; else `MNT3ERR_NOENT` |
+| 2 `DUMP`, 5 `EXPORT`; 3 `UMNT` | Empty list; success |
 
-Client options are the daemon's `Mounter::host`. macOS:
+The client mounts `127.0.0.1:{export}` with the options of the daemon's
+`Mounter::host`. macOS:
 `vers=3,tcp,port={port},mountport={port},locallocks,nfc,noatime,actimeo=60,rsize=262144,wsize=262144,soft,intr,dumbtimer,timeo=300,retrans=6,mutejukebox,nobrowse`
 (`rsize`/`wsize` are `TRANSFER_WINDOW`); elsewhere
 `vers=3,proto=tcp,port={port},mountport={port},mountproto=tcp,nolock,actimeo=60`
@@ -431,6 +433,18 @@ Client options are the daemon's `Mounter::host`. macOS:
 An NFS ready receipt has `abi_major == 0` and its `mount_id` is the port.
 Forced teardown on this route is in
 [Daemon: Control calls](../daemon/control-calls.md#force).
+
+### Who can reach an export
+
+The export listens on `127.0.0.1`. Its path is what admits a client:
+
+| Rule | Source |
+| --- | --- |
+| Each Attach draws 128 bits from `/dev/urandom`; the export's path is `/` and those bits as 32 hexadecimal digits. MNT of anything else, `/` included, answers `MNT3ERR_NOENT`, no MOUNT procedure tells the path, and every NFS procedure that reads or changes a file needs a [handle](#handles-handlers), which only MNT and the answers to an admitted client give | `export_path` in [`helper.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/helper.rs), [`mount.rs`](../../../../engine/crates/layerfs-nfs/src/procedures/mount.rs) |
+| The path goes to the helpers as `{export}`, beside `{port}` and `{dir}`. LayerFS writes it to no log, record, receipt, status or error; a helper's reported output has `<hidden>` in its place | [`helper.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/helper.rs) |
+| A `LAYERFS_NFS_MOUNT` override must mount `127.0.0.1:{export}`. One that mounts `127.0.0.1:/` is refused by the export, and the Attach fails at `attach:mount` | [`startup/serving.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/serving.rs) |
+
+The path admits a client; it does not identify the user behind it.
 
 ## Application SQLite databases on the NFS route
 

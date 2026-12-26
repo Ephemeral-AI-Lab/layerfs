@@ -3,7 +3,7 @@
 //! (`in_worker`); the typed host request both sides build ([`Host`],
 //! layerfs-project#108), and spooled output streamed back as events.
 use crate::deploy::{self, Side};
-use crate::record::SandboxRecord;
+use crate::record::{SandboxRecord, WorkspaceScope};
 use crate::route::machine::{Call, Deploy, Host, Message, Op, Sent, StoreUrl};
 use layerfs_home::disk;
 use layerfs_home::disk::paths;
@@ -238,10 +238,10 @@ pub struct Asked {
     /// the Store it runs on. Every other call runs on its Sandbox's
     /// daemons' Stores.
     pub project: Option<String>,
-    /// The project a folder-scoped Workspace call's Workspace must be of,
-    /// `<store>/<project>` (records layout 4, D4): a worker, which keeps
-    /// that Workspace's record, checks it before any effect ([`in_worker`]).
-    pub scope: Option<String>,
+    /// The scope a folder-scoped Workspace call's Workspace must be of
+    /// (records layout 4, D4): a worker, which keeps that Workspace's
+    /// record, checks it before any effect ([`in_worker`]).
+    pub scope: Option<WorkspaceScope>,
 }
 
 impl From<Call> for Asked {
@@ -631,10 +631,9 @@ fn host_op(
 }
 
 /// Whether the Workspace `call` names in Sandbox `sandbox` under `root` is
-/// of project `scope` (`<store>/<project>`), as its record says: refused
-/// `out of scope: workspace` otherwise, a Workspace with no record here
-/// included.
-fn in_scope(root: &Path, sandbox: Option<&str>, call: &Call, scope: &str) -> Result<()> {
+/// one `scope` holds, as its record says: refused `out of scope: workspace`
+/// otherwise, a Workspace with no record here included.
+fn in_scope(root: &Path, sandbox: Option<&str>, call: &Call, scope: &WorkspaceScope) -> Result<()> {
     let out = || refused("InvalidInput", "out of scope: workspace");
     let (Some(sandbox), Some(path)) = (sandbox, call.path()) else {
         return Err(out());
@@ -642,7 +641,7 @@ fn in_scope(root: &Path, sandbox: Option<&str>, call: &Call, scope: &str) -> Res
     let name = layerfs_home::names::SandboxName::parse(sandbox)?;
     let directory = paths::sandbox_dir(root, &name);
     match crate::record::discovery::workspace_at(&directory, path)? {
-        Some(found) if found.qualified().as_deref() == Some(scope) => Ok(()),
+        Some(found) if scope.holds(&found) => Ok(()),
         _ => Err(out()),
     }
 }
@@ -675,7 +674,7 @@ pub fn in_worker(
     } = sent;
     // a folder-scoped call's Workspace is checked here, where its record
     // is, before anything is written or asked (D4)
-    if let Some(scope) = scope.as_deref() {
+    if let Some(scope) = &scope {
         in_scope(root, sandbox.as_deref(), &call, scope)?;
     }
     let op = call.op();

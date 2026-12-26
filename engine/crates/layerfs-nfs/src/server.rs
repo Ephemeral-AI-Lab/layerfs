@@ -24,13 +24,30 @@ use std::{
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-/// What the export shows and allows.
-#[derive(Clone, Debug)]
+/// Connections one export serves at once; one more is closed as soon as it is
+/// accepted. The host's client keeps one for NFS, opens a short one for MNT
+/// and UMNT, and after a reconnect its old one counts until that connection's
+/// thread has seen the end, so sixteen leaves it room. Each costs a thread, two
+/// descriptors and the record it is reading.
+pub const CONNECTIONS_HELD: usize = 16;
+/// Between an accept that failed and the next one: a process out of
+/// descriptors is refused at once, so without it the loop would spin.
+const PAUSE: Duration = Duration::from_millis(50);
+/// The longest one wake of the accept thread may take to connect, and the
+/// time that thread then has to end before the next wake.
+const WAKE: Duration = Duration::from_millis(100);
+const WAKE_PAUSE: Duration = Duration::from_millis(1);
+
+/// What the export shows and allows. It has no `Debug`, which would print
+/// [`path`](Self::path).
+#[derive(Clone)]
 pub struct ExportConfig {
-    /// The path MNT accepts, normally "/".
+    /// The path MNT accepts, starting with `/`: it is what admits a client. The
+    /// daemon draws a random one for each export, and it is never printed or
+    /// recorded.
     pub path: String,
     /// The identity every inode is shown as.
     pub uid: u32,
@@ -61,11 +78,11 @@ pub struct ExportConfig {
     pub companions_held: usize,
 }
 impl ExportConfig {
-    /// A writable export of "/" shown as `uid`:`gid`, refusing AppleDouble
-    /// names, with the default reference bound.
-    pub fn writable(uid: u32, gid: u32) -> Self {
+    /// A writable export mounted as `path` and shown as `uid`:`gid`, refusing
+    /// AppleDouble names, with the default reference bound.
+    pub fn writable(path: String, uid: u32, gid: u32) -> Self {
         Self {
-            path: "/".into(),
+            path,
             uid,
             gid,
             read_only: false,
@@ -177,6 +194,10 @@ pub struct Server {
     address: SocketAddr,
     shared: Arc<Shared>,
     accept: Option<JoinHandle<()>>,
+    /// The listener once more: [`Self::shutdown`] stops new waits on it, then
+    /// gives its descriptor back to connect with, in a process that may have
+    /// no other left.
+    spare: Option<TcpListener>,
 }
 impl Server {
     /// Serves the engine mount `mount` over `services` on `listener`.
@@ -187,6 +208,7 @@ impl Server {
         config: ExportConfig,
     ) -> io::Result<Self> {
         let address = listener.local_addr()?;
+        let spare = listener.try_clone()?;
         let kernel = Kernel::new(services, mount, config.uid, config.gid)
             .refusing_apple_double(config.refuse_apple_double)
             .holding(config.lookups_held)
@@ -214,10 +236,16 @@ impl Server {
             address,
             shared,
             accept: Some(accept),
+            spare: Some(spare),
         })
     }
     pub fn local_addr(&self) -> SocketAddr {
         self.address
+    }
+    /// The path MNT accepts, for the client's mount helper only (see
+    /// [`ExportConfig::path`]).
+    pub fn path(&self) -> &str {
+        &self.shared.config.path
     }
     pub fn counters(&self) -> Vec<Count> {
         self.shared.counters.snapshot()
@@ -286,8 +314,21 @@ impl Server {
             return Released::default();
         };
         self.shared.stopping.store(true, Ordering::Release);
-        // Wake the blocking accept; it sees the flag and returns.
-        drop(TcpStream::connect(self.address));
+        // From here an accept that starts returns at once, so it cannot take
+        // the spare descriptor and wait with it; only one already waiting
+        // needs the wake below.
+        if let Some(spare) = self.spare.take() {
+            drop(spare.set_nonblocking(true));
+        }
+        // Wake the accept thread until it has ended; it sees the flag and
+        // returns. A connect can fail for a moment (another thread took the
+        // descriptor, no local port is free), and the join would then never
+        // return. This repeats no operation: a wake is a signal to this
+        // server's own thread, carries no request and changes nothing.
+        while !accept.is_finished() {
+            drop(TcpStream::connect_timeout(&self.address, WAKE));
+            thread::sleep(WAKE_PAUSE);
+        }
         drop(accept.join());
         self.shared.exited.store(true, Ordering::Release);
         let connections = std::mem::take(
@@ -318,22 +359,31 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
             shared.exited.store(true, Ordering::Release);
             return;
         }
-        let Ok(stream) = stream else { continue };
-        drop(stream.set_nodelay(true));
-        let Ok(control) = stream.try_clone() else {
+        let mut connections = shared
+            .connections
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        // A closed connection's thread has ended, but its entry still holds a
+        // descriptor; forget it, above all when none was left to accept with.
+        connections.retain(|(_, thread)| !thread.is_finished());
+        let Ok(stream) = stream else {
+            thread::sleep(PAUSE);
             continue;
         };
+        if connections.len() >= CONNECTIONS_HELD {
+            // Dropping the stream closes it.
+            continue;
+        }
+        let Ok(control) = stream.try_clone() else {
+            thread::sleep(PAUSE);
+            continue;
+        };
+        drop(stream.set_nodelay(true));
         let serving = shared.clone();
         let spawned = thread::Builder::new()
             .name("layerfs-nfs-connection".into())
             .spawn(move || connection(stream, &serving));
         if let Ok(thread) = spawned {
-            let mut connections = shared
-                .connections
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            // A closed connection's thread has ended; forget it.
-            connections.retain(|(_, thread)| !thread.is_finished());
             connections.push((control, thread));
         }
     }

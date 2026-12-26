@@ -24,7 +24,7 @@ use layerfs_daemon::Mounted;
 use std::{
     fs,
     net::TcpListener,
-    os::unix::fs::PermissionsExt,
+    os::{fd::AsRawFd, unix::fs::PermissionsExt},
     path::{Path, PathBuf},
     sync::{atomic::Ordering, Arc},
     time::Duration,
@@ -1181,6 +1181,18 @@ fn open_fds() -> Option<usize> {
         .map(|entries| entries.flatten().count())
 }
 
+/// The processor time this process has used.
+fn cpu_time() -> Duration {
+    // SAFETY: an all-zero `rusage` is valid, and `getrusage` only fills it.
+    let (asked, usage) = unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        (libc::getrusage(libc::RUSAGE_SELF, &mut usage), usage)
+    };
+    assert_eq!(asked, 0, "the process's own usage is readable");
+    let time = |at: libc::timeval| Duration::new(at.tv_sec as u64, at.tv_usec as u32 * 1000);
+    time(usage.ru_utime) + time(usage.ru_stime)
+}
+
 #[test]
 fn a_spilled_companion_keeps_its_length_and_bytes_together() {
     let base = temp("appledouble-spilled-race");
@@ -1277,6 +1289,68 @@ fn run_alone(marker: &str, name: &str) {
         std::thread::sleep(Duration::from_millis(50));
     };
     assert!(status.success(), "{name} failed in its own process");
+}
+
+/// An export whose process has no descriptor left waits between its accepts
+/// instead of spinning, serves new clients once there are some again, and
+/// stops promptly while there are none: the connection that wakes its accept
+/// has a descriptor kept for it.
+#[test]
+fn an_export_out_of_descriptors_serves_again_and_still_stops() {
+    if std::env::var_os(FD_LIMIT_CHILD).is_none() {
+        run_alone(
+            FD_LIMIT_CHILD,
+            "an_export_out_of_descriptors_serves_again_and_still_stops",
+        );
+        return;
+    }
+    let base = temp("no-descriptors");
+    let tree = base.join("tree");
+    source(&tree);
+    let rig = rig::Rig::new(&tree, &base.join("rig"), Duration::from_secs(30));
+    let server = rig.export(TcpListener::bind("127.0.0.1:0").unwrap(), UID, GID, false);
+    let address = server.local_addr();
+    let mut c = Client::connect(address, UID, GID);
+    let root = c.mnt("/");
+
+    // Files on the low descriptor numbers, then one more client: the accept
+    // that waits after it (Linux takes its descriptor before it waits) holds a
+    // number above theirs.
+    let mut low: Vec<_> = (0..100)
+        .map(|_| fs::File::open("/dev/null").unwrap())
+        .collect();
+    let mut other = Client::connect(address, UID, GID);
+    assert_eq!(other.mnt("/"), root);
+    std::thread::sleep(Duration::from_millis(50));
+    // Only the number of the last file can be given out now, and the next
+    // client takes it. On Linux each accept after that client's fails at once
+    // until the limit is back; macOS drops the client and waits.
+    let last = low.pop().unwrap();
+    let limited = SoftNofile::lower(last.as_raw_fd() as libc::rlim_t + 1);
+    drop(last);
+    let late = std::net::TcpStream::connect(address);
+    let before = cpu_time();
+    std::thread::sleep(Duration::from_millis(200));
+    let used = cpu_time() - before;
+    drop(limited);
+    drop((low, late));
+    assert!(used < Duration::from_millis(100), "it spins: {used:?}");
+    let mut again = Client::connect(address, UID, GID);
+    assert_eq!(again.mnt("/"), root);
+
+    let (soft, hard) = nofile_limits();
+    let limited = SoftNofile::lower(soft.min(hard).min(256));
+    let taken: Vec<_> = std::iter::from_fn(|| fs::File::open("/dev/null").ok()).collect();
+    let started = std::time::Instant::now();
+    let released = server.stop();
+    let spent = started.elapsed();
+    drop(taken);
+    drop(limited);
+    assert!(spent < Duration::from_secs(10), "{spent:?}");
+    drop((c, other, again));
+    let (_, outstanding) = rig.stop(released);
+    assert_eq!(outstanding, 0);
+    fs::remove_dir_all(base).unwrap();
 }
 
 /// The export opens a spilled body by path for one operation and closes it

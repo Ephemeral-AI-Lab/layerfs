@@ -8,8 +8,9 @@
 //! Mount and Attach (`BOUND`, `READY <port> <dir>`); the client mount, flush
 //! and unmount are the helpers named by `LAYERFS_NFS_MOUNT`,
 //! `LAYERFS_NFS_FLUSH`, `LAYERFS_NFS_UNMOUNT` and `LAYERFS_NFS_FORCE`
-//! (`{port}`, `{dir}` replaced), as in the daemon. `LAYERFS_NFS_LOOKUPS` sets
-//! the export's reference bound. Then, whenever a trigger file appears:
+//! (`{port}`, `{export}`, `{dir}` replaced), as in the daemon; the mount
+//! helper must mount `127.0.0.1:{export}`, the only path the export accepts.
+//! `LAYERFS_NFS_LOOKUPS` sets the export's reference bound. Then, whenever a trigger file appears:
 //! `<work-dir>.status` prints the Status kernel block and the export's
 //! holdings (`STATUS …`); `<work-dir>.commit` runs a control Commit
 //! (`COMMITTED …`) and serves an independent view of the committed Branch

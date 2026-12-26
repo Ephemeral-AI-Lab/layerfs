@@ -1,11 +1,12 @@
 //! NFS kernel serving: the native route's mount entry, beside FUSE.
 //!
 //! Each Attach serves the Workspace's engine mount as one loopback NFSv3
-//! export (`layerfs-nfs`) on a fresh port, then has the host's own NFS client
-//! mount it on the Workspace's mount directory with the configured helper
-//! (`mount_nfs` on macOS). The registry keeps the export as the entry's
-//! kernel half; the Workspace API, its control records and every engine and
-//! Store step are the ones the FUSE route uses:
+//! export (`layerfs-nfs`) on a fresh port and under a fresh random path, which
+//! admits its client, then has the host's own NFS client mount it on the
+//! Workspace's mount directory with the configured helper (`mount_nfs` on
+//! macOS). The registry keeps the export as the entry's kernel half; the
+//! Workspace API, its control records and every engine and Store step are the
+//! ones the FUSE route uses:
 //!
 //! - Ready carries the same receipt record; an NFS receipt is recognized by
 //!   `abi_major == 0`, and its `mount_id` is the export's TCP port.
@@ -35,7 +36,7 @@ use super::{
         registry::{bound_mut, idle},
         Failure, Service, Success,
     },
-    helper::{listed, mounted_under, Helpers, Ran},
+    helper::{export_path, listed, mounted_under, Helpers, Ran},
 };
 use layerfs_nfs::{ExportConfig, Released, Server};
 use layerfs_overlay::{CleanupState, KernelMount};
@@ -123,7 +124,13 @@ impl Mounter {
                 "vers=3,tcp,port={{port}},mountport={{port}},locallocks,nfc,noatime,actimeo=60,rsize={WINDOW},wsize={WINDOW},soft,intr,dumbtimer,timeo=300,retrans=6,mutejukebox,nobrowse"
             );
             Self {
-                mount: helper(&["/sbin/mount_nfs", "-o", &options, "127.0.0.1:/", "{dir}"]),
+                mount: helper(&[
+                    "/sbin/mount_nfs",
+                    "-o",
+                    &options,
+                    "127.0.0.1:{export}",
+                    "{dir}",
+                ]),
                 unmount: helper(&["/sbin/umount", "{dir}"]),
                 force: helper(&["/sbin/umount", "-f", "{dir}"]),
                 flush: None,
@@ -136,7 +143,7 @@ impl Mounter {
                     "nfs",
                     "-o",
                     "vers=3,proto=tcp,port={port},mountport={port},mountproto=tcp,nolock,actimeo=60",
-                    "127.0.0.1:/",
+                    "127.0.0.1:{export}",
                     "{dir}",
                 ]),
                 unmount: helper(&["umount", "{dir}"]),
@@ -463,18 +470,17 @@ impl Service {
                 return Err(unknown(failure));
             }
         };
-        let export = ExportConfig {
-            refuse_apple_double: config.refuse_apple_double,
-            lookups_held: config.lookups_held,
-            companion_spill_dir: Some(serving.companion_spill_dir(token)),
-            ..ExportConfig::writable(config.command_uid, config.command_gid)
-        };
-        let started = TcpListener::bind((config.listen, 0)).and_then(|listener| {
+        let started = export_path().and_then(|path| {
             Server::start(
-                listener,
+                TcpListener::bind((config.listen, 0))?,
                 Arc::new(crate::Mounted(workspace.clone())),
                 mount,
-                export,
+                ExportConfig {
+                    refuse_apple_double: config.refuse_apple_double,
+                    lookups_held: config.lookups_held,
+                    companion_spill_dir: Some(serving.companion_spill_dir(token)),
+                    ..ExportConfig::writable(path, config.command_uid, config.command_gid)
+                },
             )
         });
         let server = match started {
@@ -490,7 +496,7 @@ impl Service {
             }
         };
         let port = server.local_addr().port();
-        match serving.helpers.run(&config.mounter.mount, port, &text) {
+        match serving.helpers.run(&config.mounter.mount, &server, &text) {
             Ran::Done => {}
             Ran::Interrupted(detail, _) => {
                 // The mount helper may have reached the kernel before its
@@ -580,20 +586,15 @@ impl Service {
                     return Err(kernel_failure(ControlCode::Failed, "commit:flush", detail));
                 }
             }
-            Some(helper) => {
-                match serving
-                    .helpers
-                    .run(helper, server.local_addr().port(), &directory)
-                {
-                    Ran::Done => {}
-                    Ran::Busy(detail)
-                    | Ran::Failed(detail)
-                    | Ran::Signaled(detail)
-                    | Ran::Interrupted(detail, _) => {
-                        return Err(kernel_failure(ControlCode::Failed, "commit:flush", detail))
-                    }
+            Some(helper) => match serving.helpers.run(helper, &server, &directory) {
+                Ran::Done => {}
+                Ran::Busy(detail)
+                | Ran::Failed(detail)
+                | Ran::Signaled(detail)
+                | Ran::Interrupted(detail, _) => {
+                    return Err(kernel_failure(ControlCode::Failed, "commit:flush", detail))
                 }
-            }
+            },
         }
         server.close_files().map_err(|failure| {
             kernel_failure(ControlCode::Failed, "commit:flush", failure.to_string())
@@ -668,15 +669,12 @@ impl Service {
             .export
             .as_ref()
             .map(|s| pick(&s.config.mounter).clone());
-        let port = exported.server.local_addr().port();
         let ran = match &helper {
-            Some(h) => {
-                self.export
-                    .as_ref()
-                    .unwrap()
-                    .helpers
-                    .run(h, port, &exported.ready.directory)
-            }
+            Some(h) => self.export.as_ref().unwrap().helpers.run(
+                h,
+                &exported.server,
+                &exported.ready.directory,
+            ),
             None => Ran::Failed("export serving not assembled".into()),
         };
         (helper, ran)

@@ -50,8 +50,11 @@ record with no name is named by its id, 64 lowercase hex digits
 Sandbox holds at most 16 Workspaces
 ([`serve.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/serve.rs)).
 Under a folder scope, `mount` takes only `main`, mounted as the Branch
-`<namespace>.main`; `exec` starts the command in the scope's folder (a
-prefix, not confinement); and the Sandbox must belong to the scope's project
+`<namespace>.main`, and no `force` (`out of scope: force`): it would close
+Workspaces outside the scope; `exec` starts the command in the scope's folder (a
+prefix, not confinement); and every call but `mount` needs a Workspace of the
+scope's project, mounted on a Branch `<namespace>.<name>` when the scope has a
+Branch namespace, else it is refused `out of scope: workspace`
 ([`guard/scope.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/scope.rs)).
 
 On `lima`, `mount`, `commit`, `unmount` and `status` go from the caller
@@ -211,7 +214,8 @@ with no `sandbox create`, in the built-in environment `host`: handles
 ([`lifecycle::ensure_host`](../../../../control/crates/layerfs-sandbox/src/lifecycle/create.rs))
 and never removed (`sandbox remove host` is refused `InvalidInput`;
 `sandbox create host` too). Its daemons are this user's processes (the
-`process` backend), commands running as the caller: loopback NFS on macOS;
+`process` backend), commands running as the caller: loopback NFS on macOS
+([who can reach it](../../engine/kernel-routes/nfs.md#who-can-reach-an-export));
 on Linux FUSE as this user through the setuid `fusermount3` (the daemon's
 `fuse-user` route; `--writeback` allowed), the daemon in a session of its
 own (`--new-session`) with the namespaces daemon's allocator limits

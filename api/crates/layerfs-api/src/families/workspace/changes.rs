@@ -1,7 +1,6 @@
 //! `workspace.changes`: every uncommitted change of a Workspace, one page
 //! at a time, where `workspace.status` lists those of one bounded read.
-use crate::dispatch::guard::scope::Rule;
-use crate::dispatch::guard::scope::IN_PROJECT;
+use crate::dispatch::guard::scope::{bound_workspaces, Rule};
 use crate::dispatch::table::Kind::{Int, Text};
 use crate::dispatch::table::{a, call, opt, Call};
 use crate::dispatch::{Context, Form, Paging, Part};
@@ -75,7 +74,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         path: path.clone(),
         after,
         limit: Some(rows),
-        scope: args.get_text(IN_PROJECT).map(str::to_owned),
+        scope: bound_workspaces(args),
     };
     let (home, events) = context.parts();
     let answer = status(home, events, &request)?;

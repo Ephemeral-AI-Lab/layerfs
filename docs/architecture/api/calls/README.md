@@ -90,20 +90,26 @@ inputs, an optional Commit last. A shell option is the name with `-` for `_`.
                 branch list             --> project must match; namespace
                 branch get/publish/fork/merge --> names composed <ns>.<name>
                                             (fork's from defaults to <ns>.main)
-                workspace.mount         --> only "main", as <ns>.main
+                workspace.mount         --> only "main", as <ns>.main; never
+                                            with force
                 workspace.exec          --> cd '.<folder>' && <command>
-                workspace commit/unmount/status/cancel --> unchanged
+                workspace commit/unmount/status/changes/cancel
+                                        --> unchanged
                 anything else (branch.remove, workspace.list, every
                 home, project, sandbox, machine, store and backup
                 call)                   --> out of scope: <family.call>
- Scope::apply   workspace exec/commit/unmount/status/cancel also carry
-                the hidden argument in_project (the scope's project)
+ Scope::apply   workspace exec/commit/unmount/status/changes/cancel also
+                carry the hidden arguments in_project (the scope's
+                project) and, with a branch, namespace; a caller that
+                gives one is refused: unknown argument
  Scope::owns    workspace.*: the Workspace's record names the scope's
-                project, else out of scope: workspace (an unknown
-                Sandbox: out of scope: sandbox). With no record here, in
-                a Sandbox on a machine other than the host that runs a
-                daemon of the scope's Store, it is admitted; the worker
-                that keeps the record checks in_project before any effect
+                project and, with a branch, a Branch <ns>.<name>, else
+                out of scope: workspace (an unknown Sandbox: out of
+                scope: sandbox). With no record here, in a Sandbox on a
+                machine other than the host that runs a daemon of the
+                scope's Store, it is admitted; the worker that keeps the
+                record makes the same check (WorkspaceScope::holds)
+                before any effect
 ```
 
 A reference that is a 66-character lowercase hex id stays as given (a Commit
@@ -238,19 +244,19 @@ is empty (`calls`, `old_names`, `not_built` and `spec_sync`); the test's
 | Missing or null required positional | `InvalidInput` "`x` is required" | `check.rs` |
 | Wrong kind; bad size text or negative size | `InvalidInput` "`x` must be …"; "a size such as 512M or 8G" | `check.rs` |
 | An empty Commit id (`--expected ""`, `--unchanged-since ""`, `--at ""`, `--from ""`) | `InvalidInput` "`` is not a Commit id: give its 66 characters, or a prefix of 8 or more", on every route; nothing is sent to a worker | [`arguments.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/arguments.rs), [`resolve.rs`](../../../../engine/crates/layerfs-store-service/src/history/resolve.rs) `not_an_id` |
-| Outside the folder scope | `InvalidInput` `out of scope: history \| path \| branch \| project \| sandbox \| <family.call>` | [`scope.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/scope.rs) |
+| Outside the folder scope | `InvalidInput` `out of scope: history \| path \| branch \| force \| project \| sandbox \| workspace \| <family.call>` | [`scope.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/scope.rs) |
 | Relative root, or neither `LAYERFS_ROOT` nor `HOME` | `InvalidInput` | [`disk/root.rs`](../../../../control/crates/layerfs-home/src/disk/root.rs) `root` |
 | New work on a removed platform | `Unsupported` with the removal reason | [`platform_policy.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/platform_policy.rs) |
 | `machine.*` in a build without the `machine` feature | `Unsupported` before any effect | e.g. [`lifecycle/create.rs`](../../../../api/crates/layerfs-api/src/families/machine/lifecycle/create.rs) |
-| A scope that covers no Branch namespace | every `file` and `branch` call is `out of scope: branch`; only `workspace` calls other than `mount` pass | `scope.rs` |
-| Ids under a scope | a 66-hex Commit or Layer id is taken as given, so a scoped client can read or fork from any id of its project it knows; a Workspace's Branch is not checked, only its Sandbox's project | `scope.rs` `reference`, `owns` |
+| A scope that covers no Branch namespace | every `file` and `branch` call is `out of scope: branch`; only `workspace` calls other than `mount` pass, on a Workspace of the project whatever its Branch | `scope.rs` |
+| Ids under a scope | a 66-hex Commit or Layer id is taken as given, so a scoped client can read or fork from any id of its project it knows; a Workspace's Branch is checked by its recorded name, which must be `<ns>.<name>`; a record with no Branch is refused | `scope.rs` `reference`, `owns`; [`record/workspace.rs`](../../../../control/crates/layerfs-sandbox/src/record/workspace.rs) `WorkspaceScope` |
 
 ## Demonstration
 
 | Test or example | Command | Platform | Shows |
 | --- | --- | --- | --- |
 | [`table.rs`](../../../../api/crates/layerfs-api/tests/calls/table.rs) | `cargo +1.85.1 test --locked -p layerfs-api --test calls table` | any Unix host, temporary folders | nonempty families and unique call names; unknown calls and arguments refused before any effect; each family reached; JSON round trips; sizes and keys; a relative home refused; one source file per call |
-| [`allowed.rs`](../../../../api/crates/layerfs-api/tests/scope/allowed.rs) | `cargo +1.85.1 test --locked -p layerfs-api --test scope allowed` | any Unix host | a scope names its project, refuses every call it does not cover, needs a Sandbox of its project, and a scoped `branch.list` reads every page |
+| [`allowed.rs`](../../../../api/crates/layerfs-api/tests/scope/allowed.rs) | `cargo +1.85.1 test --locked -p layerfs-api --test scope allowed` | any Unix host | a scope names its project, refuses every call it does not cover, needs a Workspace of its project on a Branch of its namespace, and a scoped `branch.list` reads every page |
 | [`references.rs`](../../../../api/crates/layerfs-api/tests/scope/references.rs) | `cargo +1.85.1 test --locked -p layerfs-api --test scope references` | any Unix host | fork and publish references outside the namespace refused before any effect; the JSON form refuses the same |
 | [`log.rs`](../../../../api/crates/layerfs-api/tests/calls/log.rs) | `cargo +1.85.1 test --locked -p layerfs-api --test calls log` | any Unix host | one line per call, rendering and redaction, `home.log` and `home.clear_log` |
 | [`contract.rs`](../../../../api/crates/layerfs-api/tests/calls/contract.rs) | `cargo +1.85.1 test --locked -p layerfs-api --test calls contract` | any Unix host; reads `core/docs/issues/call-surface-2-0/calls.json` | every specified call built as its row, nothing pending; every row's long example shapes to its long and short keys; codes, fold, states and the progress event; calls against a real home |
