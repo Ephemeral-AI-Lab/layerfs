@@ -236,7 +236,8 @@ or symlink blocking that child causes a `Conflict` at the blocking path
 before `/.lww` is read. No result Branch is created. A path excluded
 by `!` and in no other unit still follows the ordinary merge rules.
 When the excluded path was deleted, `/.lww` uses the time of its
-original surviving parent even if that parent loses its unit.
+original surviving parent even if that parent loses its unit or was
+recreated at the same path.
 An excluded addition cannot replace a file selected by a unit. If
 different units require different values for two names of the same
 hard-linked file, the merge also returns `Conflict`. This holds even if

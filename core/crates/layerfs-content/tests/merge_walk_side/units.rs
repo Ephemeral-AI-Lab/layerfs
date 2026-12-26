@@ -140,6 +140,40 @@ fn moving_a_chain_into_a_lost_unit_does_not_rescan_each_suffix() {
 }
 
 #[test]
+fn the_same_move_on_both_sides_does_not_rescan_each_suffix() {
+    let count = |depth: usize| {
+        let mut base = Model::new();
+        let mut path = String::from("/old");
+        base.mkdir(&path);
+        for _ in 1..depth {
+            path.push_str("/d");
+            base.mkdir(&path);
+        }
+        let mut left = base.fork(10_000, 2_000_000);
+        let mut right = base.fork(20_000, 2_000_000);
+        left.mv("/old", "/new");
+        right.mv("/old", "/new");
+        let (reads, total, _) = run(
+            &base,
+            &left,
+            &right,
+            ["/never", "/new"],
+            [false, false],
+            [false, true],
+        );
+        assert_eq!(total, 0);
+        reads
+    };
+    let small = count(32);
+    let large = count(128);
+    println!("identical moves read batches for 32 and 128 levels: {small}, {large}");
+    assert!(
+        large <= 6 * small,
+        "four times the depth: {small} -> {large}"
+    );
+}
+
+#[test]
 fn unit_conflicts_keep_a_bounded_prefix_and_the_exact_total() {
     let base = Model::new();
     let mut left = base.fork(10_000, 2_000_000);

@@ -13,7 +13,7 @@ use layerfs_telemetry::timer::{Active, TimingScope};
 
 use super::units::{below, changed, is_directory, values_changed, DirectoryChanges, Units};
 use crate::compare::changes::{ChangeWalk, Pair, Plan};
-use crate::compare::tree::{same_value, EntryFacts};
+use crate::compare::tree::{same_value, EntryFacts, TreeTable};
 use crate::compare::BindingHints;
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::name::path::PathName;
@@ -23,7 +23,7 @@ use crate::merge::branch_time::with_time;
 use crate::merge::decide::entries::{split, Resolver, BASE};
 use crate::merge::plan::build::{self, Writer};
 use crate::merge::plan::rows::ChangeWriter;
-use crate::merge::plan::spill::{single, Resident, Spill, UNIT_KEEP, UNIT_MOVE};
+use crate::merge::plan::spill::{pair, single, Resident, Spill, UNIT_KEEP, UNIT_MOVE};
 use crate::merge::serial::walk::built;
 use crate::merge::{ConflictKind, Side, UnitChecks};
 use crate::object::inode_leaf::InodeValue;
@@ -237,6 +237,8 @@ pub fn revert_units_with_peer(
         None => &mut resident,
     });
     let has_wins = peer.lost.contains(&true);
+    let peer_won = Need::PeerWon(input.lost);
+    let peer_kept = Need::PeerKept(peer.lost);
     let moves = peer.local.created && peer.local.removed;
     if moves {
         revert.mark_moves(reader, &spill, input, peer.lost)?;
@@ -321,7 +323,7 @@ pub fn revert_units_with_peer(
                         || (won
                             && revert.resolver.value(BASE, s.serial)?.is_some()
                             && revert
-                                .required_directory(reader, input.units, path, |i| !peer.lost[i])?
+                                .required_directory(reader, &spill, input.units, path, peer_kept)?
                                 .is_some()));
                 let (serial, listing) = if split {
                     let serial = revert.fresh_serial(&changes, fresh)?;
@@ -346,7 +348,7 @@ pub fn revert_units_with_peer(
                 if has_losses
                     && (is_directory(*b) || peer.directories.created)
                     && revert
-                        .required_directory(reader, input.units, path, |i| input.lost[i])?
+                        .required_directory(reader, &spill, input.units, path, peer_won)?
                         .is_some()
                     && changed(reader, *b, *s, &mut work)?
                 {
@@ -371,7 +373,7 @@ pub fn revert_units_with_peer(
                 };
                 parent.bind(&spill, &name, current, wanted)?;
             } else if let Some(base) = b {
-                let retained = |i: usize| input.lost[i] || (won && !peer.lost[i]);
+                let retained = if won { peer_kept } else { peer_won };
                 if is_directory(*b) {
                     // A file-to-directory change can be several levels
                     // below the deleted path, even on a side with no losses.
@@ -383,9 +385,13 @@ pub fn revert_units_with_peer(
                             && !required
                             && (!has_losses
                                 || revert
-                                    .required_directory(reader, input.units, path, |i| {
-                                        input.lost[i]
-                                    })?
+                                    .required_directory(
+                                        reader,
+                                        &spill,
+                                        input.units,
+                                        path,
+                                        peer_won,
+                                    )?
                                     .is_none())
                         {
                             continue;
@@ -412,7 +418,7 @@ pub fn revert_units_with_peer(
                     // separate unit. Supply an empty directory so ordinary
                     // merge cannot discard the child, even through .lww.
                     if let Some(dir) =
-                        revert.required_directory(reader, input.units, path, retained)?
+                        revert.required_directory(reader, &spill, input.units, path, retained)?
                     {
                         let serial = revert.fresh_serial(&changes, fresh)?;
                         changes.fresh(serial)?;
@@ -439,12 +445,19 @@ pub fn revert_units_with_peer(
                 let moved = revert.resolver.value(BASE, dir.serial)?.is_some();
                 // A losing move with no retained child must not reserve
                 // a serial. Its original name may be visited later.
-                let replacement =
-                    if moved && revert.has_survivor(reader, &spill, input, path, dir)? {
-                        Some(revert.fresh_serial(&changes, fresh)?)
-                    } else {
-                        None
-                    };
+                let replacement = if moved
+                    && Need::Local(input.lost).below(
+                        reader,
+                        &spill,
+                        input.units,
+                        &side,
+                        path,
+                        dir,
+                    )? {
+                    Some(revert.fresh_serial(&changes, fresh)?)
+                } else {
+                    None
+                };
                 frames.push(Frame {
                     path: path.clone(),
                     listing: Listing::Conditional {
@@ -483,8 +496,15 @@ pub fn revert_units_with_peer(
         }
         // A lost directory may still contain an excluded deletion. Its
         // time comes from the original side even if the directory is rebuilt.
-        let base_value = if s.is_none() && input.units.may_keep_below(unit, input.lost) {
-            revert.deleted_directory(&mut objects, path, b.value)?
+        let base_value = if !here && input.units.may_keep_below(unit, input.lost) {
+            if let Some(dir) = s.filter(|entry| is_directory(Some(*entry))) {
+                // The same name was recreated with a different serial. Its
+                // own time still dates the missing children on this side.
+                let time = super::units::mtime(reader, dir, &mut work)?;
+                with_time(reader, &mut objects, b.value, time)?
+            } else {
+                revert.deleted_directory(&mut objects, path, b.value)?
+            }
         } else {
             b.value
         };
@@ -555,6 +575,81 @@ fn directory_metadata(mut dir: EntryFacts, source: InodeValue) -> Option<EntryFa
     }
     dir.value.metadata_root = source.metadata_root;
     Some(dir)
+}
+
+/// Each question uses a fixed tree and a fixed set of unit decisions for
+/// the entire revert. A directory has a single path in that tree.
+#[derive(Clone, Copy)]
+enum Need<'a> {
+    /// This side keeps a name, including one excluded from every unit.
+    Local(&'a [bool]),
+    /// A unit selected the peer.
+    PeerWon(&'a [bool]),
+    /// The peer did not lose this unit. An undecided unit counts too.
+    PeerKept(&'a [bool]),
+}
+
+impl Need<'_> {
+    fn key(self, serial: u64) -> [u8; 32] {
+        let query = match self {
+            Self::Local(_) => 0,
+            Self::PeerWon(_) => 1,
+            Self::PeerKept(_) => 2,
+        };
+        pair(query, serial)
+    }
+
+    /// Stop at the first retained name. Cache answers for nested directories
+    /// in the merge records so later visits never rescan the same suffix.
+    fn below(
+        self,
+        reader: &dyn AuthenticatedObjects,
+        spill: &Spill<'_>,
+        units: &Units,
+        tree: &TreeTable,
+        path: &str,
+        dir: EntryFacts,
+    ) -> ContentResult<bool> {
+        if let Some(kept) = spill.get(UNIT_KEEP, self.key(dir.serial))? {
+            return Ok(!kept.is_empty());
+        }
+        let mut walk = ChangeWalk::descendants(reader, tree, path, dir)?;
+        let mut open: Vec<(String, u64)> = Vec::new();
+        let mut found = false;
+        while let Some(pair) = walk.next_pair()? {
+            while open.last().is_some_and(|(path, _)| !below(&pair.0, path)) {
+                let (_, serial) = open.pop().expect("open directory");
+                spill.insert(UNIT_KEEP, self.key(serial), Vec::new())?;
+            }
+            let unit = units.unit_of(&pair.0);
+            found = match self {
+                Self::Local(lost) => unit.is_none_or(|i| !lost[i]),
+                Self::PeerWon(local_lost) => unit.is_some_and(|i| local_lost[i]),
+                Self::PeerKept(peer_lost) => unit.is_some_and(|i| !peer_lost[i]),
+            };
+            if found {
+                break;
+            }
+            if let Some(child) = pair.2.filter(|entry| is_directory(Some(*entry))) {
+                if let (Self::Local(lost), Some(i)) = (self, unit) {
+                    if !units.may_keep_below(i, lost) {
+                        continue;
+                    }
+                }
+                walk.enter(&pair)?;
+                open.push((pair.0, child.serial));
+            }
+        }
+        // Only ancestors of the first survivor are still open at a hit.
+        for (_, serial) in open {
+            spill.insert(
+                UNIT_KEEP,
+                self.key(serial),
+                if found { vec![1] } else { Vec::new() },
+            )?;
+        }
+        Ok(found)
+    }
 }
 
 struct Revert<'r, 'records> {
@@ -653,58 +748,14 @@ impl Revert<'_, '_> {
         Ok(())
     }
 
-    /// Check a losing move before reserving a fresh serial. Each directory
-    /// has a single path on this side. Save the answers for nested directories
-    /// as well, so their later visits never repeat the same descendant walk.
-    fn has_survivor(
-        &self,
-        reader: &dyn AuthenticatedObjects,
-        spill: &Spill<'_>,
-        input: &RevertInput<'_>,
-        path: &str,
-        dir: EntryFacts,
-    ) -> ContentResult<bool> {
-        if let Some(kept) = spill.get(UNIT_KEEP, single(dir.serial))? {
-            return Ok(!kept.is_empty());
-        }
-        let mut walk = ChangeWalk::descendants(reader, &self.resolver.trees[SIDE], path, dir)?;
-        let mut open: Vec<(String, u64)> = Vec::new();
-        let mut found = false;
-        while let Some(pair) = walk.next_pair()? {
-            while open.last().is_some_and(|(path, _)| !below(&pair.0, path)) {
-                let (_, serial) = open.pop().expect("open directory");
-                spill.insert(UNIT_KEEP, single(serial), Vec::new())?;
-            }
-            let Some(unit) = input.units.unit_of(&pair.0).filter(|&i| input.lost[i]) else {
-                found = true;
-                break;
-            };
-            if let Some(child) = pair.2.filter(|entry| is_directory(Some(*entry))) {
-                if input.units.may_keep_below(unit, input.lost) {
-                    walk.enter(&pair)?;
-                    open.push((pair.0, child.serial));
-                }
-            }
-        }
-        // Only ancestors of the first survivor are still open at a hit.
-        for (_, serial) in open {
-            spill.insert(
-                UNIT_KEEP,
-                single(serial),
-                if found { vec![1] } else { Vec::new() },
-            )?;
-        }
-        Ok(found)
-    }
-
-    /// Only an actual descendant in a separate unit needs the directory.
-    /// Stop at the first such name, without collecting a list of paths.
+    /// Check the original peer tree, including children absent in the base.
     fn required_directory(
         &mut self,
         reader: &dyn AuthenticatedObjects,
+        spill: &Spill<'_>,
         units: &Units,
         path: &str,
-        required: impl Fn(usize) -> bool,
+        need: Need<'_>,
     ) -> ContentResult<Option<EntryFacts>> {
         let Some(dir) = self
             .resolver
@@ -713,17 +764,8 @@ impl Revert<'_, '_> {
         else {
             return Ok(None);
         };
-        let tree = self.resolver.trees[PEER];
-        let mut walk = ChangeWalk::descendants(reader, &tree, path, dir)?;
-        while let Some(pair) = walk.next_pair()? {
-            if units.unit_of(&pair.0).is_some_and(&required) {
-                return Ok(Some(dir));
-            }
-            if is_directory(pair.2) {
-                walk.enter(&pair)?;
-            }
-        }
-        Ok(None)
+        let found = need.below(reader, spill, units, &self.resolver.trees[PEER], path, dir)?;
+        Ok(found.then_some(dir))
     }
 
     /// Ordinary .lww dates an absent child by the nearest surviving

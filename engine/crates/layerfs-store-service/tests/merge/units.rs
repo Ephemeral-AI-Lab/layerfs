@@ -997,6 +997,49 @@ fn a_surviving_lost_directory_keeps_the_time_of_an_excluded_deletion() {
 }
 
 #[test]
+fn a_recreated_directory_keeps_the_time_of_an_excluded_deletion() {
+    let fixture = seeded("f057-recreated-excluded-time");
+    // Each orientation loads /.lww from its own destination.
+    sides(
+        &fixture,
+        (
+            "r",
+            vec![write("/.lww", "/src/t\n"), write("/src/t", "earlier\n")],
+        ),
+        ("l", vec![rm("/src"), write("/.lww", "/src/t\n")]),
+    );
+    fixture.apply("l", vec![write("/src/drop", "recreate\n")]);
+    fixture.apply("r", vec![write("/src/s", "latest\n")]);
+    let rules = SdkValue::List(vec![group("outer", &["/src", "!/src/t"])]);
+    for (name, branch, with, winner, deleter) in [
+        ("lr", "l", "r", "theirs", "ours"),
+        ("rl", "r", "l", "ours", "theirs"),
+    ] {
+        let reply = fixture.call(
+            "branch.merge",
+            vec![
+                ("branch", text(branch)),
+                ("with", text(with)),
+                ("name", text(name)),
+                ("units", rules.clone()),
+            ],
+        );
+        assert_eq!(units_of(&reply)[0].get_text("kept"), Some(winner));
+        assert_eq!(read(&fixture, name, "/src/s").as_deref(), Some("latest\n"));
+        assert_eq!(read(&fixture, name, "/src/drop"), None);
+        let Some(SdkValue::List(lww)) = reply.get("lww") else {
+            panic!("{reply:?}")
+        };
+        assert_eq!(lww.len(), 1);
+        assert_eq!(lww[0].get_text("path"), Some("/src/t"));
+        assert_eq!(lww[0].get_text("kept"), Some(deleter), "{lww:?}");
+        assert_eq!(lww[0].get("deleted"), Some(&SdkValue::Bool(true)));
+        assert!(under(&view(&fixture, reply.get_text("root").unwrap()), "/src/t").is_empty());
+    }
+    fixture.cleanup();
+}
+
+#[test]
 fn nested_losing_moves_keep_only_directories_with_a_surviving_child() {
     let fixture = Fixture::new("f057-nested-lost-move", |source| {
         for d in ["a", "z"] {

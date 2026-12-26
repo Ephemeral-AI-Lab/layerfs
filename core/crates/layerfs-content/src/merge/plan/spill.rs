@@ -76,7 +76,7 @@ pub(crate) const UNIT_MOVE: u32 = 0x4D47_001B;
 pub(crate) const UNIT_LINK: u32 = 0x4D47_001C;
 /// Distinct unit conflict by kind and path, across both walks.
 pub(crate) const UNIT_CONFLICT: u32 = 0x4D47_001D;
-/// A moved directory under a losing unit has a retained descendant.
+/// (retention query, directory serial) to whether a descendant is needed.
 pub(crate) const UNIT_KEEP: u32 = 0x4D47_001E;
 
 /// Bytes of one chunk record.
