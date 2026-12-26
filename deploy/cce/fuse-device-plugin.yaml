@@ -1,0 +1,49 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: layerfs-fuse-device-plugin
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/part-of: layerfs-cce-test
+spec:
+  selector:
+    matchLabels:
+      app: layerfs-fuse-device-plugin
+  template:
+    metadata:
+      labels:
+        app: layerfs-fuse-device-plugin
+    spec:
+      # Restrict this to explicitly approved FUSE nodes in a real deployment.
+      nodeSelector:
+        kubernetes.io/os: linux
+      hostNetwork: false
+      automountServiceAccountToken: false
+      containers:
+      - name: fuse-device-plugin
+        image: quay.io/nextflow/k8s-fuse-plugin@sha256:e9bda01e0824a4d8791fb7b0e5a53fdddef180bea9e02352bb5c9ffc119fdcd1
+        imagePullPolicy: IfNotPresent
+        args: ["--mounts-allowed=16"]
+        securityContext:
+          runAsUser: 0
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+          seccompProfile:
+            type: RuntimeDefault
+        resources:
+          requests:
+            cpu: 10m
+            memory: 16Mi
+          limits:
+            cpu: 100m
+            memory: 64Mi
+        volumeMounts:
+        - name: device-plugin
+          mountPath: /var/lib/kubelet/device-plugins
+      volumes:
+      - name: device-plugin
+        hostPath:
+          path: /var/lib/kubelet/device-plugins
+          type: Directory
