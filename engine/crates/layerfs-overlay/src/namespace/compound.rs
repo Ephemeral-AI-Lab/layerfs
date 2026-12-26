@@ -134,6 +134,25 @@ impl Overlay {
                 return Err(OverlayError::Invalid("compound write window"));
             }
         }
+        if let Some(piece) = &changes.reference {
+            // A piece is whole cells, the owner's final value covers it as it
+            // covers a written window, and its source range is representable.
+            let end = piece.offset.checked_add(piece.length);
+            let source = piece.source_offset.checked_add(piece.length).map(integer);
+            let owner = changes
+                .inodes
+                .iter()
+                .find(|inode| inode.serial == piece.serial && inode.kind == crate::InodeKind::File);
+            let cell = crate::CELL_BYTES as u64;
+            if piece.length == 0
+                || piece.offset % cell != 0
+                || piece.length % cell != 0
+                || owner.is_none_or(|inode| end.is_none_or(|end| end > inode.size))
+                || !matches!(source, Some(Ok(_)))
+            {
+                return Err(OverlayError::Invalid("compound reference piece"));
+            }
+        }
         if changes.predecessor.is_some_and(|(moved, replaced)| {
             moved == replaced
                 || !changes.directory_entries.iter().any(|entry| {
@@ -308,11 +327,16 @@ impl Overlay {
                 Some(claims) => self.write_claimed(serial, layer, write, claims, meets)?,
             }
         }
+        if let Some(piece) = &changes.reference {
+            let (serial, layer) = (integer(piece.serial)?, layer(piece.serial)?);
+            self.record_piece(serial, layer, piece)?;
+        }
         for inode in &changes.inodes {
             if inode.kind == crate::InodeKind::File || changes.detached == Some(inode.serial) {
                 let cell = changes.cell.as_ref().map(|(serial, _)| *serial);
                 let write = changes.write.as_ref().map(|write| write.serial);
-                let written = [cell, write].contains(&Some(inode.serial));
+                let reference = changes.reference.as_ref().map(|piece| piece.serial);
+                let written = [cell, write, reference].contains(&Some(inode.serial));
                 let left = Left::of(layer(inode.serial)?, &state, written);
                 self.detach_orphan(&state, inode, left)?;
             }

@@ -1,8 +1,9 @@
-//! Exact text edits scan first, then shift the tail through bounded byte windows.
+//! Exact text edits scan first, then shift the tail: committed bytes of the
+//! file's own base by reference, every other byte through bounded windows.
 use super::mutation::{Mutation, Result};
 use crate::lookup as args;
 use layerfs_protocol::sdk::SdkValue;
-use layerfs_vfs::Operation;
+use layerfs_vfs::{BaseRun, Operation};
 use std::fmt::Write;
 
 impl Mutation<'_> {
@@ -39,10 +40,29 @@ impl Mutation<'_> {
         let (mut offset, mut state, mut found, mut utf8) = (0u64, 0usize, Vec::new(), Vec::new());
         let mut lines = MatchLines::default();
         let mut occurrences = 0u64;
+        // Stretches of committed base bytes, learned only when the length changes.
+        let shifting = old.len() != new.len();
+        let mut committed: Vec<BaseRun> = Vec::new();
         let initial = pattern[0];
         const EDIT_WINDOW: u32 = layerfs_overlay::READ_WINDOW as u32;
         while offset < file.logical_len {
-            let bytes = self.read(file.serial, offset, EDIT_WINDOW)?;
+            let bytes = if shifting {
+                let (bytes, window) = self.read_base(file.serial, offset, EDIT_WINDOW)?;
+                for run in window {
+                    match committed.last_mut() {
+                        Some(last)
+                            if last.offset + last.length == run.offset
+                                && last.source_offset + last.length == run.source_offset =>
+                        {
+                            last.length += run.length;
+                        }
+                        _ => committed.push(run),
+                    }
+                }
+                bytes
+            } else {
+                self.read(file.serial, offset, EDIT_WINDOW)?
+            };
             if bytes.is_empty() {
                 return Err(args::failed("edit shortened"));
             }
@@ -119,7 +139,14 @@ impl Mutation<'_> {
         let length = file.logical_len as i128
             + (new.len() as i128 - old.len() as i128) * found.len() as i128;
         let length = u64::try_from(length).map_err(args::failed)?;
-        self.rewrite(file.serial, file.logical_len, &found, old.len() as u64, new)?;
+        self.rewrite(
+            file.serial,
+            file.logical_len,
+            &found,
+            old.len() as u64,
+            new,
+            &committed,
+        )?;
         self.apply(Operation::SetAttributes {
             serial: file.serial,
             mode: None,
@@ -132,8 +159,17 @@ impl Mutation<'_> {
     /// Replaces the `old`-long text at each of `found` (in order, apart)
     /// with `new` in one pass over the file: shifted left from the front
     /// when the file shrinks, shifted right from the back when it grows,
-    /// so no byte is overwritten before it is read.
-    fn rewrite(&mut self, serial: u64, len: u64, found: &[u64], old: u64, new: &str) -> Result<()> {
+    /// so no byte is overwritten before it is read. A segment that moves
+    /// keeps its committed base bytes by reference.
+    fn rewrite(
+        &mut self,
+        serial: u64,
+        len: u64,
+        found: &[u64],
+        old: u64,
+        new: &str,
+        committed: &[BaseRun],
+    ) -> Result<()> {
         let delta = new.len() as i128 - old as i128;
         // segment k runs from the end of match k-1 to match k (the last one
         // to the end of the file); it moves by `delta * k`
@@ -145,13 +181,9 @@ impl Mutation<'_> {
         match delta.cmp(&0) {
             std::cmp::Ordering::Less => {
                 for k in 0..=found.len() {
-                    let (mut start, end) = segment(k);
-                    const EDIT_WINDOW: u64 = layerfs_overlay::READ_WINDOW as u64;
-                    while k > 0 && start < end {
-                        let count = EDIT_WINDOW.min(end - start);
-                        let bytes = self.read(serial, start, count as u32)?;
-                        self.write_at(serial, moved(start, k), &bytes)?;
-                        start += count;
+                    let (start, end) = segment(k);
+                    if k > 0 {
+                        self.shift(serial, start, end, delta * k as i128, committed, true)?;
                     }
                     if k < found.len() {
                         self.write_at(serial, moved(found[k], k), new.as_bytes())?;
@@ -163,13 +195,9 @@ impl Mutation<'_> {
                     if k < found.len() {
                         self.write_at(serial, moved(found[k], k), new.as_bytes())?;
                     }
-                    let (start, mut end) = segment(k);
-                    const EDIT_WINDOW: u64 = layerfs_overlay::READ_WINDOW as u64;
-                    while k > 0 && end > start {
-                        let from = start.max(end.saturating_sub(EDIT_WINDOW));
-                        let bytes = self.read(serial, from, (end - from) as u32)?;
-                        self.write_at(serial, moved(from, k), &bytes)?;
-                        end = from;
+                    let (start, end) = segment(k);
+                    if k > 0 {
+                        self.shift(serial, start, end, delta * k as i128, committed, false)?;
                     }
                 }
             }
@@ -177,6 +205,112 @@ impl Mutation<'_> {
                 for at in found {
                     self.write_at(serial, *at, new.as_bytes())?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves the file's bytes `[start, end)` by `delta`: stretches of
+    /// committed base bytes are kept by reference at their new offset, every
+    /// other byte is copied. `forward` takes the stretches from the front,
+    /// as a move to the left needs, and otherwise from the back.
+    fn shift(
+        &mut self,
+        serial: u64,
+        start: u64,
+        end: u64,
+        delta: i128,
+        committed: &[BaseRun],
+        forward: bool,
+    ) -> Result<()> {
+        // The stretches in file order: committed base bytes with their
+        // source offset, and the bytes between them.
+        let mut parts = Vec::new();
+        let first = committed.partition_point(|run| run.offset + run.length <= start);
+        let mut at = start;
+        for run in committed[first..].iter().take_while(|run| run.offset < end) {
+            let from = run.offset.max(start);
+            let to = (run.offset + run.length).min(end);
+            if at < from {
+                parts.push((at, from, None));
+            }
+            parts.push((from, to, Some(run.source_offset + (from - run.offset))));
+            at = to;
+        }
+        if at < end {
+            parts.push((at, end, None));
+        }
+        if !forward {
+            parts.reverse();
+        }
+        for (from, to, source) in parts {
+            match source {
+                None => self.move_bytes(serial, from, to, delta, forward)?,
+                Some(source) => self.keep(serial, from, to, delta, source)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves the file's committed base bytes `[from, to)`, which are the
+    /// base's bytes from `source`, by `delta`: the whole cells of their new
+    /// place become one reference piece and the ragged ends, each under one
+    /// cell, are copied. A stretch that holds no whole cell is copied.
+    fn keep(&mut self, serial: u64, from: u64, to: u64, delta: i128, source: u64) -> Result<()> {
+        const CELL: u64 = layerfs_overlay::CELL_BYTES as u64;
+        let (moved_from, moved_to) = ((from as i128 + delta) as u64, (to as i128 + delta) as u64);
+        let (first, last) = (moved_from.div_ceil(CELL) * CELL, moved_to / CELL * CELL);
+        if first >= last {
+            return self.move_bytes(serial, from, to, delta, delta < 0);
+        }
+        let (lead, trail) = (first - moved_from, moved_to - last);
+        // Both ends are read before either is written at its new place.
+        let head = match lead {
+            0 => None,
+            lead => Some(self.read(serial, from, lead as u32)?),
+        };
+        let tail = match trail {
+            0 => None,
+            trail => Some(self.read(serial, to - trail, trail as u32)?),
+        };
+        if let Some(head) = head {
+            self.write_at(serial, moved_from, &head)?;
+        }
+        let root = self.committed(serial)?;
+        self.reference(serial, first, last - first, root, source + lead)?;
+        if let Some(tail) = tail {
+            self.write_at(serial, last, &tail)?;
+        }
+        Ok(())
+    }
+
+    /// Moves the file's bytes `[from, to)` by `delta` in bounded windows,
+    /// from the front when `forward` and from the back otherwise.
+    fn move_bytes(
+        &mut self,
+        serial: u64,
+        from: u64,
+        to: u64,
+        delta: i128,
+        forward: bool,
+    ) -> Result<()> {
+        const EDIT_WINDOW: u64 = layerfs_overlay::READ_WINDOW as u64;
+        let moved = |at: u64| (at as i128 + delta) as u64;
+        if forward {
+            let mut at = from;
+            while at < to {
+                let count = EDIT_WINDOW.min(to - at);
+                let bytes = self.read(serial, at, count as u32)?;
+                self.write_at(serial, moved(at), &bytes)?;
+                at += count;
+            }
+        } else {
+            let mut end = to;
+            while end > from {
+                let at = from.max(end.saturating_sub(EDIT_WINDOW));
+                let bytes = self.read(serial, at, (end - at) as u32)?;
+                self.write_at(serial, moved(at), &bytes)?;
+                end = at;
             }
         }
         Ok(())

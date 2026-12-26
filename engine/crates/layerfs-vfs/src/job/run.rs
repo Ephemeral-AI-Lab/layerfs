@@ -2,6 +2,7 @@
 use crate::attributes;
 use crate::create::{self, Fresh};
 use crate::eval::Eval;
+use crate::reference;
 use crate::remove;
 use crate::rename::{self, Move};
 use crate::write;
@@ -283,6 +284,22 @@ impl NamespaceJob {
                 data,
             } => write::write(eval, *serial, *position, data, now, false)?
                 .map(|(changes, inode)| (changes, Some(inode))),
+            Operation::Reference {
+                serial,
+                offset,
+                length,
+                source,
+                source_offset,
+            } => reference::reference(
+                eval,
+                *serial,
+                *offset,
+                *length,
+                *source,
+                *source_offset,
+                now,
+            )?
+            .map(|(changes, inode)| (Some(changes), Some(inode))),
         })
     }
 }

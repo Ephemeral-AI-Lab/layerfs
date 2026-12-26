@@ -724,3 +724,80 @@ fn captured_steps_do_not_grow_with_the_length_of_a_piece() {
         "{short_cost:?} {long_cost:?}"
     );
 }
+
+#[test]
+fn a_reference_piece_is_recorded_without_bytes_and_checks_its_bounds() {
+    let temp = Temp::new();
+    let db = temp.db();
+    db.open_workspace([13; 32]).unwrap();
+    let source = db.acquire_base_source(1).unwrap();
+    let content = noise(1 << 20, 21);
+    let mut file = committed(&db, source, &content);
+    let size = content.len() as u64;
+    let inode = file.inode(size);
+    let reference = |offset: u64, length: u64, source_offset: u64| {
+        let piece = ReferencePiece {
+            serial: 7,
+            offset,
+            length,
+            source: ROOT,
+            source_offset,
+        };
+        db.apply(
+            source,
+            &Changes {
+                inodes: vec![inode.clone()],
+                reference: Some(piece),
+                ..Changes::default()
+            },
+        )
+        .map(|publication| db.reply_attempted(publication).unwrap())
+    };
+
+    // Bytes written over the base, then given back by a piece that names the
+    // base: the cells are gone and one row holds no bytes.
+    file.write(64 * CELL, &noise(3 * CELL_BYTES, 3));
+    file.expect.copy_from_slice(&content);
+    reference(64 * CELL, 3 * CELL, 64 * CELL).unwrap();
+    file.check();
+    assert_eq!(rows(&db, ()), (1, 0));
+
+    // A piece of other bytes of the same source, and one that continues it:
+    // the same content in one row.
+    file.expect[100 * CELL as usize..104 * CELL as usize]
+        .copy_from_slice(&content[180 * CELL as usize..184 * CELL as usize]);
+    reference(100 * CELL, 2 * CELL, 180 * CELL).unwrap();
+    reference(102 * CELL, 2 * CELL, 182 * CELL).unwrap();
+    file.check();
+    assert_eq!(rows(&db, ()), (2, 0));
+
+    // A piece is whole cells inside the file, and its source range is
+    // representable: anything else is refused before a row changes.
+    for (offset, length, source_offset) in [
+        (64 * CELL, 0, 0),
+        (64 * CELL + 1, CELL, 0),
+        (64 * CELL, CELL + 1, 0),
+        (size - CELL, 2 * CELL, 0),
+        (u64::MAX, CELL, 0),
+        (64 * CELL, CELL, u64::MAX),
+    ] {
+        let refused = reference(offset, length, source_offset);
+        assert!(refused.is_err(), "{offset} {length} {source_offset}");
+    }
+    let ownerless = db.apply(
+        source,
+        &Changes {
+            reference: Some(ReferencePiece {
+                serial: 7,
+                offset: 64 * CELL,
+                length: CELL,
+                source: ROOT,
+                source_offset: 0,
+            }),
+            ..Changes::default()
+        },
+    );
+    assert!(ownerless.is_err());
+    file.check();
+    assert_eq!(rows(&db, ()), (2, 0));
+}

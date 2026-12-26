@@ -115,8 +115,10 @@ Access checks belong to the mount's default-permissions identity
 | `Write`, `WriteOpen` | One window of at most `WRITE_WINDOW`; stores only its own bytes and reads no base payload; uncovered bytes stay inherited | [`file/write.rs`](../../../../engine/crates/layerfs-vfs/src/operations/file/write.rs) |
 | `Position::End` | Resolves against the size current in the publishing job, so concurrent appends never overlap | same |
 | `StoreOpen` | A shared-mapping store, clipped to the current size; never extends the file | [`outcomes.rs`](../../../../engine/crates/layerfs-vfs/src/operations/outcomes.rs) |
+| `Reference` | The whole cells `[offset, offset + length)` of a file are the bytes of committed content root `source` from `source_offset`: a reference piece, stored without bytes, and the file grows to the piece's end as a write grows it. The root must be the file's own committed content and the range inside that file; another root or a range past it is refused | [`file/reference.rs`](../../../../engine/crates/layerfs-vfs/src/operations/file/reference.rs) |
 | Read, no local row | The whole window is one base read | [`file/read.rs`](../../../../engine/crates/layerfs-vfs/src/operations/file/read.rs) |
 | Read, a local row but no local byte in the window (a mode change, an append behind it) | The same base read; its bytes are the reply as they are, without a copy | same |
+| Read with `read_base` | The window's bytes and the stretches of them that are committed bytes of one content root: inherited bytes at their own offset, and bytes a piece names from that root | same |
 | Reference byte past its source's end | An error, not zero | same |
 
 Before its first owner visit a kernel write may pass recognition:
