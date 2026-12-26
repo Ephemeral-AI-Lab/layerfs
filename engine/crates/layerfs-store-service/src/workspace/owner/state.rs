@@ -1,9 +1,9 @@
 //! One Workspace lock: connection, open state, lifecycle and counted work.
 use super::{jobs::OwnerError, reclaim::drainer::Reclaimer, roster::backing::Backing};
 use crate::{OwnerWork, ServiceClass};
-use layerfs_overlay::{Overlay, OverlayError};
+use layerfs_overlay::{ConcurrentView, Overlay, OverlayError};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
 use std::time::Instant;
 
 pub struct State {
@@ -33,6 +33,10 @@ pub struct Shared {
     pub namespace: i64,
     pub route: OnceLock<layerfs_vfs::Route>,
     pub state: Mutex<State>,
+    /// Read-side gate for concurrent untouched kernel visits. Exclusive jobs
+    /// clear it before running on `Overlay` and refresh it before releasing
+    /// `state`; concurrent readers take only a read lock and never take `state`.
+    pub access: RwLock<Option<ConcurrentView>>,
     pub changed: Condvar,
     /// Live maintenance holds (`hold.rs`): while any is taken, no step of
     /// queued maintenance runs. Outside the lock, so a hold lands while the
@@ -79,6 +83,7 @@ impl Shared {
                 mutation_holds: 0,
                 asleep: 0,
             }),
+            access: RwLock::new(None),
             changed: Condvar::new(),
             held: AtomicU32::new(0),
             waiting: AtomicU32::new(0),
@@ -157,6 +162,21 @@ impl Shared {
         let mut state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
         state.asleep -= 1;
         state
+    }
+    /// Pauses concurrent read-side visits before an exclusive job, maintenance
+    /// step, or close touches `Overlay`. Caller must hold `state`.
+    pub fn pause_concurrent(&self) {
+        *self.access.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    /// Publishes an updated concurrent view after an exclusive job or
+    /// maintenance step leaves `Overlay` live. Caller must hold `state`.
+    pub fn refresh_concurrent(&self, state: &State) {
+        let view = if state.stopping || state.failure.is_some() {
+            None
+        } else {
+            state.db.as_deref().map(Overlay::concurrent_view)
+        };
+        *self.access.write().unwrap_or_else(|e| e.into_inner()) = view;
     }
     /// Gives the lock up and wakes every caller asleep on a change. With none
     /// asleep under this hold there is nobody to wake, and no system call is

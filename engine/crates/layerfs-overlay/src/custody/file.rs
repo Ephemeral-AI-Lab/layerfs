@@ -8,6 +8,15 @@ use crate::{
 // prevents one Workspace's valid offset from aliasing another's valid offset.
 // This is an identity cursor, not a shared overlay cache or memory allowance.
 static NEXT_OWNER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+pub(crate) fn mint_owner_global() -> OverlayResult<u64> {
+    use std::sync::atomic::Ordering;
+    NEXT_OWNER
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            next.checked_add(1)
+                .filter(|after| *after <= i64::MAX as u64)
+        })
+        .map_err(|_| OverlayError::Invalid("owner identity exhausted"))
+}
 impl Overlay {
     /// One ordinary runtime identity; failed jobs never reuse their identities.
     pub(crate) fn mint_owner(&self) -> OverlayResult<u64> {
@@ -33,12 +42,13 @@ impl Overlay {
     ) -> OverlayResult<()> {
         let refs = {
             let mut open = self.open.borrow_mut();
-            let mut refs = open.custody.rows.get(&serial).copied().unwrap_or_default();
+            let open = &mut *open;
+            let mut refs = open.shared.custody_get(serial).unwrap_or_default();
             refs.change(kind, add)?;
             if refs.total() == 0 {
-                open.custody.remove(serial);
+                open.shared.custody_remove(&mut open.shared_undo, serial);
             } else {
-                open.custody.put(serial, refs);
+                open.shared.custody_put(&mut open.shared_undo, serial, refs);
             }
             refs
         };
@@ -65,7 +75,12 @@ impl Overlay {
     /// Nothing references the file any more; `kind` is what ended last.
     pub(crate) fn unreferenced(&self, serial: i64, kind: ReferenceKind) -> OverlayResult<()> {
         match self.orphan(serial)? {
-            None => self.open.borrow_mut().parents.remove(serial as u64),
+            None => {
+                let mut open = self.open.borrow_mut();
+                let open = &mut *open;
+                open.shared
+                    .parent_remove(&mut open.shared_undo, serial as u64);
+            }
             Some(orphan) if self.release_step.replace(false) => {
                 let forgotten = matches!(kind, ReferenceKind::Lookup);
                 if !(forgotten && self.collect_release(serial)?) {
@@ -136,8 +151,14 @@ impl Overlay {
         };
         {
             let mut open = self.open.borrow_mut();
-            open.files
-                .insert(owner, (mount, request), file, "duplicate open request")?;
+            let open = &mut *open;
+            open.shared.file_insert(
+                &mut open.shared_undo,
+                owner,
+                (mount, request),
+                file,
+                "duplicate open request",
+            )?;
             open.kernel_writer(mount, file, true)?;
         }
         self.file_ref(key, ReferenceKind::File, true)?;
@@ -148,7 +169,7 @@ impl Overlay {
     pub fn retained_file(&self, request: u64) -> OverlayResult<Option<OpenFile>> {
         self.state()?;
         let request = integer(request)?;
-        Ok(self.open.borrow().files.retained((0, request)))
+        Ok(self.open.borrow().shared.file_retained((0, request)))
     }
     /// Validates actual descriptor custody; read-only descriptors cannot write.
     pub fn check_file(&self, file: OpenFile, write: bool) -> OverlayResult<()> {
@@ -159,7 +180,10 @@ impl Overlay {
         let state = self.state()?;
         {
             let open = self.open.borrow();
-            let (held, (mount, _)) = open.files.get(file.owner).ok_or(OverlayError::Stale)?;
+            let (held, (mount, _)) = open
+                .shared
+                .file_get(file.owner)
+                .ok_or(OverlayError::Stale)?;
             if held != file {
                 return Err(OverlayError::Stale);
             }
@@ -189,7 +213,10 @@ impl Overlay {
     pub(crate) fn close_held_file(&self, file: OpenFile) -> OverlayResult<()> {
         {
             let mut open = self.open.borrow_mut();
-            let (mount, _) = open.files.remove(file.owner, |held| *held == file)?;
+            let open = &mut *open;
+            let (mount, _) =
+                open.shared
+                    .file_remove(&mut open.shared_undo, file.owner, |held| *held == file)?;
             open.kernel_writer(mount, file, false)?;
         }
         self.file_ref(integer(file.serial)?, ReferenceKind::File, false)?;

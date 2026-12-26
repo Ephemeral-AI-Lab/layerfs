@@ -57,6 +57,7 @@ pub use generation::captured::cursor::{
 };
 pub use generation::captured::digest::{CapturedDigest, DIGEST_FLOOR};
 pub use generation::tickets::{ReplyTickets, Settled};
+pub use kernel::concurrent::ConcurrentView;
 pub use kernel::names::{KernelEntries, KernelNames};
 pub use metrics::{DatabaseWork, StatementKind, StatementWork};
 pub use open::{OpenDisposals, OpenStateCounts};

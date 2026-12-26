@@ -8,7 +8,7 @@ use std::{
     cell::{Cell, RefCell},
     ops::ControlFlow,
     path::Path,
-    sync::Arc,
+    sync::{Arc, RwLock},
 };
 
 /// Daemon-local engine of one Workspace. The daemon runs short jobs on it one
@@ -41,7 +41,7 @@ pub struct Overlay {
     pub(crate) pieces_seen: Cell<bool>,
     /// The serials, directories and names that may have inode and name rows,
     /// marked before each row is inserted: a read of any other issues no SQL.
-    pub(crate) touched: RefCell<crate::namespace::touched::Touched>,
+    pub(crate) touched: Arc<RwLock<crate::namespace::touched::Touched>>,
     /// Copies of the last few inode and name rows of the current view: a read
     /// of one of them issues no SQL. A failed job empties it.
     pub(crate) recent: RefCell<crate::namespace::recent::RecentRows>,
@@ -163,7 +163,11 @@ impl Overlay {
     /// Whether any inode or name row may exist. A known whole-job rollback
     /// restores the answer of an overlay that had none.
     pub fn overlay_write_seen(&self) -> bool {
-        !self.touched.borrow().none()
+        !self
+            .touched
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .none()
     }
     /// Whether an uncertain outcome closed this engine to every later job and
     /// maintenance step. It is never cleared.
@@ -495,7 +499,8 @@ impl Overlay {
         self.orphan_seen.set(orphans);
         self.pieces_seen.set(pieces);
         if !written {
-            self.touched.take();
+            *self.touched.write().unwrap_or_else(|e| e.into_inner()) =
+                crate::namespace::touched::Touched::default();
         }
         self.open.borrow_mut().rollback();
         self.open.borrow_mut().mount = mount;

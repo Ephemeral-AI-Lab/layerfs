@@ -31,14 +31,12 @@ impl OpenState {
     /// `serial`'s lookup row under `mount`; another mount's is not found.
     pub fn kernel_reference(&self, mount: u64, serial: u64) -> Option<KernelReference> {
         self.held_mount(mount)?;
-        self.kernel.rows.get(&serial).copied()
+        self.shared.kernel_get(serial)
     }
     /// Every reference on one file: its custody row's and the one its lookup
     /// row of the mount stands for.
     pub fn references(&self, serial: i64) -> FileReferences {
-        let mut refs = self.custody.rows.get(&serial).copied().unwrap_or_default();
-        refs.lookups += u64::from(self.kernel.rows.contains_key(&(serial as u64)));
-        refs
+        self.shared.references(serial)
     }
 }
 

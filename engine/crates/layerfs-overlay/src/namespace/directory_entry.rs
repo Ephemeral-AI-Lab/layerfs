@@ -50,7 +50,12 @@ impl Overlay {
         }
         let state = self.source_state(source)?;
         let parent_key = integer(parent)?;
-        if !self.touched.borrow().parent(parent_key) {
+        if !self
+            .touched
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .parent(parent_key)
+        {
             return Ok(None);
         }
         self.query(
@@ -92,7 +97,12 @@ impl Overlay {
             return Err(OverlayError::Invalid("source name cursor"));
         }
         let parent_key = integer(parent)?;
-        if !self.touched.borrow().parent(parent_key) {
+        if !self
+            .touched
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .parent(parent_key)
+        {
             return Ok(Vec::new());
         }
         self.query(

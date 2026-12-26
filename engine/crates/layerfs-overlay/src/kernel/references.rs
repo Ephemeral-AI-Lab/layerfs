@@ -47,14 +47,8 @@ impl Overlay {
     fn retire_revoked_mount(&self, revoked: KernelMount) -> OverlayResult<()> {
         let (references, parents) = {
             let state = self.open.borrow();
-            let references = state.kernel.rows.keys().copied().collect::<Vec<_>>();
-            let parents = state
-                .parents
-                .rows
-                .iter()
-                .filter(|(_, row)| row.owner == revoked.owner)
-                .map(|(key, _)| *key)
-                .collect::<Vec<_>>();
+            let references = state.shared.kernel_keys();
+            let parents = state.shared.parent_keys_for_owner(revoked.owner);
             (references, parents)
         };
         for serial in references {
@@ -74,7 +68,9 @@ impl Overlay {
             state.naming.remove(());
         }
         for key in parents {
-            self.open.borrow_mut().parents.remove(key);
+            let mut open = self.open.borrow_mut();
+            let open = &mut *open;
+            open.shared.parent_remove(&mut open.shared_undo, key);
         }
         Ok(())
     }
@@ -131,10 +127,13 @@ impl Overlay {
         }
         let owner = self.mint_owner()?;
         let mut state = self.open.borrow_mut();
-        state.kernel.change(serial, |held| match held {
-            Some(_) => Err(OverlayError::Invalid("duplicate kernel reference")),
-            None => Ok((Some(KernelReference { owner, count }), ())),
-        })
+        let state = &mut *state;
+        state
+            .shared
+            .kernel_change(&mut state.shared_undo, serial, |held| match held {
+                Some(_) => Err(OverlayError::Invalid("duplicate kernel reference")),
+                None => Ok((Some(KernelReference { owner, count }), ())),
+            })
     }
     /// One more lookup of the file by the attached mount; the owner of its
     /// row.
@@ -142,17 +141,20 @@ impl Overlay {
         integer(serial)?;
         let mut state = self.open.borrow_mut();
         state.held_mount(mount.owner).ok_or(OverlayError::Stale)?;
-        state.kernel.change(serial, |held| {
-            let (owner, held) = match held {
-                Some(held) => (held.owner, held.count),
-                None => (self.mint_owner()?, 0),
-            };
-            let count = held
-                .checked_add(1)
-                .filter(|count| *count <= i64::MAX as u64)
-                .ok_or(OverlayError::Invalid("kernel lookup overflow"))?;
-            Ok((Some(KernelReference { owner, count }), owner))
-        })
+        let state = &mut *state;
+        state
+            .shared
+            .kernel_change(&mut state.shared_undo, serial, |held| {
+                let (owner, held) = match held {
+                    Some(held) => (held.owner, held.count),
+                    None => (self.mint_owner()?, 0),
+                };
+                let count = held
+                    .checked_add(1)
+                    .filter(|count| *count <= i64::MAX as u64)
+                    .ok_or(OverlayError::Invalid("kernel lookup overflow"))?;
+                Ok((Some(KernelReference { owner, count }), owner))
+            })
     }
     /// Ends the mount's reference on a file, whatever it counts. The root
     /// keeps its own.
@@ -164,11 +166,15 @@ impl Overlay {
         Ok(())
     }
     fn remove_kernel_lookup(&self, serial: u64) -> OverlayResult<()> {
-        let mut state = self.open.borrow_mut();
-        let held = state
-            .kernel
-            .change(serial, |held| Ok((None, held.is_some())))?;
-        drop(state);
+        let held = {
+            let mut state = self.open.borrow_mut();
+            let state = &mut *state;
+            state
+                .shared
+                .kernel_change(&mut state.shared_undo, serial, |held| {
+                    Ok((None, held.is_some()))
+                })?
+        };
         if held {
             self.kernel_lookup_ended(serial)?;
         }
@@ -179,7 +185,7 @@ impl Overlay {
     fn kernel_lookup_ended(&self, serial: u64) -> OverlayResult<()> {
         self.forget_kernel_names(serial);
         let serial = integer(serial)?;
-        if self.open.borrow().custody.rows.contains_key(&serial) {
+        if self.open.borrow().shared.custody_contains(serial) {
             return Ok(());
         }
         self.unreferenced(serial, ReferenceKind::Lookup)
@@ -207,19 +213,24 @@ impl Overlay {
             // Stale.
             self.check_kernel_attached(mount)?;
             integer(serial)?;
-            let mut state = self.open.borrow_mut();
-            let ended = state.kernel.change(serial, |held| {
-                let KernelReference { owner, count: held } = *held.ok_or(OverlayError::Stale)?;
-                if expected_owner.is_some_and(|expected| expected != owner) {
-                    return Err(OverlayError::Stale);
-                }
-                let count = held
-                    .checked_sub(count)
-                    .ok_or(OverlayError::Invalid("kernel lookup underflow"))?;
-                let ended = count == 0 && serial != mount.root;
-                Ok(((!ended).then_some(KernelReference { owner, count }), ended))
-            })?;
-            drop(state);
+            let ended = {
+                let mut state = self.open.borrow_mut();
+                let state = &mut *state;
+                state
+                    .shared
+                    .kernel_change(&mut state.shared_undo, serial, |held| {
+                        let KernelReference { owner, count: held } =
+                            *held.ok_or(OverlayError::Stale)?;
+                        if expected_owner.is_some_and(|expected| expected != owner) {
+                            return Err(OverlayError::Stale);
+                        }
+                        let count = held
+                            .checked_sub(count)
+                            .ok_or(OverlayError::Invalid("kernel lookup underflow"))?;
+                        let ended = count == 0 && serial != mount.root;
+                        Ok(((!ended).then_some(KernelReference { owner, count }), ended))
+                    })?
+            };
             // The release changes no lifecycle, capture or base reader.
             if ended {
                 self.kernel_lookup_ended(serial)?;

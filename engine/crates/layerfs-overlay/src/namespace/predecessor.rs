@@ -51,10 +51,17 @@ impl Overlay {
         let run =
             |sql, serials: &[&dyn ToSql]| self.execute(StatementKind::Inode, sql, serials, 16);
         if local {
-            self.touched.borrow_mut().mark_predecessor(moved);
+            self.touched
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .mark_predecessor(moved);
         }
         // Most replaced files have no record: nothing is read or removed then.
-        let recorded = self.touched.borrow().predecessor(replaced);
+        let recorded = self
+            .touched
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .predecessor(replaced);
         if local && fresh && recorded {
             if run(MOVE, &[&moved, &replaced])? == 1 {
                 return Ok(());

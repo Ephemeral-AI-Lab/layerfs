@@ -130,17 +130,23 @@ no row = the committed base decides (merged by Workspace, outside SQL)
 
 ### Open state
 
-`OpenState` is never written to the file; it changes only inside a job and
-commits or rolls back with that job's SQL through undo journals.
+`OpenState` is never written to the file; exclusive jobs change it inside a job
+and commit or roll back with that job's SQL through undo journals. Kernel
+lookup rows, directory parents, open file handles, and file custody live in
+`ShardedCustody` (64 shards by serial/handle/request), allowing untouched
+read-side kernel visits (`ConcurrentView`) to run concurrently under a read
+lock on `Shared::access` without taking the exclusive SQLite Workspace lock.
+Exclusive jobs pause concurrent readers before running and refresh the
+`ConcurrentView` before releasing the Workspace lock.
 
 | Map | Holds | Source |
 | --- | --- | --- |
-| `mount`, `kernel`, `parents` | One kernel connection and its lookup rows by serial (owner and count; each is also the kernel's one reference on that file, written nowhere else), retained directory parents with the name each was recorded under (an install rewrites none; `kernel_ancestors` returns the links for the caller to check against its view) | [`open/state.rs`](../../../../engine/crates/layerfs-overlay/src/open/state.rs) |
-| `files`, `directories`, `cookies` | Open descriptors, open directories and published READDIR cookie pages | same, [`open/directories.rs`](../../../../engine/crates/layerfs-overlay/src/open/directories.rs) |
+| `mount`, `shared` (`kernel`, `parents`) | One kernel connection and its sharded lookup rows by serial (owner and count; each is also the kernel's one reference on that file, written nowhere else) and retained directory parents with the name each was recorded under (an install rewrites none; `kernel_ancestors` returns the links for the caller to check against its view) | [`open/state.rs`](../../../../engine/crates/layerfs-overlay/src/open/state.rs), [`open/sharded.rs`](../../../../engine/crates/layerfs-overlay/src/open/sharded.rs) |
+| `shared` (`files`), `directories`, `cookies` | Sharded open descriptors, open directories and published READDIR cookie pages | same, [`open/directories.rs`](../../../../engine/crates/layerfs-overlay/src/open/directories.rs) |
 | `kernel_writers` | Writeback writable descriptors counted by `(mount, serial)`. Opens and closes update the count in the descriptor's job. The name-change check seeks by inode and the drain lists writable inodes in serial order. | [`open/files.rs`](../../../../engine/crates/layerfs-overlay/src/open/files.rs), [`kernel/writeback.rs`](../../../../engine/crates/layerfs-overlay/src/kernel/writeback.rs) |
 | `names`, `naming` | The writeback mount owner and the names of its referenced regular files. A per-file entry can remain empty until FORGET. Alias edits roll back with the owner job. Detached multi-alias sets are freed after the owner releases the Workspace lock. | [`kernel/names.rs`](../../../../engine/crates/layerfs-overlay/src/kernel/names.rs), [`open/directories.rs`](../../../../engine/crates/layerfs-overlay/src/open/directories.rs) |
 | `reads`, `lookups`, `operations`, `captured` | Read windows, lookup references, operation owners, captured readers | [`open/state.rs`](../../../../engine/crates/layerfs-overlay/src/open/state.rs) |
-| `custody`, `sources`, `orphans` | The other references by serial (opens, readers, lookup owners), for files that have any; held `BaseSource` windows; orphans | same, [`open/files.rs`](../../../../engine/crates/layerfs-overlay/src/open/files.rs) `references` |
+| `shared` (`custody`), `sources`, `orphans` | The sharded other references by serial (opens, readers, lookup owners), for files that have any; held `BaseSource` windows; orphans | same, [`open/files.rs`](../../../../engine/crates/layerfs-overlay/src/open/files.rs) `references`, [`kernel/concurrent.rs`](../../../../engine/crates/layerfs-overlay/src/kernel/concurrent.rs) |
 
 | Rule | Source |
 | --- | --- |

@@ -257,7 +257,10 @@ impl Overlay {
     pub(crate) fn drop_custody(&self, serial: i64) -> OverlayResult<()> {
         let mut state = self.open.borrow_mut();
         if state.references(serial).total() == 0 {
-            state.parents.remove(serial as u64);
+            let state = &mut *state;
+            state
+                .shared
+                .parent_remove(&mut state.shared_undo, serial as u64);
         }
         Ok(())
     }

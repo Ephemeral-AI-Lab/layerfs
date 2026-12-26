@@ -330,6 +330,7 @@ impl OwnerClient {
             Ok(job) => job,
             Err(cause) => return Err(refuse(cause, action)),
         };
+        shared.pause_concurrent();
         let db = job.state.db.as_deref().expect("open connection");
         let performed = catch_unwind(AssertUnwindSafe(|| action(db, route)));
         // A failure carries its receipt, and a deferred job is asked whether
@@ -342,6 +343,7 @@ impl OwnerClient {
                 Err(OwnerError::Retained(cause))
             }
         };
+        shared.refresh_concurrent(&job.state);
         let backing = match &result {
             Ok(_) => None,
             Err(_) => job.state.backing.clone(),
@@ -367,6 +369,7 @@ impl OwnerClient {
     fn close_held(&self, shared: &Arc<Shared>) -> Result<(), OwnerError> {
         let requested = Instant::now();
         let mut state = shared.state.lock().map_err(|_| OwnerError::Stopped)?;
+        shared.pause_concurrent();
         let wait = elapsed(requested);
         let start = Instant::now();
         let result = if let Some(cause) = &state.failure {
@@ -393,6 +396,23 @@ impl OwnerClient {
         state.work.job(ServiceClass::General, wait, elapsed(start));
         shared.leave(state);
         result
+    }
+    pub(super) fn try_concurrent<T>(
+        &self,
+        route: Route,
+        action: impl FnOnce(
+            &layerfs_overlay::ConcurrentView,
+        ) -> Option<layerfs_overlay::OverlayResult<T>>,
+    ) -> Option<Result<T, OwnerError>> {
+        let shared = self.connection().ok()?;
+        if shared.route.get() != Some(&route) {
+            return None;
+        }
+        let guard = shared.access.read().unwrap_or_else(|e| e.into_inner());
+        let view = guard.as_ref()?;
+        let outcome = action(view)?;
+        drop(guard);
+        Some(outcome.map_err(OwnerError::Overlay))
     }
     pub fn bound_route(&self) -> Result<Route, OwnerError> {
         self.connection()?

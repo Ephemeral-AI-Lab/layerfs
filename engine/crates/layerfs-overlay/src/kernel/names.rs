@@ -275,7 +275,7 @@ impl Overlay {
             _ => return Ok(Vec::new()),
         };
         // A chain longer than the retained parents has a cycle.
-        let steps = open.parents.rows.len() + 1;
+        let steps = open.shared.parent_len() + 1;
         let mut found = Vec::new();
         for &serial in serials {
             let Some(held) = open.names.rows.get(&serial) else {
@@ -289,7 +289,7 @@ impl Overlay {
                     if components.len() > steps {
                         continue 'names;
                     }
-                    match open.parents.rows.get(&at) {
+                    match open.shared.parent_get(at) {
                         Some(row) if row.owner == mount.owner => {
                             components.push(row.name.to_vec());
                             at = row.parent;
@@ -317,11 +317,13 @@ impl Overlay {
             _ => return Ok(None),
         };
         let wanted: std::collections::BTreeSet<u64> = serials.iter().copied().collect();
-        if open
-            .files
-            .values()
-            .any(|(file, (owner, _))| *owner == mount.owner && wanted.contains(&file.serial))
-        {
+        let mut any_open = false;
+        open.shared.file_for_each(|file, (owner, _)| {
+            if owner == mount.owner && wanted.contains(&file.serial) {
+                any_open = true;
+            }
+        });
+        if any_open {
             return Ok(None);
         }
         let mut entries = Vec::new();

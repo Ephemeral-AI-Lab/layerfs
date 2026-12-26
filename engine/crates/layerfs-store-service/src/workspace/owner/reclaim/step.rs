@@ -79,7 +79,7 @@ pub fn make_room<'a>(
     mut state: MutexGuard<'a, State>,
 ) -> LockResult<MutexGuard<'a, State>> {
     while short(shared, &state) {
-        let (progressed, disposals) = step_locked(&mut state);
+        let (progressed, disposals) = step_locked(shared, &mut state);
         state.work.maintenance_caller_jobs = state.work.maintenance_caller_jobs.saturating_add(1);
         shared.leave(state);
         drop(disposals);
@@ -94,7 +94,8 @@ pub fn make_room<'a>(
 /// detached reply allocations the caller drops after the lock. A failed step
 /// is retained as the maintenance failure and no step follows it, unless it
 /// was refused for lack of space and a capture asks again (`ask_again`).
-pub fn step(state: &mut State) -> (bool, OpenDisposals) {
+pub fn step(shared: &Shared, state: &mut State) -> (bool, OpenDisposals) {
+    shared.pause_concurrent();
     let State {
         db: Some(db),
         work,
@@ -144,10 +145,11 @@ pub fn step(state: &mut State) -> (bool, OpenDisposals) {
     if empty {
         state.owed = 0;
     }
+    shared.refresh_concurrent(state);
     (progressed, disposals)
 }
-fn step_locked(state: &mut State) -> (bool, OpenDisposals) {
-    match catch_unwind(AssertUnwindSafe(|| step(state))) {
+fn step_locked(shared: &Shared, state: &mut State) -> (bool, OpenDisposals) {
+    match catch_unwind(AssertUnwindSafe(|| step(shared, state))) {
         Ok(outcome) => outcome,
         Err(_) => {
             if state.maintenance_error.is_none() {
@@ -205,7 +207,7 @@ pub fn turn(shared: &Shared) -> bool {
             shared.parked.store(true, Ordering::Release);
             return (false, OpenDisposals::default());
         }
-        let (progressed, disposals) = step(state);
+        let (progressed, disposals) = step(shared, state);
         let again = progressed && due(shared, state);
         (again, disposals)
     })
@@ -233,7 +235,7 @@ pub fn assist(shared: &Arc<Shared>) {
             if state.owed <= OWED_LIMIT || !due(shared, state) {
                 return (false, OpenDisposals::default());
             }
-            let (_, disposals) = step(state);
+            let (_, disposals) = step(shared, state);
             state.work.maintenance_caller_jobs =
                 state.work.maintenance_caller_jobs.saturating_add(1);
             (true, disposals)

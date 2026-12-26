@@ -35,6 +35,11 @@ impl OwnerClient {
         serial: u64,
         handle: u64,
     ) -> Result<(), OwnerError> {
+        if let Some(result) = self.try_concurrent(route, |view| {
+            view.try_close_kernel_file(mount, serial, handle)
+        }) {
+            return result;
+        }
         self.call(route, ServiceClass::General, None, move |db| {
             db.kernel_close_file(mount, serial, handle)
         })
@@ -44,6 +49,12 @@ impl OwnerClient {
         route: Route,
         job: Box<KernelReadVisit>,
     ) -> Result<std::sync::Arc<layerfs_vfs::KernelReadOutcome>, OwnerError> {
+        if let Some(result) = self.try_concurrent(route, |view| {
+            job.try_perform_concurrent(view)
+                .map(|out| Ok(Arc::new(out)))
+        }) {
+            return result;
+        }
         self.call(route, ServiceClass::General, None, move |db| {
             Ok(Arc::new(job.perform(db)))
         })
@@ -53,6 +64,12 @@ impl OwnerClient {
         route: Route,
         job: Box<KernelDataVisit>,
     ) -> Result<std::sync::Arc<layerfs_vfs::KernelWindow>, OwnerError> {
+        if let Some(result) = self.try_concurrent(route, |view| {
+            job.try_perform_concurrent(view)
+                .map(|res| res.map(Arc::new))
+        }) {
+            return result;
+        }
         self.call(route, ServiceClass::General, None, move |db| {
             job.perform(db).map(Arc::new)
         })
@@ -83,6 +100,11 @@ impl OwnerClient {
         count: u64,
         lookup_owner: Option<u64>,
     ) -> Result<(), OwnerError> {
+        if let Some(result) = self.try_concurrent(route, |view| {
+            view.try_forget_kernel_owner(mount, serial, count, lookup_owner)
+        }) {
+            return result;
+        }
         self.call(route, ServiceClass::General, None, move |db| {
             db.kernel_forget_owner(mount, serial, count, lookup_owner)
         })

@@ -55,7 +55,12 @@ impl Overlay {
         top: i64,
         installed: i64,
     ) -> OverlayResult<Vec<Layer>> {
-        if !self.touched.borrow().inode(serial) {
+        if !self
+            .touched
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .inode(serial)
+        {
             self.available()?;
             return Ok(Vec::new());
         }

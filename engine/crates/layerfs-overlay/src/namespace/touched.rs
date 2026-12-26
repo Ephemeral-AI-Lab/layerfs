@@ -122,7 +122,12 @@ impl Overlay {
     /// places of the kept rows are given back as well: no row is left on them,
     /// and an idle Workspace would hold them until it is closed.
     pub(crate) fn forget_touched(&self) -> OverlayResult<()> {
-        if self.touched.borrow().none() {
+        if self
+            .touched
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .none()
+        {
             return Ok(());
         }
         let rows = self.query(
@@ -134,10 +139,13 @@ impl Overlay {
         )?;
         if rows == [false] {
             let emptied = self.state()?.installed;
-            let before = self.touched.replace(Touched {
-                emptied,
-                ..Touched::default()
-            });
+            let before = std::mem::replace(
+                &mut *self.touched.write().unwrap_or_else(|e| e.into_inner()),
+                Touched {
+                    emptied,
+                    ..Touched::default()
+                },
+            );
             if before.emptied != emptied {
                 self.recent.take();
                 self.connection.release_memory()?;

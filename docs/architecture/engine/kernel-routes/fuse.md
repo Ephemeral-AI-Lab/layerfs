@@ -123,8 +123,16 @@ A request that ends itself (fenced, failed base demand, stale serial) is
 | `stop_receive`, `stop_service` | Mark terminal. `stop_service` also stops the fence and unparks every running request. The last active request wakes any `wait_quiescent` callers, including while receiving remains open. | [`requests.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/requests.rs) |
 | `finish` | Releases the owner only when terminal with nothing active or retained; else `Busy` | [`requests.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/requests.rs) |
 
-A receive loop runs its request itself, so a request waiting on a Store
-reader holds its loop; two loops let one request proceed while another waits.
+A receive loop runs its request itself, including owner jobs and Store reads.
+The two fixed workers execute at most two requests at once. Exclusive owner
+jobs (mutations, installs, captures, writeback-named lookups, and teardown)
+take the Workspace lock in turn and pause concurrent read-side visits before
+touching `Overlay`; untouched read-side kernel visits (`LOOKUP`, `GETATTR`,
+`OPEN`, `READ`, `READLINK`, `RELEASE`, and `FORGET` on non-writeback mounts
+with no orphans and no touched local rows for the target) run concurrently
+under a shared read lock on `Shared::access` against sharded in-memory kernel
+custody (`ShardedCustody`), while Store reads stay outside both locks. Each
+worker retains one `READ_WINDOW + 4096`-byte receive buffer and one thread.
 Compare dispatch arms using `OpcodeWork.served_ns / OpcodeWork.served` with
 the same opcode mix. Elapsed time includes time parked waiting for service.
 The mount's `requests` counter also includes inline replies and refusals.

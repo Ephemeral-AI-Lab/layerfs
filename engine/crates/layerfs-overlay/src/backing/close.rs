@@ -18,7 +18,7 @@ impl Overlay {
         }
         let open = self.open.borrow();
         let kernel = open.mount.is_some_and(|(_, revoked)| !revoked);
-        let files = open.files.any_request((0, i64::MIN)..=(0, i64::MAX));
+        let files = open.shared.file_any_mount(0);
         let readers = open.reads.len() != 0;
         let lookups = open.lookups.len() != 0;
         let pins = open.operations.len() != 0 || open.captured.len() != 0;

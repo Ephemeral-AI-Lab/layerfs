@@ -87,8 +87,8 @@ impl Overlay {
             return Err(OverlayError::Stale);
         }
         let file = |handle| {
-            open.files
-                .get(handle)
+            open.shared
+                .file_get(handle)
                 .filter(|(file, (held, _))| *held == mount.owner && file.serial == serial)
         };
         let directory = |handle| {

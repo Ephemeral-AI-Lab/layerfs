@@ -77,12 +77,12 @@ impl Overlay {
                 .collect());
         }
         // Unnamed mounts still support this descriptor observation.
-        let serials: BTreeSet<u64> = open
-            .files
-            .values()
-            .filter(|(file, (owner, _))| *owner == mount.owner && file.writable)
-            .map(|(file, _)| file.serial)
-            .collect();
+        let mut serials = BTreeSet::new();
+        open.shared.file_for_each(|file, (owner, _)| {
+            if owner == mount.owner && file.writable {
+                serials.insert(file.serial);
+            }
+        });
         Ok(serials.into_iter().collect())
     }
     /// The serials of `serials` the attached mount references, in the order
@@ -94,12 +94,12 @@ impl Overlay {
             return Ok(Vec::new());
         };
         let open = self.open.borrow();
-        let opened: BTreeSet<u64> = open
-            .files
-            .values()
-            .filter(|(_, (owner, _))| *owner == mount.owner)
-            .map(|(file, _)| file.serial)
-            .collect();
+        let mut opened = BTreeSet::new();
+        open.shared.file_for_each(|file, (owner, _)| {
+            if owner == mount.owner {
+                opened.insert(file.serial);
+            }
+        });
         let mut referenced = Vec::new();
         for &serial in serials {
             integer(serial)?;

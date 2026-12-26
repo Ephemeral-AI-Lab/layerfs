@@ -28,8 +28,8 @@ impl Overlay {
         self.available()?;
         self.open
             .borrow()
-            .files
-            .get(handle)
+            .shared
+            .file_get(handle)
             .filter(|(file, (held, _))| *held == mount.owner && file.serial == serial)
             .map(|(file, _)| file)
             .ok_or(OverlayError::Stale)

@@ -141,7 +141,12 @@ impl Overlay {
         installed: i64,
     ) -> OverlayResult<Option<LocalRow>> {
         self.available()?;
-        if !self.touched.borrow().inode(serial) {
+        if !self
+            .touched
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .inode(serial)
+        {
             return Ok(None);
         }
         let view = (gen.0, installed);
@@ -277,7 +282,10 @@ impl Overlay {
         }
         layer.size = inode.size;
         if !active {
-            self.touched.borrow_mut().mark_inode(serial);
+            self.touched
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .mark_inode(serial);
         }
         self.put_inode_row(InodeRow {
             write,
@@ -329,7 +337,12 @@ impl Overlay {
         name: &[u8],
     ) -> OverlayResult<NameLayers> {
         self.available()?;
-        if !self.touched.borrow().name(parent, name) {
+        if !self
+            .touched
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .name(parent, name)
+        {
             return Ok(NameLayers {
                 active: None,
                 active_inherited: None,
@@ -439,7 +452,10 @@ impl Overlay {
         target: Option<i64>,
         inherited: bool,
     ) -> OverlayResult<()> {
-        self.touched.borrow_mut().mark_name(parent, name);
+        self.touched
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .mark_name(parent, name);
         self.execute(
             StatementKind::DirectoryEntry,
             sql::DIRECTORY_ENTRY_PUT,
@@ -559,7 +575,12 @@ impl Overlay {
     ) -> OverlayResult<Option<DirectoryEntry>> {
         let state = self.live()?;
         let parent = integer(parent)?;
-        if !self.touched.borrow().name(parent, name) {
+        if !self
+            .touched
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .name(parent, name)
+        {
             return Ok(None);
         }
         Ok(self

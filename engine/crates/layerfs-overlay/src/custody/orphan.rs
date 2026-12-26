@@ -84,7 +84,10 @@ impl Overlay {
         inode: &Inode,
         state: &WorkspaceState,
     ) -> OverlayResult<()> {
-        self.touched.borrow_mut().mark_inode(serial);
+        self.touched
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .mark_inode(serial);
         self.execute(
             StatementKind::Inode,
             sql::INODE_INSERT,

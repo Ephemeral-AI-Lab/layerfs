@@ -15,7 +15,7 @@ use crate::{
 /// across caller logic. It must not outlive its job.
 #[derive(Clone, Copy)]
 pub struct SourceRows<'a> {
-    db: &'a Overlay,
+    db: Option<&'a Overlay>,
     source: BaseSource,
     state: WorkspaceState,
 }
@@ -38,7 +38,7 @@ impl Overlay {
         state: WorkspaceState,
     ) -> SourceRows<'_> {
         SourceRows {
-            db: self,
+            db: Some(self),
             source,
             state,
         }
@@ -267,13 +267,15 @@ impl Overlay {
             let held = self
                 .open
                 .borrow()
-                .parents
-                .rows
-                .get(&key)
+                .shared
+                .parent_get(key)
                 .map(|row| (row.owner, row.parent));
             if let Some((owner, old)) = held {
                 if old != *serial as u64 {
-                    self.open.borrow_mut().parents.put(
+                    let mut open = self.open.borrow_mut();
+                    let open = &mut *open;
+                    open.shared.parent_put(
+                        &mut open.shared_undo,
                         key,
                         crate::open::KernelParent {
                             owner,
@@ -345,6 +347,14 @@ impl Overlay {
     }
 }
 impl SourceRows<'_> {
+    /// Local rows for an untouched concurrent read visit: no overlay rows exist.
+    pub(crate) const fn empty(source: BaseSource, state: WorkspaceState) -> SourceRows<'static> {
+        SourceRows {
+            db: None,
+            source,
+            state,
+        }
+    }
     pub const fn source(&self) -> BaseSource {
         self.source
     }
@@ -354,12 +364,22 @@ impl SourceRows<'_> {
     }
     /// Latest local inode row of the current view; None delegates to the base.
     pub fn inode(&self, serial: u64) -> OverlayResult<Option<Inode>> {
+        let Some(db) = self.db else {
+            return Ok(None);
+        };
         let state = &self.state;
-        self.db.inode_at(serial, state.active, state.installed)
+        db.inode_at(serial, state.active, state.installed)
     }
     /// The active row and the latest lower row of one name, in one seek.
     pub fn name(&self, parent: u64, name: &[u8]) -> OverlayResult<NameLayers> {
         let key = check_name(parent, name)?;
-        self.db.name_layers(&self.state, key, name)
+        let Some(db) = self.db else {
+            return Ok(NameLayers {
+                active: None,
+                active_inherited: None,
+                lower: None,
+            });
+        };
+        db.name_layers(&self.state, key, name)
     }
 }

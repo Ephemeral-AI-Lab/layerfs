@@ -104,6 +104,23 @@ impl KernelDataVisit {
             self.offset,
             self.length,
         )?;
+        Ok(self.build_window(root, local))
+    }
+
+    /// Concurrent fast path for untouched, orphan-free READ / READLINK visits.
+    pub fn try_perform_concurrent(
+        &self,
+        view: &layerfs_overlay::ConcurrentView,
+    ) -> Option<OverlayResult<KernelWindow>> {
+        let (root, local) =
+            match view.try_read_kernel_visit(self.mount, self.serial, self.handle)? {
+                Ok(pair) => pair,
+                Err(err) => return Some(Err(err)),
+            };
+        Some(Ok(self.build_window(root, local)))
+    }
+
+    fn build_window(&self, root: [u8; 32], local: Option<LocalRead>) -> KernelWindow {
         let own = self.resident.identity().0.to_bytes() == root;
         let (base, mut length) = if local.is_none() && own {
             self.resident.value_and_length(self.serial)
@@ -138,14 +155,14 @@ impl KernelDataVisit {
                 Err(err) => resident_error = Some(err),
             }
         }
-        Ok(KernelWindow {
+        KernelWindow {
             root,
             local,
             base,
             length,
             resident_data,
             resident_error,
-        })
+        }
     }
 }
 /// The reply's bytes and, for a regular file, the logical length of their view.

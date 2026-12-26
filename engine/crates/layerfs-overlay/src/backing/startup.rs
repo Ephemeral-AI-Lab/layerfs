@@ -175,7 +175,7 @@ fn initialize(path: &Path, config: ProfileConfig, template: Option<&Path>) -> Cr
             maintenance_ready: Cell::new(false),
             orphan_seen: Cell::new(false),
             pieces_seen: Cell::new(false),
-            touched: RefCell::default(),
+            touched: std::sync::Arc::default(),
             recent: RefCell::default(),
             measured: Cell::new(true),
             release_step: Cell::new(false),

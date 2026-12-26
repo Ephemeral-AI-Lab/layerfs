@@ -1,10 +1,10 @@
 //! Exact kernel references and the parents retained by directory custody.
 use super::directories::{CookieStore, CookieUndo, DirectoryState, OpenDisposals};
-use super::files::FileReferences;
 use super::journal::{JournalMap, OwnerTable};
+use super::sharded::{ShardedCustody, ShardedUndo};
 use crate::custody::orphan::{Left, Orphan, MAX_DEFERRED_ORPHANS};
 use crate::{
-    BaseSource, CapturedReader, FileRead, Inode, KernelMount, LookupOwner, OpenFile, OperationOwner,
+    BaseSource, CapturedReader, FileRead, Inode, KernelMount, LookupOwner, OperationOwner,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -113,10 +113,10 @@ impl OrphanMap {
 }
 #[derive(Default)]
 pub(crate) struct OpenState {
-    /// The attached or revoked mount's lookup rows by serial: only one mount
-    /// has any. Each is one reference on its file, recorded nowhere else.
-    pub kernel: JournalMap<u64, KernelReference>,
-    pub parents: JournalMap<u64, KernelParent>,
+    /// Sharded kernel lookup, directory parent, open file, and file custody
+    /// tables shared with concurrent read-side visits.
+    pub shared: Arc<ShardedCustody>,
+    pub shared_undo: ShardedUndo,
     /// A writeback mount's names of the regular files it references, by
     /// serial (`kernel/names.rs`); `naming` holds the owner of the mount
     /// that records them.
@@ -125,14 +125,10 @@ pub(crate) struct OpenState {
     /// Set when such a mount's file open for writing gains a name (a rename
     /// or a link): capture refuses until the next watch (`kernel/writeback.rs`).
     pub replaced: JournalMap<(), ()>,
-    /// Descriptors by owner; requests are (kernel mount owner or 0, request).
-    pub files: OwnerTable<(u64, i64), OpenFile>,
     /// Writable descriptors of a writeback mount, counted by (mount, serial).
     pub kernel_writers: JournalMap<(u64, u64), u64>,
     pub reads: OwnerTable<i64, FileRead>,
     pub lookups: OwnerTable<i64, LookupOwner>,
-    /// The references that are no lookup row of the mount. No row is empty.
-    pub custody: JournalMap<i64, FileReferences>,
     pub orphans: OrphanMap,
     /// Orphans no one holds whose release waits for others, with the payload
     /// cells each may hold (`reclaim/forgotten.rs`).
@@ -157,16 +153,13 @@ pub(crate) struct OpenState {
 }
 impl OpenState {
     pub fn commit(&mut self) {
-        self.kernel.commit();
-        self.parents.commit();
+        self.shared.commit(&mut self.shared_undo);
         self.names.commit(&mut self.disposals);
         self.naming.commit();
         self.replaced.commit();
-        self.files.commit();
         self.kernel_writers.commit();
         self.reads.commit();
         self.lookups.commit();
-        self.custody.commit();
         self.orphans.commit();
         self.forgotten.commit();
         self.digests.commit();
@@ -180,16 +173,13 @@ impl OpenState {
         self.commit_cookies();
     }
     pub fn rollback(&mut self) {
-        self.kernel.rollback();
-        self.parents.rollback();
+        self.shared.rollback(&mut self.shared_undo);
         self.names.rollback();
         self.naming.rollback();
         self.replaced.rollback();
-        self.files.rollback();
         self.kernel_writers.rollback();
         self.reads.rollback();
         self.lookups.rollback();
-        self.custody.rollback();
         self.orphans.rollback();
         self.forgotten.rollback();
         self.digests.rollback();

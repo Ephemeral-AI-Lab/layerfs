@@ -16,7 +16,10 @@ impl Overlay {
     ) -> OverlayResult<()> {
         integer(serial)?;
         integer(parent)?;
-        self.open.borrow_mut().parents.put(
+        let mut open = self.open.borrow_mut();
+        let open = &mut *open;
+        open.shared.parent_put(
+            &mut open.shared_undo,
             serial,
             KernelParent {
                 owner: mount.owner,
@@ -33,9 +36,8 @@ impl Overlay {
         self.available()?;
         self.open
             .borrow()
-            .parents
-            .rows
-            .get(&serial)
+            .shared
+            .parent_get(serial)
             .filter(|row| row.owner == mount.owner)
             .map(|row| KernelLink {
                 serial,

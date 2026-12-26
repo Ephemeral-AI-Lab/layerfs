@@ -335,6 +335,46 @@ impl KernelReadVisit {
             _ => db.observe_kernel_visit(self.mount, self.serial, self.handle, lookup, decide),
         }
     }
+
+    /// Concurrent fast path for untouched base LOOKUP, GETATTR, and OPEN.
+    /// Returns `None` without mutating state whenever exclusive handling is needed.
+    pub fn try_perform_concurrent(
+        &self,
+        view: &layerfs_overlay::ConcurrentView,
+    ) -> Option<KernelReadOutcome> {
+        if matches!(
+            self.operation,
+            KernelReadOperation::ReacquireLeaf { .. } | KernelReadOperation::Opendir { .. }
+        ) {
+            return None;
+        }
+        let lookup = match &self.operation {
+            KernelReadOperation::Lookup { name, .. } => Some(name.as_bytes()),
+            _ => None,
+        };
+        let none = BaseFacts::default();
+        let decide = |rows: SourceRows<'_>, source: BaseSource| {
+            let facts = self.facts.of(source.root()).unwrap_or(&none);
+            let own = self.resident.identity().0.to_bytes() == source.root();
+            let resident = own.then_some(&self.resident);
+            decide_read(
+                &self.operation,
+                facts,
+                resident,
+                self.mount,
+                rows,
+                self.serial,
+            )
+        };
+        match (&self.operation, self.open) {
+            (KernelReadOperation::Open { writable, .. }, Some(request)) => {
+                view.try_open_kernel_visit(self.mount, request, self.serial, *writable, decide)
+            }
+            _ => {
+                view.try_observe_kernel_visit(self.mount, self.serial, self.handle, lookup, decide)
+            }
+        }
+    }
 }
 impl KernelMutationVisit {
     pub const fn mount(&self) -> KernelMount {

@@ -125,7 +125,12 @@ impl Overlay {
         let start = after.as_deref().unwrap_or(&[]);
         let mut local_inodes = Vec::new();
         let mut local_kinds = Vec::new();
-        let (active, captured) = if !self.touched.borrow().parent(integer(serial)?) {
+        let (active, captured) = if !self
+            .touched
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .parent(integer(serial)?)
+        {
             (Vec::new(), Vec::new())
         } else if read.attributes {
             let facts = sql::LISTED_FACTS;

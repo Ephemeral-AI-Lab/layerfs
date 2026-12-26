@@ -270,9 +270,8 @@ impl Overlay {
     fn file_opens(&self, serial: i64) -> u64 {
         self.open
             .borrow()
-            .custody
-            .rows
-            .get(&serial)
+            .shared
+            .custody_get(serial)
             .map_or(0, |refs| refs.opens)
     }
 

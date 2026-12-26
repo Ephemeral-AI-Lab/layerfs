@@ -54,7 +54,7 @@ impl Overlay {
         let (kernel, key) = (Some(mount.owner), i64::from_be_bytes(request));
         let file = match (created, open) {
             (true, Some(writable)) => {
-                if let Some(file) = self.open.borrow().files.retained((mount.owner, key)) {
+                if let Some(file) = self.open.borrow().shared.file_retained((mount.owner, key)) {
                     Some(file)
                 } else {
                     self.insert_kernel_lookup(mount, serial, 1)?;
@@ -124,7 +124,11 @@ impl Overlay {
                         }
                     }
                 }
-                self.open.borrow_mut().parents.remove(serial);
+                {
+                    let mut open = self.open.borrow_mut();
+                    let open = &mut *open;
+                    open.shared.parent_remove(&mut open.shared_undo, serial);
+                }
                 self.drop_kernel_lookup(mount, serial)?;
             }
         }
