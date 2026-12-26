@@ -23,6 +23,7 @@ pub use outcome::{
     RulesFrom, Side, WalkSide,
 };
 pub use roots::merge_roots;
+pub use rule::choices::UnitChecks;
 pub use rule::lww::{Rule, Rules};
 pub use rule::revert::{revert_units, revert_units_with_peer, RevertInput, RevertPeer, Reverted};
 pub use rule::units::{

@@ -21,7 +21,7 @@ use crate::error::ContentResult;
 use crate::filesystem::tree::attribute::{read_portable, AttributeReadWork};
 use crate::filesystem::FilesystemRootId;
 use crate::merge::Side;
-use crate::object::inode_leaf::InodeKind;
+use crate::object::inode_leaf::{InodeKind, InodeValue};
 use crate::object::AuthenticatedObjects;
 use layerfs_telemetry::timer::Timing;
 
@@ -290,6 +290,16 @@ pub(super) fn changed(
         (Some(b), Some(s)) => (b.value, s.value),
         _ => return Ok(true),
     };
+    values_changed(reader, b, s, work)
+}
+
+/// Compare the semantic value selected for an inode, excluding its link count.
+pub(super) fn values_changed(
+    reader: &dyn AuthenticatedObjects,
+    b: InodeValue,
+    s: InodeValue,
+    work: &mut AttributeReadWork,
+) -> ContentResult<bool> {
     if same_value(&b, &s) {
         return Ok(false);
     }

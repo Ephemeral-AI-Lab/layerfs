@@ -549,6 +549,70 @@ fn a_required_directory_cannot_replace_a_winning_file() {
 }
 
 #[test]
+fn a_truncated_conflict_reply_counts_each_blocked_directory_once() {
+    const COUNT: usize = 101;
+    let fixture = Fixture::new("f057-conflict-prefix", |source| {
+        for i in 0..COUNT {
+            let dir = source.join(format!("p{i:03}"));
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("child"), "base\n").unwrap();
+        }
+        COUNT * 2
+    });
+    let mut files = Vec::new();
+    let mut children = vec![write("/parent", "early")];
+    files.push(write("/child", "early"));
+    for i in 0..COUNT {
+        let path = format!("/p{i:03}");
+        files.push(rm(&path));
+        files.push(write(&path, "file"));
+        children.push(write(&format!("{path}/child"), "edited"));
+    }
+    sides(&fixture, ("l", files), ("r", children));
+    fixture.apply("l", vec![write("/parent", "late")]);
+    // Deleting the children takes the root's timestamp after the parents
+    // become files. Make the child unit win after the final root change on l.
+    fixture.apply("r", vec![write("/child", "latest")]);
+    // Both walks can report the same path, once for the winning file
+    // and once for the directory its winning child needs.
+    for (name, branch, with) in [("lr", "l", "r"), ("rl", "r", "l")] {
+        let refused = fixture
+            .try_call(
+                "branch.merge",
+                vec![
+                    ("branch", text(branch)),
+                    ("with", text(with)),
+                    ("name", text(name)),
+                    ("units", bare(&["child", "/p*"])),
+                ],
+            )
+            .unwrap_err();
+        assert_eq!(refused.code, "Conflict");
+        let detail = &refused.detail;
+        assert_eq!(int(detail, "total"), COUNT as i64);
+        assert!(detail.get_bool("conflictsTruncated"));
+        let Some(SdkValue::List(paths)) = detail.get("paths") else {
+            panic!("{detail:?}");
+        };
+        assert_eq!(paths.len(), 20);
+        for (i, path) in paths.iter().enumerate() {
+            assert_eq!(*path, text(&format!("/p{i:03}")));
+        }
+        let Some(SdkValue::List(conflicts)) = detail.get("conflicts") else {
+            panic!("{detail:?}");
+        };
+        // 16 KiB, charged 256 bytes and a five-byte path per record.
+        assert_eq!(conflicts.len(), (16 * 1024) / (256 + 5));
+        for (i, item) in conflicts.iter().enumerate() {
+            assert_eq!(item.get_text("path").unwrap(), format!("/p{i:03}"));
+            assert_eq!(item.get_text("kind"), Some("type"));
+        }
+        fixture.fork(name);
+    }
+    fixture.cleanup();
+}
+
+#[test]
 fn a_winning_file_also_blocks_a_separate_child_in_an_existing_directory() {
     let fixture = seeded("f057-existing-parent");
     sides(
@@ -957,6 +1021,63 @@ fn new_children_at_a_winning_move_destination_join_the_moved_contents() {
     let tree = view(&fixture, reply.get_text("root").unwrap());
     assert_eq!(under(&tree, "/dst").len(), 4, "{tree:?}");
     assert!(under(&tree, "/src").is_empty(), "{tree:?}");
+    fixture.cleanup();
+}
+
+#[test]
+fn two_new_aliases_of_one_inode_cannot_take_opposite_edits() {
+    let fixture = Fixture::new("f057-new-aliases", |source| {
+        fs::write(source.join("old"), "base\n").unwrap();
+        fs::hard_link(source.join("old"), source.join("common")).unwrap();
+        fs::write(source.join(".lww"), "*\n").unwrap();
+        3
+    });
+    sides(
+        &fixture,
+        (
+            "l",
+            vec![
+                mv("/old", "/a"),
+                write("/a", "left\n"),
+                write("/mr", "early"),
+            ],
+        ),
+        (
+            "r",
+            vec![
+                mv("/old", "/b"),
+                write("/b", "right\n"),
+                write("/ml", "early"),
+            ],
+        ),
+    );
+    fixture.apply("l", vec![write("/ml", "late")]);
+    fixture.apply("r", vec![write("/mr", "late")]);
+    let rules = SdkValue::List(vec![group("a", &["/a", "/ml"]), group("b", &["/b", "/mr"])]);
+    for (name, branch, with) in [("lr", "l", "r"), ("rl", "r", "l")] {
+        let refusal = fixture
+            .try_call(
+                "branch.merge",
+                vec![
+                    ("branch", text(branch)),
+                    ("with", text(with)),
+                    ("name", text(name)),
+                    ("units", rules.clone()),
+                ],
+            )
+            .expect_err("two chosen aliases must conflict before .lww");
+        assert_eq!(refusal.code, "Conflict");
+        let Some(SdkValue::List(conflicts)) = refusal.detail.get("conflicts") else {
+            panic!("{refusal:?}");
+        };
+        assert_eq!(int(&refusal.detail, "total"), 1);
+        assert_eq!(conflicts[0].get_text("kind"), Some("content"));
+        assert!(matches!(conflicts[0].get_text("path"), Some("/a" | "/b")));
+        assert_eq!(refusal.detail.get("lww"), Some(&bare(&[])));
+        fixture.fork(name);
+    }
+    assert_eq!(read(&fixture, "l", "/common").as_deref(), Some("left\n"));
+    assert_eq!(read(&fixture, "r", "/common").as_deref(), Some("right\n"));
     fixture.cleanup();
 }
 

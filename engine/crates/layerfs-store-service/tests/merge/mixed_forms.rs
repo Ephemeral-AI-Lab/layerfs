@@ -205,6 +205,51 @@ fn moved(path: &str) -> String {
 }
 
 #[test]
+fn opposite_units_accept_the_same_link_with_different_metadata_forms() {
+    let fixture = Fixture::open(installed::Fixture::cloned(
+        "merge-mixed-unit-links",
+        Path::new(FIXTURE),
+        ENTRIES,
+    ));
+    fixture.fork("l");
+    fixture.chmods("l", &[("/h/one", 0o600)], 81);
+    fixture.chmods("l", &[("/h/one", 0o644)], 82);
+    let l = branch_root(&fixture, "l");
+    let r = branch_root(&fixture, "r");
+    assert_eq!(forms(&fixture, &l)["/h/one"], "inline");
+    assert_eq!(forms(&fixture, &r)["/h/one"], "root");
+    assert_eq!(view(&fixture, &l)["/h/one"], view(&fixture, &r)["/h/one"]);
+    fixture.apply("l", vec![write("/mr", "early")]);
+    fixture.apply("r", vec![write("/ml", "early")]);
+    fixture.apply("l", vec![write("/ml", "late")]);
+    fixture.apply("r", vec![write("/mr", "late")]);
+    let group = |path: &str, marker: &str| {
+        SdkValue::map([
+            ("name", text(path)),
+            ("patterns", SdkValue::List(vec![text(path), text(marker)])),
+        ])
+    };
+    let units = SdkValue::List(vec![group("/h/one", "/ml"), group("/h/two", "/mr")]);
+    for (name, branch, with) in [("lr", "l", "r"), ("rl", "r", "l")] {
+        let reply = fixture.call(
+            "branch.merge",
+            vec![
+                ("branch", text(branch)),
+                ("with", text(with)),
+                ("name", text(name)),
+                ("units", units.clone()),
+            ],
+        );
+        assert_eq!(read(&fixture, name, "/ml"), "late");
+        assert_eq!(read(&fixture, name, "/mr"), "late");
+        assert_eq!(read(&fixture, name, "/h/one"), "linked\n");
+        let tree = view(&fixture, reply.get_text("root").unwrap());
+        assert!(tree["/h/two"].ends_with(" link=/h/one"));
+    }
+    fixture.cleanup();
+}
+
+#[test]
 fn inline_changes_merge_against_a_root_form_tree() {
     let fixture = Fixture::open(installed::Fixture::cloned(
         "merge-mixed-forms",

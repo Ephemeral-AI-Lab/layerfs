@@ -34,11 +34,6 @@ pub const MAIN: &str = "main";
 /// Serials one merge reservation takes.
 const MERGE_SERIALS: u64 = 64;
 
-/// The conflicting paths a merge's `Conflict` names in `paths`, in order:
-/// the call surface's inline list (its first 20), whatever the byte window
-/// of `conflicts` held; `total` counts them all.
-const CONFLICT_PATHS: usize = 20;
-
 /// One merge side by name.
 fn side(
     store: &Arc<Store>,
@@ -414,6 +409,7 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
             capacities: &capacities,
         };
         let conflict = |conflicts: &[Conflict],
+                        total: usize,
                         lww: &[LwwDecision],
                         reports: &[UnitReport],
                         commented: &[&str]| {
@@ -430,25 +426,15 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
             };
             refuse(
                 "Conflict",
-                format!(
-                    "{left} + {right} conflict in {} file(s); nothing changed{hint}",
-                    conflicts.len()
-                ),
+                format!("{left} + {right} conflict in {total} file(s); nothing changed{hint}"),
                 SdkValue::map([
                     ("sources", sources.clone()),
                     ("mergeBase", SdkValue::text(node_text(base_node))),
                     ("conflicts", sdk::conflicts(conflicts)),
-                    (
-                        "paths",
-                        SdkValue::List(
-                            (conflicts.iter().take(CONFLICT_PATHS))
-                                .map(|conflict| SdkValue::text(&conflict.path))
-                                .collect(),
-                        ),
-                    ),
+                    ("paths", sdk::conflict_paths(conflicts)),
                     (
                         "total",
-                        SdkValue::Int(i64::try_from(conflicts.len()).unwrap_or(i64::MAX)),
+                        SdkValue::Int(i64::try_from(total).unwrap_or(i64::MAX)),
                     ),
                     ("lww", sdk::lww(lww)),
                     (
@@ -457,7 +443,9 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
                     ),
                     (
                         "conflictsTruncated",
-                        SdkValue::Bool(sdk::conflicts_truncated(conflicts)),
+                        SdkValue::Bool(
+                            total > conflicts.len() || sdk::conflicts_truncated(conflicts),
+                        ),
                     ),
                     ("lwwTruncated", SdkValue::Bool(sdk::lww_truncated(lww))),
                     ("units", sdk::units(reports)),
@@ -474,8 +462,14 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
                     store, &save, &hints, &admitted, &sides, &mut fresh, timing,
                 )
             })?;
-            if !units.conflicts.is_empty() {
-                return Err(conflict(&units.conflicts, &[], &units.reports, &[]));
+            if units.total != 0 {
+                return Err(conflict(
+                    &units.conflicts,
+                    units.total,
+                    &[],
+                    &units.reports,
+                    &[],
+                ));
             }
             (sides.ours, sides.theirs, decided) = (units.ours, units.theirs, units.reports);
         }
@@ -521,6 +515,7 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
                 .unwrap_or_default();
             return Err(conflict(
                 &merged.conflicts,
+                merged.conflicts.len(),
                 &merged.lww,
                 &decided,
                 &commented,

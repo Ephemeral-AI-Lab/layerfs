@@ -256,6 +256,25 @@ use layerfs_content::merge::{Conflict, LwwDecision, Side, UnitReport};
 
 // Separate windows leave room for source identities, outcome and observation.
 const WINDOW: usize = 16 * 1024;
+const CONFLICT_COST: usize = 256;
+const CONFLICT_PATHS: usize = 20;
+
+/// The union of the separate paths list and the largest possible
+/// whole-record window. Both lists start at the first conflict.
+pub fn conflict_prefix_limit() -> usize {
+    CONFLICT_PATHS.max(WINDOW / CONFLICT_COST)
+}
+
+/// The first paths even if long names exhaust the detail byte window.
+pub fn conflict_paths(values: &[Conflict]) -> SdkValue {
+    SdkValue::List(
+        values
+            .iter()
+            .take(CONFLICT_PATHS)
+            .map(|c| SdkValue::text(&c.path))
+            .collect(),
+    )
+}
 
 fn spend(remaining: &mut usize, cost: usize) -> bool {
     match remaining.checked_sub(cost) {
@@ -271,7 +290,10 @@ fn conflict_window(values: &[Conflict]) -> Vec<usize> {
     let mut remaining = WINDOW;
     let mut hunks = Vec::new();
     for conflict in values {
-        if !spend(&mut remaining, conflict.path.len().saturating_add(256)) {
+        if !spend(
+            &mut remaining,
+            conflict.path.len().saturating_add(CONFLICT_COST),
+        ) {
             break;
         }
         let mut count = 0;

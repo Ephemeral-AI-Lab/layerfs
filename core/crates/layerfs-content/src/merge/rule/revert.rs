@@ -11,7 +11,7 @@
 
 use layerfs_telemetry::timer::{Active, TimingScope};
 
-use super::units::{below, changed, is_directory, DirectoryChanges, Units};
+use super::units::{below, changed, is_directory, values_changed, DirectoryChanges, Units};
 use crate::compare::changes::{ChangeWalk, Pair, Plan};
 use crate::compare::tree::{same_value, EntryFacts};
 use crate::compare::BindingHints;
@@ -23,9 +23,9 @@ use crate::merge::branch_time::with_time;
 use crate::merge::decide::entries::{split, Resolver, BASE};
 use crate::merge::plan::build::{self, Writer};
 use crate::merge::plan::rows::ChangeWriter;
-use crate::merge::plan::spill::{single, Resident, Spill, UNIT_LINK, UNIT_MOVE};
+use crate::merge::plan::spill::{single, Resident, Spill, UNIT_MOVE};
 use crate::merge::serial::walk::built;
-use crate::merge::{Conflict, ConflictKind};
+use crate::merge::{ConflictKind, Side, UnitChecks};
 use crate::object::inode_leaf::InodeValue;
 use crate::object::{AuthenticatedObjects, FinalizedConsumer};
 use crate::policy::{ConstructionCapacities, ConstructionPolicy};
@@ -55,7 +55,11 @@ pub struct RevertInput<'a> {
 }
 
 /// The opposite side before reversion, with its own unit decisions.
-pub struct RevertPeer<'a> {
+pub struct RevertPeer<'a, 'records> {
+    /// Identity of the side being reverted, stable across the two walks.
+    pub side: Side,
+    /// The same checks for both sides of this merge.
+    pub checks: &'a mut UnitChecks<'records>,
     /// Unmodified root of the other side.
     pub root: FilesystemRootId,
     /// From [`crate::merge::classify_units`] on this root and the common base.
@@ -66,7 +70,7 @@ pub struct RevertPeer<'a> {
     pub lost: &'a [bool],
 }
 
-impl RevertPeer<'_> {
+impl RevertPeer<'_, '_> {
     /// Even a side that only won can have deleted a base file whose
     /// replacement must carry a separate child, or moved a directory
     /// whose old path is still required by a separate unit.
@@ -177,29 +181,31 @@ pub fn revert_units(
     timing: &TimingScope<'_, Active>,
 ) -> ContentResult<Reverted> {
     // A directory never conflicts with its own kind.
+    let mut local = Resident::default();
     let peer = RevertPeer {
+        side: Side::Ours,
+        checks: &mut UnitChecks::new(&mut local, 0),
         root: input.side,
         directories: DirectoryChanges::default(),
         local: DirectoryChanges::default(),
         lost: input.lost,
     };
     revert_units_with_peer(reader, consumer, input, peer, fresh, records, timing)
-        .map(|(reverted, _)| reverted)
 }
 
 /// Like [`revert_units`], using the original opposite root for the winning
 /// metadata when a new directory must remain to carry a retained child.
 /// A file or symlink there conflicts with the child's required directory.
-/// The caller must reject the merge if the conflict list is nonempty.
+/// Both walks share the caller's checks. Reject the merge on a nonzero total.
 pub fn revert_units_with_peer(
     reader: &dyn AuthenticatedObjects,
     consumer: &mut dyn FinalizedConsumer,
     input: &RevertInput<'_>,
-    peer: RevertPeer<'_>,
+    peer: RevertPeer<'_, '_>,
     fresh: &mut dyn FnMut() -> ContentResult<u64>,
     records: Option<&mut dyn IndexedConstructionBacking>,
     timing: &TimingScope<'_, Active>,
-) -> ContentResult<(Reverted, Vec<Conflict>)> {
+) -> ContentResult<Reverted> {
     let cross_links = vec![0; input.units.len()];
     let has_losses = input.lost.contains(&true);
     if input.base == input.side || (!has_losses && !peer.lost.contains(&true)) {
@@ -207,13 +213,13 @@ pub fn revert_units_with_peer(
             root: input.side,
             cross_links,
         };
-        return Ok((unchanged, Vec::new()));
+        return Ok(unchanged);
     }
     let mut revert = Revert {
         resolver: Resolver::new(reader, [input.base, input.side, peer.root])?,
         cross_links,
         moved: Vec::new(),
-        conflicts: Vec::new(),
+        checks: peer.checks,
     };
     let [base, side, _] = revert.resolver.trees;
     let plan = match input.hints {
@@ -232,7 +238,7 @@ pub fn revert_units_with_peer(
     let has_wins = peer.lost.contains(&true);
     let moves = peer.local.created && peer.local.removed && has_wins;
     if moves {
-        revert.mark_moves(reader, &spill, walk()?, input, &peer)?;
+        revert.mark_moves(reader, &spill, input, peer.lost)?;
     }
     let mut walk = walk()?;
     let mut objects = FilesystemObjects::new_with_accepted(reader, consumer, reader);
@@ -269,7 +275,16 @@ pub fn revert_units_with_peer(
                 revert.resolver.entry(PEER, path)?
             };
             if let Some(file) = selected.filter(|e| !is_directory(Some(*e))) {
-                revert.check_link(&spill, path, file, won)?;
+                let opposite = if won { PEER } else { SIDE };
+                if let Some(other) = revert.resolver.value(opposite, file.serial)? {
+                    if !same_value(&file.value, &other) {
+                        revert
+                            .checks
+                            .select(path, file.serial, peer.side, won, || {
+                                values_changed(reader, file.value, other, &mut work)
+                            })?;
+                    }
+                }
             }
         }
         let Some(unit) = lost else {
@@ -295,9 +310,7 @@ pub fn revert_units_with_peer(
                         || (won
                             && revert.resolver.value(BASE, s.serial)?.is_some()
                             && revert
-                                .required_directory(reader, input.units, path, false, |i| {
-                                    !peer.lost[i]
-                                })?
+                                .required_directory(reader, input.units, path, |i| !peer.lost[i])?
                                 .is_some()));
                 let (serial, listing) = if split {
                     let serial = revert.fresh_serial(&changes, fresh)?;
@@ -322,11 +335,11 @@ pub fn revert_units_with_peer(
                 if has_losses
                     && (is_directory(*b) || peer.directories.created)
                     && revert
-                        .required_directory(reader, input.units, path, false, |i| input.lost[i])?
+                        .required_directory(reader, input.units, path, |i| input.lost[i])?
                         .is_some()
                     && changed(reader, *b, *s, &mut work)?
                 {
-                    revert.type_conflict(path);
+                    revert.checks.conflict(path, ConflictKind::Type)?;
                 }
                 // A moved file retained only here must not be compared as
                 // an edit of the peer's deleted name. Genuine links keep
@@ -359,7 +372,7 @@ pub fn revert_units_with_peer(
                             && !required
                             && (!has_losses
                                 || revert
-                                    .required_directory(reader, input.units, path, false, |i| {
+                                    .required_directory(reader, input.units, path, |i| {
                                         input.lost[i]
                                     })?
                                     .is_none())
@@ -388,7 +401,7 @@ pub fn revert_units_with_peer(
                     // separate unit. Supply an empty directory so ordinary
                     // merge cannot discard the child, even through .lww.
                     if let Some(dir) =
-                        revert.required_directory(reader, input.units, path, false, retained)?
+                        revert.required_directory(reader, input.units, path, retained)?
                     {
                         let serial = revert.fresh_serial(&changes, fresh)?;
                         changes.fresh(serial)?;
@@ -444,10 +457,10 @@ pub fn revert_units_with_peer(
             let shared = if let Some(file) =
                 s.filter(|e| peer.root != input.side && here && e.value.namespace_ref_count > 1)
             {
-                revert
-                    .resolver
-                    .value(PEER, file.serial)?
-                    .is_some_and(|v| same_value(&file.value, &v))
+                match revert.resolver.value(PEER, file.serial)? {
+                    Some(other) => !values_changed(reader, file.value, other, &mut work)?,
+                    None => false,
+                }
             } else {
                 false
             };
@@ -506,7 +519,6 @@ pub fn revert_units_with_peer(
     let Revert {
         mut cross_links,
         moved,
-        conflicts,
         ..
     } = revert;
     let serials: Vec<u64> = moved.iter().map(|(_, serial, _)| *serial).collect();
@@ -515,7 +527,7 @@ pub fn revert_units_with_peer(
             cross_links[*unit] += 1;
         }
     }
-    Ok((Reverted { root, cross_links }, conflicts))
+    Ok(Reverted { root, cross_links })
 }
 
 /// Copy only metadata. The walk decides each name in this directory.
@@ -537,16 +549,16 @@ fn directory_metadata(
     Ok(())
 }
 
-struct Revert<'r> {
+struct Revert<'r, 'records> {
     resolver: Resolver<'r>,
     cross_links: Vec<u64>,
-    conflicts: Vec<Conflict>,
+    checks: &'r mut UnitChecks<'records>,
     // A restored serial bound elsewhere is a cross link only when the
     // reverted tree binds it more often than the base does.
     moved: Vec<(usize, u64, u64)>,
 }
 
-impl Revert<'_> {
+impl Revert<'_, '_> {
     fn fresh_serial(
         &self,
         changes: &build::Plan<'_, '_>,
@@ -559,74 +571,76 @@ impl Revert<'_> {
         Ok(serial)
     }
 
-    /// The new name can precede the old one. Mark only moved directories
-    /// with retained children at the old path. Use the merge's backed
-    /// records and the same change plan, never a resident list of moves.
+    /// The destination can sort before the source. Walk the peer's changes
+    /// once, propagating additions up the open directory stack. A directory
+    /// serial has only one name in the base. The main walk consults its mark
+    /// only if the side actually moved that serial.
     fn mark_moves(
-        &mut self,
+        &self,
         reader: &dyn AuthenticatedObjects,
         spill: &Spill<'_>,
-        mut walk: ChangeWalk<'_>,
         input: &RevertInput<'_>,
-        peer: &RevertPeer<'_>,
+        peer_lost: &[bool],
     ) -> ContentResult<()> {
-        while let Some(pair) = walk.next_pair()? {
-            let (path, base, side) = &pair;
-            if !is_directory(*base) {
-                continue;
-            }
-            // An ancestor can disappear while one child moves out.
-            walk.enter(&pair)?;
-            let serial = base.expect("base directory").serial;
-            if side.is_some_and(|entry| entry.serial == serial) {
-                continue;
-            }
-            let member = input.units.unit_of(path);
-            if member.is_some_and(|i| input.lost[i]) {
-                continue;
-            }
-            if self.resolver.value(SIDE, serial)?.is_none() {
-                continue;
-            }
-            let won = member.is_some_and(|i| peer.lost[i]);
-            let required = |i: usize| input.lost[i] || (won && !peer.lost[i]);
-            if self
-                .required_directory(reader, input.units, path, true, required)?
-                .is_some()
-            {
-                spill.insert(UNIT_MOVE, single(serial), Vec::new())?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Two decided names cannot give one inode different values.
-    fn check_link(
-        &mut self,
-        spill: &Spill<'_>,
-        path: &str,
-        file: EntryFacts,
-        won: bool,
-    ) -> ContentResult<()> {
-        let key = single(file.serial);
-        // The other side may have unlinked or renamed this particular
-        // name while still assigning another selected name to the inode.
-        let opposite = if won { PEER } else { SIDE };
-        let Some(other) = self.resolver.value(opposite, file.serial)? else {
-            return Ok(());
+        let [base, _, peer] = self.resolver.trees;
+        let plan = match input.hints {
+            Some(hints) => Plan::make(reader, hints, &base, &peer)?,
+            None => None,
         };
-        if same_value(&file.value, &other) {
-            return Ok(());
+        let mut walk = match &plan {
+            Some(plan) => ChangeWalk::planned(reader, &base, &peer, plan, None)?,
+            None => ChangeWalk::full(reader, &base, &peer, None)?,
+        };
+        struct Ancestor {
+            path: String,
+            base: Option<u64>,
+            unit: Option<usize>,
+            needed: Kept,
         }
-        let choice = vec![u8::from(won)];
-        match spill.get(UNIT_LINK, key)? {
-            None => spill.insert(UNIT_LINK, key, choice)?,
-            Some(first) if first != choice => self.conflicts.push(Conflict {
-                path: path.to_owned(),
-                kind: ConflictKind::Content,
-                hunks: Vec::new(),
-            }),
-            _ => {}
+        let mut stack: Vec<Ancestor> = Vec::new();
+        loop {
+            let next = walk.next_pair()?;
+            while let Some(dir) = stack.last() {
+                if next.as_ref().is_some_and(|pair| below(&pair.0, &dir.path)) {
+                    break;
+                }
+                let dir = stack.pop().expect("open ancestor");
+                if let Some(parent) = stack.last_mut() {
+                    parent.needed = parent.needed.max(dir.needed);
+                }
+                let lost = dir.unit.is_some_and(|i| input.lost[i]);
+                let won = dir.unit.is_some_and(|i| peer_lost[i]);
+                if let Some(serial) = dir.base {
+                    if !lost && (dir.needed == Kept::Unit || (won && dir.needed == Kept::Excluded))
+                    {
+                        spill.insert(UNIT_MOVE, single(serial), Vec::new())?;
+                    }
+                }
+            }
+            let Some(pair) = next else { break };
+            let (path, old, current) = &pair;
+            if current.is_none() {
+                continue;
+            }
+            let unit = input.units.unit_of(path);
+            if old.is_none() {
+                if let (Some(parent), Some(i)) = (stack.last_mut(), unit) {
+                    if input.lost[i] {
+                        parent.needed = Kept::Unit;
+                    } else if !peer_lost[i] {
+                        parent.needed = parent.needed.max(Kept::Excluded);
+                    }
+                }
+            }
+            if is_directory(*current) {
+                walk.enter(&pair)?;
+                stack.push(Ancestor {
+                    base: old.filter(|_| is_directory(*old)).map(|e| e.serial),
+                    path: pair.0,
+                    unit,
+                    needed: Kept::Empty,
+                });
+            }
         }
         Ok(())
     }
@@ -659,7 +673,6 @@ impl Revert<'_> {
         reader: &dyn AuthenticatedObjects,
         units: &Units,
         path: &str,
-        additions_only: bool,
         required: impl Fn(usize) -> bool,
     ) -> ContentResult<Option<EntryFacts>> {
         let Some(dir) = self
@@ -672,9 +685,7 @@ impl Revert<'_> {
         let tree = self.resolver.trees[PEER];
         let mut walk = ChangeWalk::descendants(reader, &tree, path, dir)?;
         while let Some(pair) = walk.next_pair()? {
-            if units.unit_of(&pair.0).is_some_and(&required)
-                && (!additions_only || self.resolver.entry(BASE, &pair.0)?.is_none())
-            {
+            if units.unit_of(&pair.0).is_some_and(&required) {
                 return Ok(Some(dir));
             }
             if is_directory(pair.2) {
@@ -819,7 +830,7 @@ impl Revert<'_> {
             && !is_directory(peer)
             && (frame.kept == Kept::Unit || matches!(frame.listing, Listing::Conditional { .. }))
         {
-            self.type_conflict(&frame.path);
+            self.checks.conflict(&frame.path, ConflictKind::Type)?;
         }
         if let Listing::Conditional { dir, fresh, .. } = frame.listing {
             let source = peer.filter(|e| is_directory(Some(*e))).unwrap_or(dir);
@@ -831,13 +842,5 @@ impl Revert<'_> {
             }
         }
         Ok(())
-    }
-
-    fn type_conflict(&mut self, path: &str) {
-        self.conflicts.push(Conflict {
-            path: path.to_owned(),
-            kind: ConflictKind::Type,
-            hunks: Vec::new(),
-        });
     }
 }

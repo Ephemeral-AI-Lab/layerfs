@@ -74,6 +74,8 @@ pub(crate) const PATH: u32 = 0x4D47_001A;
 pub(crate) const UNIT_MOVE: u32 = 0x4D47_001B;
 /// The selected side for a hard-linked inode encountered in a decided unit.
 pub(crate) const UNIT_LINK: u32 = 0x4D47_001C;
+/// Distinct unit conflict by kind and path, across both walks.
+pub(crate) const UNIT_CONFLICT: u32 = 0x4D47_001D;
 
 /// Bytes of one chunk record.
 pub(super) const CHUNK_BYTES: usize = 60 * 1024;
