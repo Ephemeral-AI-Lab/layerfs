@@ -628,10 +628,18 @@ impl BoundWorkspace {
                             // The stepped root is saved and will not be published.
                             // Its reply can name paths after releasing the writer.
                             drop(lane.take());
-                            (step.written, step.written_truncated) =
-                                phase(timing, "merge.written", || {
-                                    super::merge::written_paths(&reader, candidate, stepped)
-                                })?;
+                            let written = phase(timing, "merge.written", || {
+                                super::merge::written_paths(
+                                    &reader,
+                                    candidate,
+                                    stepped,
+                                    &step.verdicts,
+                                    &step.conflicts,
+                                )
+                            })?;
+                            step.written = written.paths;
+                            step.written_truncated = written.truncated;
+                            step.marked = written.marked;
                         }
                         changed = super::live::union(&changed, &step_changed);
                         merge = Some(match merge.take() {
@@ -747,6 +755,10 @@ impl BoundWorkspace {
                     conflicted: merge
                         .as_ref()
                         .map(|report| report.conflicts.iter().map(|c| c.path.clone()).collect())
+                        .unwrap_or_default(),
+                    marked: merge
+                        .as_ref()
+                        .map(|report| report.marked.clone())
                         .unwrap_or_default(),
                     verdicts: merge
                         .as_ref()

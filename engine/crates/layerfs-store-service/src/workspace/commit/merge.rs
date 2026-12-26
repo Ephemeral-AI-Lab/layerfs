@@ -10,8 +10,8 @@ use layerfs_content::{
     },
     filesystem::FilesystemRootId,
     merge::{
-        merge_roots, paths_with_markers, stamp_workspace_merge, LoadedRules, MergeInput, RulesFrom,
-        WalkSide, WorkspaceMergeTime,
+        merge_roots, stamp_workspace_merge, Conflict, LoadedRules, MarkedFiles, MergeInput,
+        RulesFrom, WalkSide, WorkspaceMergeTime,
     },
     ContentError, ContentResult,
 };
@@ -30,15 +30,34 @@ const WRITTEN_PATHS: usize = 4096;
 /// stays short and grows with that change, never with the tree.
 pub const LANE_MERGE_PATHS: usize = 1024;
 
+/// What a conflicted merge wrote into the Workspace.
+#[derive(Default)]
+pub(super) struct Written {
+    /// Changed paths, and whether some may be missing.
+    pub(super) paths: Vec<String>,
+    pub(super) truncated: bool,
+    /// The files that got marker blocks.
+    pub(super) marked: MarkedFiles,
+}
+
 /// Compares what the Workspace showed with the root a conflict will install.
+/// `verdicts` are those of the merge that made `installed`.
 pub(super) fn written_paths(
     reader: &dyn AuthenticatedObjects,
     shown: FilesystemRootId,
     installed: FilesystemRootId,
-) -> Result<(Vec<String>, bool), CommitError> {
+    verdicts: &[(ObjectId, bool)],
+    conflicts: &[Conflict],
+) -> Result<Written, CommitError> {
     let changes = root_changes(reader, shown, installed, WRITTEN_PATHS).map_err(content)?;
+    let marked = MarkedFiles::find(reader, shown, installed, verdicts, &changes, conflicts)
+        .map_err(content)?;
     let paths = changes.entries.into_iter().map(|change| change.path);
-    Ok((paths.collect(), changes.truncated))
+    Ok(Written {
+        paths: paths.collect(),
+        truncated: changes.truncated,
+        marked,
+    })
 }
 
 /// A Workspace whose local base or next merge base is not its history
@@ -59,6 +78,10 @@ pub struct PendingMerge {
     pub local_root: ObjectId,
     /// Paths that conflicted.
     pub conflicted: Vec<String>,
+    /// The files the merge wrote marker blocks into, followed through
+    /// renames and hard links that `conflicted` does not name; each check
+    /// that refuses adds where it found one.
+    pub marked: MarkedFiles,
     /// The next merge's base in place of the history binding's root: a
     /// candidate root, above the frontier, so no marker hides anything in
     /// it.
@@ -103,7 +126,8 @@ impl BoundWorkspace {
     }
 
     /// Refuses a candidate whose previously conflicted files still hold a
-    /// complete marker block.
+    /// complete marker block, wherever they are in it
+    /// ([`MarkedFiles::check`]).
     pub(super) fn refuse_markers(
         &self,
         save: &Save<'_>,
@@ -111,26 +135,29 @@ impl BoundWorkspace {
     ) -> Result<(), CommitError> {
         let poisoned = || CommitError::Workspace(WorkspaceError::BindingPoisoned);
         // Copied under the lock and scanned after it: no Store read holds it.
-        let (conflicted, known) = match self.pending.lock().map_err(|_| poisoned())?.as_ref() {
-            Some(pending) => (pending.conflicted.clone(), pending.verdicts.clone()),
-            None => return Ok(()),
-        };
-        let scanned = crate::telemetry::timed("markers", |timing| {
-            paths_with_markers(save, candidate, &conflicted, &known, timing)
+        let (merged, conflicted, files, known) =
+            match self.pending.lock().map_err(|_| poisoned())?.as_ref() {
+                Some(pending) => (
+                    FilesystemRootId(pending.local_root),
+                    pending.conflicted.clone(),
+                    pending.marked.clone(),
+                    pending.verdicts.clone(),
+                ),
+                None => return Ok(()),
+            };
+        let checked = crate::telemetry::timed("markers", |timing| {
+            files.check(save, merged, candidate, &conflicted, &known, timing)
         });
-        let scanned = scanned.map_err(content)?;
-        let mut verdicts: Vec<_> = scanned.iter().map(|&(_, root, m)| (root, m)).collect();
-        verdicts.sort_unstable();
-        verdicts.dedup();
+        let checked = checked.map_err(content)?;
         let mut pending = self.pending.lock().map_err(|_| poisoned())?;
         if let Some(pending) = pending.as_mut().filter(|p| p.conflicted == conflicted) {
-            pending.verdicts = verdicts;
+            pending.verdicts = checked.verdicts;
+            pending.marked = checked.files;
         }
-        let marked: Vec<_> = scanned.into_iter().filter(|s| s.2).map(|s| s.0).collect();
-        if marked.is_empty() {
+        if checked.marked.is_empty() {
             Ok(())
         } else {
-            Err(CommitError::Markers(marked))
+            Err(CommitError::Markers(checked.marked))
         }
     }
 
@@ -386,10 +413,11 @@ impl BoundWorkspace {
             return Err(CommitError::History(error));
         }
         let untimed = std::mem::replace(&mut merged.root, stamped?);
-        let (written, written_truncated) = if merged.clean() || lane.is_some() {
-            (Vec::new(), false)
+        let written = if merged.clean() || lane.is_some() {
+            Written::default()
         } else {
-            written_paths(save, shown, merged.root)?
+            let (verdicts, conflicts) = (&merged.verdicts, &merged.conflicts);
+            written_paths(save, shown, merged.root, verdicts, conflicts)?
         };
         Ok((
             merged.root,
@@ -399,8 +427,9 @@ impl BoundWorkspace {
                 conflicts: merged.conflicts,
                 lww: merged.lww,
                 verdicts: merged.verdicts,
-                written,
-                written_truncated,
+                written: written.paths,
+                written_truncated: written.truncated,
+                marked: written.marked,
                 lane_paths: lane.map(|_| merged.decided),
                 untimed,
             },
