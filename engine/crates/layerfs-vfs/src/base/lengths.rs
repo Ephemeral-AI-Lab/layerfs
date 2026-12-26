@@ -19,6 +19,32 @@ impl CanonicalClient {
         self.state()
             .is_ok_and(|mut state| state.cache.length(id).is_some())
     }
+    /// Refill an evicted length from an exact immutable binding the sibling
+    /// budget still retains. A miss follows the ordinary directory-window path.
+    pub(crate) fn restore_sibling_length(
+        &self,
+        dir: Binding,
+        name: &[u8],
+        serial: u64,
+        root: ObjectId,
+    ) -> WorkspaceResult<bool> {
+        if self.resident || self.lengths.is_none() {
+            return Ok(false);
+        }
+        let mut state = self.state()?;
+        if state.cache.length(root).is_some() {
+            return Ok(true);
+        }
+        let Some(length) = state.streams.sibling_length(dir, name, serial, root) else {
+            return Ok(false);
+        };
+        let Some(evictions) = state.cache.remember_length(root, length) else {
+            return Ok(false);
+        };
+        state.work.evictions = state.work.evictions.saturating_add(evictions);
+        Ok(true)
+    }
+
     /// Batches missing lengths and remembers singly linked base bindings.
     pub(crate) fn provide_lengths_in_directory(
         &self,

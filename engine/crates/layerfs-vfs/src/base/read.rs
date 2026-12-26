@@ -139,6 +139,16 @@ impl BaseView {
         first: Resolved,
     ) -> WorkspaceResult<()> {
         self.look_at_files(parent);
+        if first.value.namespace_ref_count == 1
+            && self.client.restore_sibling_length(
+                (self.identity.0, parent),
+                name.as_bytes(),
+                first.serial,
+                first.value.content_root,
+            )?
+        {
+            return Ok(());
+        }
         let directory = self.inode(parent)?.value;
         let page = list_after(
             self.client.as_ref(),
