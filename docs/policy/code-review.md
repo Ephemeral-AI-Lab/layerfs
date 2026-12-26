@@ -12,7 +12,7 @@ repeat them:
 
 | Rule | Owner |
 | --- | --- |
-| Measurement: one sample, declared cache state, speed and storage, 5 ms floor | [measurement workflow](agent-measurement-policy.md), [benchmark rules](benchmark_rules.md) |
+| Measurement: one sample (three pairs in `perf/`), declared cache state, speed and storage, 5 ms floor | [measurement workflow](agent-measurement-policy.md), [benchmark rules](benchmark_rules.md) |
 | One attempted operation, no retries; SQLite Stores Normal only, Durable `NOT_RUN` | root [`AGENTS.md`](../../AGENTS.md) §Active persistence profile and §4; [engine guide](../../engine/AGENTS.md#failure-persistence-and-dependencies) |
 | Tests built with `--no-run` first, then each run under a 120-second wall timeout | root `AGENTS.md` §4 |
 | Production LOC in every commit | root `AGENTS.md` §Production LOC comparison |
@@ -46,7 +46,7 @@ whatever layer it sits in. When in doubt, use the higher tier.
 | **P0** | `core/crates/**` except `layerfs-telemetry`; the `risk:format` set in core and engine | canonical identity, content correctness, encoding and packing, history, the cost of the algorithms, the Store bytes a later release must read |
 | **P1** | `engine/crates/**`, `core/crates/layerfs-telemetry/**` (its call-log encoding is in `risk:format`); the `risk:format` set in control and tools (records, migration); the `risk:store`, `risk:wire`, `risk:kernel`, `risk:delete`, `risk:security` and `risk:deps` sets; the guard tools | Store integrity and custody, Commit capture, overlay custody, FUSE/NFS ownership and caches, record and wire compatibility, deletion, secrets and isolation |
 | **P2** | `control/crates/**`, `control/SUPPORT.json`, `.github/**`, `.config/**`, release tools (`tools/linux_bundle.py`, `tools/machine_image*`); owner-only documents; the contract docs set | machines and workers, Sandbox launch, CI, the rules agents follow and documents they treat as instructions |
-| **P3** | `api/**`, `plugins/**`, `.agents/**` (except skills), other `docs/**` and `tools/**`, `README.md` | the call table, argument checks, front ends, packaging, text |
+| **P3** | `api/**`, `plugins/**`, `.agents/**` (except skills), `perf/**`, other `docs/**` and `tools/**`, `README.md` | the call table, argument checks, front ends, packaging, text |
 
 Manifests (`Cargo.toml`, `package.json`, `pyproject.toml`) take the tier of
 their crate. A manifest change to dependencies, features or build flags also
@@ -131,7 +131,9 @@ applies.
 - **Measurements are checked, never sampled again.** The measurement workflow
   allows one sample per arm. The reviewer checks the receipt (identities, cache
   state, timer scope, speed, RSS, storage and arithmetic) and diagnoses a doubtful
-  number with a labelled count, not a second run.
+  number with a labelled count, not a second run. The exception is `perf/`
+  ([root `AGENTS.md`](../../AGENTS.md#measurements)): its scripts run three
+  pairs, and each reviewer may run a copy once to check the author's numbers.
 - CODEOWNERS, once added, requests reviewers for gate-risk paths only and
   requires nobody.
 
@@ -332,7 +334,7 @@ commit that did it), so one can be restored from its tip:
 
 [LayerFS Issues](https://github.com/Ephemeral-AI-Lab/layerfs/issues) accepts
 public product bugs and feature requests, filed as
-[contribute-to-layerfs](../../skills/contribute-to-layerfs/references/issue.md)
+[contribute-to-layerfs](../../skills/contribute-to-layerfs/contribute/issue.md)
 says (owner, 2026-12-12; blank issues are off).
 
 **Triage check.** The `triage` workflow
@@ -472,16 +474,17 @@ commit that adds it to the topic table.
 
 | Label | Colour | Description |
 | --- | --- | --- |
-| `bug` | `#D73A4A` | Something LayerFS does wrong, or its fix |
-| `new feature` | `#1F883D` | A new user-facing capability |
-| `optimization` | `#8250DF` | Faster or smaller, same behaviour |
+| `correctness` | `#D73A4A` | Something LayerFS does wrong, or its fix |
+| `feat` | `#1F883D` | A new user-facing capability |
+| `perf` | `#8250DF` | Faster or smaller, same behaviour |
 | `refactor` | `#C2E0C6` | Structure changes, same behaviour and speed |
 | `docs` | `#0075CA` | Documentation only |
 | `setting` | `#6E7781` | Build, CI, tooling, dependencies or repository configuration |
 
-`bug` and `new feature` already exist. `docs` replaces `documentation` (a
-rename keeps its history); `enhancement` and `document` duplicate
-`new feature` and `docs` and are retired. Version labels (`v2.0.0` and the
+`correctness`, `feat` and `perf` replace `bug`, `new feature` and
+`optimization`, and `docs` replaces `documentation` (a rename keeps its
+history); `enhancement` and `document` duplicate
+`feat` and `docs` and are retired. Version labels (`v2.0.0` and the
 rest), `hold` (do not merge), `release`, `plugin` and the existing
 cross-cutting labels such as `postgresql` and `garbage collection` stay.
 Severity and urgency stay in the issue form and the triage comment.
@@ -511,8 +514,8 @@ belongs in a set updates this table in the same commit.
 - **Author:** fill in the `Tier:` line and the evidence; run the tests and
   guards yourself; say what you did not run and why.
 - **Reviewer:** confirm the tier; read at the tier's depth; run the boundary
-  guard again; check measurements, never sample them again; write the review
-  record against the head commit.
+  guard again; check measurements, never sample them again, except one run of
+  a `perf/` script; write the review record against the head commit.
 - **Owner:** approve P0 and gate risks; grant waivers in the PR or the
   release record.
 

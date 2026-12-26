@@ -1,0 +1,129 @@
+# Land a pull request
+
+Fix what review found, then merge, for a contributor's pull request or your
+own. [Maintainer review](maintainer-review.md) comes first. Add `--caller <caller>` to every
+`layerfs` call. `<pr>` is the pull request's number, `<n>` the issue it
+closes, `<dir>` a new empty folder in your scratch folder, and `<skills>`
+the folder this skill is installed in.
+
+**Contents:** [Fix on the pull request](#fix-on-the-pull-request) · [Merge](#merge) · [After the merge](#after-the-merge) · [Documentation only](#documentation-only)
+
+## Fix on the pull request
+
+When review finds something mechanical, fix it on the pull request before
+it merges, so `main` never carries the known bug and the author keeps the
+merged pull request. A fix that changes the design, that the author
+disputes, or that cannot be pushed (`maintainerCanModify` false on a fork)
+lands after the merge in its own pull request instead.
+
+1. **Set the tag** of the issue it closes: `export LAYERFS_LOGS_TAG=gh:<repo>:<n>`,
+   in every Bash tool call ([the tag](../contribute-to-layerfs/SKILL.md#the-tag)).
+2. **Sync `main`** (develop-in-layerfs
+   [sync](../develop-in-layerfs/references/deliver.md#sync-main-from-upstream))
+   and save its head as `U`.
+3. **Bring the pull request into a Branch** `pr-<pr>`, brought up to
+   upstream `main`, so the checks see what the squash will land:
+
+   ```bash
+   layerfs branch fork --caller <caller> <project> pr-<pr> main || exit
+   mkdir -p <dir>
+   layerfs workspace mount --caller <caller> <project> pr-<pr> --host --path <dir> --name pr-<pr> || exit
+   git -C <dir> fetch --depth=50 origin +refs/pull/<pr>/head:refs/remotes/origin/pr-<pr> +refs/heads/main:refs/remotes/origin/main || exit
+   for _ in 1 2 3 4 5; do      # deepen until the head meets main, never to the whole history
+     git -C <dir> merge-base origin/pr-<pr> origin/main >/dev/null && break
+     git -C <dir> fetch --deepen=200 origin +refs/pull/<pr>/head:refs/remotes/origin/pr-<pr> +refs/heads/main:refs/remotes/origin/main || exit
+   done
+   git -C <dir> checkout -B pr-<pr> origin/pr-<pr> || exit
+   git -C <dir> merge --no-edit origin/main || exit      # skip when the head already contains it
+   layerfs workspace commit --caller <caller> host:pr-<pr> -m 'pull request <pr> at <head>' || exit
+   layerfs workspace unmount --caller <caller> host:pr-<pr>
+   ```
+
+   The project's `/.git` is shallow when setup imported a `--depth 1` clone, and every
+   fetch into it stays in the Store with the Commit. A fetch with no depth
+   there takes the whole upstream history: for #1196 it saved an 840 MiB
+   pack on `pr-1196`, where this bounded fetch added 29 MB in 8 s. The
+   merge needs history only back to where the head meets `main`. A head
+   based on a much older `main` still brings that `main`'s tree, large files
+   removed since included; if five rounds do not reach the merge base, the
+   merge refuses: stop and ask rather than fetching more.
+
+4. **Fix with `file` calls** on `pr-<pr>`, then run the final checks on it
+   in a Sandbox, under the tag (develop-in-layerfs
+   [work](../develop-in-layerfs/references/work.md)).
+5. **Make the evidence** for the contributor's change and the fix together,
+   on a host mount of `pr-<pr>`:
+
+   ```bash
+   layerfs workspace mount --caller <caller> <project> pr-<pr> --host --path <dir> --name pr-<pr> || exit
+   python3 <skills>/contribute-to-layerfs/scripts/evidence.py make --caller <caller> --tag gh:<repo>:<n> \
+     --project <project> --branch pr-<pr> --base "$U" --tree <dir> --out <scratch>/evidence
+   ```
+
+6. **One fix commit, ending in the trailers, pushed to the pull request's
+   branch** (a fast-forward: it builds on the head you fetched):
+
+   ```bash
+   cat <scratch>/message.txt <(echo) <scratch>/evidence/trailers.txt > <scratch>/commit.txt
+   git -C <dir> add -A && git -C <dir> commit -F <scratch>/commit.txt || exit
+   git -C <dir> push <the head repository's URL> HEAD:refs/heads/<headRefName> || exit
+   layerfs workspace commit --caller <caller> host:pr-<pr> -m 'maintainer fix' || exit
+   layerfs workspace unmount --caller <caller> host:pr-<pr>
+   ```
+
+7. **Say so on the pull request:** a comment naming what was fixed and
+   why; replace the evidence block in the body with the new `evidence.md`
+   (`gh pr edit <pr> --body-file`), since the check reads the head commit.
+   The review record names the new head and the fix's evidence; the
+   contributor's agent report need not be refreshed for a maintainer's fix.
+   Add one line at the end of the report, `Maintainer fix <full new head>:
+   covered by the review record`, so the check finds the head in it.
+8. `evidence.py check --pr <pr>` answers `PASS`.
+
+`pr-<pr>` stays as the record.
+
+## Merge
+
+Merge when the review record names the current head, no must-fix finding is
+open, the price is accepted, and a mount proof the tier asks for has run
+([maintainer review](maintainer-review.md)). If `main` moved since the checks,
+merge it in, build, and rerun the tests it reaches: a clean git merge can
+still not compile.
+
+Squash, with a message the author wrote or you wrote for them: what
+changed and why, and the `Production LOC:` line computed against `main`'s
+head at merge time (`python3 tools/production_loc.py` on the merged tree).
+No AI `Co-authored-by` lines (`tools/check_product_boundary.py --ai-co-authors`).
+
+```bash
+gh pr merge <pr> --repo Ephemeral-AI-Lab/<repo> --squash --match-head-commit <the full head sha> \
+  --subject '<title> (#<pr>)' --body-file <scratch>/squash.txt
+```
+
+`--match-head-commit` takes the full sha and refuses if someone pushed
+since your review record. The squash commit stays credited to the pull
+request's author.
+
+## After the merge
+
+1. **Sync `main`** from upstream
+   ([how](../develop-in-layerfs/references/deliver.md#sync-main-from-upstream)).
+   The Store's `main` then holds the merge and names its upstream commit.
+2. **Run the slow tests.** Nothing starts them by itself: whoever moves
+   `main` runs the slow, mount and PostgreSQL sets once for the new `main`
+   ([test speed](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/develop/test-speed.md)).
+   A failure there is fixed before the next merge.
+3. **Close the work.** Follow the root `AGENTS.md` for a merged pull
+   request that closes an issue: check the parent issue, and close it only
+   when its own work is done.
+
+**A problem found later** that review should have caught gets an issue of
+its own type, a test or a mini benchmark that would have caught it, and one
+row in [what to try](find-problems.md#what-to-try) if no row covers it.
+
+## Documentation only
+
+A pull request whose changed files are all documentation needs no
+evidence, agent report or review record. Check `PASS documentation only`,
+read it, merge it the same way and [sync](#after-the-merge). Owner-only documents (every
+`AGENTS.md`, `docs/policy/`) still need the owner's approval.

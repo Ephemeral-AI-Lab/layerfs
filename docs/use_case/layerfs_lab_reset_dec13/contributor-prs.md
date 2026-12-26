@@ -76,7 +76,7 @@ opening a follow-up. #1212 was its first use:
 5. A review record naming the new head, an approval, and a squash merge
    pinned to it. GitHub's merged tree matched the checked tree.
 
-The steps are now the skill's [maintainer page](../../../skills/contribute-to-layerfs/references/maintainer.md).
+The steps are now the skill's [maintainer page](../../../skills/review-layerfs/land.md).
 
 ## What it showed
 

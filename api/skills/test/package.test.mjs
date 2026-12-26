@@ -39,8 +39,8 @@ test("the two supported formats are project-level only", () => {
   assert.deepEqual(AGENTS, { claude: ".claude/skills", agents: ".agents/skills" });
 });
 
-test("both skills ship, develop-in-layerfs first", () => {
-  assert.deepEqual(SKILL_NAMES, ["develop-in-layerfs", "contribute-to-layerfs"]);
+test("the three skills ship, develop-in-layerfs first", () => {
+  assert.deepEqual(SKILL_NAMES, ["develop-in-layerfs", "contribute-to-layerfs", "review-layerfs"]);
 });
 
 test("the package names itself, its binary and its engine", () => {
@@ -73,7 +73,7 @@ function build(destination) {
   });
 }
 
-test("the build step copies both repository skills", (t) => {
+test("the build step copies every repository skill it ships", (t) => {
   const destination = path.join(temporaryDir(t), "skill");
   const result = build(destination);
   assert.equal(result.status, 0, result.stderr);
