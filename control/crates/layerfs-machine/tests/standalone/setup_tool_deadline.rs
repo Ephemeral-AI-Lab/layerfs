@@ -1,16 +1,22 @@
 //! A provider call's own deadline (no probe deadline around it): the whole
 //! process group is killed then, and a descendant that holds the call's
 //! output cannot keep it waiting; `limactl create` gets the create bound.
-//! Slow: each case waits out a real 10 s or 30 s bound.
+//! The version query's bound is shortened; the create bound (macOS) is not,
+//! and its case waits out a real 30 s.
 #![cfg(unix)]
+#[path = "../support/shortened.rs"]
+mod shortened;
 #[path = "../support/standin.rs"]
 mod standin;
+use layerfs_machine::platform::PROBE_ANSWER;
 use layerfs_machine::platform::{self as machine, probe, Code, HostOs, Platform};
+use shortened::shortened;
 use standin::Scratch;
 use std::time::{Duration, Instant};
 
-/// The version query's own bound (`probe.rs` `ANSWER`).
-const ANSWER: Duration = Duration::from_secs(10);
+/// The version query's own bound (`probe.rs` `ANSWER`), shortened.
+const ANSWER: Duration = Duration::from_secs(2);
+const SHORT: (&str, u64) = ("LAYERFS_TEST_TOOL_ANSWER_MS", 2_000);
 
 /// Whether the process whose pid the stand-in wrote to `file` is gone,
 /// asked for up to 2 s (it is reparented and reaped after the kill).
@@ -54,6 +60,11 @@ fn held(label: &str, hang: bool) -> Scratch {
 
 #[test]
 fn a_timed_out_call_kills_the_descendant_holding_its_output() {
+    assert_eq!(PROBE_ANSWER, Duration::from_secs(10));
+    let name = "a_timed_out_call_kills_the_descendant_holding_its_output";
+    if !shortened(name, &[SHORT]) {
+        return;
+    }
     let scratch = held("deadline-hang", true);
     let started = Instant::now();
     let found = probe(Platform::Lima, &scratch.tools());
@@ -71,6 +82,10 @@ fn a_timed_out_call_kills_the_descendant_holding_its_output() {
 
 #[test]
 fn an_ended_call_whose_output_stays_held_ends_by_its_deadline() {
+    let name = "an_ended_call_whose_output_stays_held_ends_by_its_deadline";
+    if !shortened(name, &[SHORT]) {
+        return;
+    }
     let scratch = held("deadline-held", false);
     let started = Instant::now();
     let found = probe(Platform::Lima, &scratch.tools());

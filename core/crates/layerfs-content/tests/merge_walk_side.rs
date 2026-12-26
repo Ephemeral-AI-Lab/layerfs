@@ -24,7 +24,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use layerfs_content::compare::BindingHints;
-use layerfs_content::filesystem::construction::reference_count::backing::FileBacking;
 use layerfs_content::filesystem::tree::attribute::patch::visit_keys;
 use layerfs_content::filesystem::tree::attribute::{
     build_attribute_tree, decode_attribute_page, emit_value, read_portable, read_value,
@@ -57,10 +56,15 @@ const TIME: (i64, u32) = (2_000_000_000, 0);
 /// A message only a walk-side difference panics with.
 const DIFFERS: &str = "walking theirs changed the merge";
 
-/// Every object any tree or merge of one case emitted, and how often some of
-/// them were asked for.
+/// Every object any tree or merge of one case emitted, how often some of
+/// them were asked for, and the [`dump`] of each root already shown: a root
+/// names its tree, and objects are only added.
 #[derive(Clone, Default)]
-struct Pool(Rc<RefCell<BTreeMap<ObjectId, Vec<u8>>>>, Rc<Cell<u64>>);
+struct Pool(
+    Rc<RefCell<BTreeMap<ObjectId, Vec<u8>>>>,
+    Rc<Cell<u64>>,
+    Rc<RefCell<BTreeMap<FilesystemRootId, Rc<Vec<String>>>>>,
+);
 
 impl AuthenticatedObjects for Pool {
     fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
@@ -581,25 +585,19 @@ fn tree(pool: &Pool, model: &Model, base: Option<(&Model, FilesystemRootId)>) ->
         directories: &directories,
         inodes: &inodes,
         new_inodes: &new,
-        resources: FilesystemResources::default(),
+        // The trees are only what is merged: a large one orders its reference
+        // counts in memory, not in runs on disk.
+        resources: FilesystemResources {
+            maximum_pending_records: 1 << 20,
+            ..FilesystemResources::default()
+        },
     };
     let mut sink = pool.clone();
     let mut objects = FilesystemObjects::new(pool, &mut sink);
-    // A large tree orders its reference counts in runs on disk.
-    static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let runs = std::env::temp_dir().join(format!(
-        "layerfs-merge-walk-side-{}-{}",
-        std::process::id(),
-        RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&runs).expect("run directory");
-    let mut backing = FileBacking::new(&runs);
     let built = match base {
-        None => build_filesystem(&mut objects, &input, Some(&mut backing)),
-        Some(_) => update_filesystem(&mut objects, &input, Some(&mut backing)),
+        None => build_filesystem(&mut objects, &input, None),
+        Some(_) => update_filesystem(&mut objects, &input, None),
     };
-    drop(backing);
-    let _ = std::fs::remove_dir_all(&runs);
     built.expect("tree").root
 }
 
@@ -615,18 +613,27 @@ fn roots(pool: &Pool, base: &Model, ours: &Model, theirs: &Model) -> [Filesystem
 
 /// Every path of a tree with the serial bound there, sorted.
 fn entries(read: &mut FilesystemRead<'_>) -> Vec<(String, u64)> {
-    let mut entries: Vec<(String, u64)> = Vec::new();
-    let mut stack = vec![("/".to_owned(), ROOT)];
-    while let Some((path, serial)) = stack.pop() {
-        let value = read.resolve_inode(serial).expect("inode").value;
+    let entries = valued_entries(read).into_iter();
+    entries.map(|(path, serial, _)| (path, serial)).collect()
+}
+
+/// [`entries`] with each inode's value, one demand for those of a listing.
+fn valued_entries(read: &mut FilesystemRead<'_>) -> Vec<(String, u64, InodeValue)> {
+    let mut entries = Vec::new();
+    let root = read.resolve_inode(ROOT).expect("inode").value;
+    let mut stack = vec![("/".to_owned(), ROOT, root)];
+    while let Some((path, serial, value)) = stack.pop() {
         if value.kind == InodeKind::Directory {
             let mut after: Option<PathName> = None;
             loop {
                 let page = read
                     .list_inode(serial, after.as_ref(), 256, 1 << 20)
                     .expect("listing");
-                for (name, child) in &page.entries {
-                    stack.push((join(&path, name.as_str()), *child));
+                let serials: Vec<u64> = page.entries.iter().map(|(_, child)| *child).collect();
+                let values = read.lookup_inodes(&serials).expect("inodes");
+                for ((name, child), value) in page.entries.iter().zip(values) {
+                    let value = value.expect("inode");
+                    stack.push((join(&path, name.as_str()), *child, value));
                 }
                 match page.continuation {
                     Some(next) => after = Some(next),
@@ -634,25 +641,33 @@ fn entries(read: &mut FilesystemRead<'_>) -> Vec<(String, u64)> {
                 }
             }
         }
-        entries.push((path, serial));
+        entries.push((path, serial, value));
     }
-    entries.sort();
+    entries.sort_by(|(a, ..), (b, ..)| a.cmp(b));
     entries
 }
 
 /// One line per path of a tree, sorted: kind, mode, mtime, metadata form,
 /// bytes or target, and the first path of a file's hard-link group.
-fn dump(pool: &Pool, root: FilesystemRootId) -> Vec<String> {
+fn dump(pool: &Pool, root: FilesystemRootId) -> Rc<Vec<String>> {
+    let shown = pool.2.borrow().get(&root).cloned();
+    shown.unwrap_or_else(|| {
+        let lines = Rc::new(read_dump(pool, root));
+        pool.2.borrow_mut().insert(root, lines.clone());
+        lines
+    })
+}
+
+fn read_dump(pool: &Pool, root: FilesystemRootId) -> Vec<String> {
     let mut read = FilesystemRead::new(pool, root).expect("reader");
-    let entries = entries(&mut read);
+    let entries = valued_entries(&mut read);
     let mut groups: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
-    for (path, serial) in &entries {
+    for (path, serial, _) in &entries {
         groups.entry(*serial).or_default().insert(path.clone());
     }
     entries
         .iter()
-        .map(|(path, serial)| {
-            let value = read.resolve_inode(*serial).expect("inode").value;
+        .map(|(path, serial, value)| {
             let portable = read_portable(
                 pool,
                 value.metadata_root,
@@ -794,12 +809,12 @@ fn logical(pool: &Pool, walked: &Walked) -> Vec<String> {
     let mut lines = Vec::new();
     lines.extend(
         dump(pool, outcome.root)
-            .into_iter()
+            .iter()
             .map(|line| format!("merged {line}")),
     );
     lines.extend(
         dump(pool, walked.stamped)
-            .into_iter()
+            .iter()
             .map(|line| format!("stamped {line}")),
     );
     lines.extend(outcome.conflicts.iter().map(|conflict| {
@@ -1846,7 +1861,7 @@ fn rules_from_theirs() {
 fn held(pool: &Pool, root: FilesystemRootId, path: &str) -> Option<String> {
     let prefix = format!("{path} ");
     dump(pool, root)
-        .into_iter()
+        .iter()
         .find_map(|line| line.strip_prefix(&prefix).map(str::to_owned))
 }
 
@@ -2388,21 +2403,21 @@ fn walking_the_smaller_side_is_flat_in_the_larger() {
             let pool = Pool::default();
             let roots = one_sided(&pool, added, larger);
             let walked = merge(&pool, roots, WalkSide::Smaller, RulesFrom::Ours).expect("merge");
-            let today = merge(&pool, roots, WalkSide::Ours, RulesFrom::Ours).expect("merge");
             let smaller = match larger {
                 Side::Ours => Side::Theirs,
                 Side::Theirs => Side::Ours,
             };
             assert_eq!(walked.outcome.walked, smaller, "{larger:?} larger, {added}");
-            if added == 2_000 {
-                assert_eq!(logical(&pool, &walked), logical(&pool, &today));
-            }
             eprintln!(
                 "{larger:?} larger by {added}: [decided, jobs, written, time jobs, time written, \
-                 rows, pages] smaller {:?}, ours {:?}",
-                costs(&walked),
-                costs(&today)
+                 rows, pages] smaller {:?}",
+                costs(&walked)
             );
+            if added == 2_000 {
+                let today = merge(&pool, roots, WalkSide::Ours, RulesFrom::Ours).expect("merge");
+                eprintln!("walking ours {:?}", costs(&today));
+                assert_eq!(logical(&pool, &walked), logical(&pool, &today));
+            }
             seen.push(costs(&walked));
         }
         let (small, large) = (seen[0], seen[1]);
@@ -2769,51 +2784,47 @@ fn a_rerun_stops_at_its_first_trigger() {
 }
 
 /// A merge whose smaller side is theirs and meets a trigger costs at most
-/// a walk of each side, at 2k and 8k files: ours adds them and deletes
-/// `/d3/f7`, theirs edits it and adds one file.
+/// a walk of each side: ours adds 2k files and deletes `/d3/f7`, theirs edits
+/// it and adds one file.
 #[test]
 fn a_rerun_costs_at_most_both_walks() {
-    for added in [2_000, 8_000] {
-        let pool = Pool::default();
-        let base = late_base(1_000);
-        let mut ours = base.fork(100_000_000, 2_000_000);
-        add_files(&mut ours, "new", added);
-        let plain = ours.clone();
-        ours.rm("/d3/f7");
-        let mut theirs = base.fork(200_000_000, 3_000_000);
-        theirs
-            .write("/d3/f7", "theirs\n")
-            .write("/d5/added", "added\n");
-        let rerun_roots = roots(&pool, &base, &ours, &theirs);
-        let plain_roots = roots(&pool, &base, &plain, &theirs);
-        let chosen = merge(&pool, rerun_roots, WalkSide::Smaller, RulesFrom::Ours).expect("merge");
-        let ours_walk = merge(&pool, rerun_roots, WalkSide::Ours, RulesFrom::Ours).expect("merge");
-        let theirs_walk =
-            merge(&pool, plain_roots, WalkSide::Theirs, RulesFrom::Ours).expect("merge");
-        // The probe picked theirs, whose walk stopped and counts: a walk of
-        // ours chosen directly would decide what the walk of ours does.
-        assert_eq!(chosen.outcome.walked, Side::Ours, "{added}");
+    let pool = Pool::default();
+    let base = late_base(1_000);
+    let mut ours = base.fork(100_000_000, 2_000_000);
+    add_files(&mut ours, "new", 2_000);
+    let plain = ours.clone();
+    ours.rm("/d3/f7");
+    let mut theirs = base.fork(200_000_000, 3_000_000);
+    theirs
+        .write("/d3/f7", "theirs\n")
+        .write("/d5/added", "added\n");
+    let rerun_roots = roots(&pool, &base, &ours, &theirs);
+    let plain_roots = roots(&pool, &base, &plain, &theirs);
+    let chosen = merge(&pool, rerun_roots, WalkSide::Smaller, RulesFrom::Ours).expect("merge");
+    let ours_walk = merge(&pool, rerun_roots, WalkSide::Ours, RulesFrom::Ours).expect("merge");
+    let theirs_walk = merge(&pool, plain_roots, WalkSide::Theirs, RulesFrom::Ours).expect("merge");
+    // The probe picked theirs, whose walk stopped and counts: a walk of
+    // ours chosen directly would decide what the walk of ours does.
+    assert_eq!(chosen.outcome.walked, Side::Ours);
+    assert!(
+        chosen.outcome.decided > ours_walk.outcome.decided,
+        "walked theirs first"
+    );
+    assert_eq!(theirs_walk.outcome.walked, Side::Theirs);
+    let (both, ours_cost, theirs_cost) = (costs(&chosen), costs(&ours_walk), costs(&theirs_walk));
+    eprintln!(
+        "[decided, jobs, written] rerun {:?}, walking ours {:?}, walking theirs {:?}",
+        &both[..3],
+        &ours_cost[..3],
+        &theirs_cost[..3]
+    );
+    for at in 0..3 {
         assert!(
-            chosen.outcome.decided > ours_walk.outcome.decided,
-            "{added}: walked theirs first"
+            both[at] <= ours_cost[at] + theirs_cost[at],
+            "{both:?} against {ours_cost:?} and {theirs_cost:?}"
         );
-        assert_eq!(theirs_walk.outcome.walked, Side::Theirs, "{added}");
-        let (both, ours_cost, theirs_cost) =
-            (costs(&chosen), costs(&ours_walk), costs(&theirs_walk));
-        eprintln!(
-            "{added}: [decided, jobs, written] rerun {:?}, walking ours {:?}, walking theirs {:?}",
-            &both[..3],
-            &ours_cost[..3],
-            &theirs_cost[..3]
-        );
-        for at in 0..3 {
-            assert!(
-                both[at] <= ours_cost[at] + theirs_cost[at],
-                "{added}: {both:?} against {ours_cost:?} and {theirs_cost:?}"
-            );
-        }
-        assert_eq!(logical(&pool, &chosen), logical(&pool, &ours_walk));
     }
+    assert_eq!(logical(&pool, &chosen), logical(&pool, &ours_walk));
 }
 
 /// A lane merge with nothing of ours to merge takes theirs as it is. The

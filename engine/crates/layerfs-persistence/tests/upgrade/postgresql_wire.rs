@@ -5,8 +5,9 @@
 //! replies when it upgrades (one when the Store is current, two when
 //! message 2 is refused), with no extended-protocol message at all.
 //!
-//! G: #768's fault proxy cuts the connection at every server message of a
-//! clean run, startup to the last `ReadyForQuery`. Whatever the cut, the
+//! G: #768's fault proxy cuts the connection at every reply of a clean run,
+//! startup to the last `ReadyForQuery`: at its first message, where the
+//! server still works on the rest, and at its last two. Whatever the cut, the
 //! Store is wholly schema 3 (every row unchanged) or wholly schema 4, the
 //! answer never claims what did not happen (`Ok` only when upgraded; a
 //! definite refusal only when unchanged; `Unknown` otherwise), and a re-run
@@ -18,7 +19,9 @@ use layerfs_persistence::upgrade::{
 };
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
-use support::pg::fault_proxy::{proxied_url, Fault, FaultProxy};
+use support::pg::fault_proxy::{
+    assert_reached, flight, proxied_url, steps, this_turn, Fault, FaultProxy,
+};
 use support::pg::fixture::{FixtureDb, SCHEMA};
 use support::pg::wire_tap::Tap;
 
@@ -146,28 +149,34 @@ fn a_connection_cut_at_every_reply_leaves_the_store_wholly_old_or_new() {
     let Some(admin) = support::pg::url() else {
         return;
     };
-    // The clean run's server messages, counted through the proxy.
-    let total = {
+    // The clean run's server messages, seen by the proxy.
+    let clean = {
         let db = FixtureDb::restore(&admin, "cut_count");
         let (proxy, url) = FaultProxy::start(&db.url);
         proxy.arm(None);
         run(&url).unwrap();
-        proxy.disarm().seen
+        proxy.disarm().log
     };
-    assert!(total > 20, "{total} messages");
+    assert!(clean.len() > 20, "{} messages", clean.len());
+    eprintln!("clean {}", flight(&clean));
+    // The points of a killed backend: a server that loses its client within
+    // the conversion ends it, so the first message of a reply counts too.
+    let cuts = this_turn("wire", steps(&clean, Fault::HoldKill));
     let (mut old, mut new) = (0, 0);
-    for at in 0..total {
+    for &at in &cuts {
         let db = FixtureDb::restore(&admin, &format!("cut{at}"));
         let digest = db.digest();
         let (proxy, url) = FaultProxy::start(&db.url);
         proxy.arm(Some((at, Fault::Drop)));
         let answer = run(&url);
-        let fired = proxy.disarm().fired;
+        let window = proxy.disarm();
         assert!(
-            fired.is_some(),
+            window.fired.is_some(),
             "cut {at}: the fault never fired: {answer:?}"
         );
+        assert_reached(&clean, &window.log, at, "the upgrade");
         quiet(&db);
+        eprintln!("cut {at}: schema {}, {answer:?}", version(&db));
         match version(&db) {
             3 => {
                 assert_eq!(db.digest(), digest, "cut {at}: schema 3 with rows changed");
@@ -194,5 +203,5 @@ fn a_connection_cut_at_every_reply_leaves_the_store_wholly_old_or_new() {
             other => panic!("cut {at}: schema version {other}"),
         }
     }
-    eprintln!("{total} cuts: {old} wholly old, {new} wholly new");
+    eprintln!("{} cuts: {old} wholly old, {new} wholly new", cuts.len());
 }

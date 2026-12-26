@@ -26,8 +26,9 @@
 //!   meets a repeated (device, inode) every other child (I2's windows cut
 //!   before each repeat).
 //!
-//! The 10k shapes are pinned in `init_round_trips_10k.rs` (kept apart so
-//! each binary stays well under the 120 s ceiling on PostgreSQL).
+//! The larger shapes (10,000 and 4,200 files) are pinned in
+//! `init_round_trips_10k.rs` (kept apart so each binary stays well under the
+//! 120 s ceiling on PostgreSQL).
 //!
 //! Each case also checks that Init's recorded `logical` equals
 //! `logical_size(reader, root)` walked afterwards, and pins the logical

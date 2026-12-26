@@ -219,15 +219,26 @@ impl std::io::Read for FailingAfter {
 
 /// Deterministic incompressible input.
 pub fn noise(len: usize) -> Vec<u8> {
-    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-    (0..len)
-        .map(|_| {
-            state ^= state.wrapping_shl(7);
-            state ^= state.wrapping_shr(9);
-            state ^= state.wrapping_shl(8);
-            state as u8
-        })
-        .collect()
+    noise_at(0, len)
+}
+
+/// Bytes `from..from + len` of one endless [`noise`]. Each eight bytes are made
+/// from their place alone, so what lies before `from` costs nothing.
+pub fn noise_at(from: usize, len: usize) -> Vec<u8> {
+    let first = from / 8;
+    let mut bytes = vec![0; ((from + len).div_ceil(8) - first) * 8];
+    let mut word = first as u64;
+    for eight in bytes.chunks_exact_mut(8) {
+        word += 1;
+        // SplitMix64.
+        let mut mixed = word.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        eight.copy_from_slice(&(mixed ^ (mixed >> 31)).to_le_bytes());
+    }
+    bytes.drain(..from % 8);
+    bytes.truncate(len);
+    bytes
 }
 
 /// Deterministic compressible input.

@@ -1,8 +1,31 @@
-use adversary::{
+//! #768 independent verification on PostgreSQL: the Store's allocators
+//! after a Commit whose reply is lost, at every step of its flight
+//! (`fault_proxy::steps`, a run's turn of them; every message with
+//! `LAYERFS_SWEEP_ALL=1`).
+//!
+//! Each run Commits a change that takes many inode ordinals (a new directory
+//! of 150 small files, past a handle's kept block of 128; 40 on the raced
+//! flight) and new pack ids (a 140 KiB file) through a proxy that faults
+//! message `N`: the connection dropped (`Drop`) or the backend killed while
+//! its replies are held (`HoldKill`). Flights: a warm Commit (the handle's
+//! kept id block), the first Commit of a newly opened service (a fresh
+//! reservation and the ordinal tail released in the same message), and a
+//! raced one (the fallback path). The service is abandoned after the
+//! follow-up Commit, so its kept block is leaked, never released.
+//!
+//! After every run, besides the Branch being old or exactly one Commit on
+//! (`adversary::check_attempt`), the allocator never stands behind a stored
+//! row: no pack id or inode ordinal at or past `store_policy`'s counters, no
+//! two value blocks overlapping, no locator into a missing pack, no object
+//! located twice. Every fifth run a direct service Commits another 150-file
+//! change, so ids reserved after a rewind are used. At the end the audit
+//! and amcheck pass. Needs `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it.
+use crate::adversary::{
     apply, check_attempt, commit, random_bytes, tree_of, verdict, write, Op, Service, TestStore,
     Verdict,
 };
-use fault_proxy::{Fault, FaultProxy};
+use crate::fault_proxy::{assert_reached, flight as text, steps, this_turn, Fault, FaultProxy};
+use crate::verify768;
 
 const SEED: &[(&str, &[u8])] = &[("/seed", b"seed\n")];
 
@@ -15,6 +38,11 @@ enum Flight {
 
 /// A new directory of `files` small files and one 140 KiB file.
 fn change(tag: &str, files: usize) -> Vec<Op> {
+    // Each run's own bytes: a file an earlier run saved takes no pack id, and
+    // the flight is then another one.
+    let seed = tag.bytes().fold(7, |seed: u64, byte| {
+        seed.wrapping_mul(0x0100_0000_01b3) ^ u64::from(byte)
+    });
     let mut ops = vec![Op::Mkdir(format!("/{tag}"))];
     for n in 0..files {
         ops.push(Op::Write(
@@ -24,7 +52,7 @@ fn change(tag: &str, files: usize) -> Vec<Op> {
     }
     ops.push(Op::Write(
         format!("/{tag}/big"),
-        random_bytes(tag.len() as u64 * 31 + 7, 140 * 1024),
+        random_bytes(seed, 140 * 1024),
     ));
     ops
 }
@@ -38,7 +66,7 @@ fn run(
     name: &str,
     flight: Flight,
     fault: Option<(u64, Fault)>,
-) -> (u64, String) {
+) -> (Vec<(usize, char)>, String) {
     let branch = store.fork(name);
     let service = Service::open(
         store,
@@ -93,7 +121,7 @@ fn run(
         Verdict::Unknown(_) => "unknown",
         _ => "other",
     };
-    (window.seen, format!("{class}/{state}"))
+    (window.log, format!("{class}/{state}"))
 }
 
 /// The final audit's deadline, proportional to the work it is given: it
@@ -109,22 +137,27 @@ fn audit_limit(located: i64) -> std::time::Duration {
     scaled.max(std::time::Duration::from_secs(30))
 }
 
-fn sweep(tag: &str, flight: Flight, fault: Fault, part: u64, parts: u64) {
+fn sweep(tag: &str, flight: Flight, fault: Fault) {
     let _slot = verify768::sweep_slot();
     let Some(store) = TestStore::postgres(tag, SEED) else {
         return;
     };
     let (url, _) = store.postgres.clone().unwrap();
     let (proxy, proxied) = FaultProxy::start(&url);
+    // The merge reads the packs its change lands in: 61 or 62 rows.
+    proxy.rows_as_one();
     run(&store, &proxy, &proxied, "prime", flight, None);
-    let (k, _) = run(&store, &proxy, &proxied, "clean", flight, None);
+    let (log, _) = run(&store, &proxy, &proxied, "clean", flight, None);
+    let (k, selected) = (log.len(), this_turn(tag, steps(&log, fault)));
+    println!(
+        "VERIFY_UNKNOWN_FLIGHT {{\"tag\":\"{tag}\",\"flight\":\"{}\"}}",
+        text(&log)
+    );
     let mut states = std::collections::BTreeMap::<String, u64>::new();
     let mut direct = 0;
-    // A direct Commit after every fifth run of this part: one per five
-    // runs of the flight whatever the split (the whole flight before any
-    // split had one per ten warm runs and one per five cold or raced runs).
-    for (index, n) in (0..k).filter(|n| n % parts == part).enumerate() {
-        let (_, state) = run(
+    // A direct Commit after every fifth run.
+    for (index, n) in selected.into_iter().enumerate() {
+        let (reached, state) = run(
             &store,
             &proxy,
             &proxied,
@@ -132,6 +165,8 @@ fn sweep(tag: &str, flight: Flight, fault: Fault, part: u64, parts: u64) {
             flight,
             Some((n, fault)),
         );
+        assert_reached(&log, &reached, n, &format!("{tag} n{n}"));
+        println!("VERIFY_UNKNOWN_RUN {{\"n\":{n},\"state\":\"{state}\"}}");
         *states.entry(state).or_default() += 1;
         if index % 5 == 0 {
             direct += 1;
@@ -168,4 +203,29 @@ fn sweep(tag: &str, flight: Flight, fault: Fault, part: u64, parts: u64) {
     assert!(failures.is_empty(), "audit: {failures:#?}");
     let failures = verify768::amcheck(&store);
     assert!(failures.is_empty(), "amcheck: {failures:#?}");
+}
+
+#[test]
+fn drop_warm() {
+    sweep("v768u_dw", Flight::Warm, Fault::Drop);
+}
+
+#[test]
+fn holdkill_warm() {
+    sweep("v768u_kw", Flight::Warm, Fault::HoldKill);
+}
+
+#[test]
+fn drop_cold() {
+    sweep("v768u_dc", Flight::Cold, Fault::Drop);
+}
+
+#[test]
+fn holdkill_cold() {
+    sweep("v768u_kc", Flight::Cold, Fault::HoldKill);
+}
+
+#[test]
+fn drop_raced() {
+    sweep("v768u_dr", Flight::Raced, Fault::Drop);
 }

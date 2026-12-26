@@ -2,9 +2,9 @@ mod bounds;
 mod empty_guards;
 #[path = "../support/host_worker.rs"]
 mod fixture;
-#[path = "../../../layerfs-api/tests/support/postgres_url.rs"]
-mod postgres_url;
 mod postgresql;
+#[path = "../support/host_worker_proof.rs"]
+mod proof;
 mod queue;
 #[path = "../../../layerfs-api/tests/support/root.rs"]
 mod root;

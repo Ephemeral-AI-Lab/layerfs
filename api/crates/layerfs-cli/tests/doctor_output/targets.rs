@@ -77,7 +77,7 @@ fn a_second_signal_before_the_answer_exits_unknown() {
     let root = home("double-signal");
     let bucket = peer::Server::new(peer::Mode {
         stall_get: true,
-        get_stall: Some(Duration::from_secs(1)),
+        get_stall: Some(Duration::from_millis(500)),
         ..peer::Mode::default()
     });
     setup_bucket(&root, &bucket.endpoint);

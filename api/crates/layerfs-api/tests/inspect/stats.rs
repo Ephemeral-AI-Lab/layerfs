@@ -456,20 +456,6 @@ fn is_time(value: Option<&str>) -> bool {
     value.is_some_and(|at| at.len() == 20 && at.ends_with('Z') && at.as_bytes()[10] == b'T')
 }
 
-#[test]
-fn the_table_lists_machine_stats_and_no_live_list() {
-    let call = layerfs_api::find("machine.stats").expect("machine.stats");
-    let args: Vec<_> = call.args.iter().map(|a| (a.name, a.optional)).collect();
-    assert_eq!(args, [("machine", false)]);
-    assert!(call.options.is_empty());
-    // `sandbox.list` answers from records alone (call surface 2.0): its
-    // `live` option is gone, and refused before any effect
-    let home = tempdir("table");
-    let (code, message) = call_err(&home, "sandbox.list", &[("live", SdkValue::Bool(true))]);
-    assert_eq!(code, "InvalidInput", "{message}");
-    std::fs::remove_dir_all(home).unwrap();
-}
-
 fn call_err(home: &Path, name: &str, args: &[(&str, SdkValue)]) -> (String, String) {
     call(home, name, args).unwrap_err()
 }

@@ -389,9 +389,9 @@ fn a_lock_timeout_on_the_mount_gives_every_key_back() {
     assert!(store.no_open_transaction());
 }
 
-/// The unmount while the intent table is locked by another transaction for
-/// two seconds: reported (time and answer), and custody is consistent with
-/// the answer.
+/// The unmount while the intent table is locked by another transaction until
+/// the unmount answered, two seconds at most: reported (time and answer), and
+/// custody is consistent with the answer.
 #[test]
 fn an_unmount_meeting_a_table_lock() {
     let Some(store) = TestStore::postgres("t768-unmountlock", SEED) else {
@@ -413,7 +413,7 @@ fn an_unmount_meeting_a_table_lock() {
             let released = service.try_unmount(workspace);
             (released, started.elapsed())
         });
-        std::thread::sleep(Duration::from_secs(2));
+        wait_until(Duration::from_secs(2), || unmounting.is_finished());
         blocker.batch_execute("COMMIT").unwrap();
         unmounting.join().unwrap()
     });

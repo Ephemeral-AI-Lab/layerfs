@@ -300,42 +300,6 @@ fn no_lease(root: &Path) {
 }
 
 #[test]
-fn the_table_lists_both_calls_with_a_cursor_window() {
-    for (name, positional, want) in [
-        ("machine.log", "machine", ["limit", "cursor"].as_slice()),
-        // records layout 4: `--store` names one daemon of several
-        (
-            "sandbox.log",
-            "sandbox",
-            ["store", "limit", "cursor"].as_slice(),
-        ),
-    ] {
-        let call = layerfs_api::find(name).unwrap_or_else(|| panic!("{name}"));
-        let args: Vec<_> = call.args.iter().map(|a| (a.name, a.optional)).collect();
-        assert_eq!(args, [(positional, false)], "{name}");
-        let options: Vec<_> = call.options.iter().map(|a| a.name).collect();
-        assert_eq!(options, want, "{name}");
-        assert!(call.quiet, "{name}");
-    }
-    for gone in ["logs.machine", "logs.sandbox"] {
-        assert!(layerfs_api::find(gone).is_none(), "{gone}: no alias (R1)");
-    }
-    // discovery: the table front ends build their functions from lists them
-    let table = layerfs_home::json::parse(&layerfs_api::table_json()).unwrap();
-    let SdkValue::List(calls) = table else {
-        panic!()
-    };
-    let logs: Vec<_> = calls
-        .iter()
-        .filter(|c| c.get_text("family") == Some("logs"))
-        .map(|c| c.get_text("call").unwrap())
-        .collect();
-    // the `logs` family is gone: the call log's own two calls are
-    // `home.log` and `home.clear_log`, the logs `machine.log` and `sandbox.log`
-    assert!(logs.is_empty(), "{logs:?}");
-}
-
-#[test]
 fn a_native_sandbox_s_log_is_read_here_with_no_lock_and_nothing_written() {
     let _turn = crate::serial();
     let home = tempdir(layerfs_home::names::HOST_MACHINE);

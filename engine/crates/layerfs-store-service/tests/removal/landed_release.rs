@@ -15,6 +15,9 @@ use std::time::Duration;
 
 enum LockAt {
     Release,
+    // The first refused release meets a held lock and waits its second for it;
+    // the later ones answer as it did, at once.
+    Released(Mutex<Option<HistoryError>>),
     Reservation,
     // Hold the lock from a successful reservation until the call closes.
     Save(Mutex<Option<rusqlite::Connection>>),
@@ -28,18 +31,23 @@ struct Locked {
 }
 
 impl Locked {
-    fn lock(&self) -> Option<rusqlite::Connection> {
+    /// Whether this call is one to refuse.
+    fn refuses(&self) -> bool {
         let take = |left: usize| left.checked_sub(1);
-        if (self.refuse)
+        (self.refuse)
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, take)
-            .is_err()
-        {
-            return None;
-        }
+            .is_ok()
+    }
+
+    fn lock(&self) -> Option<rusqlite::Connection> {
+        self.refuses().then(|| self.held())
+    }
+
+    fn held(&self) -> rusqlite::Connection {
         let other = rusqlite::Connection::open(&self.path).unwrap();
         other.busy_timeout(Duration::from_secs(5)).unwrap();
         other.execute_batch("BEGIN IMMEDIATE").unwrap();
-        Some(other)
+        other
     }
 }
 
@@ -87,6 +95,15 @@ impl HistoryCatalog for Locked {
     fn gc_release(&self, op_id: &[u8; 16]) -> HistoryResult<()> {
         if let LockAt::Save(lock) = &self.at {
             lock.lock().unwrap().take();
+        }
+        if let LockAt::Released(answer) = &self.at {
+            if self.refuses() {
+                let real = || {
+                    let _lock = self.held();
+                    (self.inner.gc_release(op_id)).expect_err("the write lock was held")
+                };
+                return Err(answer.lock().unwrap().get_or_insert_with(real).clone());
+            }
         }
         let _lock = matches!(self.at, LockAt::Release).then(|| self.lock());
         self.inner.gc_release(op_id)
@@ -320,9 +337,11 @@ fn a_landed_change_is_answered_when_its_release_is_refused() {
 
 /// A refused release still closes the call's Workspace, so its slot and its
 /// overlay namespace are free: more such calls than there are slots all land.
+/// The slot is the service's, which sees the release's answer alone.
 #[test]
 fn a_refused_release_keeps_no_call_slot() {
-    let (fixture, refuse) = locked_fixture("landed-release-slots", 1, LockAt::Release);
+    let at = LockAt::Released(Mutex::new(None));
+    let (fixture, refuse) = locked_fixture("landed-release-slots", 1, at);
     for n in 0..=OwnerConfig::default().namespaces {
         refuse.store(1, Ordering::SeqCst);
         fixture.apply("left", vec![write("/n", format!("{n}\n"))]);

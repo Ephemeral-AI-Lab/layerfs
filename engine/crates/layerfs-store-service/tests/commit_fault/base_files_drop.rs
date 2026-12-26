@@ -1,7 +1,9 @@
-//! #810 F5: a dropped connection at every server
-//! message of a Commit whose Workspace reader opens its changed base files
-//! in one batched window (`support/base_file_sweep.rs` states the
-//! invariants). Needs `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it.
+//! #810 F5: a dropped connection at the server messages of a Commit whose
+//! Workspace reader opens its changed base files in one batched window
+//! (`support/base_file_sweep.rs` states the invariants). A run takes its
+//! turn of every step of every distinct message (`LAYERFS_TEST_TURN`),
+//! five runs all of them. Needs `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN
+//! without it.
 use crate::base_file_sweep;
 use crate::fault_proxy;
 
@@ -24,28 +26,12 @@ fn a_connection_dropped_at_any_message_of_a_commit_whose_lengths_are_not_located
 }
 
 /// The changed files are unlinked and written again: the reader resolves the
-/// versions they replace in batches (#414). The parts take every third
-/// message each, so that each ends in about a minute.
-fn replaced(part: u64) {
-    base_file_sweep::sweep_part(
-        &format!("f5_drop_replaced_{part}"),
+/// versions they replace in batches (#414).
+#[test]
+fn a_connection_dropped_at_any_step_of_a_commit_that_replaces_files() {
+    base_file_sweep::sweep(
+        "f5_drop_replaced",
         fault_proxy::Fault::Drop,
         base_file_sweep::Lengths::Replaced,
-        (part, 3),
     );
-}
-
-#[test]
-fn a_connection_dropped_at_any_message_of_a_commit_that_replaces_files_1_of_3() {
-    replaced(0);
-}
-
-#[test]
-fn a_connection_dropped_at_any_message_of_a_commit_that_replaces_files_2_of_3() {
-    replaced(1);
-}
-
-#[test]
-fn a_connection_dropped_at_any_message_of_a_commit_that_replaces_files_3_of_3() {
-    replaced(2);
 }

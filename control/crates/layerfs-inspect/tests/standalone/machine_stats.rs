@@ -13,20 +13,28 @@
 //! child that ended. The inspect permits are the process's, so every test
 //! that asks takes one lock.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "../../../layerfs-machine/tests/support/shortened.rs"]
+mod shortened;
 use layerfs_home::disk::{self, paths, write_record};
 use layerfs_home::names::MachineName;
 use layerfs_os::process::LocalProcess;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::deploy::Side;
 use layerfs_sandbox::record::{DaemonRecord, Local};
-use layerfs_sandbox::route::inspect::{HARD, SOFT};
+use layerfs_sandbox::route::inspect::SOFT;
 use layerfs_sandbox::status::stats as process;
 use layerfs_sandbox::status::stats::KernelStat;
+use shortened::shortened;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+/// The soft budget and the deadline of the tests that shorten them.
+const SOFT_NOW: Duration = Duration::from_millis(1_500);
+const HARD_NOW: Duration = Duration::from_millis(2_250);
+const SHORT: (&str, u64) = ("LAYERFS_TEST_INSPECT_SOFT_MS", 1_500);
 
 static PROCESS: Mutex<()> = Mutex::new(());
 static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -655,6 +663,10 @@ fn machine_stats_of_native_is_read_in_this_process_with_no_worker() {
 
 #[test]
 fn a_request_past_its_soft_budget_answers_what_it_has_and_says_so() {
+    let name = "a_request_past_its_soft_budget_answers_what_it_has_and_says_so";
+    if !shortened(name, &[SHORT]) {
+        return;
+    }
     let _turn = serial();
     let home = new_home("deadline");
     let run = paths::run_root(&home);
@@ -670,7 +682,7 @@ fn a_request_past_its_soft_budget_answers_what_it_has_and_says_so() {
         let (root, started) = (home.clone(), Instant::now());
         let answer = layerfs_inspect::admit(move |budget| {
             // the budget runs out before the parts made of many units
-            std::thread::sleep(SOFT + Duration::from_millis(100));
+            std::thread::sleep(SOFT_NOW + Duration::from_millis(100));
             let request = SdkValue::map([
                 ("kind", t(kind)),
                 ("stores", names(&["shop"])),
@@ -679,7 +691,7 @@ fn a_request_past_its_soft_budget_answers_what_it_has_and_says_so() {
             layerfs_inspect::serve(&Side::Home(&root), &request, budget)
         })
         .unwrap();
-        assert!(started.elapsed() < HARD, "{:?}", started.elapsed());
+        assert!(started.elapsed() < HARD_NOW, "{:?}", started.elapsed());
         answer
     };
     let stats = late("machine_stats");

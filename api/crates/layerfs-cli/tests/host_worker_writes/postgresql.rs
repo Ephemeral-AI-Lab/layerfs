@@ -8,6 +8,7 @@
 #![cfg(all(feature = "machine", any(target_os = "macos", target_os = "linux")))]
 
 use crate::fixture;
+use crate::writes;
 #[path = "../support/postgresql.rs"]
 mod pg;
 
@@ -117,11 +118,8 @@ fn postgresql_writes_commit_once_each_on_held_sessions() {
     );
 
     // the first streamed file write initializes the session's lazy file-change owner
-    let written = answered(
-        path,
-        &["file", "write", "pg/p", "work", "/w.txt"],
-        Some("one\n"),
-    );
+    let large = writes::patterned(1 << 20);
+    let written = writes::ok(path, &["file", "write", "pg/p", "work", "/w.txt"], &large);
     committed(&written);
     std::thread::sleep(Duration::from_millis(300));
     let backends = db.backends();
@@ -131,17 +129,21 @@ fn postgresql_writes_commit_once_each_on_held_sessions() {
     );
 
     // later writes of every kind (including metadata writes) and reads reuse them: no new login
-    let changes = r#"[{"op":"mkdir","path":"/d"},{"op":"write","path":"/d/f","content":"x\n"}]"#;
-    let later: [(&[&str], Option<&str>); 4] = [
-        (&["file", "mkdir", "pg/p", "work", "/e"], None),
-        (&["file", "write", "pg/p", "work", "/w.txt"], Some("two\n")),
-        (&["file", "apply", "pg/p", "work"], Some(changes)),
-        (&["file", "rm", "pg/p", "work", "/a.txt"], None),
+    let stat = ok(path, &["file", "stat", "pg/p", "work", "/w.txt"]);
+    assert_eq!(stat.get_int("size"), Some(1 << 20));
+    let changes = br#"[{"op":"mkdir","path":"/d"},{"op":"write","path":"/d/f","content":"x\n"}]"#;
+    let later: [(&[&str], &[u8]); 4] = [
+        (&["file", "mkdir", "pg/p", "work", "/e"], b""),
+        (&["file", "write", "pg/p", "work", "/w.txt"], b"two\n"),
+        (&["file", "apply", "pg/p", "work"], changes),
+        (&["file", "rm", "pg/p", "work", "/a.txt"], b""),
     ];
     for (words, stdin) in later {
-        let answer = answered(path, words, stdin);
+        let answer = writes::ok(path, words, stdin);
         committed(&answer);
     }
+    // each went to the worker, once
+    assert_eq!(writes::routed(path), 5);
     ok(path, &["branch", "fork", "pg/p", "work2"]);
     ok(path, &["branch", "remove", "pg/p", "work2"]);
     assert_eq!(commits(path), before + 5, "one Commit per write");

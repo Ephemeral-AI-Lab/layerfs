@@ -3,11 +3,12 @@
 //! tail, and separately while it writes the hint rows, on PostgreSQL.
 //!
 //! The positions are chosen by what the writer is doing, not by message
-//! index: a pass-through tap (`support/verify768_tap.rs`) names the SQL of
-//! every server message, and the fallback's writer transactions after the
-//! fused message are split into the tail's publication (pack, locator,
-//! value rows) and the hint transaction (`binding_hint_block`). Every
-//! message of each is faulted, `Drop` and `HoldKill`.
+//! index: a pass-through tap (`support/verify768_tap.rs`) names the SQL
+//! of every server message, and the fallback's writer transactions after
+//! the fused message are split into the tail's publication (pack,
+//! locator, value rows) and the hint transaction (`binding_hint_block`).
+//! Every step of each (`fault_proxy::steps`, a run's turn of them) is
+//! faulted, `Drop` and `HoldKill`.
 //!
 //! After each faulted Commit the SAME Workspace commits again with no new
 //! change. Checked from fresh sessions:
@@ -33,7 +34,7 @@ use crate::verify768;
 use crate::verify768_tap;
 
 use adversary::{commit, verdict, write, Node, Service, TestStore, Tree, Verdict};
-use fault_proxy::{Fault, FaultProxy, Window};
+use fault_proxy::{steps, Fault, FaultProxy, Window};
 use layerfs_history::CommitId;
 use layerfs_store_service::store::CommitError;
 use std::net::SocketAddr;
@@ -197,6 +198,7 @@ fn check(rig: &Rig, name: &str, run: &Run) {
 struct Fallback {
     tail: Vec<u64>,
     hints: Vec<u64>,
+    log: Vec<(usize, char)>,
     dump: String,
 }
 
@@ -208,7 +210,10 @@ fn fallback(window: &Window, taps: &[Vec<Reply>]) -> Fallback {
     let writer = window.log[refusal].0;
     // The fused message really is the refused one: its first error answers a
     // request of the fused transaction.
-    let mut out = Fallback::default();
+    let mut out = Fallback {
+        log: window.log.clone(),
+        ..Fallback::default()
+    };
     let mut current: Vec<u64> = Vec::new();
     let mut tables = String::new();
     let mut in_tx = false;
@@ -275,17 +280,21 @@ fn clean(rig: &Rig) -> Fallback {
     found
 }
 
-/// Every message of the selected transaction, faulted once each.
-fn sweep(tag: &str, fault: Fault, hints: bool) {
+/// A run's turn of the steps of the tail publication and the hint
+/// transaction, faulted once each.
+fn sweep(tag: &str, fault: Fault) {
     let Some(rig) = rig(tag) else { return };
     let _slot = verify768::sweep_slot();
     let found = clean(&rig);
-    let positions = if hints { &found.hints } else { &found.tail };
+    let mut positions = steps(&found.log, fault);
+    positions.retain(|n| found.tail.contains(n) || found.hints.contains(n));
+    let positions = fault_proxy::turn::this_turn(tag, positions);
     let mut classes = std::collections::BTreeMap::<String, u64>::new();
-    for n in positions {
+    for n in &positions {
         let name = format!("n{n}");
         let outcome = run(&rig, &name, Some((*n, fault)));
         assert!(outcome.window.fired.is_some(), "{name}: the fault fired");
+        fault_proxy::assert_reached(&found.log, &outcome.window.log, *n, &name);
         check(&rig, &name, &outcome);
         let class = format!("{}/{}", short(&outcome.first), short(&outcome.follow));
         println!(
@@ -342,27 +351,15 @@ fn final_checks(rig: &Rig) {
 }
 
 #[test]
-fn tail_publication_lost_reply_keeps_history_exact() {
+fn a_lost_reply_in_the_fallback_keeps_history_exact() {
     adversary::tmp();
-    sweep("v768x_tail_drop", Fault::Drop, false);
+    sweep("v768x_fallback_drop", Fault::Drop);
 }
 
 #[test]
-fn tail_publication_backend_killed_keeps_history_exact() {
+fn a_backend_killed_in_the_fallback_keeps_history_exact() {
     adversary::tmp();
-    sweep("v768x_tail_kill", Fault::HoldKill, false);
-}
-
-#[test]
-fn hint_rows_lost_reply_keeps_history_exact() {
-    adversary::tmp();
-    sweep("v768x_hints_drop", Fault::Drop, true);
-}
-
-#[test]
-fn hint_rows_backend_killed_keeps_history_exact() {
-    adversary::tmp();
-    sweep("v768x_hints_kill", Fault::HoldKill, true);
+    sweep("v768x_fallback_kill", Fault::HoldKill);
 }
 
 /// After a lost reply in the fallback's tail publication (its first message)

@@ -13,7 +13,7 @@
 //! a read uses. Scratch folders are under the build's own temporary folder.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 use layerfs_home::disk::{self, paths, write_record};
-use layerfs_inspect::{FilesRequest, Side, HARD, SOFT};
+use layerfs_inspect::{FilesRequest, Side};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::record::{DaemonRecord, Local, WorkspaceRecord};
 use std::cell::Cell;
@@ -465,6 +465,10 @@ fn names_are_in_byte_order_and_each_kind_is_told_from_its_own_stat() {
 
 #[test]
 fn a_page_past_its_soft_budget_answers_what_it_has_with_reason_deadline() {
+    let name = "files::a_page_past_its_soft_budget_answers_what_it_has_with_reason_deadline";
+    if !crate::shortened::shortened(name, &[crate::SHORT]) {
+        return;
+    }
     let fx = fixture("deadline", me());
     let folder = fx.tmp.join("slow");
     std::fs::create_dir_all(folder.join("m")).unwrap();
@@ -500,19 +504,23 @@ fn a_page_past_its_soft_budget_answers_what_it_has_with_reason_deadline() {
         whole.into_iter().map(|(n, _)| n).collect::<Vec<_>>()
     );
 
-    // through the request's own budget: a request that has used its four
-    // seconds before the walk starts answers no entry, in time, and says
+    // through the request's own budget: a request that has used its soft
+    // budget before the walk starts answers no entry, in time, and says
     // why; its helper ends and frees its permit
     let _turn = crate::permits();
     let asked = disk::with_field(asked, "kind", t("sandbox_files"));
     let (home, request) = (fx.home.clone(), asked.clone());
     let started = Instant::now();
     let late = layerfs_inspect::admit(move |budget| {
-        std::thread::sleep(SOFT + Duration::from_millis(100));
+        std::thread::sleep(crate::SOFT_NOW + Duration::from_millis(100));
         layerfs_inspect::serve(&Side::Home(&home), &request, budget)
     })
     .unwrap();
-    assert!(started.elapsed() < HARD, "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < crate::HARD_NOW,
+        "{:?}",
+        started.elapsed()
+    );
     assert_eq!(
         json(&late),
         r#"{"kind":"folder","entries":[],"next":null,"has_more":true,"reason":"deadline"}"#

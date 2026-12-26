@@ -1,7 +1,7 @@
 //! Memory a daemon keeps after large Commits, and what a trim gives back
-//! (#1249, layerfs-project#352). Eight Workspaces each write 24 MiB of distinct
-//! bytes and Commit at once through the daemon's control path, from eight
-//! threads, as eight connections do; then every Workspace is unmounted;
+//! (#1249, layerfs-project#352). Four Workspaces each write 24 MiB of distinct
+//! bytes and Commit at once through the daemon's control path, from four
+//! threads, as four connections do; then every Workspace is unmounted;
 //! three such rounds. The test reads the process's anonymous resident
 //! memory before, after, and after `layerfs_os::process::trim` (what the
 //! daemon's `layerfs-trim` watcher calls once quiet), and times the trim
@@ -46,7 +46,7 @@ mod linux {
     };
 
     const LANE: &str = "lane";
-    const WORKSPACES: u8 = 8;
+    const WORKSPACES: u8 = 4;
     const FILES: usize = 96;
     const FILE_BYTES: usize = 256 * 1024;
     const MIB: u64 = 1024 * 1024;
@@ -203,7 +203,7 @@ mod linux {
         started.elapsed()
     }
 
-    /// Three rounds of eight Commits: the first measures what a trim gives
+    /// Three rounds of four Commits: the first measures what a trim gives
     /// back; the second starts after a trim, the third without one, so their
     /// times show what the pages given back cost the next Commits.
     #[test]

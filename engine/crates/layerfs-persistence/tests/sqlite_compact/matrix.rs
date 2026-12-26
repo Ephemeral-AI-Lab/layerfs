@@ -1126,7 +1126,7 @@ const MATRIX: [Row; 60] = [
         note: "Owner liveness and Unresolved settlement; machine_stopped and the other-home intent are partial." },
     Row { id: "AC-30", backend: Backend::Both, tier: "E2", status: Status::Partial,
         evidence: &["engine/crates/layerfs-persistence/tests/history/branch_removal.rs#a_live_holder_is_reported_for_branch_and_project_names",
-                    "api/crates/layerfs-api/tests/calls/gc.rs#wrong_kinds_and_unknown_options_are_refused_before_any_effect"],
+                    "api/crates/layerfs-api/tests/calls/table.rs#unknown_calls_and_arguments_are_refused_before_any_effect"],
         note: "Holder detail and refusal codes are named; the full exact-message matrix (AC-55) is partial." },
     Row { id: "AC-31", backend: Backend::Both, tier: "E2", status: Status::Covered,
         evidence: &["api/crates/layerfs-api/tests/calls/log_redaction.rs#path_arguments_are_byte_counts_in_the_call_log",

@@ -318,10 +318,11 @@ python3 -B -m unittest discover -s tools -p 'test_*.py'
   semantics or runtime. Review macros, helpers, dependency and target
   declarations and generated inputs; extend scanners for new shipped formats.
   A package left out of the workspace is not exercised by passing tests.
-- **Test lanes:** [tools/ci_tests.py](../tools/ci_tests.py). Update its `SLOW`
-  list when a test target is renamed, moved or measured at 5 s or more;
-  Linux-only daemon targets and the named API mount targets go to the nightly
-  mount lane. Do not disable discovery. Report exact checks, failures and
+- **Test lanes:** [tools/ci_tests.py](../tools/ci_tests.py): the quick set runs
+  on every change, the slow and mount sets once per new `main`
+  ([when](../docs/develop/test-speed.md#1-two-kinds-of-run)). A new test of
+  0.5 s or more gets a line in `tools/test_seconds.tsv`; Linux-only daemon
+  targets and the named API mount targets go to the nightly mount lane. Do not disable discovery. Report exact checks, failures and
   gaps; a scan or proposal alone establishes no implementation.
 - **Build flags are part of the check.** aarch64 binaries keep the repository
   ARMv8 AEAD inputs (`--cfg aes_armv8 --cfg polyval_armv8 --cfg

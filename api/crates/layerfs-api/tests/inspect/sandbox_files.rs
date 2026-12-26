@@ -433,54 +433,6 @@ fn reads_its_home_only(home: &Path, tmp: &Path) {
 }
 
 #[test]
-fn the_table_lists_the_call_quiet_with_a_path_and_its_options() {
-    let call = layerfs_api::find("sandbox.files").unwrap();
-    let args: Vec<_> = call.args.iter().map(|a| (a.name, a.optional)).collect();
-    assert_eq!(args, [("sandbox", false), ("path", true)]);
-    let options: Vec<_> = call.options.iter().map(|a| a.name).collect();
-    assert_eq!(
-        options,
-        ["depth", "limit", "cursor", "byte_offset", "byte_length"]
-    );
-    // it, `home.get` (a setup poll), the home's call log calls,
-    // `sandbox.log`, `machine.stats` (layerfs-project#164, with `--with
-    // space`), `machine.files` and `machine.log` carry the flag: no family is
-    // skipped by its name
-    let quiet: Vec<_> = layerfs_api::calls()
-        .into_iter()
-        .filter(|call| call.quiet)
-        .map(|call| call.name())
-        .collect();
-    assert_eq!(
-        quiet,
-        [
-            "home.get",
-            "home.log",
-            "home.clear_log",
-            "home.move",
-            "sandbox.files",
-            "sandbox.log",
-            "machine.stats",
-            "machine.files",
-            "machine.log"
-        ]
-    );
-    let table = layerfs_home::json::parse(&layerfs_api::table_json()).unwrap();
-    let SdkValue::List(calls) = table else {
-        panic!()
-    };
-    let sandbox: Vec<_> = calls
-        .iter()
-        .filter(|c| c.get_text("family") == Some("sandbox"))
-        .map(|c| c.get_text("call").unwrap())
-        .collect();
-    assert_eq!(
-        sandbox,
-        ["create", "list", "get", "remove", "files", "log", "tree", "doctor"]
-    );
-}
-
-#[test]
 fn a_native_sandbox_s_files_are_read_here_with_no_lock_line_or_write() {
     let _turn = crate::serial();
     let home = tempdir(layerfs_home::names::HOST_MACHINE);

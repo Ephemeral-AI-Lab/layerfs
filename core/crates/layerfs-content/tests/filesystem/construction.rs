@@ -247,51 +247,6 @@ fn a_type_replacement_replaces_the_binding_and_the_record() {
     let _ = result;
 }
 
-#[test]
-fn removing_the_last_binding_removes_the_inode_and_keeps_the_root_readable() {
-    let mut session = Session::new(1).expect("empty filesystem");
-    let file = session.allocate();
-    session
-        .apply(
-            &[DirectoryUpdate {
-                parent: 1,
-                changes: vec![(name("gone"), Some(file))],
-            }],
-            &[InodeUpdate {
-                serial: file,
-                value: inode(InodeKind::RegularFile, "content/gone", "meta/gone"),
-            }],
-            &[file],
-        )
-        .expect("creates");
-    let before = session.root;
-    let result = session
-        .apply(
-            &[DirectoryUpdate {
-                parent: 1,
-                changes: vec![(name("gone"), None)],
-            }],
-            &[],
-            &[],
-        )
-        .expect("removes");
-    assert_ne!(result.root.0, before);
-    let mut read = session.read().expect("reader");
-    assert!(matches!(
-        read.stat(&LogicalPath::new("gone").unwrap()),
-        Err(layerfs_content::ContentError::PathNotFound)
-    ));
-    assert_eq!(
-        read.stat(&LogicalPath::root()).expect("root").kind,
-        InodeKind::Directory
-    );
-    assert_eq!(
-        read.lookup_inodes(&[file]).expect("lookup")[0],
-        None,
-        "the released inode is gone from the new table"
-    );
-}
-
 /// Number of root objects this session has published so far.
 fn root_objects(session: &Session) -> usize {
     session

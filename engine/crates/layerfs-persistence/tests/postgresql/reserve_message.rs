@@ -8,7 +8,7 @@
 //!   count of zero is `InvalidInput`.
 //! * Once prepared, a reservation is one round trip and one committed
 //!   write, with no prepare.
-//! * A dropped connection and a killed backend at every server message of
+//! * A dropped connection and a killed backend at every reply ([`steps`]) of
 //!   one reservation: the scope advanced by the whole range or not at all;
 //!   a success names exactly the range taken; a dropped reply answers
 //!   `UnknownOutcome`; no reconnect or replay; no barrier key left; the
@@ -20,7 +20,9 @@ use crate::support;
 use layerfs_history::*;
 use layerfs_persistence::{PostgresHandles, PostgresSelection, SqlWork};
 use std::time::{Duration, Instant};
-use support::pg::fault_proxy::{Fault, FaultProxy};
+use support::pg::fault_proxy::{
+    assert_reached, flight, steps, this_turn, Fault, FaultProxy, Window,
+};
 use support::pg::{url, Schema};
 use support::root;
 
@@ -137,13 +139,13 @@ fn wait_gone(schema: &Schema, pid: i32) {
 }
 
 /// One reservation of 4 through the proxy with `damage`: its answer, the
-/// high-water before and after, and the messages it caused.
+/// high-water before and after, and what the proxy saw of it.
 fn sample(
     schema: &Schema,
     proxy: &FaultProxy,
     proxied: &str,
     damage: Option<(u64, Fault)>,
-) -> (HistoryResult<(u64, u64)>, i64, i64, u64) {
+) -> (HistoryResult<(u64, u64)>, i64, i64, Window) {
     let selection = PostgresSelection::new(proxied, &schema.name);
     let handles = PostgresHandles::open_writable(&selection, BINDING, CURSOR).unwrap();
     handles.storage.prepare_sdk_writes().unwrap();
@@ -167,7 +169,7 @@ fn sample(
     }
     drop(handles);
     let after = row(schema, 1).map_or(0, |(highwater, _)| highwater);
-    (answer, before, after, window.seen)
+    (answer, before, after, window)
 }
 
 fn sweep(tag: &str, fault: Fault) {
@@ -175,11 +177,12 @@ fn sweep(tag: &str, fault: Fault) {
     let (proxy, proxied) = FaultProxy::start(&url);
     let schema = Schema::new(url, tag);
     drop(schema.create(BINDING, CURSOR));
-    let (answer, before, after, seen) = sample(&schema, &proxy, &proxied, None);
+    let (answer, before, after, clean) = sample(&schema, &proxy, &proxied, None);
     assert_eq!((answer, before, after), (Ok((1, 4)), 0, 4));
-    eprintln!("reserve_clean_messages {seen}");
-    for at in 0..seen {
-        let (answer, before, after, _) = sample(&schema, &proxy, &proxied, Some((at, fault)));
+    eprintln!("reserve_clean_messages {}", flight(&clean.log));
+    for at in this_turn(tag, steps(&clean.log, fault)) {
+        let (answer, before, after, run) = sample(&schema, &proxy, &proxied, Some((at, fault)));
+        assert_reached(&clean.log, &run.log, at, "the reservation");
         eprintln!("reserve {fault:?} at {at}: {answer:?}, highwater {before} -> {after}");
         match answer {
             Ok(range) => assert_eq!((range, after), (((before + 1) as u64, 4), before + 4)),
@@ -202,7 +205,7 @@ fn sweep(tag: &str, fault: Fault) {
     schema.drop_schema();
 }
 
-/// The open's prepare flight with `fault` at every server message, on a
+/// The open's prepare flight with `fault` at every reply ([`steps`]), on a
 /// writer that reopens (as the Store service's): the flight answers
 /// success or `Unknown` (the session quarantined, nothing resent), and the
 /// next reservation on the same handles is answered, after one reopen
@@ -221,11 +224,11 @@ fn prepare_sweep(tag: &str, fault: Fault) {
     let handles = open();
     proxy.arm(None);
     handles.storage.prepare_sdk_writes().unwrap();
-    let seen = proxy.disarm().seen;
+    let clean = proxy.disarm().log;
     drop(handles);
-    eprintln!("prepare_clean_messages {seen}");
+    eprintln!("prepare_clean_messages {}", flight(&clean));
     let mut next = 1;
-    for at in 0..seen {
+    for at in this_turn(tag, steps(&clean, fault)) {
         let handles = open();
         let connections = proxy.pids().len();
         proxy.arm(Some((at, fault)));
@@ -233,6 +236,7 @@ fn prepare_sweep(tag: &str, fault: Fault) {
         let window = proxy.disarm();
         assert_eq!(proxy.pids().len(), connections, "no reconnect or replay");
         let fired = window.fired.as_ref().expect("the armed fault fired");
+        assert_reached(&clean, &window.log, at, "the prepare flight");
         if fault == Fault::Drop {
             assert!(prepared.is_err(), "message {at}: a lost reply");
         }

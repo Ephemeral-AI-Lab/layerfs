@@ -160,7 +160,16 @@ fn a_lookup_after_the_held_check_defers_the_install_to_the_next_commit() {
         looker.join().unwrap();
         seen.recv_timeout(Duration::from_secs(5)).unwrap();
         match first {
-            Ok(_) => merged += 1,
+            Ok(_) => {
+                merged += 1;
+                // Merged and installed: the view is the merge at once.
+                assert_eq!(fs::metadata(&target).unwrap().len(), 19, "round {n}");
+                same_bytes(
+                    &fs::read(&target).unwrap(),
+                    b"base\nmerged-append\n",
+                    &format!("round {n}, at once"),
+                );
+            }
             Err(Failure::Commit(failed)) => {
                 assert!(
                     matches!(failed.error, CommitError::LiveConflict { .. }),

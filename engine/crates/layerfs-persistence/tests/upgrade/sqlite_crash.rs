@@ -1,7 +1,11 @@
 //! G and J for SQLite `store upgrade` (#804 §11): the upgrade runs in a
 //! separate process that stops at the test failpoint after statement `n`
-//! (every statement from `BEGIN` to `COMMIT`), reports on the crash gate and
-//! is SIGKILLed there: no Drop, no ROLLBACK and no close runs. The Store is
+//! (`BEGIN`, the last statement of each step, `COMMIT`), reports on the crash
+//! gate and is SIGKILLed there: no Drop, no ROLLBACK and no close runs. All is
+//! one transaction, and a statement that ended it early would leave its commit
+//! frame in the WAL for the next stop to find; `sqlite.rs` stops after every
+//! statement (`a_failpoint_after_each_statement_before_commit_rolls_back`),
+//! with a rollback in place of the kill. The Store is
 //! then wholly old (before COMMIT) or wholly new (after it), its format
 //! read says which, and a re-run converges. At the stop after COMMIT and
 //! before the checkpoint the WAL holds exactly one commit frame: the
@@ -24,15 +28,15 @@ const STORE_ENV: &str = "LAYERFS_UPGRADE_CRASH_STORE";
 const FAILPOINT_ENV: &str = "LAYERFS_UPGRADE_CRASH_FAILPOINT";
 const GATE_ENV: &str = "LAYERFS_UPGRADE_CRASH_GATE";
 
-/// One fixture's sweep parameters: the statements its chain runs from
-/// `BEGIN IMMEDIATE` to `COMMIT` and the `(user_version, schema)` before
-/// and after it. Step 2 -> 3 is eleven statements, step 3 -> 4 ten, step
+/// One fixture's sweep parameters: the statements it is killed after, of
+/// those its chain runs from `BEGIN IMMEDIATE` (1) to `COMMIT` (the last), and
+/// the `(user_version, schema)` before and after it. Step 2 -> 3 is eleven statements, step 3 -> 4 ten, step
 /// 4 -> 5 ten (the rename, then the same version record as the steps
 /// before it).
 struct Sweep {
     variant: &'static str,
     folder: &'static str,
-    statements: u32,
+    kills: &'static [u32],
     old: (i64, i64),
     new: (i64, i64),
 }
@@ -43,28 +47,28 @@ const SWEEPS: [Sweep; 4] = [
     Sweep {
         variant: "d",
         folder: "sqlite/v2",
-        statements: 33,
+        kills: &[1, 12, 22, 32, 33],
         old: (42, 2),
         new: (102, 5),
     },
     Sweep {
         variant: "d-appended",
         folder: "sqlite/v2/d-appended",
-        statements: 33,
+        kills: &[1, 12, 22, 32, 33],
         old: (42, 2),
         new: (102, 5),
     },
     Sweep {
         variant: "4",
         folder: "sqlite/v4",
-        statements: 12,
+        kills: &[1, 11, 12],
         old: (82, 4),
         new: (102, 5),
     },
     Sweep {
         variant: "4-upgraded",
         folder: "sqlite/v4/4-upgraded",
-        statements: 12,
+        kills: &[1, 11, 12],
         old: (82, 4),
         new: (102, 5),
     },
@@ -192,7 +196,7 @@ fn kill_at(store: &Path, n: u32) -> (usize, usize) {
 }
 
 #[test]
-fn killed_after_every_statement_the_store_is_wholly_old_or_new_and_a_rerun_converges() {
+fn killed_within_the_upgrade_the_store_is_wholly_old_or_new_and_a_rerun_converges() {
     for sweep in SWEEPS {
         crash_sweep(&sweep);
     }
@@ -202,11 +206,11 @@ fn crash_sweep(sweep: &Sweep) {
     let variant = sweep.variant;
     let temp = Temp::new("upgrade-crash-heads");
     let heads = read_heads(&sqlite_fixture_copy(temp.path(), sweep.folder)).unwrap();
-    for n in 1..=sweep.statements {
+    for &n in sweep.kills {
         let temp = Temp::new("upgrade-crash");
         let store = sqlite_fixture_copy(temp.path(), sweep.folder);
         let (frames, commits) = kill_at(&store, n);
-        let committed = n == sweep.statements;
+        let committed = Some(&n) == sweep.kills.last();
         // J: the upgrade's one write transaction is one WAL commit frame.
         assert_eq!(
             commits,

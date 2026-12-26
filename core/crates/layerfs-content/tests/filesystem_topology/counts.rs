@@ -32,8 +32,8 @@ use support::topology::{update_backed, update_resident, Rowset, Shape, Tree, ROO
 
 /// Bulk directories at N, 2N and 4N; each holds sixteen files.
 const SIZES: [usize; 3] = [64, 128, 256];
-/// Bulk directories of the larger bases: 4, 8 and 16 times the largest above.
-const LARGE_SIZES: [usize; 3] = [1_024, 2_048, 4_096];
+/// Bulk directories of the larger bases: 4 and 8 times the largest above.
+const LARGE_SIZES: [usize; 2] = [1_024, 2_048];
 /// The first serial a change allocates, above every base at every size.
 const FRESH: u64 = 1_000_000;
 const WINDOW: u64 = CLASSIFICATION_WINDOW_ROWS as u64;

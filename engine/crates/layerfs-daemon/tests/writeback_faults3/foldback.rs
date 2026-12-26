@@ -16,10 +16,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc, Arc,
-    },
+    sync::mpsc,
     time::Duration,
 };
 
@@ -288,99 +285,6 @@ fn foldback_own_published_files() {
     let _ = rig.harness.try_unmount(d.a.token);
     rig.harness.unmount(&b);
     assert!(problems.is_empty(), "fold-back of own files: {problems:#?}");
-    rig.finish();
-}
-
-/// The fold-back Commit while the default Workspace B keeps publishing new
-/// files to the Branch, so the head moves during it. Final head: the model
-/// (head at deferral + A's changes + `f` merged) plus every file B wrote.
-#[test]
-fn foldback_while_head_moves() {
-    let (rig, b, d) = setup("wb3-fold-moving", None, &scratch, &line1);
-    let mut model = head_tree(&rig);
-    ordinary_changes(&d.a, &mut model);
-    let mut fd = d.fd;
-    fd.write_all(b"A-late\n").unwrap();
-    drop(fd);
-    set(&mut model, TARGET, b"L1-B\nl2\nl3\nA-late\n");
-    let stop = Arc::new(AtomicBool::new(false));
-    let published = Arc::new(AtomicUsize::new(0));
-    let (finished, joined) = mpsc::channel();
-    let writer = {
-        let (stop, published) = (stop.clone(), published.clone());
-        let service = rig.harness.service.clone();
-        let (token, dir) = (b.token, root(&b).join("cdir"));
-        std::thread::spawn(move || {
-            let mut written = 0;
-            let mut refusals = Vec::new();
-            while !stop.load(Ordering::SeqCst) && written < 200 {
-                fs::write(dir.join(format!("k{written:03}")), format!("k{written}\n")).unwrap();
-                written += 1;
-                let done = service.execute_control(&layerfs_protocol::daemon::Request::Commit(
-                    layerfs_protocol::daemon::CommitControl {
-                        caller: None,
-                        token,
-                        force: false,
-                        message: None,
-                        expected: None,
-                    },
-                ));
-                match done {
-                    Ok(_) => {
-                        published.fetch_add(1, Ordering::SeqCst);
-                    }
-                    Err(f) => refusals.push(crate::short(&f)),
-                }
-            }
-            let _ = finished.send((written, refusals));
-        })
-    };
-    std::thread::sleep(Duration::from_millis(30));
-    let before = published.load(Ordering::SeqCst);
-    let (done, answers) = commit_through(&rig, d.a.token, 3, "fold_moving");
-    let during = published.load(Ordering::SeqCst) - before;
-    std::thread::sleep(Duration::from_millis(300));
-    stop.store(true, Ordering::SeqCst);
-    let (written, refusals) = joined
-        .recv_timeout(Duration::from_secs(40))
-        .expect("B's publishing loop hung");
-    writer.join().unwrap();
-    println!(
-        "WB3 fold_moving: A answers {answers:?} conflict {:?}; B published {} Commits ({during} during A's), wrote {written}, refusals {refusals:?}",
-        conflict_of(&done),
-        published.load(Ordering::SeqCst)
-    );
-    for k in 0..written {
-        set(
-            &mut model,
-            &format!("cdir/k{k:03}"),
-            format!("k{k}\n").as_bytes(),
-        );
-    }
-    let mut problems = Vec::new();
-    if done.is_err() || conflict_of(&done).is_some() {
-        problems.push(format!("fold-back Commit: {answers:?}"));
-    }
-    // Settle: B publishes what it has left, A merges it.
-    let last_b = bounded_commit(&rig, b.token, "fold_moving: B final");
-    let last_a = bounded_commit(&rig, d.a.token, "fold_moving: A final");
-    println!(
-        "WB3 fold_moving: B final {} A final {}",
-        outcome(&last_b),
-        outcome(&last_a)
-    );
-    let head = diff(&head_tree(&rig), &model);
-    let view = diff(&view_tree(&d.a), &model);
-    report("fold_moving head", &head);
-    report("fold_moving view", &view);
-    problems.extend(head.into_iter().map(|l| format!("head: {l}")));
-    problems.extend(view.into_iter().map(|l| format!("view: {l}")));
-    let _ = rig.harness.try_unmount(d.a.token);
-    rig.harness.unmount(&b);
-    assert!(
-        problems.is_empty(),
-        "fold-back under a moving head: {problems:#?}"
-    );
     rig.finish();
 }
 

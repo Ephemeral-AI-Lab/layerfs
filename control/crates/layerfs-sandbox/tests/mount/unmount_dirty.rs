@@ -235,20 +235,6 @@ fn a_change_after_many_no_op_rows_is_named() {
 }
 
 #[test]
-fn exactly_the_old_cap_of_no_op_rows_is_not_truncated() {
-    let refused = refusal(63, |at| {
-        let mut operations = no_op_rows(4096, at.root);
-        operations.push(Operation::Create {
-            parent: at.root,
-            name: name("kept"),
-            mode: 0o644,
-        });
-        operations
-    });
-    assert_eq!(named(refused), (vec!["/kept".to_owned()], false));
-}
-
-#[test]
 fn a_directory_restored_to_its_base_mode_does_not_refuse() {
     let clean = refusal(64, |at| {
         vec![

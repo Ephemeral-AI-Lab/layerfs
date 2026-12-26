@@ -31,7 +31,7 @@ fn run(model: &mut Model, script: &str) {
 /// a rule decided and for which side.
 pub(super) fn line(pool: &Pool, outcome: &MergeOutcome) -> String {
     let mut shown = Vec::new();
-    for entry in dump(pool, outcome.root).into_iter().skip(1) {
+    for entry in dump(pool, outcome.root).iter().skip(1) {
         let parts: Vec<&str> = entry.splitn(6, ' ').collect();
         let [path, kind, mode, _time, _form, body] = parts[..] else {
             panic!("{entry}");

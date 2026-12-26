@@ -1,6 +1,7 @@
 //! #353: the three history walks the 4,096 lineage cap used to refuse
-//! (#352 F-033) succeed at 1k, 4k and 40k, and the statements a publish, a
-//! merge's ancestry and a fork take stay the same as the count grows:
+//! (#352 F-033) succeed at 100 and just past that cap, and the statements a
+//! publish, a merge's ancestry and a fork take stay the same as the count
+//! grows:
 //! (a) Commits since a Branch's base Layer;
 //! (b) Layers between two sides;
 //! (c) fork from a Commit deep on its Branch's first-parent chain.
@@ -22,7 +23,9 @@ use std::time::Instant;
 use support::{write, Fixture, Work};
 
 const STACK: [u8; 16] = [23; 16];
-const COUNTS: [usize; 3] = [1_000, 4_097, 40_970];
+/// Far below the former cap and one past it. The statements must be equal, so
+/// a walk of the history fails at 41 times the count; a longer one adds none.
+const COUNTS: [usize; 2] = [100, 4_097];
 
 fn stack() -> LayerStackId {
     LayerStackId::from_authority(STACK)

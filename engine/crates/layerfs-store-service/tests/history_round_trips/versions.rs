@@ -173,7 +173,7 @@ fn root_of(service: &StoreService, reply: &SdkValue) -> Vec<u8> {
 /// How a test damages the Store: the location row of one object, the
 /// bytes of the pack that holds it after its directory (a refused pack,
 /// #818 M3 review), or that whole pack row.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Damage {
     Location,
     PackBody,
@@ -182,13 +182,20 @@ enum Damage {
 
 /// `/hist/kept.txt` written once, then 20 Commits that change only
 /// `/hist/a.txt` (one line, new each time); then the tree root of the 10th
-/// Commit from the head is damaged as `damage` says. Blame of `a.txt` and a
-/// one-item revision page stop at the head's parent, before it, and answer
-/// as before; blame of `kept.txt` walks every version, reaches it and
-/// refuses as before; each with the product's windows and walked alone.
-fn damaged_version(label: &str, damage: Damage) {
+/// Commit from the head is damaged, in each way in turn and undone after it.
+/// Blame of `a.txt` and a one-item revision page stop at the head's parent,
+/// before it, and answer as before; blame of `kept.txt` walks every version,
+/// reaches it and refuses as before; each with the product's windows and
+/// walked alone.
+///
+/// With the pack row gone (#818 M3 review), the per-object demand's locate
+/// (`locate_chains_each`) gives each object located in it that object's own
+/// `Io(Malformed)`, the refusal its lone locate meets, and the rest of the
+/// window is read: the window refuses only where the lone walk does.
+#[test]
+fn a_damaged_version_refuses_only_where_the_walk_reaches_it() {
     let _turn = rt::postgresql_turn();
-    let Some(mut store) = Store::postgresql(label) else {
+    let Some(mut store) = Store::postgresql("versions_damage_rh") else {
         return;
     };
     let source = store.dir.join("source");
@@ -219,88 +226,101 @@ fn damaged_version(label: &str, damage: Damage) {
     opened.stop();
     let damaged = roots[roots.len() - 10].clone();
     let mut admin = postgres::Client::connect(&store.url, postgres::NoTls).unwrap();
+    // A published pack is immutable and its locations reference it: the test
+    // lifts both guards for its own session.
     admin
-        .batch_execute(&format!("SET search_path TO {}", store.schema))
+        .batch_execute(&format!(
+            "SET search_path TO {}; SET session_replication_role = replica",
+            store.schema
+        ))
         .unwrap();
-    match damage {
-        Damage::Location => {
-            let removed = admin
-                .execute(
-                    "DELETE FROM object_location WHERE object_id = $1",
-                    &[&damaged],
-                )
-                .unwrap();
-            assert_eq!(removed, 1, "the damaged root's location");
-        }
-        Damage::PackBody | Damage::Pack => {
-            // A published pack is immutable and its locations reference it:
-            // the test lifts both guards for its own session.
-            let pack: i64 = admin
-                .query_one(
-                    "SELECT pack_id FROM object_location WHERE object_id = $1",
-                    &[&damaged],
-                )
-                .unwrap()
-                .get(0);
-            admin
-                .batch_execute("SET session_replication_role = replica")
-                .unwrap();
-            let changed = match damage {
-                // Every byte after the pack's directory becomes 0xff; the
-                // row keeps its length and directory.
-                Damage::PackBody => admin.execute(
-                    "UPDATE pack SET body = directory || decode(repeat('ff', \
-                     (length - octet_length(directory))::int), 'hex') \
-                     WHERE pack_id = $1",
-                    &[&pack],
-                ),
-                _ => admin.execute("DELETE FROM pack WHERE pack_id = $1", &[&pack]),
-            }
-            .unwrap();
-            assert_eq!(changed, 1, "the damaged root's pack");
-        }
+    let pack: i64 = admin
+        .query_one(
+            "SELECT pack_id FROM object_location WHERE object_id = $1",
+            &[&damaged],
+        )
+        .unwrap()
+        .get(0);
+    admin
+        .batch_execute(
+            "CREATE TEMP TABLE kept_object_location (LIKE object_location); \
+             CREATE TEMP TABLE kept_pack (LIKE pack)",
+        )
+        .unwrap();
+    let mut row = |sql: &str, damage: Damage| {
+        let location = matches!(damage, Damage::Location);
+        let (table, named) = match location {
+            true => ("object_location", "object_id = $1"),
+            false => ("pack", "pack_id = $1"),
+        };
+        let sql = sql.replace("TABLE", table).replace("NAMED", named);
+        let changed = match location {
+            true => admin.execute(&sql, &[&damaged]),
+            false => admin.execute(&sql, &[&pack]),
+        };
+        changed.unwrap()
+    };
+    for damage in [Damage::Location, Damage::PackBody, Damage::Pack] {
+        let kept = row(
+            "INSERT INTO kept_TABLE SELECT * FROM TABLE WHERE NAMED",
+            damage,
+        );
+        assert_eq!(kept, 1, "{damage:?}: the damaged root's row");
+        let changed = match damage {
+            // Every byte after the pack's directory becomes 0xff; the row
+            // keeps its length and directory.
+            Damage::PackBody => row(
+                "UPDATE pack SET body = directory || decode(repeat('ff', \
+                 (length - octet_length(directory))::int), 'hex') WHERE NAMED",
+                damage,
+            ),
+            Damage::Location | Damage::Pack => row("DELETE FROM TABLE WHERE NAMED", damage),
+        };
+        assert_eq!(changed, 1, "{damage:?}: the damage");
+        stops_before(&store, damage);
+        row("DELETE FROM TABLE WHERE NAMED", damage);
+        let back = row(
+            "INSERT INTO TABLE SELECT * FROM kept_TABLE WHERE NAMED",
+            damage,
+        );
+        assert_eq!(back, 1, "{damage:?}: the row put back");
+        row("DELETE FROM kept_TABLE WHERE NAMED", damage);
     }
+}
 
-    let opened = store.open("damaged");
+/// The calls that end before the damaged version answer, and those that
+/// reach it refuse.
+fn stops_before(store: &Store, damage: Damage) {
+    let opened = store.open(&format!("damaged-{damage:?}"));
     let service = &opened.service;
     let a = "/hist/a.txt";
     let answer = alike("blame stops before", |b| blame(service, rt::BRANCH, a, b));
     assert!(
         answer.is_ok(),
-        "the walk stops before the damage: {answer:?}"
+        "{damage:?}: the walk stops before the damage: {answer:?}"
     );
     let page = alike("revision stops before", |b| {
         revisions(service, rt::BRANCH, a, Some(1), b)
     });
-    assert!(page.is_ok(), "the page ends before the damage: {page:?}");
+    assert!(
+        page.is_ok(),
+        "{damage:?}: the page ends before the damage: {page:?}"
+    );
     let reached = alike("blame reaches it", |b| {
         blame(service, rt::BRANCH, "/hist/kept.txt", b)
     });
-    assert!(reached.is_err(), "the walk reaches the damage: {reached:?}");
+    assert!(
+        reached.is_err(),
+        "{damage:?}: the walk reaches the damage: {reached:?}"
+    );
     let listed = alike("revision reaches it", |b| {
         revisions(service, rt::BRANCH, "/hist/kept.txt", None, b)
     });
-    assert!(listed.is_err(), "the list reaches the damage: {listed:?}");
+    assert!(
+        listed.is_err(),
+        "{damage:?}: the list reaches the damage: {listed:?}"
+    );
     opened.stop();
-}
-
-#[test]
-fn a_damaged_version_refuses_only_where_the_walk_reaches_it() {
-    damaged_version("versions_damage_rh", Damage::Location);
-}
-
-#[test]
-fn a_damaged_pack_refuses_only_where_the_walk_reaches_it() {
-    damaged_version("versions_pack_body_rh", Damage::PackBody);
-}
-
-/// With the pack row gone (#818 M3 review), the per-object demand's locate
-/// (`locate_chains_each`) gives each object located in it that object's own
-/// `Io(Malformed)`, the refusal its lone locate meets, and the rest of the
-/// window is read: the window refuses only where the lone walk does.
-#[test]
-fn a_missing_pack_refuses_only_where_the_walk_reaches_it() {
-    damaged_version("versions_pack_rh", Damage::Pack);
 }
 
 /// The object id of `file`'s content in the tree of the Commit a `file.write`

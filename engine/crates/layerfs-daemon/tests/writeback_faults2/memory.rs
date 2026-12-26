@@ -66,31 +66,6 @@ fn rss_after_20k_lookups_writeback_vs_default() {
         "WB2 memory: default {before_default} -> {after_default} KiB (delta {default_delta}); writeback {before_writeback} -> {after_writeback} KiB (delta {writeback_delta}, lookups {took:?}); extra {} KiB",
         writeback_delta - default_delta
     );
-    // A second pass on each (the dentries are cached).
-    for (label, ready) in [("default", &default), ("writeback", &writeback)] {
-        let again = vm_rss_kib();
-        look_up_all(root(ready));
-        println!(
-            "WB2 memory: {label} second pass {again} -> {} KiB",
-            vm_rss_kib()
-        );
-    }
-    // A third mount of each kind, writeback first this time.
-    let writeback2 = rig.mount_writeback(3);
-    let w0 = vm_rss_kib();
-    look_up_all(root(&writeback2));
-    let w1 = vm_rss_kib();
-    rig.harness.unmount(&writeback2);
-    let default2 = rig.mount(4);
-    let d0 = vm_rss_kib();
-    look_up_all(root(&default2));
-    let d1 = vm_rss_kib();
-    rig.harness.unmount(&default2);
-    println!(
-        "WB2 memory: reversed order: writeback {w0} -> {w1} (delta {}), default {d0} -> {d1} (delta {})",
-        w1 as i64 - w0 as i64,
-        d1 as i64 - d0 as i64
-    );
     rig.harness.unmount(&default);
     rig.harness.unmount(&writeback);
     rig.harness.unmount(&warm);

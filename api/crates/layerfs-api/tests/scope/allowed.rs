@@ -1,7 +1,7 @@
 //! The call fixes of the #533 review (group calls): a folder scope bound to
 //! its project allows only the calls it covers; `commit.get` pages to the
-//! end; `branch.get` and `commit.get` keep 1.1.0's `NoSuch*` codes; a
-//! scoped `branch.list` lists its namespace's Branches past every other.
+//! end; `branch.get` and `commit.get` keep 1.1.0's `NoSuch*` codes.
+//! `branch_list_pages.rs` has the scoped `branch.list`.
 use layerfs_api::home::{self, paths, write_record};
 use layerfs_api::Scope;
 use layerfs_protocol::sdk::SdkValue;
@@ -55,44 +55,12 @@ fn ok(home: &Path, name: &str, args: &[(&str, SdkValue)]) -> SdkValue {
     call(home, None, name, args).unwrap_or_else(|e| panic!("{name}: {e:?}"))
 }
 
-fn items(value: &SdkValue) -> Vec<SdkValue> {
-    match value.get("items") {
-        Some(SdkValue::List(items)) => items.clone(),
-        other => panic!("no items: {other:?}"),
-    }
-}
-
-fn names(value: &SdkValue) -> Vec<String> {
-    items(value)
-        .iter()
-        .map(|i| i.get_text("branch").unwrap().to_owned())
-        .collect()
-}
-
 fn scope(project: &str, branch: Option<&str>) -> Scope {
     let mut fields = vec![("project", t(project)), ("folder", t("/web"))];
     if let Some(branch) = branch {
         fields.push(("branch", t(branch)));
     }
     Scope::parse(&map(&fields)).unwrap()
-}
-
-/// A home with Store `shop` and project `shop/api` Inited from a folder.
-fn project() -> (PathBuf, PathBuf) {
-    let home = tempdir("home");
-    home::open(&home).unwrap();
-    let folder = tempdir("folder");
-    std::fs::write(folder.join("README.md"), "hello\n").unwrap();
-    ok(&home, "store.create", &[("name", t("shop"))]);
-    ok(
-        &home,
-        "project.init",
-        &[
-            ("project", t("shop/api")),
-            ("folder", t(&folder.display().to_string())),
-        ],
-    );
-    (home, folder)
 }
 
 #[test]
@@ -340,60 +308,4 @@ fn a_scoped_workspace_call_needs_a_workspace_of_its_project() {
     );
     assert!(refused.unwrap_err().1.contains("out of scope: project"));
     std::fs::remove_dir_all(home).unwrap();
-}
-
-/// The `next_cursor` of a page: absent from the short form when there is
-/// no next page.
-fn next_cursor(value: &SdkValue) -> Option<String> {
-    value.get_text("next_cursor").map(str::to_owned)
-}
-
-#[test]
-fn a_scoped_branch_list_pages_its_namespace_past_every_other() {
-    let (home, folder) = project();
-    let p = || ("project", t("shop/api"));
-    // Branches that sort before the namespace fill the first page
-    for n in 0..120 {
-        ok(
-            &home,
-            "branch.fork",
-            &[p(), ("name", t(&format!("a.{n:03}"))), ("from", t("main"))],
-        );
-    }
-    for name in ["agent.x", "agent.y"] {
-        ok(
-            &home,
-            "branch.fork",
-            &[p(), ("name", t(name)), ("from", t("main"))],
-        );
-    }
-    let first = ok(&home, "branch.list", &[p()]);
-    assert!(
-        !names(&first).iter().any(|n| n.starts_with("agent.")),
-        "the namespace is past the first page"
-    );
-    let scoped = scope("shop/api", Some("agent"));
-    let all = call(&home, Some(&scoped), "branch.list", &[p()]).unwrap();
-    assert_eq!(names(&all), ["x", "y"]);
-    assert_eq!(next_cursor(&all), None);
-    let one = call(
-        &home,
-        Some(&scoped),
-        "branch.list",
-        &[p(), ("limit", SdkValue::Int(1))],
-    )
-    .unwrap();
-    assert_eq!(names(&one), ["x"]);
-    let cursor = next_cursor(&one).expect("a next page");
-    let next = call(
-        &home,
-        Some(&scoped),
-        "branch.list",
-        &[p(), ("limit", SdkValue::Int(1)), ("cursor", t(&cursor))],
-    )
-    .unwrap();
-    assert_eq!(names(&next), ["y"]);
-    assert_eq!(next_cursor(&next), None);
-    std::fs::remove_dir_all(home).unwrap();
-    std::fs::remove_dir_all(folder).unwrap();
 }

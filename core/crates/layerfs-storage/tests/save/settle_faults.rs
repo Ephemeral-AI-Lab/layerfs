@@ -144,7 +144,7 @@ fn damage(store: &MemoryMetadata, id: ObjectId) {
 }
 fn page(nth: u64, at: u64) -> FinalizedObject {
     let nth = nth as usize;
-    let mut bytes = support::noise(2_000 * (nth + 1)).split_off(2_000 * nth);
+    let mut bytes = support::noise_at(2_000 * nth, 2_000);
     for edit in 0..at as usize {
         bytes[100 + edit * 90..][..8].copy_from_slice(&(edit as u64 + 1).to_le_bytes());
     }
@@ -187,8 +187,13 @@ struct Case {
     /// Version 9, made on `x`.
     y: FinalizedObject,
 }
-fn case(made: Made, tail: bool, left: usize, damaged: bool) -> Case {
-    let store = empty();
+/// What the Saves of a [`Case`] store, the same at every fault.
+struct Objects {
+    theirs: Vec<FinalizedObject>,
+    ours: Vec<FinalizedObject>,
+    y: FinalizedObject,
+}
+fn objects(made: Made, tail: bool) -> Objects {
     let x = made(0, 8);
     let mut theirs = vec![made(0, 0)];
     for at in 1..=8 {
@@ -202,9 +207,14 @@ fn case(made: Made, tail: bool, left: usize, damaged: bool) -> Case {
         ours.push(y.clone());
         ours.extend(payloads(34, 40));
     }
+    Objects { theirs, ours, y }
+}
+fn case(objects: &Objects, left: usize, damaged: bool) -> Case {
+    let store = empty();
+    let Objects { theirs, ours, y } = objects;
     let plan = Arc::new(Mutex::new(Plan {
-        theirs,
-        target: Some(x.id()),
+        theirs: theirs.clone(),
+        target: Some(ours[0].id()),
         damaged,
         left,
         ..Plan::default()
@@ -219,8 +229,8 @@ fn case(made: Made, tail: bool, left: usize, damaged: bool) -> Case {
         store,
         storage,
         plan,
-        ours,
-        y,
+        ours: ours.clone(),
+        y: y.clone(),
     }
 }
 fn run(storage: &Storage, tail: bool, objects: &[FinalizedObject]) -> Result<u64, String> {
@@ -241,14 +251,20 @@ fn run(storage: &Storage, tail: bool, objects: &[FinalizedObject]) -> Result<u64
 }
 
 /// Whether read `nth` after the loss was reached.
-fn fails(made: Made, tail: bool, carried: bool, nth: usize) -> Option<(&'static str, String)> {
+fn fails(
+    objects: &Objects,
+    last: &FinalizedObject,
+    tail: bool,
+    carried: bool,
+    nth: usize,
+) -> Option<(&'static str, String)> {
     let Case {
         store,
         storage,
         plan,
         mut ours,
         y,
-    } = case(made, tail, nth, false);
+    } = case(objects, nth, false);
     let _carry = carried.then(|| storage.carrying_pages());
     let first = run(&storage, tail, &ours);
     let failed = plan.lock().unwrap().failed;
@@ -264,7 +280,7 @@ fn fails(made: Made, tail: bool, carried: bool, nth: usize) -> Option<(&'static 
     }
     // The same handle, and a page on the one that lost.
     ours.push(y);
-    ours.push(on(made(0, 10), &made(0, 9)));
+    ours.push(last.clone());
     run(&storage, tail, &ours)
         .unwrap_or_else(|error| panic!("read {nth} {failed:?} {first:?}, again: {error}"));
     all_read_back(&store, &ours);
@@ -279,9 +295,11 @@ fn fails(made: Made, tail: bool, carried: bool, nth: usize) -> Option<(&'static 
 }
 
 fn sweep(made: Made, tail: bool) {
+    let objects = objects(made, tail);
+    let last = on(made(0, 10), &objects.y);
     for carried in [false, true] {
         let mut nth = 0;
-        while let Some((what, how)) = fails(made, tail, carried, nth) {
+        while let Some((what, how)) = fails(&objects, &last, tail, carried, nth) {
             println!("FAULT tail {tail} carried {carried} read {nth} {what}: {how}");
             nth += 1;
             assert!(nth < 400);
@@ -312,7 +330,7 @@ fn an_inode_leaf_in_a_tail() {
 fn a_damaged_winner_refuses(made: Made) {
     for tail in [false, true] {
         // No read fails here.
-        let case = case(made, tail, usize::MAX, true);
+        let case = case(&objects(made, tail), usize::MAX, true);
         let ended = run(&case.storage, tail, &case.ours);
         println!("DAMAGED tail {tail}: {ended:?}");
         assert!(

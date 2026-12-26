@@ -1,12 +1,13 @@
 //! The fault sweep the `mount_fault_*` binaries run (#768 step B and C):
 //! one Workspace mount, or one unmount, on PostgreSQL through
 //! [`FaultProxy`], first clean (to count the `K` server messages of its
-//! flight), then once per message `N` in `0..K` with one fault injected at
-//! `N`. Each run has its own Branch and its own Store service dialing
-//! through the proxy; before the armed call the service has prefilled its
-//! idle reader and mounted and unmounted once, so the armed mount is a
-//! repeated mount (the writer's snapshot read and its admission message)
-//! and the armed unmount is the owner's release.
+//! flight), then once per message `N` that `fault_proxy::steps` picks of them,
+//! with one fault injected at `N`; every faulted run is checked to send the
+//! clean run's messages up to `N`. Each run has its own Branch and its own
+//! Store service dialing through the proxy; before the armed call the service
+//! has prefilled its idle reader and mounted and unmounted once, so the armed
+//! mount is a repeated mount (the writer's snapshot read and its admission
+//! message) and the armed unmount is the owner's release.
 //!
 //! After each run, while the faulted service is still open, from a direct
 //! admin connection, and then again after the same service mounted and
@@ -32,7 +33,7 @@
 //!
 //! At the end no backend of the Store is left idle in a transaction.
 use super::adversary::{self, wait_until, Service, TestStore};
-use super::fault_proxy::{Fault, FaultProxy, Window};
+use super::fault_proxy::{assert_reached, steps, this_turn, Fault, FaultProxy, Window};
 use std::time::Duration;
 
 /// The lane wait of the faulted sessions.
@@ -370,7 +371,7 @@ fn check(store: &TestStore, name: &str, flight: Flight, run: &Run) -> &'static s
     }
 }
 
-/// The sweep: `fault` at every server message of the `flight` call.
+/// The sweep: `fault` at every step of the `flight` call.
 pub fn sweep(tag: &str, fault: Fault, flight: Flight) {
     let Some(store) = TestStore::postgres(tag, &[("/seed", b"seed\n")]) else {
         return;
@@ -390,14 +391,16 @@ pub fn sweep(tag: &str, fault: Fault, flight: Flight) {
     );
     assert!(k > 0, "the call sends something");
     assert_eq!(connections.len(), 1, "only the writer answers: {kinds}");
-    let mut states = std::collections::BTreeMap::<&str, u64>::new();
-    for n in 0..k {
+    let mut states = std::collections::BTreeMap::<&str, Vec<u64>>::new();
+    for n in this_turn(tag, steps(&clean.window.log, fault)) {
         let name = format!("n{n}");
         let faulted = run(&store, &proxy, &name, flight, Some((n, fault)));
         assert!(faulted.window.fired.is_some(), "{name}: the fault fired");
-        *states
+        assert_reached(&clean.window.log, &faulted.window.log, n, &name);
+        states
             .entry(check(&store, &name, flight, &faulted))
-            .or_default() += 1;
+            .or_default()
+            .push(n);
     }
     println!("MOUNT_FAULT_STATES {{\"tag\":\"{tag}\",\"K\":{k},\"states\":{states:?}}}");
     assert!(

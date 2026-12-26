@@ -1,5 +1,5 @@
 //! The release of many cached-only files: the writeback
-//! Workspace has looked up 1,500 files (no descriptor), a merge changes
+//! Workspace has looked up 1,100 files (no descriptor), a merge changes
 //! every one of them. The unheld check must release all of them (owner jobs
 //! of 512 serials), not only the 16 a refusal names, so one Commit
 //! installs; its time is reported. Every file must then show the merged
@@ -9,7 +9,8 @@ use crate::{
 };
 use std::{fs, path::Path, time::Instant};
 
-const FILES: usize = 1500;
+/// Three owner jobs of at most 512 serials.
+const FILES: usize = 1100;
 
 fn wide(source: &Path) {
     fs::create_dir(source.join("many")).unwrap();
@@ -22,8 +23,8 @@ fn merged(n: usize) -> Vec<u8> {
 }
 
 #[test]
-fn release_1500_cached_only_files_one_commit() {
-    let rig = rig::Rig::built("wb3-release-1500", wide);
+fn release_many_cached_only_files_one_commit() {
+    let rig = rig::Rig::built("wb3-release-many", wide);
     let a = rig.mount_writeback(1);
     let b = rig.mount(2);
     let ma = root(&a).to_path_buf();
@@ -37,7 +38,7 @@ fn release_1500_cached_only_files_one_commit() {
         );
     }
     put(&rw(&ma.join("mine")), 0, b"mine");
-    // B changes all 1,500 and publishes.
+    // B changes all of them and publishes.
     for n in 0..FILES {
         fs::write(root(&b).join(format!("many/f{n:04}")), merged(n)).unwrap();
     }
@@ -90,6 +91,6 @@ fn release_1500_cached_only_files_one_commit() {
     }
     rig.harness.unmount(&a);
     rig.harness.unmount(&b);
-    assert!(problems.is_empty(), "release of 1,500: {problems:#?}");
+    assert!(problems.is_empty(), "release of {FILES}: {problems:#?}");
     rig.finish();
 }

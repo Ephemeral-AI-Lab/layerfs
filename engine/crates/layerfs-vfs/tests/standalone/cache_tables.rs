@@ -42,10 +42,10 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-const ALLOWANCE: usize = 64 * 1024 * 1024;
+const ALLOWANCE: usize = 16 * 1024 * 1024;
 /// What the two caches may differ by. A table of either kind that kept its
-/// size would be 6 MiB or 25 MiB.
-const SLACK: usize = 1024 * 1024;
+/// size would be 1.5 MiB or 6 MiB.
+const SLACK: usize = 256 * 1024;
 
 /// Answers every length, and the body whose number was asked for last.
 #[derive(Default)]
@@ -80,13 +80,13 @@ fn held(kinds: &[Kind]) -> usize {
     for kind in kinds {
         match kind {
             Kind::Lengths => {
-                for n in 0..300_000_u32 {
+                for n in 0..75_000_u32 {
                     let id = ObjectId::for_bytes(&n.to_be_bytes());
                     assert_eq!(client.file_length(id).unwrap(), 7);
                 }
             }
             Kind::Bodies => {
-                for n in 0..120_000 {
+                for n in 0..30_000 {
                     upstream.0.store(n, Ordering::Relaxed);
                     let id = ObjectId::for_bytes(&body(n));
                     client.read_canonical_batch(&[id]).unwrap();

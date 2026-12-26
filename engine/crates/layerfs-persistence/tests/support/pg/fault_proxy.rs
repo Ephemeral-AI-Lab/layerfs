@@ -31,6 +31,13 @@
 //! upstream connect that fails ends only that connection (its client sees
 //! it end, as with a server that cannot be reached), and one that hangs
 //! holds no other dial; the proxy keeps accepting.
+/// Which cases a run takes: a fault proxy's sweeps take turns over their steps.
+#[allow(dead_code)]
+#[path = "../../../../../../core/crates/layerfs-storage/tests/support/turn.rs"]
+pub mod turn;
+#[allow(unused_imports)]
+pub use turn::this_turn;
+
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::str::FromStr;
@@ -379,6 +386,83 @@ fn back(
         }
     }
     let _ = client.shutdown(Shutdown::Write);
+}
+
+/// A window's `log` as text for a sweep's output: the messages in order,
+/// each run of one connection's after its number (`0:TDCZ 1:CZ`).
+#[allow(dead_code)]
+pub fn flight(log: &[(usize, char)]) -> String {
+    let mut text = String::new();
+    let mut last = None;
+    for (connection, kind) in log {
+        if last.replace(*connection) != Some(*connection) {
+            text.push_str(&format!(" {connection}:"));
+        }
+        text.push(*kind);
+    }
+    text.trim_start().to_owned()
+}
+
+/// The messages of a clean window's `log` that a sweep faults: enough of
+/// every reply that no outcome is missed, not every message.
+///
+/// A reply is what one connection receives up to its `ReadyForQuery`. The
+/// client acts on a whole reply, so losing any part of it is one state:
+/// after a [`Fault::Drop`] only its last message, an error, a login message
+/// (`R`) and a prepared statement's description (each answers on its own)
+/// are kept. A killed backend's held bytes still arrive, so there the first
+/// message and the one before the last are kept too. Copied, with this
+/// comment, from `layerfs-store-service`, where it was checked against sweeps
+/// of every message on 2026-12-26: `Drop`, 753 messages of four flights left
+/// out, none with another outcome than the one kept for it; `HoldKill`,
+/// three flights swept twice, no repeatable outcome left out.
+///
+/// This holds only where a faulted run sends what the clean one sent up to
+/// the fault: a sweep that selects steps checks it ([`assert_reached`]).
+///
+/// `LAYERFS_SWEEP_ALL=1` keeps every message: run it once when a flight's
+/// messages change.
+#[allow(dead_code)]
+pub fn steps(log: &[(usize, char)], fault: Fault) -> Vec<u64> {
+    if std::env::var_os("LAYERFS_SWEEP_ALL").is_some_and(|all| all == "1") {
+        return (0..log.len() as u64).collect();
+    }
+    let mut kept = std::collections::BTreeSet::new();
+    let mut open = std::collections::BTreeMap::<usize, Vec<usize>>::new();
+    let mut keep = |reply: &[usize]| {
+        let last = reply.len() - 1;
+        kept.insert(reply[last] as u64);
+        if fault != Fault::Drop {
+            kept.insert(reply[0] as u64);
+            kept.insert(reply[last.saturating_sub(1)] as u64);
+        }
+        for (at, &message) in reply.iter().enumerate() {
+            let kind = log[message].1;
+            if matches!(kind, 'E' | 'R') || (matches!(kind, 'T' | 'n') && at + 1 == last) {
+                kept.insert(message as u64);
+            }
+        }
+    };
+    for (message, (connection, kind)) in log.iter().enumerate() {
+        open.entry(*connection).or_default().push(message);
+        if *kind == 'Z' {
+            keep(&open.remove(connection).unwrap());
+        }
+    }
+    open.values().for_each(|reply| keep(reply));
+    kept.into_iter().collect()
+}
+
+/// Checks that a run faulted at message `n` of the `clean` flight sent the
+/// same messages up to it, so `n` is the step that was selected.
+#[allow(dead_code)]
+pub fn assert_reached(clean: &[(usize, char)], run: &[(usize, char)], n: u64, label: &str) {
+    let kinds = |log: &[(usize, char)]| -> String {
+        (log.iter().take(n as usize + 1))
+            .map(|(_, kind)| *kind)
+            .collect()
+    };
+    assert_eq!(kinds(run), kinds(clean), "{label}: the clean flight");
 }
 
 /// Whether `message` is a step of a password login: an authentication

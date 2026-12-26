@@ -1,7 +1,8 @@
 //! #818 I2: wide-directory placement in set windows answers and stores
 //! exactly what the per-row loop does, on SQLite and on PostgreSQL.
 //!
-//! Each case sets up two equal Stores. One places the unit's children in one
+//! Each case sets up two equal operations, in two Stores that all the cases
+//! share. One places the unit's children in one
 //! `place_children` call (set windows, dependency checks, per-row
 //! boundaries). The reference places them one child per call: a one-child
 //! unit runs the unchanged per-row bind and place, so calling it child by
@@ -37,7 +38,7 @@ enum Backend {
     Postgresql,
 }
 
-/// One new Store with one begun acquisition.
+/// One Store with the acquisition of the case at hand.
 struct Rig {
     sqlite: Option<(SqliteHandles, Temp)>,
     postgresql: Option<(PostgresHandles, pg::Schema)>,
@@ -74,15 +75,19 @@ impl Rig {
                 (None, Some((handles, schema)))
             }
         };
-        let mut rig = Self {
+        Some(Self {
             sqlite,
             postgresql,
             owner: Owner {
                 operation: 0,
                 epoch: 0,
             },
-        };
-        rig.owner = rig
+        })
+    }
+
+    /// A new acquisition, with no rows.
+    fn begin(&mut self) {
+        self.owner = self
             .port()
             .begin(&Begin {
                 source_device: 1,
@@ -91,7 +96,6 @@ impl Rig {
                 scope: ObjectId::for_bytes(b"scope"),
             })
             .unwrap();
-        Some(rig)
     }
 
     fn port(&self) -> &dyn Acquisition {
@@ -102,27 +106,28 @@ impl Rig {
         }
     }
 
-    /// Every working row and the held charge, as text.
+    /// Every working row of the acquisition and its held charge, as text.
     fn dump(&self) -> Vec<String> {
         const ENTRIES: [&str; 2] = [
-            "SELECT parent_position||'|'||hex(name)||'|'||coalesce(position,-9)||'|'||kind||'|'||coalesce(canonical_position,-9)||'|'||coalesce(hex(host_identity),'-')||'|'||coalesce(hex(host_path),'-')||'|'||coalesce(hex(content_root),'-') FROM init_entry ORDER BY parent_position,name",
-            "SELECT concat_ws('|',parent_position,encode(name,'hex'),coalesce(position,-9),kind,coalesce(canonical_position,-9),coalesce(encode(host_identity,'hex'),'-'),coalesce(encode(host_path,'hex'),'-'),coalesce(encode(content_root,'hex'),'-')) FROM init_entry ORDER BY parent_position,name",
+            "SELECT parent_position||'|'||hex(name)||'|'||coalesce(position,-9)||'|'||kind||'|'||coalesce(canonical_position,-9)||'|'||coalesce(hex(host_identity),'-')||'|'||coalesce(hex(host_path),'-')||'|'||coalesce(hex(content_root),'-') FROM init_entry WHERE operation_id=$1 ORDER BY parent_position,name",
+            "SELECT concat_ws('|',parent_position,encode(name,'hex'),coalesce(position,-9),kind,coalesce(canonical_position,-9),coalesce(encode(host_identity,'hex'),'-'),coalesce(encode(host_path,'hex'),'-'),coalesce(encode(content_root,'hex'),'-')) FROM init_entry WHERE operation_id=$1 ORDER BY parent_position,name",
         ];
         const HOSTS: [&str; 2] = [
-            "SELECT canonical_position||'|'||hex(device)||'|'||hex(inode)||'|'||hex(evidence)||'|'||hex(host_path)||'|'||aliases FROM init_host_file ORDER BY canonical_position",
-            "SELECT concat_ws('|',canonical_position,encode(device,'hex'),encode(inode,'hex'),encode(evidence,'hex'),encode(host_path,'hex'),aliases) FROM init_host_file ORDER BY canonical_position",
+            "SELECT canonical_position||'|'||hex(device)||'|'||hex(inode)||'|'||hex(evidence)||'|'||hex(host_path)||'|'||aliases FROM init_host_file WHERE operation_id=$1 ORDER BY canonical_position",
+            "SELECT concat_ws('|',canonical_position,encode(device,'hex'),encode(inode,'hex'),encode(evidence,'hex'),encode(host_path,'hex'),aliases) FROM init_host_file WHERE operation_id=$1 ORDER BY canonical_position",
         ];
         const HELD: [&str; 2] = [
-            "SELECT 'held|'||held_rows||'|'||held_bytes FROM init_operation",
-            "SELECT concat_ws('|','held',held_rows,held_bytes) FROM init_operation",
+            "SELECT 'held|'||held_rows||'|'||held_bytes FROM init_operation WHERE operation_id=$1",
+            "SELECT concat_ws('|','held',held_rows,held_bytes) FROM init_operation WHERE operation_id=$1",
         ];
+        let operation = i64::try_from(self.owner.operation).unwrap();
         let mut rows = Vec::new();
         if let Some((_, temp)) = &self.sqlite {
             let connection = rusqlite::Connection::open(temp.join("store.sqlite")).unwrap();
             for sql in [ENTRIES[0], HOSTS[0], HELD[0]] {
                 let mut statement = connection.prepare(sql).unwrap();
                 let found = statement
-                    .query_map([], |row| row.get::<_, String>(0))
+                    .query_map([operation], |row| row.get::<_, String>(0))
                     .unwrap();
                 rows.extend(found.map(Result::unwrap));
             }
@@ -130,7 +135,7 @@ impl Rig {
         if let Some((_, schema)) = &self.postgresql {
             let mut admin = schema.admin();
             for sql in [ENTRIES[1], HOSTS[1], HELD[1]] {
-                let found = admin.query(sql, &[]).unwrap();
+                let found = admin.query(sql, &[&operation]).unwrap();
                 // PostgreSQL's hex is lower case, SQLite's upper case.
                 rows.extend(
                     found
@@ -234,22 +239,27 @@ fn setup(rig: &Rig, rows: &[NewEntry]) {
     }
 }
 
-/// Places `placed` in one unit and child by child on equal Stores, and
-/// compares. Returns the unit's answer.
+/// Places `placed` in one unit and child by child in equal acquisitions of the
+/// two `stores`, and compares. Returns the unit's answer.
 fn case(
-    backend: Backend,
+    stores: &mut [Rig; 2],
     tag: &str,
     rows: &[NewEntry],
     placed: &[Placed],
-) -> Option<AcquisitionResult<Vec<u64>>> {
-    let set = Rig::new(backend, &format!("{tag}_s"))?;
-    setup(&set, rows);
+) -> AcquisitionResult<Vec<u64>> {
+    for store in stores.iter_mut() {
+        store.begin();
+        setup(store, rows);
+    }
+    let [set, reference] = stores;
+    let backend = if set.sqlite.is_some() {
+        Backend::Sqlite
+    } else {
+        Backend::Postgresql
+    };
     let before = set.dump();
     let answer = set.port().place_children(set.owner, 0, placed);
     let after = set.dump();
-
-    let reference = Rig::new(backend, &format!("{tag}_r"))?;
-    setup(&reference, rows);
     assert_eq!(reference.dump(), before, "{backend:?} {tag}: equal setups");
     let mut expected = Ok(Vec::new());
     for child in placed {
@@ -274,7 +284,7 @@ fn case(
             "{backend:?} {tag}: a refused unit rolls back"
         );
     }
-    Some(answer)
+    answer
 }
 
 fn changed(position: u64) -> AcquisitionResult<Vec<u64>> {
@@ -288,6 +298,11 @@ fn constraint() -> AcquisitionResult<Vec<u64>> {
 }
 
 fn shapes(backend: Backend) {
+    let store = |tag| Rig::new(backend, tag);
+    let (Some(set), Some(reference)) = (store("s"), store("r")) else {
+        return;
+    };
+    let mut stores = [set, reference];
     // A stored identity (inode 900, evidence 7) at position 30, and a stored
     // directory at position 20, both placed by the setup unit.
     let stored = || {
@@ -312,22 +327,21 @@ fn shapes(backend: Backend) {
     // Repeated name: the second placement finds the row positioned.
     let rows = [file("a", 1), link("b")];
     let answer = case(
-        backend,
+        &mut stores,
         "name",
         &rows,
         &[file_at("a", 1, 1), at("b", 2, None), at("a", 3, None)],
     );
-    let Some(answer) = answer else { return };
     assert_eq!(answer, changed(3));
     let rows = with(stored(), &[file("m", 99), dir("d1"), link("b")]);
     assert_eq!(
         case(
-            backend,
+            &mut stores,
             "name_after_changed",
             &rows,
             &[mismatch(), at("b", 6, None), at("b", 7, None)],
         ),
-        Some(changed(5))
+        changed(5)
     );
 
     // Repeated position: two directories collide on the directory index;
@@ -338,37 +352,35 @@ fn shapes(backend: Backend) {
     );
     assert_eq!(
         case(
-            backend,
+            &mut stores,
             "position_dirs",
             &rows,
             &[at("d1", 6, None), at("d2", 6, None)]
         ),
-        Some(constraint())
+        constraint()
     );
     assert_eq!(
         case(
-            backend,
+            &mut stores,
             "position_after_changed",
             &rows,
             &[mismatch(), at("d1", 6, None), at("d2", 6, None)],
         ),
-        Some(changed(5))
+        changed(5)
     );
-    assert!(matches!(
-        case(
-            backend,
-            "position_links",
-            &rows,
-            &[at("s1", 7, None), at("s2", 7, None), at("d1", 8, None)],
-        ),
-        Some(Ok(_))
-    ));
+    assert!(case(
+        &mut stores,
+        "position_links",
+        &rows,
+        &[at("s1", 7, None), at("s2", 7, None), at("d1", 8, None)],
+    )
+    .is_ok());
 
     // A position that does not convert to signed ends the window.
     let rows = [link("s1"), link("s2"), link("s3"), file("m", 99)];
     assert_eq!(
         case(
-            backend,
+            &mut stores,
             "unsigned",
             &rows,
             &[
@@ -377,17 +389,17 @@ fn shapes(backend: Backend) {
                 at("s3", u64::MAX, None)
             ],
         ),
-        Some(Err(AcquisitionError::Bounds))
+        Err(AcquisitionError::Bounds)
     );
     let rows = with(stored(), &[link("s1"), link("s3"), file("m", 99)]);
     assert_eq!(
         case(
-            backend,
+            &mut stores,
             "unsigned_after_changed",
             &rows,
             &[at("s1", 9, None), mismatch(), at("s3", u64::MAX, None)],
         ),
-        Some(changed(5))
+        changed(5)
     );
 
     // Dependencies on rows stored by an earlier unit: the stored directory's
@@ -398,49 +410,49 @@ fn shapes(backend: Backend) {
     );
     assert_eq!(
         case(
-            backend,
+            &mut stores,
             "stored_dir",
             &rows,
             &[at("s", 4, None), at("d", 20, None)]
         ),
-        Some(constraint())
+        constraint()
     );
     assert_eq!(
         case(
-            backend,
+            &mut stores,
             "stored_dir_after_changed",
             &rows,
             &[at("s", 4, None), mismatch(), at("d", 20, None)],
         ),
-        Some(changed(5))
+        changed(5)
     );
     assert_eq!(
         case(
-            backend,
+            &mut stores,
             "stored_host",
             &rows,
             &[at("s", 4, None), file_at("f", 30, 901)]
         ),
-        Some(constraint())
+        constraint()
     );
     assert_eq!(
         case(
-            backend,
+            &mut stores,
             "stored_host_after_changed",
             &rows,
             &[mismatch(), at("s", 4, None), file_at("f", 30, 901)],
         ),
-        Some(changed(5))
+        changed(5)
     );
     // An identity stored by an earlier unit answers its canonical position.
     assert!(matches!(
         case(
-            backend,
+            &mut stores,
             "stored_alias",
             &rows,
             &[at("s", 4, None), file_at("f", 6, 900), at("d", 7, None)],
         ),
-        Some(Ok(canonical)) if canonical == vec![30]
+        Ok(canonical) if canonical == vec![30]
     ));
 
     // A dependency on a row an earlier window of the same unit stored: the
@@ -449,7 +461,7 @@ fn shapes(backend: Backend) {
     let rows = [file("a", 1), file("b", 1), file("c", 2), link("e")];
     assert_eq!(
         case(
-            backend,
+            &mut stores,
             "earlier_window",
             &rows,
             &[
@@ -458,11 +470,11 @@ fn shapes(backend: Backend) {
                 file_at("c", 12, 2)
             ],
         ),
-        Some(constraint())
+        constraint()
     );
     assert_eq!(
         case(
-            backend,
+            &mut stores,
             "earlier_window_after_changed",
             &rows,
             &[
@@ -472,28 +484,28 @@ fn shapes(backend: Backend) {
                 file_at("c", 12, 2),
             ],
         ),
-        Some(changed(14))
+        changed(14)
     );
 
     // Kind mismatches and a missing name.
     let rows = [file("f", 1), link("s"), dir("d")];
     assert_eq!(
         case(
-            backend,
+            &mut stores,
             "kind",
             &rows,
             &[at("d", 1, None), file_at("s", 2, 2), file_at("f", 3, 1)],
         ),
-        Some(changed(2))
+        changed(2)
     );
     assert_eq!(
         case(
-            backend,
+            &mut stores,
             "kind_unbound",
             &rows,
             &[at("d", 1, None), at("f", 2, None)]
         ),
-        Some(changed(2))
+        changed(2)
     );
 
     // An all-hardlink directory: every child after the first is a window
@@ -503,15 +515,15 @@ fn shapes(backend: Backend) {
         .map(|n| file_at(&format!("h{n:02}"), 1 + n, 7))
         .collect();
     assert_eq!(
-        case(backend, "all_hardlinks", &rows, &placed),
-        Some(Ok(vec![1; 40]))
+        case(&mut stores, "all_hardlinks", &rows, &placed),
+        Ok(vec![1; 40])
     );
     // The same, with one changed path in the middle.
     let mut placed = placed;
     placed[25].host.as_mut().unwrap().0.evidence[0] ^= 1;
     assert_eq!(
-        case(backend, "all_hardlinks_changed", &rows, &placed),
-        Some(changed(26))
+        case(&mut stores, "all_hardlinks_changed", &rows, &placed),
+        changed(26)
     );
 
     // A large mixed directory: files, hard links near and far, directories
@@ -533,10 +545,7 @@ fn shapes(backend: Backend) {
             placed.push(file_at(&name, position, inode));
         }
     }
-    assert!(matches!(
-        case(backend, "large", &rows, &placed),
-        Some(Ok(_))
-    ));
+    assert!(case(&mut stores, "large", &rows, &placed).is_ok());
 }
 
 #[test]

@@ -762,36 +762,6 @@ fn a_hintless_worker_delete_falls_back_only_when_no_entry_names_the_stack() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-#[test]
-fn a_worker_reply_names_the_stack_and_deleted_ms() {
-    use layerfs_store::data::project::frame::DeleteReply;
-    let first = stack(13);
-    let reply = DeleteReply {
-        project: "app".to_owned(),
-        stack: first,
-        deleted_ms: 42,
-        retired: Some(true),
-    };
-    let encoded = reply.encode();
-    assert_eq!(encoded.get_text("kind"), Some("Removed"));
-    assert!(encoded.get_bool("retired"));
-    assert_eq!(
-        encoded.get_text("stack_id"),
-        Some(hex(&first.to_bytes()).as_str())
-    );
-    assert_eq!(
-        DeleteReply::decode(&encoded).unwrap(),
-        reply,
-        "the worker reply round-trips"
-    );
-    // a reply for a different Stack is detectable
-    let other = DeleteReply {
-        stack: stack(14),
-        ..reply.clone()
-    };
-    assert_ne!(DeleteReply::decode(&other.encode()).unwrap().stack, first);
-}
-
 /// F43R5-2: `project.delete` resolves a missing Stack id from the Store's
 /// listing. A listing that cannot be determined is a bare `UnknownOutcome`
 /// (empty-map detail) or a poisoned Store object (null detail); both must

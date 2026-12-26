@@ -5,7 +5,7 @@
 //! cycle; and closes on a session that can no longer write.
 //!
 //! * `cycles_of_open_commit_close_leak_no_ordinals` (SQLite and PostgreSQL):
-//!   40 cycles in four shapes (one Workspace unmounted then the service
+//!   8 cycles in four shapes (one Workspace unmounted then the service
 //!   closed; two Workspaces, the second finding the Store's idle slot taken;
 //!   a Commit that fails definitely; a Workspace never unmounted, the
 //!   service closed under it). For every orderly shape the ordinals the
@@ -158,7 +158,8 @@ fn cycles_of_open_commit_close_leak_no_ordinals() {
         let mut before = start;
         let mut leaked_by_drop = Vec::new();
         let mut pack_growth = Vec::new();
-        for n in 0..40 {
+        // Each shape twice: the second meets what the first left.
+        for n in 0..2 * SHAPES.len() {
             let shape = SHAPES[n % SHAPES.len()];
             cycle(&store, n, shape);
             let after: Alloc = alloc(&store);

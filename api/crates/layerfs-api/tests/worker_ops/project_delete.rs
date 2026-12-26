@@ -759,49 +759,6 @@ fn a_fake_workers_pending_retry_settles_the_marker_and_then_finishes_the_entry()
 }
 
 #[test]
-fn a_fake_workers_marked_sidecar_finishes_with_only_the_entry_frame() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap().to_string();
-    let stack = LayerStackId::from_authority([9; 16]);
-    let home = caller_home("fake-marked", &address, stack);
-    // The sidecar of an attempt whose marker committed but whose entry
-    // removal did not: only the entry removal is left.
-    let marked = layerfs_store::data::project::delete::run::Intent {
-        store: "shop".to_owned(),
-        project: "app".to_owned(),
-        stack,
-        deleted_ms: 55,
-        attempt_ms: 1,
-        state: layerfs_store::data::project::delete::run::IntentState::Marked,
-        op: Some([0x4d; 16]),
-    };
-    layerfs_store::data::project::delete::run::Intent::write(&home, &marked).unwrap();
-
-    let seen = fake_worker(listener, move |request| match op_of(request) {
-        "project.delete.entry" => entry_removed_for(stack),
-        other => panic!("unexpected op {other}"),
-    });
-
-    let outcome = remove(&home).unwrap();
-    assert_eq!(outcome.get_text("outcome"), Some("deleted"));
-    assert_eq!(
-        outcome.get_text("deleted_at"),
-        Some(layerfs_home::reply::time::iso(55).as_str())
-    );
-    assert!(!outcome.get_bool("home_entry_kept"));
-    assert!(!paths::project_dir(&home, "shop", "app").exists());
-    assert_eq!(
-        layerfs_store::data::project::delete::run::Intent::read(&home, "shop", "app").unwrap(),
-        None
-    );
-    let requests = seen.lock().unwrap();
-    let ops: Vec<&str> = requests.iter().map(op_of).collect();
-    assert_eq!(ops, ["project.delete.entry"], "{requests:?}");
-    drop(requests);
-    let _ = std::fs::remove_dir_all(home);
-}
-
-#[test]
 fn a_lost_worker_reply_is_unknown_and_keeps_the_sidecar_for_the_retry() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap().to_string();

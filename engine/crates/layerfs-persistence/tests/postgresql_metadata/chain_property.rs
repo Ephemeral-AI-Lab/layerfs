@@ -91,7 +91,7 @@ fn random_histories_keep_exact_lists_and_flat_strict_reads() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(SEEDS);
-    for seed in 1..=seeds {
+    for seed in crate::turn::this_turn("histories", 1..=seeds) {
         one_history(&url, seed);
     }
 }

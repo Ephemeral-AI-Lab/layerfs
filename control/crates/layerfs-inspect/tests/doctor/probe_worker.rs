@@ -17,7 +17,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
-const SECOND: Duration = Duration::from_secs(1);
+/// The whole budget of a probe whose worker says nothing.
+const SHORT: Duration = Duration::from_millis(300);
 
 fn t(s: &str) -> SdkValue {
     SdkValue::text(s)
@@ -279,7 +280,7 @@ fn a_refused_ping_is_worker_answer_and_a_lost_one_not_checked() {
     assert_eq!(found.evidence.get_text("code"), Some("Denied"));
     let server = stand_in(&home, "silent");
     let started = Instant::now();
-    let found = worker(&home, "vm1", SECOND);
+    let found = worker(&home, "vm1", SHORT);
     assert!(
         started.elapsed() < Duration::from_secs(3),
         "{:?}",
