@@ -20,6 +20,7 @@ pub struct ConcurrentView {
     mount: Option<(KernelMount, bool)>,
     naming: bool,
     orphan_seen: bool,
+    digest_active: bool,
     clean: bool,
     custody: Arc<ShardedCustody>,
     touched: Arc<RwLock<Touched>>,
@@ -27,23 +28,29 @@ pub struct ConcurrentView {
 
 impl Overlay {
     /// Refreshes the concurrent read view from this exclusive owner state.
-    pub fn concurrent_view(&self) -> ConcurrentView {
+    /// A quarantined engine has no concurrent view.
+    pub fn concurrent_view(&self) -> Option<ConcurrentView> {
+        if self.quarantined() {
+            return None;
+        }
         let open = self.open.borrow();
         let naming = !open.naming.rows.is_empty();
+        let digest_active = !open.digests.rows.is_empty();
         let mount = open.mount;
         let custody = open.shared.clone();
         drop(open);
         let clean = self.touched.read().is_ok_and(|t| t.none());
-        ConcurrentView {
+        Some(ConcurrentView {
             identity: self.identity,
             workspace: self.workspace.get(),
             mount,
             naming,
             orphan_seen: self.orphan_seen.get(),
+            digest_active,
             clean,
             custody,
             touched: self.touched.clone(),
-        }
+        })
     }
 }
 
@@ -269,7 +276,8 @@ impl ConcurrentView {
     }
 
     /// Concurrent RELEASE of a file handle on an untouched, non-writeback,
-    /// orphan-free Workspace.
+    /// orphan-free Workspace. Any active digest keeps RELEASE on the exclusive
+    /// path, whose final close finishes or discards that digest.
     pub fn try_close_kernel_file(
         &self,
         mount: KernelMount,
@@ -277,7 +285,7 @@ impl ConcurrentView {
         handle: u64,
     ) -> Option<OverlayResult<()>> {
         let _state = self.attached_mount(mount)?;
-        if self.naming || self.orphan_seen {
+        if self.digest_active || self.naming || self.orphan_seen {
             return None;
         }
         let serial_key = integer(serial).ok()?;

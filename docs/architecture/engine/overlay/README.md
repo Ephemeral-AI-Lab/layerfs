@@ -2,7 +2,7 @@
 
 > **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
 
-Each mounted Workspace's own disposable SQLite file of changed names, inodes, bytes and operation records, plus the in-memory open state beside it, served one short job at a time under one lock.
+Each mounted Workspace's own disposable SQLite file of changed names, inodes, bytes and operation records, plus the in-memory open state beside it. Exclusive jobs run one at a time under one lock; eligible untouched kernel read-side visits run concurrently against sharded in-memory custody.
 
 | | |
 | --- | --- |
@@ -21,7 +21,7 @@ Each mounted Workspace's own disposable SQLite file of changed names, inodes, by
  | Workspaces roster (store-service)    template <overlay path>        |
  |   slots: namespace -> Starting | Live | Retiring | Failed           |
  |                                                                     |
- |   Workspace n: Shared { route, Mutex<State>, Condvar }              |
+ |   Workspace n: Shared { route, Mutex<State>, RwLock<ConcurrentView> } |
  |   +---------------------------------------------------------------+ |
  |   | State.db: Overlay                                             | |
  |   |   connection (EXCLUSIVE, MEMORY journal, synchronous=OFF) --+ | |
@@ -64,7 +64,7 @@ Workspaces share no connection, file, pager or lock.
 | Admission | `open` takes the next namespace (never reused; overflow is `IdentityExhausted`), refuses a zero or duplicate incarnation, and refuses with `AdmissionFull` when the roster already holds `namespaces` slots in any state | [`workspaces.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/roster/workspaces.rs) |
 | Copy | `Owner::start_copy` copies the template bytes into a fresh `<n>.sqlite` beside it (never a hard link), then `Backing::new` records the file's device, inode and link count 1 | [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs), [`startup.rs`](../../../../engine/crates/layerfs-overlay/src/backing/startup.rs), [`backing.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/roster/backing.rs) |
 | Bind | `OwnerClient::open` runs `open_workspace(base_root)` as the first job and fixes the `Route` (namespace, engine, incarnation) | [`scopes.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/roster/scopes.rs) |
-| One lock | `Shared.state: Mutex<State>` holds the connection, failure, maintenance cursor, backing and counters; every job, reply attempt and close takes it | [`state.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/state.rs) |
+| One lock | `Shared.state: Mutex<State>` holds the connection, failure, maintenance cursor, backing and counters; every exclusive job, reply attempt and close takes it. Eligible concurrent read-side kernel visits take `Shared.access` in read mode instead | [`state.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/state.rs) |
 | A job | `call` / `call_observed`: the closure "performs at most one transaction and does no provider I/O"; a stale route or stopped Workspace is `Unattempted` with the original input kept | [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs) |
 | Frontier | A waiting Capture makes later mutations wait; a waiting known install makes later base-source acquisitions wait. Waits are on the `Condvar`, before any effect, so traffic cannot extend what the waiter awaits | [`state.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/state.rs) `behind_frontier`, [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs) |
 | Reply attempt | `reply_attempted` holds the lock briefly, with no SQL, to settle one reply ticket | [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs) |
@@ -130,14 +130,17 @@ no row = the committed base decides (merged by Workspace, outside SQL)
 
 ### Open state
 
-`OpenState` is never written to the file; exclusive jobs change it inside a job
-and commit or roll back with that job's SQL through undo journals. Kernel
-lookup rows, directory parents, open file handles, and file custody live in
-`ShardedCustody` (64 shards by serial/handle/request), allowing untouched
-read-side kernel visits (`ConcurrentView`) to run concurrently under a read
-lock on `Shared::access` without taking the exclusive SQLite Workspace lock.
+`OpenState` is never written to the file. Exclusive jobs change its
+SQL-journaled state inside a job and commit or roll back with that job's SQL
+through undo journals. Kernel lookup rows, directory parents, open file
+handles, and file custody live in `ShardedCustody` (64 shards by
+serial/handle/request), allowing untouched read-side kernel visits
+(`ConcurrentView`) to change only those shards under a read lock on
+`Shared::access`, without taking the exclusive SQLite Workspace lock.
 Exclusive jobs pause concurrent readers before running and refresh the
-`ConcurrentView` before releasing the Workspace lock.
+`ConcurrentView` before releasing the Workspace lock. A quarantined engine
+publishes no view. Any active append digest also keeps RELEASE exclusive, so
+the last close finishes or discards that digest through `digest_closed`.
 
 | Map | Holds | Source |
 | --- | --- | --- |

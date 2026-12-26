@@ -55,6 +55,7 @@ fn size_limit_child() {
         "{refused:?}"
     );
     assert!(db.quarantined());
+    assert!(db.concurrent_view().is_none());
     println!("REFUSED at row {next}");
 }
 #[test]

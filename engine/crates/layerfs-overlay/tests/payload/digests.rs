@@ -440,6 +440,48 @@ fn a_file_that_grows_long_over_an_installed_part_has_no_digest() {
     assert_eq!(captured(&db), None);
 }
 
+/// Installing the captured bytes and reclaiming their local rows can leave the
+/// open file's running digest after the view is otherwise untouched. Its last
+/// kernel RELEASE still has to run `digest_closed` on the exclusive path.
+#[test]
+fn kernel_release_with_an_installed_active_digest_uses_exclusive_close() {
+    let (_temp, db) = created();
+    let mount = db.create_kernel_mount(DIRECTORY).unwrap();
+    let lookup = db.observe_kernel_visit(mount, DIRECTORY, None, Some(b"f"), |_, _| {
+        Ok(KernelDecision::Finished {
+            inode: Some(node(FILE, InodeKind::File, 0)),
+            value: (),
+        })
+    });
+    assert!(lookup.result.is_ok());
+    let opened = db.open_kernel_visit(mount, 101, FILE, true, |_, _| {
+        Ok(KernelDecision::Finished {
+            inode: Some(node(FILE, InodeKind::File, 0)),
+            value: (),
+        })
+    });
+    assert!(opened.result.is_ok());
+    let open = opened.open_candidate.unwrap();
+    write(&db, Some(open), 0, &long(b""), LONG);
+
+    let capture = db.capture().unwrap();
+    db.install(capture, [212; 32]).unwrap();
+    let mut cursor = MaintenanceCursor::default();
+    while let Some(step) = db.maintain(cursor).unwrap() {
+        cursor = step.cursor;
+    }
+
+    let view = db.concurrent_view().unwrap();
+    assert!(matches!(
+        view.try_read_kernel_visit(mount, FILE, Some(open.owner_id())),
+        Some(Ok(_))
+    ));
+    assert!(view
+        .try_close_kernel_file(mount, FILE, open.owner_id())
+        .is_none());
+    db.kernel_close_file(mount, FILE, open.owner_id()).unwrap();
+}
+
 /// A job that failed published none of its bytes: a file extended to the
 /// same length afterwards does not have the digest of those bytes.
 #[test]

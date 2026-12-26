@@ -174,7 +174,7 @@ impl Shared {
         let view = if state.stopping || state.failure.is_some() {
             None
         } else {
-            state.db.as_deref().map(Overlay::concurrent_view)
+            state.db.as_deref().and_then(Overlay::concurrent_view)
         };
         *self.access.write().unwrap_or_else(|e| e.into_inner()) = view;
     }

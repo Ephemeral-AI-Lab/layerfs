@@ -131,8 +131,11 @@ touching `Overlay`; untouched read-side kernel visits (`LOOKUP`, `GETATTR`,
 `OPEN`, `READ`, `READLINK`, `RELEASE`, and `FORGET` on non-writeback mounts
 with no orphans and no touched local rows for the target) run concurrently
 under a shared read lock on `Shared::access` against sharded in-memory kernel
-custody (`ShardedCustody`), while Store reads stay outside both locks. Each
-worker retains one `READ_WINDOW + 4096`-byte receive buffer and one thread.
+custody (`ShardedCustody`), while Store reads stay outside both locks. A
+quarantined engine publishes no concurrent view. RELEASE also stays exclusive
+whenever an append digest is active, because its last close finishes or
+discards that digest. Each worker retains one `READ_WINDOW + 4096`-byte
+receive buffer and one thread.
 Compare dispatch arms using `OpcodeWork.served_ns / OpcodeWork.served` with
 the same opcode mix. Elapsed time includes time parked waiting for service.
 The mount's `requests` counter also includes inline replies and refusals.
