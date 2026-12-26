@@ -187,14 +187,21 @@ is the working procedure. A docs-only change needs no campaign.
   drivers, test-only public APIs, benchmark-selected algorithms and executable
   rustdoc test blocks. Platform cfgs, real features, production validation and
   actual telemetry are legitimate.
+- **One exception, in control: a test may shorten a wait** (owner, 2026-12-26)
+  with a hidden `LAYERFS_TEST_<WHAT>_MS` variable. The product reads it through
+  `layerfs_machine::test_wait`, which ignores every value longer than the
+  shipped wait; with no variable set the wait is the shipped one. The functions
+  of that module and the constants of those waits may be public so that tests
+  can check them. (`LAYERFS_TEST_HOST_IDLE_MS` is older and is read by itself.)
 - **Where things go:** public-API tests and their fixtures in package `tests/`,
   examples in `examples/`, benchmarks in `benches/`, product-wide harnesses in
   [layerfs-benchmark](https://github.com/Ephemeral-AI-Lab/layerfs-benchmark),
   development checks in `tools/`. Scaffold no empty placeholder directories.
 - **Tests use the real library.** Do not include or recompile private source,
   redirect target paths into test directories, import helpers into production
-  or expose an API only for a test. Test-only dependencies are
-  dev-dependencies; keep component restrictions such as std-only telemetry.
+  or expose an API only for a test, the waits above excepted. Test-only
+  dependencies are dev-dependencies; keep component restrictions such as
+  std-only telemetry.
 - **Deterministic observations.** Prefer public behaviour; telemetry tests use
   completed reports and structural ordering, with no product fake clock or
   narrow sleep-based thresholds. Verify disabled behaviour through its real
