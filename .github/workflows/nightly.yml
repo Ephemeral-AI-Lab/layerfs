@@ -1,0 +1,213 @@
+name: Nightly release
+
+on:
+  schedule:
+    - cron: '0 15 * * *' # 23:00 UTC+8
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build even if main has not changed since the last nightly
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      commit: ${{ steps.plan.outputs.commit }}
+      previous: ${{ steps.plan.outputs.previous }}
+      timestamp: ${{ steps.plan.outputs.timestamp }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+          TZ: Asia/Shanghai
+        run: |
+          # A dispatch can name a different ref. Resolve main once for all six jobs.
+          repo="repos/$GITHUB_REPOSITORY"
+          commit=$(gh api "$repo/commits/main" --jq .sha)
+          [[ $commit =~ ^[0-9a-f]{40}$ ]]
+          previous=$(gh api --paginate "$repo/releases?per_page=100" --jq '
+            .[] | select(.prerelease and (.draft | not)) | .tag_name
+            | select(test("^nightly-[0-9]{8}-[0-9]{4}$"))' | sort -r | sed -n '1p')
+          if [[ -n $previous && $FORCE != true ]]; then
+            last=$(gh api "$repo/commits/$previous" --jq .sha)
+            if [[ $commit == "$last" ]]; then
+              echo "Skipping unchanged main ($commit, $previous)" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          timestamp=$(date --iso-8601=seconds)
+          {
+            echo "build=true"
+            echo "commit=$commit"
+            echo "previous=$previous"
+            echo "timestamp=$timestamp"
+            echo "tag=nightly-$(date -d "$timestamp" +%Y%m%d-%H%M)"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            arch: x86_64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - platform: linux
+            arch: aarch64
+            runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+          - platform: darwin
+            arch: aarch64
+            runner: macos-26
+            target: aarch64-apple-darwin
+          - platform: darwin
+            arch: x86_64
+            runner: macos-26
+            target: x86_64-apple-darwin
+          - platform: bundle-linux
+            arch: x86_64
+            runner: ubuntu-24.04
+          - platform: bundle-linux
+            arch: aarch64
+            runner: ubuntu-24.04-arm
+    name: ${{ matrix.platform }}-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      LAYERFS_BUILD_COMMIT: ${{ needs.plan.outputs.commit }}
+      LAYERFS_BUILD_DIRTY: 'false'
+      TAG: ${{ needs.plan.outputs.tag }}
+      PLATFORM: ${{ matrix.platform }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+
+      - name: Build host tools and package both skills
+        if: matrix.platform != 'bundle-linux'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup toolchain install 1.85.1 --profile minimal --target "$TARGET" --no-self-update
+          args=(-p layerfs-cli -p layerfs-daemon --bin layerfs --bin layerfs-daemon)
+          if [[ $PLATFORM == linux ]]; then
+            sudo apt-get update
+            sudo apt-get install -y pkg-config libssl-dev
+            export OPENSSL_STATIC=1 OPENSSL_LIB_DIR="/usr/lib/$ARCH-linux-gnu" OPENSSL_INCLUDE_DIR=/usr/include
+            args+=(-p layerfs-sandbox --bin layerfs-sandbox-helper)
+          else
+            export MACOSX_DEPLOYMENT_TARGET=12.0 COPYFILE_DISABLE=1
+          fi
+          # Build from the root so Cargo supplies the ARMv8 and SQLite flags.
+          cargo +1.85.1 build --locked --release --features layerfs-cli/tls --target "$TARGET" "${args[@]}"
+          mkdir -p dist host/bin
+          cp "target/$TARGET/release/"{layerfs,layerfs-daemon} host/bin/
+          if [[ $PLATFORM == linux ]]; then
+            cp "target/$TARGET/release/layerfs-sandbox-helper" host/bin/
+            cp /usr/share/doc/libssl-dev/copyright host/OpenSSL.copyright
+            readelf -d host/bin/* > dynamic.txt
+            if grep -E 'NEEDED.*lib(ssl|crypto)\.' dynamic.txt; then exit 1; fi
+          else
+            for binary in host/bin/*; do lipo "$binary" -verify_arch "${ARCH/aarch64/arm64}"; done
+          fi
+          if [[ $TARGET != x86_64-apple-darwin ]]; then
+            host/bin/layerfs --version --json | jq -e --arg sha "$LAYERFS_BUILD_COMMIT" \
+              '.commit == $sha and .dirty == false and (.features | index("tls") != null)'
+          fi
+          cp LICENSE host/
+          mkdir host/skills
+          cp -R skills/develop-in-layerfs skills/contribute-to-layerfs host/skills/
+          tar -czf "dist/layerfs-$TAG-$PLATFORM-$ARCH.tar.gz" -C host .
+
+      - name: Seal guest tools, image and runtime, and collect their sources
+        if: matrix.platform == 'bundle-linux'
+        run: |
+          docker pull rust:1.85.1-bookworm
+          docker pull node:24-bookworm
+          # A step stops at 300 s, its most, and goes on when run again. So does sources after a
+          # download error, keeping the files it has. Any other refusal ends the job.
+          for step in fetch daemon worker helper runtime seal sources; do
+            for run in 1 2 3 4; do
+              if python3 tools/linux_bundle.py "$step" --profile release --timeout 300 --dest "$PWD/target" 2> refusal.txt; then break; fi
+              cat refusal.txt
+              if (( run == 4 )) || { [[ $step != sources ]] && ! grep -q "time limit" refusal.txt; }; then
+                find target/linux-bundle/logs -name "*.log" -mmin -10 -exec tail -n 40 {} +
+                exit 1
+              fi
+              if [[ $step == sources ]]; then sleep 30; fi
+            done
+          done
+          jq -e --arg sha "$LAYERFS_BUILD_COMMIT" --arg platform "linux-$ARCH" \
+            '.source.head == $sha and .source.dirty == false and .platform == $platform' \
+            "target/bundle/linux-$ARCH/bundle.json"
+          mkdir dist
+          tar -czf "dist/layerfs-$TAG-bundle-linux-$ARCH.tar.gz" -C target "bundle/linux-$ARCH"
+          tar -czf "dist/layerfs-$TAG-sources-linux-$ARCH.tar.gz" -C target bundle/sources
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-${{ matrix.platform }}-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+
+  publish:
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.plan.outputs.tag }}
+      COMMIT: ${{ needs.plan.outputs.commit }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: nightly-*
+          merge-multiple: true
+          path: dist
+
+      - name: Check the complete asset set and record each digest
+        working-directory: dist
+        env:
+          TIMESTAMP: ${{ needs.plan.outputs.timestamp }}
+        run: |
+          sha256sum "layerfs-$TAG-"{linux,darwin,bundle-linux,sources-linux}-{x86_64,aarch64}.tar.gz > SHA256SUMS
+          jq -Rn --arg tag "$TAG" --arg commit "$COMMIT" --arg timestamp "$TIMESTAMP" '
+            {tag: $tag, commit: $commit, timestamp: $timestamp,
+             assets: [inputs | split("  ") | {name: .[1], sha256: .[0]}]}' < SHA256SUMS > manifest.json
+          sha256sum manifest.json >> SHA256SUMS
+
+      - name: Publish after all uploads succeed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS: ${{ needs.plan.outputs.previous }}
+        run: |
+          notes=(--generate-notes)
+          if [[ -n $PREVIOUS ]]; then notes+=(--notes-start-tag "$PREVIOUS"); fi
+          # gh stages the assets on a draft, then publishes with prerelease: true, make_latest: false.
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$COMMIT" \
+            --prerelease --latest=false --title "LayerFS $TAG" --notes "Built from main at $COMMIT. No test suite ran on this build." \
+            "${notes[@]}" dist/*

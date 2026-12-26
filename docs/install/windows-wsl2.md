@@ -47,7 +47,8 @@ note states `NOT_RUN`.
    Ubuntu 24.04 ships glibc 2.39, which matches LayerFS 2.0's prebuilt Linux
    artifact requirement ([2.0.0 release notes](../release-notes/2.0.0/README.md#known-limits)).
    Ubuntu 22.04 (glibc 2.35) also works when building from source, as tested
-   here.
+   here, and is the oldest the [nightly builds](README.md#install-a-nightly-prerelease)
+   are made for.
 
 2. **Check the WSL2 kernel and enable systemd** (required for cgroup v2
    delegation if you plan to run root `linux-host` Sandboxes):

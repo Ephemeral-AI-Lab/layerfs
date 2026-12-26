@@ -2,14 +2,46 @@
 
 > **Status:** Current general guide.
 
-This guide installs LayerFS 2.0 from source on macOS, Linux or Windows (inside WSL2).
-It is written for people and for coding agents: follow the steps in order, run each
-command as shown, and stop at the first refusal.
+Choose a nightly prerelease or [build from source](#1-prerequisites) on macOS,
+Linux or Windows inside WSL2. The stable
+[`v2.0.0`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0)
+release is source-only.
 
-LayerFS 2.0 is out as
-[`v2.0.0`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0),
-source only: no prebuilt 2.0 `layerfs` command is published yet, so every install
-builds it.
+## Install a nightly prerelease
+
+The [nightly workflow](../../.github/workflows/nightly.yml) checks `main` daily
+at 23:00 UTC+8 and publishes a prerelease when the commit changes. Once the
+first nightly is available, run this in a terminal (inside the Linux home
+on WSL2, with `LAYERFS_ROOT` and the install folder outside `/mnt`). A nightly
+is a build of `main` that no test suite ran on. The Linux tools need glibc 2.35
+or newer (Ubuntu 22.04, Debian 12).
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Ephemeral-AI-Lab/layerfs/main/install.sh | sh
+```
+
+The [installer](../../install.sh) downloads the host tools and matching Linux
+bundle for x86_64 or arm64, checks both against the release's `SHA256SUMS`,
+and runs `layerfs --version` before switching builds. It links
+`~/.local/bin/layerfs` to `~/.local/share/layerfs/current/bin/layerfs`. Apply
+the printed shell settings, then [check the install](#5-check-the-install).
+Both [agent skills](#6-add-the-agent-skills) are in `current/skills/`.
+
+To pass options, replace `| sh` with `| sh -s -- --no-bundle`, for example.
+
+- `--bundle auto` matches the host CPU. `--bundle none` or `--no-bundle` skips
+  the large image. Linux host mounts and Docker Sandboxes need the bundle.
+  A release installed with its bundle keeps it.
+- `--version TAG` picks a dated nightly or a stable release with the same
+  assets. Use `--repo OWNER/REPO` only for a fork you trust to supply code.
+- `--prefix DIR` puts `releases/<tag>/` and `current` under DIR.
+- Rerun to upgrade. The older release stays (about 1.4 GB with its bundle),
+  because a running machine still uses it. `layerfs machine start docker`
+  moves the `docker` machine to the new build and closes its Sandboxes; then
+  `--prune` removes every release but the current one.
+- `--uninstall` removes managed builds and the command link, and keeps your
+  LayerFS home and Stores. Stop your machines first (`layerfs machine stop
+  docker`). Pass `--prune` and `--uninstall` the same `--prefix`.
 
 ## For coding agents
 

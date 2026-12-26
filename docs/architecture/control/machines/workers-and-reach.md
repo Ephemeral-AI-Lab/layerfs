@@ -52,7 +52,7 @@ The `docker` machine does steps 2 and 3 in its own container start (bundle
 mounted read-only, entry script makes the folders and the log and writes
 `/layerfs/state/worker.pid`; its one sysctl write is `ip_forward` on Docker
 Desktop, never on a Linux Engine, whose namespace is the host's);
-step 4 is shared ([Platforms](platforms.md#docker-platformsdocker)).
+step 4 is shared ([Platforms](platforms.md#docker-platformdocker)).
 
 ### Where the bundle and the host daemon come from
 
@@ -62,6 +62,11 @@ and `bundle/linux-<arch>/` (the sealed Linux bundle: `layerfs`,
 `bundle.json`). LayerFS reads both from beside the program it runs as, and
 from nowhere else: no cache folder, no record and no call chooses them
 ([`setup/bundle.rs`](../../../../control/crates/layerfs-machine/src/setup/bundle.rs)).
+
+The [nightly workflow](../../../../.github/workflows/nightly.yml) builds host and
+bundle archives at one commit. [`install.sh`](../../../../install.sh) assembles
+them under one release and links `~/.local/bin/layerfs` through `current` to
+its `bin/layerfs`. Both lookups resolve the links before choosing the folder.
 
 | What | Where | When it is not there |
 | --- | --- | --- |
