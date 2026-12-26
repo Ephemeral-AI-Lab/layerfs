@@ -7,8 +7,8 @@ pub mod contract;
 pub mod path;
 pub mod query;
 
+pub use batch::{first_parent_window_serial, first_parent_within_serial, read_context_serial};
 pub use contract::{
-    first_parent_window_serial, read_context_serial, ChainRow, ContextTarget, HistoryCatalog,
-    HistoryCatalogConfig, MountMarkers, NamedSnapshot, NodeRecord, NodeRemovals, PublishLane,
-    ReadContext,
+    ChainRow, ContextTarget, HistoryCatalog, HistoryCatalogConfig, MountMarkers, NamedSnapshot,
+    NodeRecord, NodeRemovals, PublishLane, ReadContext,
 };

@@ -7,7 +7,10 @@
 //!    regular files, symlinks, executable modes (`0o755`), read-only
 //!    directories (`0o555`) and nanosecond mtimes;
 //! 2. Branch selection (`main` default vs explicit Branch) and pinned snapshot
-//!    isolation during concurrent `file.write` / `branch.publish`;
+//!    isolation during concurrent `file.write` / `branch.publish`; a Commit a
+//!    Branch inherited where it was forked, pinned with `at`, exports the same
+//!    bytes through either Branch, and a Branch that does not hold it refuses
+//!    the pin and writes nothing (layerfs-project#407);
 //! 3. Worker-backed SQLite streaming (`Executor::Worker`), offline worker
 //!    `Unavailable` refusal without creating local directories, and mid-stream
 //!    failure cleanup of `.layerfs-export-*` staging folders (including
@@ -855,6 +858,105 @@ fn branch_selection_and_pinned_snapshot_under_concurrent_writes() {
         "v2-on-feat\n"
     );
     assert!(!feat_out.join("intruder.txt").exists());
+
+    for d in [home, source, area] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// `at` a Commit the Branch inherited where it was forked (layerfs-project#407):
+/// the export writes that Commit's bytes and names it, the same through the
+/// Branch the Commit was made on; a Branch that does not hold the Commit
+/// refuses the pin and writes nothing.
+#[test]
+fn an_inherited_at_exports_the_same_bytes_and_an_unrelated_branch_writes_nothing() {
+    let home = private_home("inherited-home");
+    ok(&home, "store.create", &[("name", t("shop"))]);
+    let source = tempdir("inherited-src");
+    let content = |mark: u8| vec![mark; 345];
+    std::fs::write(source.join("timeline"), content(b'0')).unwrap();
+    ok(
+        &home,
+        "project.init",
+        &[
+            ("project", t("shop/app")),
+            ("folder", t(&source.display().to_string())),
+        ],
+    );
+    let fork = |name: &str, from: &str| {
+        ok(
+            &home,
+            "branch.fork",
+            &[
+                ("project", t("shop/app")),
+                ("name", t(name)),
+                ("from", t(from)),
+            ],
+        );
+    };
+    let write = |branch: &str, mark: u8| {
+        ok(
+            &home,
+            "file.write",
+            &[
+                ("project", t("shop/app")),
+                ("branch", t(branch)),
+                ("path", t("/timeline")),
+                ("content", SdkValue::Bytes(content(mark))),
+            ],
+        );
+    };
+    fork("origin", "main");
+    write("origin", b'1');
+    let at = ok(
+        &home,
+        "branch.get",
+        &[("project", t("shop/app")), ("branch", t("origin"))],
+    )
+    .get_text("commit")
+    .unwrap()
+    .to_owned();
+    fork("child", "origin");
+    // ten Commits of the child's own, each changing the exported path
+    for mark in b'b'..=b'k' {
+        write("child", mark);
+    }
+    fork("uncle", "main");
+
+    let area = tempdir("inherited-out");
+    let export = |branch: &str| {
+        call(
+            &home,
+            "project.export",
+            &[
+                ("project", t("shop/app")),
+                ("destination", t(area.join(branch).to_str().unwrap())),
+                ("branch", t(branch)),
+                ("at", t(&at)),
+                ("path", t("/timeline")),
+            ],
+        )
+    };
+    for branch in ["origin", "child"] {
+        let exported = export(branch).unwrap();
+        assert_eq!(exported.get_text("commit"), Some(at.as_str()));
+        assert_eq!(exported.get_int("size"), Some(345));
+        assert_eq!(
+            std::fs::read(area.join(branch)).unwrap(),
+            content(b'1'),
+            "{branch}"
+        );
+    }
+    let (code, message) = export("uncle").unwrap_err();
+    assert_eq!(code, "NotFound", "{message}");
+    assert_eq!(message, "saved version is not in this branch history");
+    // nothing but the two exports: no destination and no staging folder
+    let mut left: Vec<_> = std::fs::read_dir(&area)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["child", "origin"]);
 
     for d in [home, source, area] {
         let _ = std::fs::remove_dir_all(d);

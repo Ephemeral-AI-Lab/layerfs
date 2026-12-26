@@ -117,7 +117,7 @@ database. `HistoryCatalogConfig` holds `binding_key` (1–128 bytes, hashed into
 | --- | --- |
 | Point reads | `layer_stack[_named]`, `branch[_named]`, `branch_snapshot`, `commit`, `layer`, `published_layer` (the Layer a Branch's Commit was published as) |
 | Paged reads | `layer_stacks`, `branches`, `commit_history`, `layer_history`, `overwritten` |
-| Ancestry | `merge_base`, `is_ancestor` |
+| Ancestry | `merge_base`, `is_ancestor`, `first_parent_within` (a Commit on a head's first-parent chain within a given number of steps) |
 | Writes | `initialize_layerstack`, `fork`, `commit_branch`, `add_layer`, `add_layer_with_root`, `merge_branch`, `remove_layerstack`, `reserve_inodes` |
 | Lane | `publish_lane`: a `PublishLane` hold released on drop |
 | Facts and hints | `statistics`, `record_init`, `record_bindings`, `bindings_of`, `record_file_digests`, `file_roots` (≤ `FILE_DIGEST_WINDOW` 1,024 pairs) |

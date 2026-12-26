@@ -4,6 +4,7 @@ mod commit_attempt;
 mod commit_caller;
 mod commit_required_head;
 mod first_parent_window;
+mod first_parent_within;
 mod fused_commit;
 mod heads;
 mod inode_branch_delta_custody;

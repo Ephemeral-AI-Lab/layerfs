@@ -65,21 +65,47 @@ pub(crate) fn verify_commit(tx: &Transaction<'_>, record: &CommitRecord) -> Hist
 }
 
 /// True when `target` is on `head`'s first-parent chain.
-///
-/// A run is a first-parent path, so `target` is on the chain when it is in
-/// one of the runs the chain passes through, no deeper than where the chain
-/// leaves that run. Work follows the runs (the forks from Commits on the
-/// chain), not its length.
 pub(crate) fn ancestry_contains(
     tx: &Transaction<'_>,
     head: Option<CommitId>,
     target: CommitId,
+) -> HistoryResult<bool> {
+    chain_holds(tx, head, target, i64::MAX)
+}
+
+/// [`layerfs_history::HistoryCatalog::first_parent_within`]: `target` is on
+/// `head`'s first-parent chain within `steps` nodes of `head`.
+pub(crate) fn ancestry_within(
+    tx: &Transaction<'_>,
+    head: Option<CommitId>,
+    target: CommitId,
+    steps: usize,
+) -> HistoryResult<bool> {
+    chain_holds(tx, head, target, i64::try_from(steps).unwrap_or(i64::MAX))
+}
+
+/// Whether `head`'s first-parent chain holds `target` no farther than `within`
+/// nodes below `head`.
+///
+/// A run is a first-parent path, so `target` is on the chain when it is in
+/// one of the runs the chain passes through, no deeper than where the chain
+/// leaves that run. Work follows the runs (the forks from Commits on the
+/// chain), not its length. A first-parent step lowers a Commit's depth by
+/// one, so the depths' difference is the distance.
+fn chain_holds(
+    tx: &Transaction<'_>,
+    head: Option<CommitId>,
+    target: CommitId,
+    within: i64,
 ) -> HistoryResult<bool> {
     let Some(head) = head else {
         return Ok(false);
     };
     let target = super::super::lineage::records::commit_line(tx, target)?;
     let mut current = super::super::lineage::records::commit_line(tx, head)?;
+    if current.depth.saturating_sub(target.depth) >= within {
+        return Ok(false);
+    }
     loop {
         if current.depth < target.depth {
             return Ok(false);

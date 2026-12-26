@@ -16,6 +16,7 @@
 //! - a refusal is explicit. Contention is [`HistoryError::Busy`], not a
 //!   semantic conflict and not a silent retry.
 
+use super::batch::{first_parent_window_serial, read_context_serial};
 use crate::error::HistoryResult;
 use crate::identity::{BranchId, CatalogId, CommitId, HistoryName, LayerId, LayerStackId, NodeId};
 use crate::records::{
@@ -135,47 +136,6 @@ pub struct ReadContext {
     pub recorded: Option<HistoryResult<Option<BranchRecord>>>,
 }
 
-/// [`HistoryCatalog::read_context`]'s default: the stack, the Branch and the
-/// node's record, read one after another in that order, each read only when
-/// the one before found its row. It reads neither the markers nor the
-/// recorded Branch: the caller reads them where it always did, so a provider
-/// without the one statement sends the same statements in the same order as
-/// before, refusals included (#818 R5).
-pub fn read_context_serial<C: HistoryCatalog + ?Sized>(
-    catalog: &C,
-    project: &HistoryName,
-    target: &ContextTarget,
-) -> HistoryResult<ReadContext> {
-    let mut context = ReadContext::default();
-    let Some(stack) = catalog.layer_stack_named(project)? else {
-        return Ok(context);
-    };
-    let node = match target {
-        ContextTarget::Main => NodeId::Layer(stack.head_layer),
-        ContextTarget::Node(node) => *node,
-        ContextTarget::Branch(name) => {
-            let found = catalog.branch_named(stack.id, name)?;
-            let Some(branch) = found else {
-                context.stack = Some(stack);
-                return Ok(context);
-            };
-            let node = branch
-                .head_commit
-                .map_or(NodeId::Layer(branch.base_layer), NodeId::Commit);
-            context.branch = Some(branch);
-            node
-        }
-    };
-    context.stack = Some(stack);
-    context.node = match node {
-        NodeId::Commit(id) => catalog
-            .commit(id)?
-            .map(|record| NodeRecord::Commit(Box::new(record))),
-        NodeId::Layer(id) => catalog.layer(id)?.map(NodeRecord::Layer),
-    };
-    Ok(context)
-}
-
 /// One Commit of a first-parent window ([`HistoryCatalog::first_parent_window`]):
 /// the Commit's record and the `history_serial` it records, as
 /// [`HistoryCatalog::commit`] and [`HistoryCatalog::node_history_serial`]
@@ -186,45 +146,6 @@ pub struct ChainRow {
     pub record: CommitRecord,
     /// Its `history_serial`.
     pub serial: u64,
-}
-
-/// [`HistoryCatalog::first_parent_window`]'s default: from `head`, each
-/// Commit's record and then its serial, then its first parent, until
-/// `count` rows, a Commit without a row, or a Commit whose parent is its
-/// base Layer. A row that fails ends the window with its error, so a caller
-/// meets the failure only on reaching that row (#818 H4).
-pub fn first_parent_window_serial<C: HistoryCatalog + ?Sized>(
-    catalog: &C,
-    head: CommitId,
-    count: usize,
-) -> HistoryResult<Vec<HistoryResult<ChainRow>>> {
-    let mut rows = Vec::new();
-    let mut next = Some(head);
-    while let Some(id) = next.filter(|_| rows.len() < count) {
-        let row = catalog.commit(id).and_then(|record| {
-            let Some(record) = record else {
-                return Ok(None);
-            };
-            let serial = match catalog.node_history_serial(NodeId::Commit(id)) {
-                Ok(serial) => serial.unwrap_or(0),
-                Err(crate::error::HistoryError::Unsupported(_)) => 0,
-                Err(error) => return Err(error),
-            };
-            Ok(Some(ChainRow { record, serial }))
-        });
-        match row {
-            Ok(None) => break,
-            Ok(Some(row)) => {
-                next = row.record.parent;
-                rows.push(Ok(row));
-            }
-            Err(error) => {
-                rows.push(Err(error));
-                break;
-            }
-        }
-    }
-    Ok(rows)
 }
 
 /// What a mount's registration read beside its intent
@@ -359,6 +280,19 @@ pub trait HistoryCatalog: Send + Sync {
         count: usize,
     ) -> HistoryResult<Vec<HistoryResult<ChainRow>>> {
         first_parent_window_serial(self, head, count)
+    }
+
+    /// Whether `commit` is on `head`'s first-parent chain, fewer than `steps`
+    /// nodes below it; a Commit without a row is `Missing(Commit)`. A provider
+    /// answers from the lineage rows; this default is
+    /// [`crate::catalog::first_parent_within_serial`].
+    fn first_parent_within(
+        &self,
+        head: CommitId,
+        commit: CommitId,
+        steps: usize,
+    ) -> HistoryResult<bool> {
+        super::batch::first_parent_within_serial(self, head, commit, steps)
     }
 
     /// [`Self::branch_snapshot`] with the name of the Branch's stack. A
