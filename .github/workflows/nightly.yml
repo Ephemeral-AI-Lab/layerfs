@@ -37,7 +37,7 @@ jobs:
           FORCE: ${{ inputs.force }}
           TZ: Asia/Shanghai
         run: |
-          # A dispatch can name a different ref. Resolve main once for all six jobs.
+          # A dispatch can name a different ref. Resolve main once for all build jobs.
           repo="repos/$GITHUB_REPOSITORY"
           commit=$(gh api "$repo/commits/main" --jq .sha)
           [[ $commit =~ ^[0-9a-f]{40}$ ]]
@@ -70,19 +70,15 @@ jobs:
           - platform: linux
             arch: x86_64
             runner: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
+            targets: x86_64-unknown-linux-gnu
           - platform: linux
             arch: aarch64
             runner: ubuntu-22.04-arm
-            target: aarch64-unknown-linux-gnu
+            targets: aarch64-unknown-linux-gnu
           - platform: darwin
-            arch: aarch64
+            arch: aarch64+x86_64
             runner: macos-26
-            target: aarch64-apple-darwin
-          - platform: darwin
-            arch: x86_64
-            runner: macos-26
-            target: x86_64-apple-darwin
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
           - platform: bundle-linux
             arch: x86_64
             runner: ubuntu-24.04
@@ -107,9 +103,9 @@ jobs:
       - name: Build host tools and package both skills
         if: matrix.platform != 'bundle-linux'
         env:
-          TARGET: ${{ matrix.target }}
+          TARGETS: ${{ matrix.targets }}
         run: |
-          rustup toolchain install 1.85.1 --profile minimal --target "$TARGET" --no-self-update
+          rustup toolchain install 1.85.1 --profile minimal --target "$TARGETS" --no-self-update
           args=(-p layerfs-cli -p layerfs-daemon --bin layerfs --bin layerfs-daemon)
           if [[ $PLATFORM == linux ]]; then
             sudo apt-get update
@@ -119,26 +115,32 @@ jobs:
           else
             export MACOSX_DEPLOYMENT_TARGET=12.0 COPYFILE_DISABLE=1
           fi
-          # Build from the root so Cargo supplies the ARMv8 and SQLite flags.
-          cargo +1.85.1 build --locked --release --features layerfs-cli/tls --target "$TARGET" "${args[@]}"
-          mkdir -p dist host/bin
-          cp "target/$TARGET/release/"{layerfs,layerfs-daemon} host/bin/
-          if [[ $PLATFORM == linux ]]; then
-            cp "target/$TARGET/release/layerfs-sandbox-helper" host/bin/
-            cp /usr/share/doc/libssl-dev/copyright host/OpenSSL.copyright
-            readelf -d host/bin/* > dynamic.txt
-            if grep -E 'NEEDED.*lib(ssl|crypto)\.' dynamic.txt; then exit 1; fi
-          else
-            for binary in host/bin/*; do lipo "$binary" -verify_arch "${ARCH/aarch64/arm64}"; done
-          fi
-          if [[ $TARGET != x86_64-apple-darwin ]]; then
-            host/bin/layerfs --version --json | jq -e --arg sha "$LAYERFS_BUILD_COMMIT" \
-              '.commit == $sha and .dirty == false and (.features | index("tls") != null)'
-          fi
-          cp LICENSE host/
-          mkdir host/skills
-          cp -R skills/develop-in-layerfs skills/contribute-to-layerfs host/skills/
-          tar -czf "dist/layerfs-$TAG-$PLATFORM-$ARCH.tar.gz" -C host .
+
+          mkdir dist
+          IFS=, read -r -a targets <<< "$TARGETS"
+          for target in "${targets[@]}"; do
+            # Build from the root so Cargo supplies the ARMv8 and SQLite flags.
+            cargo +1.85.1 build --locked --release --features layerfs-cli/tls --target "$target" "${args[@]}"
+            arch=${target%%-*}
+            host="host-$arch"
+            mkdir -p "$host/bin" "$host/skills"
+            cp "target/$target/release/"{layerfs,layerfs-daemon} "$host/bin/"
+            if [[ $PLATFORM == linux ]]; then
+              cp "target/$target/release/layerfs-sandbox-helper" "$host/bin/"
+              cp /usr/share/doc/libssl-dev/copyright "$host/OpenSSL.copyright"
+              readelf -d "$host"/bin/* > dynamic.txt
+              if grep -E 'NEEDED.*lib(ssl|crypto)\.' dynamic.txt; then exit 1; fi
+            else
+              for binary in "$host"/bin/*; do lipo "$binary" -verify_arch "${arch/aarch64/arm64}"; done
+            fi
+            if [[ $target != x86_64-apple-darwin ]]; then
+              "$host/bin/layerfs" --version --json | jq -e --arg sha "$LAYERFS_BUILD_COMMIT" \
+                '.commit == $sha and .dirty == false and (.features | index("tls") != null)'
+            fi
+            cp LICENSE "$host/"
+            cp -R skills/develop-in-layerfs skills/contribute-to-layerfs "$host/skills/"
+            tar -czf "dist/layerfs-$TAG-$PLATFORM-$arch.tar.gz" -C "$host" .
+          done
 
       - name: Seal guest tools, image and runtime, and collect their sources
         if: matrix.platform == 'bundle-linux'
