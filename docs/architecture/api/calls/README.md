@@ -85,8 +85,10 @@ inputs, an optional Commit last. A shell option is the name with `-` for `_`.
                                             (path, from, to; each change of
                                             apply too) inside folder; a
                                             left-off glob/grep path is the
-                                            folder; branch composed, at and
-                                            expected never
+                                            folder; branch composed, and
+                                            from of cp (and of each apply
+                                            cp change) too, a Branch or
+                                            Commit; at and expected never
                 branch list             --> project must match; namespace
                 branch get/publish/fork/merge --> names composed <ns>.<name>
                                             (fork's from defaults to <ns>.main)
