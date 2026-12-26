@@ -176,6 +176,22 @@ fn payload(db: &Overlay, job: impl FnOnce()) -> u64 {
     ran.statements[StatementKind::Payload as usize].executions
 }
 
+/// #413 change 6: a whole 256 KiB append into a fresh file is one multi-row
+/// payload statement, not one per 32 KiB slot, and its bytes read back.
+#[test]
+fn a_256_kib_append_is_one_payload_statement() {
+    let temp = Temp::new();
+    let db = temp.db();
+    db.open_workspace([24; 32]).unwrap();
+    let mount = db.create_kernel_mount(1).unwrap();
+    let source = db.acquire_base_source(1).unwrap();
+    let data = noise(WRITE_WINDOW, 17);
+    let mut file = File::new(&db, source, 3, Vec::new());
+    referenced(&file, mount);
+    assert_eq!(payload(&db, || put(&mut file, Some(mount), 0, &data)), 1);
+    file.check();
+}
+
 #[test]
 fn a_small_write_reads_no_row_its_layer_cannot_hold() {
     let temp = Temp::new();
@@ -391,10 +407,10 @@ fn bytes_beside_a_gap_join_the_mask_of_their_row() {
     assert_eq!(db.payload_work().cell_zeroed_bytes, before);
 }
 
-/// The rows of a long window are stored without their bytes being bound,
+/// The rows of a long window go in one statement with their bytes bound,
 /// wherever it begins and ends and whatever the file held before.
 #[test]
-fn a_long_window_goes_straight_into_the_pages_of_its_rows() {
+fn a_long_window_stores_its_rows_in_one_statement() {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([27; 32]).unwrap();
@@ -410,7 +426,11 @@ fn a_long_window_goes_straight_into_the_pages_of_its_rows() {
     };
     let window = noise(4 * RUN_BYTES, 1);
     let seen = bound(&mut || put(&mut file, Some(mount), 0, &window));
-    assert_eq!(seen, (4, 4 * 40), "four rows, only their keys are bound");
+    assert_eq!(
+        seen,
+        (1, 24 + 4 * (16 + RUN_BYTES as u64)),
+        "one rows statement, the keys and their bytes bound"
+    );
     file.check();
     // Over them, in place; then cut to nothing and written again: the first
     // row replaces the one that stayed.
