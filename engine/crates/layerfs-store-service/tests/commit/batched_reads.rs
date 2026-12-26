@@ -105,8 +105,10 @@ const SQLITE: &[Pin] = &[
     },
     Pin {
         scenario: "adds",
-        // #414: construct statements 61 → 60, total 116 → 115.
-        work: [[0, 60], [0, 10], [0, 14], [0, 7], [0, 115], [0, 0]],
+        // #414: construct statements 61 → 60, total 116 → 115. #412: the
+        // logical count and the hints come from the construction, as on
+        // PostgreSQL, and read nothing: 21 statements less.
+        work: [[0, 60], [0, 10], [0, 0], [0, 0], [0, 94], [0, 0]],
         wave: [0, 0],
         saved: [782, 0, 4, 51408],
         root: "35a3e3818cb191f289b83e80492d02d6b3d602688db0e0c106d2b7dfe439eeb4",
@@ -145,7 +147,9 @@ const POSTGRESQL: &[Pin] = &[
         // #414: construct [27, 29] (main) → [18, 20] (round 1) → [19, 21],
         // total [31, 42] (main) → [22, 33] (round 1) → [23, 34]: the bounded
         // ring fill follows one lone proposal locate.
-        work: [[20, 22], [3, 3], [0, 0], [0, 0], [24, 35], [1, 1]],
+        // #412: the block of ids and the similarity ring take one message each:
+        // construct [20, 22], total [24, 35] before.
+        work: [[18, 25], [3, 3], [0, 0], [0, 0], [22, 38], [1, 1]],
         wave: [3, 5],
         saved: [519, 0, 2, 38382],
         root: "9bc9a227567d0c246b1338f7e47ce57828917068926b918e1eae31253e07f533",
@@ -155,7 +159,9 @@ const POSTGRESQL: &[Pin] = &[
         // #414: construct [21, 24] (main) → [17, 20] (round 1) → [18, 21],
         // total [31, 44] (main) → [27, 40] (round 1) → [28, 41]: the bounded
         // ring fill follows one lone proposal locate.
-        work: [[19, 22], [9, 9], [0, 0], [0, 0], [29, 42], [0, 0]],
+        // #412: the unused ordinals go back in one message: finish [9, 9],
+        // total [29, 42] before.
+        work: [[19, 22], [7, 12], [0, 0], [0, 0], [27, 45], [0, 0]],
         wave: [0, 0],
         saved: [782, 0, 4, 51408],
         root: "35a3e3818cb191f289b83e80492d02d6b3d602688db0e0c106d2b7dfe439eeb4",

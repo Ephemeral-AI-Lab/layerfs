@@ -17,7 +17,7 @@ fn t(text: &str) -> SdkValue {
     SdkValue::text(text)
 }
 
-enum Item {
+pub enum Item {
     Change(SdkValue),
     Piece(Vec<u8>),
     EndContent,
@@ -25,14 +25,14 @@ enum Item {
 }
 
 /// A scripted source; it counts what the call pulled.
-struct Script {
+pub struct Script {
     items: VecDeque<Item>,
     piece: Vec<u8>,
     pulled: usize,
 }
 
 impl Script {
-    fn new(items: Vec<Item>) -> Self {
+    pub fn new(items: Vec<Item>) -> Self {
         Self {
             items: items.into(),
             piece: Vec::new(),
@@ -41,7 +41,7 @@ impl Script {
     }
 }
 
-fn lost() -> SdkRefusal {
+pub fn lost() -> SdkRefusal {
     SdkRefusal {
         code: "Unavailable".to_owned(),
         message: "the input stopped".to_owned(),

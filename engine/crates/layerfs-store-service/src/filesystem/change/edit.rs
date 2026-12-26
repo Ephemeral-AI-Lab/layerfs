@@ -1,109 +1,62 @@
-//! Exact text edits scan first, then shift the tail through bounded byte windows.
+//! Exact text edits. A text of at most one window, held to show its changed
+//! lines, is searched there and what changed is written once. Any other
+//! file is searched, and its tail shifted, window by window.
 use super::mutation::{Mutation, Result};
+use super::preview::Preview;
 use crate::lookup as args;
+use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_protocol::sdk::SdkValue;
-use layerfs_vfs::Operation;
+use layerfs_vfs::ViewStat;
 use std::fmt::Write;
+
+/// Bytes read or written at a time.
+const EDIT_WINDOW: usize = layerfs_overlay::READ_WINDOW;
 
 impl Mutation<'_> {
     /// Replaces `old` with `new` in the file at `path`: its one occurrence,
-    /// or with `all` every one; answers how many were replaced.
-    pub fn edit(
+    /// or with `all` every one; answers how many were replaced. `preview`
+    /// takes the lines it changed, as those of the call's change `index`.
+    pub(super) fn edit(
         &mut self,
         path: &str,
-        old: &str,
-        new: &str,
+        [old, new]: [&str; 2],
         all: bool,
-        before: Option<&str>,
+        index: usize,
+        preview: Option<&mut Preview>,
     ) -> Result<u64> {
         if old.is_empty() {
             return Err(args::invalid("oldText is empty"));
         }
         let file = self.resolve(path)?;
-        if file.kind != layerfs_content::object::inode_leaf::InodeKind::RegularFile {
+        if file.kind != InodeKind::RegularFile {
             let message = format!("{path} is not a regular file");
             return Err(args::refuse("NotFile", message, SdkValue::Null));
         }
-        let pattern = old.as_bytes();
-        let mut failure = vec![0; pattern.len()];
-        for i in 1..pattern.len() {
-            let mut j = failure[i - 1];
-            while j > 0 && pattern[i] != pattern[j] {
-                j = failure[j - 1];
-            }
-            if pattern[i] == pattern[j] {
-                j += 1;
-            }
-            failure[i] = j;
-        }
-        let (mut offset, mut state, mut found, mut utf8) = (0u64, 0usize, Vec::new(), Vec::new());
+        let shown = preview.as_ref().is_some_and(|preview| preview.open());
+        let before = shown.then(|| self.text(&file)).flatten();
         let mut lines = MatchLines::default();
-        let mut occurrences = 0u64;
-        let initial = pattern[0];
-        const EDIT_WINDOW: u32 = layerfs_overlay::READ_WINDOW as u32;
-        while offset < file.logical_len {
-            let bytes = self.read(file.serial, offset, EDIT_WINDOW)?;
-            if bytes.is_empty() {
-                return Err(args::failed("edit shortened"));
+        let (found, occurrences) = match &before {
+            Some(text) => {
+                let found: Vec<_> = places(text, old).into_iter().map(|at| at as u64).collect();
+                let occurrences = found.len() as u64;
+                (found, occurrences)
             }
-            utf8.extend_from_slice(&bytes);
-            let valid = match std::str::from_utf8(&utf8) {
-                Ok(_) => utf8.len(),
-                Err(e)
-                    if e.error_len().is_none()
-                        && offset + (bytes.len() as u64) < file.logical_len =>
-                {
-                    e.valid_up_to()
-                }
-                Err(_) => return Err(binary(path)),
-            };
-            if utf8.contains(&0) {
-                return Err(binary(path));
-            }
-            utf8.drain(..valid);
-            let first = found.len();
-            for (i, byte) in bytes.iter().enumerate() {
-                if state == 0 && *byte != initial {
-                    continue;
-                }
-                while state > 0 && *byte != pattern[state] {
-                    state = failure[state - 1];
-                }
-                if *byte == pattern[state] {
-                    state += 1;
-                }
-                if state == pattern.len() {
-                    found.push(offset + i as u64 + 1 - pattern.len() as u64);
-                    state = 0;
-                }
-            }
-            // With a preview, count lines only on refusal. Otherwise use the
-            // windows already in hand, even for a match spanning two windows.
-            occurrences += (found.len() - first) as u64;
-            if !all && before.is_none() {
-                lines.observe(&bytes, offset, &found[first..], pattern.len());
-                // Ambiguous already. Keep counting and checking for binary
-                // data, but never retain past windows of unusable offsets.
-                if occurrences > 1 {
-                    found.clear();
-                }
-            }
-            offset += bytes.len() as u64;
-        }
+            None => self.scan(path, &file, old, all, &mut lines)?,
+        };
         if occurrences == 0 || (!all && occurrences != 1) {
             let (code, message) = match occurrences {
                 0 => {
                     let mut message = format!("the old text is not in {path}");
-                    if let Some(text) = before {
+                    if let Some(text) = &before {
                         super::closest::append(&mut message, text, old);
                     }
                     ("NoMatch", message)
                 }
                 n => {
-                    if let Some(text) = before {
-                        lines.observe(text.as_bytes(), 0, &found, pattern.len());
+                    if let Some(text) = &before {
+                        lines.observe(text.as_bytes(), 0, &found, old.len());
                     }
-                    let locations = lines.describe(pattern);
+                    let locations = lines.describe(old.as_bytes());
                     let message = format!(
                         "the old text occurs {n} times in {path}\n{locations}; replace all of them or give more context"
                     );
@@ -114,19 +67,110 @@ impl Mutation<'_> {
             return Err(args::refuse(code, message, matches));
         }
         if old == new {
-            return Ok(found.len() as u64);
+            return Ok(occurrences);
         }
         let length = file.logical_len as i128
             + (new.len() as i128 - old.len() as i128) * found.len() as i128;
         let length = u64::try_from(length).map_err(args::failed)?;
-        self.rewrite(file.serial, file.logical_len, &found, old.len() as u64, new)?;
-        self.apply(Operation::SetAttributes {
-            serial: file.serial,
-            mode: None,
-            mtime: None,
-            size: Some(length),
-        })?;
-        Ok(found.len() as u64)
+        let after = (before.as_ref())
+            .filter(|_| length <= EDIT_WINDOW as u64)
+            .map(|text| text.replace(old, new));
+        match &after {
+            Some(after) => {
+                let start = found[0] as usize;
+                let end = match old.len() == new.len() {
+                    true => found[found.len() - 1] as usize + new.len(),
+                    false => after.len(),
+                };
+                if start < end {
+                    self.write_at(file.serial, found[0], &after.as_bytes()[start..end])?;
+                }
+            }
+            None => self.rewrite(file.serial, file.logical_len, &found, old.len() as u64, new)?,
+        }
+        self.cut(file.serial, Some(file.logical_len), length)?;
+        if let Some(preview) = preview {
+            let after = after.as_deref().filter(|text| !text.contains('\0'));
+            preview.record(path, index, before.as_deref(), after);
+        }
+        Ok(occurrences)
+    }
+
+    /// The text of `file`, unless it is longer than one read answers, not
+    /// UTF-8 without NUL or not readable.
+    fn text(&self, file: &ViewStat) -> Option<String> {
+        if file.logical_len > EDIT_WINDOW as u64 {
+            return None;
+        }
+        let bytes = self
+            .read(file.serial, 0, file.logical_len as u32)
+            .ok()
+            .filter(|bytes| bytes.len() as u64 == file.logical_len)?;
+        String::from_utf8(bytes)
+            .ok()
+            .filter(|text| !text.contains('\0'))
+    }
+
+    /// Where `old` occurs in the text `file` at `path`, and how often, read
+    /// a window at a time. Unless `all`, `lines` counts the lines of the
+    /// matches, and more than one match keeps no places: the edit is
+    /// refused, and what is left is only counted and checked to be text.
+    fn scan(
+        &self,
+        path: &str,
+        file: &ViewStat,
+        old: &str,
+        all: bool,
+        lines: &mut MatchLines,
+    ) -> Result<(Vec<u64>, u64)> {
+        let (mut found, mut occurrences) = (Vec::new(), 0u64);
+        // The bytes from `start` to `offset`: those read last, and those
+        // before them which a match or a character may begin with.
+        let (mut held, mut start, mut offset) = (Vec::new(), 0u64, 0u64);
+        while offset < file.logical_len {
+            let bytes = self.read(file.serial, offset, EDIT_WINDOW as u32)?;
+            if bytes.is_empty() {
+                return Err(args::failed("edit shortened"));
+            }
+            offset += bytes.len() as u64;
+            held.extend_from_slice(&bytes);
+            let last = offset >= file.logical_len;
+            // An old text longer than a window is not searched for in what
+            // stays held at every window.
+            if held.len() / 2 < old.len() && !last {
+                continue;
+            }
+            let text = match std::str::from_utf8(&held) {
+                Err(e) if e.error_len().is_none() && !last => {
+                    std::str::from_utf8(&held[..e.valid_up_to()])
+                }
+                text => text,
+            };
+            let text = text
+                .ok()
+                .filter(|text| !text.contains('\0'))
+                .ok_or_else(|| binary(path))?;
+            let (first, mut end) = (found.len(), 0);
+            for at in places(text, old) {
+                found.push(start + at as u64);
+                end = at + old.len();
+            }
+            occurrences += (found.len() - first) as u64;
+            // A match that is not whole yet begins in the bytes kept.
+            let mut keep = end.max(text.len().saturating_sub(old.len() - 1));
+            while !text.is_char_boundary(keep) {
+                keep += 1;
+            }
+            if !all {
+                lines.observe(&held[..keep], start, &found[first..], old.len());
+                if occurrences > 1 {
+                    found.clear();
+                }
+            }
+            held.drain(..keep);
+            start += keep as u64;
+        }
+        Ok((found, occurrences))
     }
 
     /// Replaces the `old`-long text at each of `found` (in order, apart)
@@ -146,9 +190,8 @@ impl Mutation<'_> {
             std::cmp::Ordering::Less => {
                 for k in 0..=found.len() {
                     let (mut start, end) = segment(k);
-                    const EDIT_WINDOW: u64 = layerfs_overlay::READ_WINDOW as u64;
                     while k > 0 && start < end {
-                        let count = EDIT_WINDOW.min(end - start);
+                        let count = (EDIT_WINDOW as u64).min(end - start);
                         let bytes = self.read(serial, start, count as u32)?;
                         self.write_at(serial, moved(start, k), &bytes)?;
                         start += count;
@@ -164,9 +207,8 @@ impl Mutation<'_> {
                         self.write_at(serial, moved(found[k], k), new.as_bytes())?;
                     }
                     let (start, mut end) = segment(k);
-                    const EDIT_WINDOW: u64 = layerfs_overlay::READ_WINDOW as u64;
                     while k > 0 && end > start {
-                        let from = start.max(end.saturating_sub(EDIT_WINDOW));
+                        let from = start.max(end.saturating_sub(EDIT_WINDOW as u64));
                         let bytes = self.read(serial, from, (end - from) as u32)?;
                         self.write_at(serial, moved(from, k), &bytes)?;
                         end = from;
@@ -183,8 +225,39 @@ impl Mutation<'_> {
     }
 }
 
-/// Count LF through the end of each match, the point known to be in
-/// this window. All matches span the same number of line breaks.
+/// Where `old` occurs in `text`, apart, as `str::match_indices` answers.
+/// That compares at every byte when `old` holds most letters; this only
+/// where a character of `old` occurs that is no space and, if there is one,
+/// no lower-case letter. In a text that repeats, the time would grow with
+/// both lengths multiplied: once as many bytes agreed in vain as `text` has,
+/// `match_indices` searches the rest, in one pass whatever the two hold.
+fn places(text: &str, old: &str) -> Vec<usize> {
+    let (before, sought) = (old.char_indices())
+        .min_by_key(|(_, c)| (c.is_whitespace(), c.is_ascii_lowercase()))
+        .unwrap_or_default();
+    let (mut found, mut end, mut vain) = (Vec::new(), 0, 0);
+    for (at, _) in text.match_indices(sought) {
+        let Some(start) = at.checked_sub(before).filter(|start| *start >= end) else {
+            continue;
+        };
+        let pairs = text.as_bytes()[start..].iter().zip(old.as_bytes());
+        let agree = pairs.take_while(|(here, old)| here == old).count();
+        if agree == old.len() {
+            found.push(start);
+            end = start + agree;
+            continue;
+        }
+        vain += agree;
+        if vain > text.len() {
+            found.extend(text[end..].match_indices(old).map(|(at, _)| end + at));
+            break;
+        }
+    }
+    found
+}
+
+/// Count LF through the end of each match, the point known to be in the
+/// bytes observed. All matches span the same number of line breaks.
 #[derive(Default)]
 struct MatchLines {
     breaks: u64,

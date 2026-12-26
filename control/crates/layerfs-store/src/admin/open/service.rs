@@ -417,7 +417,7 @@ pub(crate) fn is_one_shot_read(method: &str) -> bool {
 
 /// Checks the authoritative record's binding on the only session this read uses.
 pub(crate) fn postgres_read(method: &str, args: &OpenArgs, fields: SdkValue) -> Outcome {
-    let service = open_postgres_read(args)?;
+    let service = open_postgres_read(args, Some((method, &fields)))?;
     layerfs_home::log::trace::step("store_open");
     let outcome = dispatch(&service, method, fields);
     layerfs_home::log::trace::step("call");
@@ -429,9 +429,13 @@ pub(crate) fn postgres_read(method: &str, args: &OpenArgs, fields: SdkValue) -> 
 /// A PostgreSQL read service over one new session, Full-checked against
 /// the authoritative record's binding: one call's (P-A), or a host
 /// worker's held session (#819 P-B, [`crate::backend::postgresql::pool`]).
-pub(crate) fn open_postgres_read(args: &OpenArgs) -> Result<StoreService, SdkRefusal> {
+/// `next` is the call it is opened for, a method with its arguments.
+pub(crate) fn open_postgres_read(
+    args: &OpenArgs,
+    next: Option<(&str, &SdkValue)>,
+) -> Result<StoreService, SdkRefusal> {
     let identity = crate::admin::record::identity::identity(args)?;
-    crate::backend::postgresql::open::open_read_only(args.postgresql.as_ref(), &identity)
+    crate::backend::postgresql::open::open_read_only(args.postgresql.as_ref(), &identity, next)
         .map_err(|refusal| with_upgrade_fix(args, &identity, refusal))
 }
 

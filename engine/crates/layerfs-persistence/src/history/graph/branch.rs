@@ -6,7 +6,7 @@
 //! Branch's current base, because the Branch may have advanced past it.
 
 use super::super::params;
-use super::super::statement::transaction::Transaction;
+use super::super::statement::transaction::{Asked, Transaction};
 use layerfs_history::error::{
     HistoryError, HistoryResult, HolderKind, HolderState, Missing, NameHolder, NameSource,
     NameTakenState,
@@ -22,7 +22,7 @@ use layerfs_history::{ContextTarget, NamedSnapshot, NodeRecord, ReadContext};
 use super::super::statement::rows::{
     branch_row, branch_row_at, cell, commit_row, layer_row, many, one, sql, stack_row, unsigned,
 };
-use crate::backend::seam::{Record as Row, Value};
+use crate::backend::seam::{Param, Record as Row, Value};
 use layerfs_content::ObjectId;
 use layerfs_history::catalog::query::{self, Context, Cursor, Range};
 use layerfs_history::records::{CommitRecord, LayerStackRecord};
@@ -257,24 +257,31 @@ pub(crate) fn read_context(
     project: &HistoryName,
     target: &ContextTarget,
 ) -> HistoryResult<ReadContext> {
-    let rows = match target {
-        ContextTarget::Main => {
-            tx.query(CONTEXT_NAMED, params![project.as_str(), None::<String>])?
+    let (key, params) = context_statement(project, target);
+    context_of(tx.query(key, params)?, target)
+}
+
+/// The statement [`read_context`] sends, and its parameters.
+pub(crate) fn context_statement(
+    project: &HistoryName,
+    target: &ContextTarget,
+) -> (&'static str, Vec<Param>) {
+    let project = project.as_str();
+    match target {
+        ContextTarget::Main => (CONTEXT_NAMED, params![project, None::<String>]),
+        ContextTarget::Branch(name) => {
+            let name = Some(name.as_str().to_owned());
+            (CONTEXT_NAMED, params![project, name])
         }
-        ContextTarget::Branch(name) => tx.query(
-            CONTEXT_NAMED,
-            params![project.as_str(), Some(name.as_str().to_owned())],
-        )?,
         ContextTarget::Node(node) => {
             let id = Some(node.as_slice().to_vec());
             let (commit, layer) = match node {
                 NodeId::Commit(_) => (id, None),
                 NodeId::Layer(_) => (None, id),
             };
-            tx.query(CONTEXT_NODE, params![project.as_str(), commit, layer])?
+            (CONTEXT_NODE, params![project, commit, layer])
         }
-    };
-    context_of(rows, target)
+    }
 }
 
 /// Decodes a context statement's rows in the order a read checks them: the
@@ -512,6 +519,47 @@ pub(crate) fn branches_from_checked(
     Ok(records)
 }
 
+/// [`branch`]'s read, for [`Transaction::ahead`].
+pub(crate) fn ask_branch(id: BranchId) -> Asked {
+    (BRANCH_BY_ID, params![id.as_slice()])
+}
+
+/// The reads that a new Branch's identity and name are free.
+pub(crate) fn ask_free(stack: LayerStackId, branch: BranchId, name: &HistoryName) -> [Asked; 2] {
+    [
+        (BRANCH_BY_ID_ANY, params![branch.as_slice()]),
+        (BRANCH_NAME_TAKEN, params![stack.as_slice(), name.as_str()]),
+    ]
+}
+
+/// The snapshot a write of Branch `id` returns, and `fence`'s last read.
+pub(crate) fn ask_written(id: BranchId, fence: &crate::gc::fence::Fence) -> [Asked; 2] {
+    [(SNAPSHOT, params![id.as_slice()]), fence.ask_confirm()]
+}
+
+/// What [`fork`] reads, in its order. A Commit is announced as its source
+/// Branch's head, which it mostly is; another head's line is read alone.
+fn fork_reads(request: &ForkRequest) -> Vec<Asked> {
+    use super::{commit::ask_commit, layerstack::ask_layer, layerstack::ask_stack};
+    let line = super::super::lineage::records::ask_commit_line;
+    let mut reads = vec![
+        ask_stack(request.stack),
+        crate::gc::fence::ask_open(request.stack),
+        ask_stack(request.stack),
+    ];
+    reads.extend(ask_free(request.stack, request.branch, &request.name));
+    match request.source {
+        ForkSource::Layer(layer) => reads.push(ask_layer(layer)),
+        ForkSource::Commit { branch, commit } => reads.extend([
+            ask_branch(branch),
+            ask_commit(commit),
+            line(commit),
+            line(commit),
+        ]),
+    }
+    reads
+}
+
 /// Creates one Branch that shares the selected ancestry.
 pub(crate) fn fork(tx: &Transaction<'_>, request: &ForkRequest) -> HistoryResult<BranchSnapshot> {
     // Spec 5: a fork is a write and takes the project epoch fence. The stack
@@ -519,7 +567,9 @@ pub(crate) fn fork(tx: &Transaction<'_>, request: &ForkRequest) -> HistoryResult
     // opens, and the stack is read again so a removal that committed in the
     // window is visible (its row is filtered); one that commits later changes
     // the epoch `confirm` re-checks. Forking from a Branch a removal retires
-    // in that window is therefore never green-lit.
+    // in that window is therefore never green-lit. The reads run in this
+    // order on the server, in one message or in one each.
+    tx.ahead(|| fork_reads(request))?;
     let _ = super::layerstack::layer_stack(tx, request.stack)?
         .ok_or(HistoryError::Missing(Missing::LayerStack))?;
     let fence = crate::gc::fence::open(tx, request.stack)?;
@@ -564,21 +614,23 @@ pub(crate) fn fork(tx: &Transaction<'_>, request: &ForkRequest) -> HistoryResult
             (selected.base_layer, Some(commit))
         }
     };
-    tx.execute(
-        INSERT_BRANCH,
-        params![
-            request.branch.as_slice(),
-            request.stack.as_slice(),
-            request.name.as_str(),
-            base_layer.as_slice(),
-            head_commit.map(|id| id.to_bytes().to_vec()),
-            match request.source {
-                ForkSource::Layer(id) => id.as_slice().to_vec(),
-                ForkSource::Commit { commit, .. } => commit.as_slice().to_vec(),
-            },
-        ],
-    )
-    .map_err(sql)?;
+    let branch = params![
+        request.branch.as_slice(),
+        request.stack.as_slice(),
+        request.name.as_str(),
+        base_layer.as_slice(),
+        head_commit.map(|id| id.to_bytes().to_vec()),
+        match request.source {
+            ForkSource::Layer(id) => id.as_slice().to_vec(),
+            ForkSource::Commit { commit, .. } => commit.as_slice().to_vec(),
+        },
+    ];
+    tx.ahead(|| {
+        let mut asked = vec![(INSERT_BRANCH, branch.clone())];
+        asked.extend(ask_written(request.branch, &fence));
+        asked
+    })?;
+    tx.execute(INSERT_BRANCH, branch).map_err(sql)?;
     let snapshot =
         branch_snapshot(tx, request.branch)?.ok_or(HistoryError::Integrity("Branch insertion"))?;
     fence.confirm(tx)?;

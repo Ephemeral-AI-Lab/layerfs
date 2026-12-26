@@ -1420,11 +1420,17 @@ path form of the handle is gone: `<sandbox>:/path` is refused
   default 100), changed names first and then changed inodes, in the
   overlay's order rather than path order, so a page can hold fewer
   entries than rows, or none under `--path`, while `next_cursor` leads
-  on. `partial: true` when a row's path was not found or a Commit holds
-  changes the page cannot list. A name whose
-  folder was made or renamed on another page still has its path; a base
-  file changed and then removed can be listed twice (`removed`, then
-  `modified` on a later page), and the first listed is the change. The
+  on. `partial: true` when a row's path was not found, a Commit was saved
+  during the read, which then lists nothing, or a Commit's merge conflicted:
+  no page lists that merge until a Commit saves it. A path is that of the
+  Workspace's tree now, also for a name whose folder was made or renamed on
+  another page, and no path is listed twice; a base file changed and then
+  removed is one entry, `removed`, and a path that exists is never
+  `removed`: a folder that was removed and made again lists what is there
+  as `added` and only what is missing as `removed`. A name that was taken
+  away and given back is no change: `unmount` then passes, and a Commit
+  would keep only the new times of the folders. While a Commit
+  runs, `status` and `changes` list its changes until they are saved. The
   cursor carries the Workspace and `--path`. It is routed as `status` is,
   and starts no machine.
 - On `lima`, `mount`, `commit`, `unmount`, `status` and `changes` go from the caller

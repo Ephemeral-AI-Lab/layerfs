@@ -11,13 +11,13 @@ use crate::oracle;
 use crate::producer;
 use harness::Bench;
 use layerfs_content::filesystem::tree::attribute::{read_portable, AttributeReadWork};
-use layerfs_content::{object::inode_leaf::decode_inode_value, ConstructionPolicy, ContentError};
+use layerfs_content::{ConstructionPolicy, ContentError};
 use layerfs_overlay::{IndexedOperationRecordScope, Inode};
 use layerfs_telemetry::timer::Timing;
 use layerfs_vfs::CapturedFileEdits;
 use oracle::{absent, value};
 use producer::{
-    build_over, drain, evidence, record, Built, Call, Drive, Log, Recording, FRESH, HEADER, VALUE,
+    build_over, drain, evidence, record, sealed, Built, Call, Drive, Log, Recording, HEADER, VALUE,
 };
 
 fn number(value: u64) -> Option<Vec<u8>> {
@@ -112,7 +112,6 @@ fn inodes_created_and_removed_inside_the_capture_are_never_constructed() {
     for serial in [file, link, directory] {
         assert!(absent(&b.fixture.store, built.root, serial));
         assert_eq!(record(&b, &built.taken, VALUE, serial), None);
-        assert_eq!(record(&b, &built.taken, FRESH, serial), None);
         assert_eq!(record(&b, &built.taken, HEADER, serial), None);
         // A retained row of a transient inode can only be a tombstone.
         if let Some(row) = inode(&log, serial) {
@@ -196,8 +195,7 @@ fn the_root_is_a_patched_metadata_value_and_never_fresh() {
     let recording = Recording::new(&b.overlay);
     let built = build_over(&b, &recording, &d.model, "root");
     let store = &b.fixture.store;
-    assert!(record(&b, &built.taken, VALUE, 1).is_some());
-    assert_eq!(record(&b, &built.taken, FRESH, 1), None);
+    assert_eq!(sealed(&b, &built.taken, 1).unwrap().0, None, "not fresh");
     // No name changed, so the root has no header and keeps its directory.
     assert_eq!(record(&b, &built.taken, HEADER, 1), None);
     let (old, new) = (value(store, b.fixture.root, 1), value(store, built.root, 1));
@@ -207,7 +205,8 @@ fn the_root_is_a_patched_metadata_value_and_never_fresh() {
     let work = built.work;
     assert_eq!((work.values_written, work.metadata_patched), (1, 1));
     assert_eq!((work.fresh_serials, work.tombstones_skipped), (0, 0));
-    assert_eq!(recording.log.borrow().count(Call::ParentPage), 0);
+    assert_eq!(recording.log.borrow().update_names().count(), 0);
+    assert_eq!(recording.log.borrow().count(Call::ChangePage), 0);
     built.release(&b);
 }
 
@@ -234,8 +233,8 @@ fn a_fresh_file_is_constructed_from_its_captured_runs() {
     let mut fresh = [empty, sparse, dense];
     fresh.sort_unstable();
     for (rank, serial) in fresh.into_iter().enumerate() {
-        assert_eq!(record(&b, &built.taken, FRESH, serial), number(rank as u64));
-        assert!(record(&b, &built.taken, VALUE, serial).is_some());
+        let (its, _) = sealed(&b, &built.taken, serial).unwrap();
+        assert_eq!(its, Some(rank as u64));
     }
     // A fresh file has no base: it is built from its captured runs with no
     // file-scoped record job (record 033 F2).
@@ -248,8 +247,7 @@ fn a_fresh_file_is_constructed_from_its_captured_runs() {
     // route over the same capture builds the same root for every one of
     // these files, so the tree's objects are the same with or without F2.
     for serial in fresh {
-        let sealed = record(&b, &built.taken, VALUE, serial).unwrap();
-        let value = decode_inode_value(&sealed).unwrap();
+        let (_, value) = sealed(&b, &built.taken, serial).unwrap();
         let scope = IndexedOperationRecordScope {
             owner: built.taken.operation,
             file_scope: 10_000 + serial,
@@ -356,10 +354,17 @@ fn a_base_file_with_only_metadata_changes_keeps_its_content_root() {
         (0, 0, 2)
     );
     assert_eq!((work.metadata_patched, work.metadata_built), (2, 0));
-    // No name changed anywhere: no header, no name cursor, no name point.
+    // No name changed anywhere: no header, no name cursor, no name point. And no
+    // file is read to learn that its bytes are the base's.
     assert_eq!(work.headers_written, 0);
     let log = recording.log.borrow();
-    assert_eq!(log.count(Call::ParentPage) + log.count(Call::NamePoint), 0);
+    for call in [Call::ChangePage, Call::ParentPage, Call::NamePoint] {
+        assert_eq!(log.count(call), 0, "{call:?}");
+    }
+    assert_eq!(
+        (log.count(Call::WrittenFiles), log.count(Call::RunStep)),
+        (1, 0)
+    );
     drop(log);
     built.release(&b);
 }
@@ -669,7 +674,8 @@ fn a_stored_parent_and_child_directory_are_inverted() {
     // The root and both moved directories were touched as parents.
     assert_eq!(work.values_written, 3);
     for serial in [outer, inner, leaf] {
-        assert_eq!(record(&b, &built.taken, FRESH, serial), None);
+        let rank = sealed(&b, &built.taken, serial).and_then(|(rank, _)| rank);
+        assert_eq!(rank, None, "serial {serial} is not fresh");
     }
     walked(&built, "inverted");
     built.install(&b);

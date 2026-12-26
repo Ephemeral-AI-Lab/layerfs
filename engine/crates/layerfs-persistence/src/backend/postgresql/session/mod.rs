@@ -1,7 +1,10 @@
 //! One PostgreSQL connection: settings, transactions, statements and rows.
+pub(crate) mod ahead;
+pub(crate) mod alone;
 pub(crate) mod attempt;
 pub(crate) mod connection;
 pub(crate) mod driver;
+pub(crate) mod first;
 pub(crate) mod pipeline;
 pub(crate) mod prepare;
 pub(crate) mod profile;

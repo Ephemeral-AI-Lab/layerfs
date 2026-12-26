@@ -11,8 +11,7 @@ use harness::Bench;
 use layerfs_overlay::Inode;
 use oracle::absent;
 use producer::{
-    build_taken, drain, evidence, hold, look, record, take, Built, Drive, Recording, FRESH, HEADER,
-    VALUE,
+    build_taken, drain, evidence, hold, look, record, take, Built, Drive, Recording, HEADER, VALUE,
 };
 
 /// One capture and attempt over a recording provider.
@@ -35,7 +34,7 @@ fn never_constructed(b: &Bench, built: &Built, recording: &Recording<'_>, serial
         log.symlinks.iter().all(|asked| *asked != serial),
         "{what}: a target read for serial {serial}"
     );
-    for kind in [VALUE, FRESH, HEADER] {
+    for kind in [VALUE, HEADER] {
         assert_eq!(
             record(b, &built.taken, kind, serial),
             None,
@@ -229,9 +228,7 @@ fn a_base_directory_removed_while_held_is_absent_and_keeps_its_whiteout() {
     );
     assert_eq!(built.work.headers_dropped, 0);
     assert_eq!(built.work.tombstones_skipped, 1);
-    for kind in [VALUE, FRESH] {
-        assert_eq!(record(&b, &built.taken, kind, 6), None);
-    }
+    assert_eq!(record(&b, &built.taken, VALUE, 6), None);
     assert!(absent(&b.fixture.store, built.root, 6));
     drop(recording);
     built.install(&b);
@@ -243,7 +240,7 @@ fn a_base_directory_removed_while_held_is_absent_and_keeps_its_whiteout() {
     let (next, recording) = capture(&d, "held base directory, next capture");
     assert_eq!(next.walked.serial("cache"), again);
     assert!(absent(&b.fixture.store, next.root, 6));
-    for kind in [VALUE, FRESH, HEADER] {
+    for kind in [VALUE, HEADER] {
         assert_eq!(record(&b, &next.taken, kind, 6), None);
     }
     drop(recording);

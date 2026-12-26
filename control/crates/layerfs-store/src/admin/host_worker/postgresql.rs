@@ -184,13 +184,15 @@ pub fn serve(home: &Path, request: &SdkValue) -> Outcome {
     };
     let (store, revision, mut open, fields) =
         prepared(home, request, fields, &invalid, allowed.store_wide())?;
-    let outcome = crate::backend::postgresql::pool::run(home, &store, revision, &open, |service| {
+    let next = (&open, (method, &fields));
+    let run = |service: &layerfs_store_service::StoreService| {
         // the lease only once a session is in hand, the record checked again
         let lease = admit(home, &store, revision)?;
-        let outcome = crate::admin::open::service::dispatch(service, method, fields);
+        let outcome = crate::admin::open::service::dispatch(service, method, fields.clone());
         drop(lease);
         outcome
-    });
+    };
+    let outcome = crate::backend::postgresql::pool::run_read(home, &store, revision, next, run);
     wipe_dial(&mut open);
     outcome
 }

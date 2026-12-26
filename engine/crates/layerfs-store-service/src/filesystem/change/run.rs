@@ -35,9 +35,15 @@ pub fn path(value: &str) -> Result<String, SdkRefusal> {
 
 /// The changes of one call, pulled while they are applied, and the content
 /// of each streamed write among them. Only one change and one piece are held
-/// at a time. The source ends only after its whole input was received, so a
-/// call whose input stops early is refused and commits nothing.
+/// at a time, or what [`Ahead`](super::ahead::Ahead) takes together. The
+/// source ends only after its whole input was received, so a call whose
+/// input stops early is refused and commits nothing.
 pub trait Source {
+    /// The next changes, when the source has just taken several together,
+    /// for the plan of their reads.
+    fn ahead(&mut self) -> Vec<&SdkValue> {
+        Vec::new()
+    }
     /// The next change, in the engine's form; `None` after the last one.
     fn next(&mut self) -> Result<Option<SdkValue>, SdkRefusal>;
     /// The next piece of the streamed write last returned; `None` at its end.
@@ -471,20 +477,22 @@ fn change(
     // the paths the call changed, for `unchanged_since`
     let mut changed = Vec::new();
     for index in 0.. {
-        // #818 W6: a listed call's next window of paths is planned before
-        // its first change; a failed plan read refuses at that change. A
-        // change refused before any read is never planned over
-        // (`Mutation::plan`). Streamed changes are not planned: the plan
-        // needs the window's paths ahead, which a stream does not give, so
-        // each streamed change walks its own paths, as on SQLite.
-        let planned = match &changes {
+        // #818 W6: the next window of changes is planned before its first
+        // one: of a listed call's, or those the source took together. A
+        // failed plan read refuses at that change. A change refused before
+        // any read is never planned over (`Mutation::plan`).
+        let planned = match &mut changes {
             Changes::Listed(listed)
                 if index % super::plan::PLAN_PATHS == 0 && index < listed.len() =>
             {
                 let end = listed.len().min(index + super::plan::PLAN_PATHS);
-                mutation.plan(&listed[index..end])
+                mutation.plan(&listed[index..end], false)
             }
-            _ => Ok(()),
+            Changes::Listed(_) => Ok(()),
+            Changes::Streamed { source, parse } => {
+                let next: Vec<_> = source.ahead().into_iter().map(*parse).collect();
+                mutation.plan(&next, true)
+            }
         };
         let (record, parsed);
         let (change, source): (Result<&Change<'_>, SdkRefusal>, Option<&mut dyn Source>) =
@@ -534,33 +542,17 @@ fn change(
                     old,
                     new,
                     all,
-                } => {
-                    let before = preview
-                        .as_ref()
-                        .and_then(|preview| preview.text(&mutation, path));
-                    match mutation.edit(path, old, new, *all, before.as_deref()) {
-                        Ok(count) => {
-                            replaced += count;
-                            if let Some(preview) = &mut preview {
-                                if old != new {
-                                    let after = preview.text(&mutation, path);
-                                    preview.record(
-                                        path,
-                                        index,
-                                        before.as_deref(),
-                                        after.as_deref(),
-                                    );
-                                }
-                            }
-                            Ok(())
-                        }
-                        Err(refusal) if refusal.code == "NoSuchPath" => match removed(path)? {
-                            Some(hidden) => Err(hidden),
-                            None => Err(refusal),
-                        },
-                        Err(refusal) => Err(refusal),
+                } => match mutation.edit(path, [old, new], *all, index, preview.as_mut()) {
+                    Ok(count) => {
+                        replaced += count;
+                        Ok(())
                     }
-                }
+                    Err(refusal) if refusal.code == "NoSuchPath" => match removed(path)? {
+                        Some(hidden) => Err(hidden),
+                        None => Err(refusal),
+                    },
+                    Err(refusal) => Err(refusal),
+                },
                 Change::Patch {
                     path,
                     action,

@@ -1,36 +1,42 @@
-//! Direct fixed reference rows, fresh membership and touched witnesses.
-use super::window::{Step, Window};
-use super::{
-    super::reference_count::{meaning, record::Row, reduce::ReferenceWork},
-    wire,
-};
+//! Direct fixed reference rows: one record for each inode whose bindings the
+//! operation changes, with how many it gained and lost. Which inodes are new
+//! and what values they get is asked of the sealed input by the final rows.
+use super::window::Window;
+use super::wire::{self, Tally};
 use crate::filesystem::construction::{
     input::view::OperationInput,
-    serial_state::{DroppedParents, SerialState},
+    reference_count::reduce::ReferenceWork,
+    serial_state::{rebuilt_root, DroppedParents, SerialState},
 };
 use crate::object::inode_leaf::InodeValue;
 use crate::{ConstructionRecordChange, ContentError, ContentResult};
 
-/// Rows one job of a touched-row pass reads: three records each, inside the
-/// 64 keys of one read job.
-pub(super) const PASS_ROWS: usize = 21;
-/// Queued rows one release job reads with their node states: four records
-/// each, inside the 64 keys of one read job.
-pub(super) const RELEASE_ROWS: usize = 16;
+/// Rows of one job: one record each, inside the 64 keys of one read job and
+/// the 64 changes of one guarded job.
+pub(super) const PASS_ROWS: usize = 64;
+/// Queued rows one release job moves: at most three changes each, inside the
+/// 64 changes of one guarded job.
+pub(super) const RELEASE_ROWS: usize = 21;
 
 pub(crate) struct IndexedReducer<'s, 'b> {
     pub state: &'s SerialState<'b>,
-    input: &'s dyn OperationInput,
-    dropped: &'s dyn DroppedParents,
+    pub(super) input: &'s dyn OperationInput,
+    pub(super) dropped: &'s dyn DroppedParents,
     pub work: ReferenceWork,
+    /// Rows written: every pass must meet exactly this many.
     pub touched: u64,
+    /// The highest serial a row was written for, zero before the first.
+    pub(super) highest: u64,
+    /// Whether any binding was removed: without one nothing is released.
+    pub(super) lowered: bool,
     pub(super) window: Window,
 }
+/// One binding taken from an inode, with its row before and after.
 pub(crate) struct Transition {
-    pub before: Row,
-    pub row: Row,
-    pub changes: Vec<ConstructionRecordChange>,
-    created: bool,
+    serial: u64,
+    pub(super) before: Tally,
+    pub(super) after: Tally,
+    old: Option<Vec<u8>>,
 }
 impl<'s, 'b> IndexedReducer<'s, 'b> {
     pub fn new(
@@ -44,222 +50,100 @@ impl<'s, 'b> IndexedReducer<'s, 'b> {
             dropped,
             work: ReferenceWork::default(),
             touched: 0,
+            highest: 0,
+            lowered: false,
             window: Window::default(),
         }
     }
-    pub fn declare_new(&mut self, serial: u64) -> ContentResult<()> {
-        if serial == 0 || !self.input.is_new(serial)? || self.dropped.contains(serial)? {
-            return Err(ContentError::InvalidRecord("filesystem fresh declaration"));
+    /// New inodes the result can hold: the declared ones that were not dropped.
+    pub fn declared(&self) -> ContentResult<u64> {
+        self.input
+            .new_rows()
+            .checked_sub(self.state.dropped_count())
+            .map(|rows| rows as u64)
+            .ok_or(ContentError::InvalidRecord("filesystem dropped count"))
+    }
+    /// Whether the input declares each of at most 64 serials fresh in the
+    /// result. It answers for all of them at once; a serial it calls fresh is
+    /// then asked of the dropped parents.
+    pub(super) fn fresh(&self, serials: &[u64]) -> ContentResult<Vec<bool>> {
+        if self.input.new_rows() == 0 {
+            return Ok(vec![false; serials.len()]);
         }
-        self.defer(serial, Step::Declare)
+        let mut fresh = self.input.are_new(serials)?;
+        if fresh.len() != serials.len() {
+            return Err(ContentError::InvalidRecord("filesystem fresh answers"));
+        }
+        for (fresh, serial) in fresh.iter_mut().zip(serials) {
+            *fresh = *fresh && !self.dropped.contains(*serial)?;
+        }
+        Ok(fresh)
     }
-    /// Whether the input declares the serial fresh in the result.
-    pub(super) fn expected(&self, serial: u64) -> ContentResult<bool> {
-        Ok(self.input.is_new(serial)? && !self.dropped.contains(serial)?)
-    }
-    /// A stored row is only read once every held meaning is written.
-    fn settled(&self) -> ContentResult<()> {
+    /// A stored row is only read once every held effect is written.
+    pub(super) fn settled(&self) -> ContentResult<()> {
         if self.window.is_empty() {
             Ok(())
         } else {
             Err(ContentError::InvalidRecord("filesystem reference window"))
         }
     }
-    /// The fresh member, the row and the touched witness of one serial, read
-    /// as one job, and whether the serial is fresh. The three are checked in
-    /// the order they were once read in.
-    #[allow(clippy::type_complexity)]
-    fn stored(&self, serial: u64) -> ContentResult<(bool, Option<Vec<u8>>, Option<Vec<u8>>)> {
-        self.settled()?;
-        let expected = self.expected(serial)?;
-        let [member, row, touch] = self
-            .state
-            .read_kinds([wire::FRESH, wire::ROW, wire::TOUCH], serial)?;
-        self.fresh(expected, member.as_deref())?;
-        Ok((expected, row, touch))
-    }
-    /// Checks one serial's fresh member against what the input declares.
-    pub(super) fn fresh(&self, expected: bool, member: Option<&[u8]>) -> ContentResult<()> {
-        if let Some(bytes) = member {
-            wire::membership(bytes)?;
-        }
-        if expected != member.is_some() {
-            return Err(ContentError::InvalidRecord("filesystem fresh membership"));
-        }
-        Ok(())
-    }
-    /// The required rows of at most [`PASS_ROWS`] serials, their three records
-    /// each read in one job. Every row is checked as `row` checks one, in the
-    /// order of `serials`.
-    pub fn required_many(&self, serials: &[u64]) -> ContentResult<Vec<Row>> {
-        if serials.len() > PASS_ROWS {
-            return Err(ContentError::InvalidRecord("filesystem touched window"));
-        }
-        let mut rows = Vec::with_capacity(serials.len());
-        self.read_rows(serials, None, |_, row, _| {
-            rows.push(row?);
-            Ok(())
-        })?;
-        Ok(rows)
-    }
-    /// One job for the member, row and witness of every serial and, when
-    /// asked, one more record of each. `each` is given, in the order of
-    /// `serials`, the index, the required row checked as `row` checks one, and
-    /// the extra record: it decides when a row's refusal is returned.
-    pub fn read_rows(
-        &self,
-        serials: &[u64],
-        also: Option<u32>,
-        mut each: impl FnMut(usize, ContentResult<Row>, Option<Vec<u8>>) -> ContentResult<()>,
-    ) -> ContentResult<()> {
-        self.settled()?;
-        let width = 3 + usize::from(also.is_some());
-        let mut keys = Vec::with_capacity(width * serials.len());
-        for serial in serials {
-            keys.extend([wire::FRESH, wire::ROW, wire::TOUCH].map(|kind| wire::key(kind, *serial)));
-            keys.extend(also.map(|kind| wire::key(kind, *serial)));
-        }
-        let mut values = self.state.read_keys(&keys)?.into_iter();
-        // The input answers for the whole job at once; a serial it calls
-        // fresh is then asked of the dropped parents one at a time.
-        let fresh = self.input.are_new(serials)?;
-        if fresh.len() != serials.len() {
-            return Err(ContentError::InvalidRecord("filesystem fresh answers"));
-        }
-        for (index, serial) in serials.iter().enumerate() {
-            let mut next = || values.next().ok_or(ContentError::UnexpectedEof);
-            let (member, raw, touch) = (next()?, next()?, next()?);
-            let extra = if also.is_some() { next()? } else { None };
-            let expected = if fresh[index] {
-                self.dropped.contains(*serial).map(|dropped| !dropped)
-            } else {
-                Ok(false)
-            };
-            let row = expected.and_then(|expected| {
-                self.fresh(expected, member.as_deref())?;
-                self.decoded(*serial, expected, raw.as_deref(), touch.as_deref())?
-                    .ok_or(ContentError::InvalidRecord(
-                        "filesystem reference row missing",
-                    ))
-            });
-            each(index, row, extra)?;
-        }
-        Ok(())
-    }
-    /// Decodes one serial's row and checks it against its fresh tag and its
-    /// touched witness.
-    pub(super) fn decoded(
+    /// The value a released inode ends with: the supplied one, else its base's,
+    /// with the root this operation rebuilt for its directory.
+    pub(super) fn last_value(
         &self,
         serial: u64,
-        fresh: bool,
-        raw: Option<&[u8]>,
-        touch: Option<&[u8]>,
-    ) -> ContentResult<Option<Row>> {
-        let row = raw.map(|bytes| wire::row(bytes, serial)).transpose()?;
-        if row.is_some_and(|row| matches!(row, Row::Count { .. }) != fresh) {
-            return Err(ContentError::InvalidRecord(
-                "filesystem reference fresh tag",
-            ));
+        base: InodeValue,
+        rebuilt: Option<Vec<u8>>,
+    ) -> ContentResult<InodeValue> {
+        let mut value = self.input.value_for(serial)?.unwrap_or(base);
+        if let Some(root) = rebuilt {
+            value.content_root = rebuilt_root(&root)?;
         }
-        if let Some(bytes) = touch {
-            wire::membership(bytes)?;
-        }
-        if row.is_some() != touch.is_some() {
-            return Err(ContentError::InvalidRecord(
-                "filesystem reference row missing",
-            ));
-        }
-        Ok(row)
+        Ok(value)
     }
-    fn prepare(
-        &self,
-        serial: u64,
-        mutation: impl FnOnce(&mut Row) -> ContentResult<()>,
-    ) -> ContentResult<Transition> {
+    pub fn prepare_removed(&self, serial: u64) -> ContentResult<Transition> {
         if serial == 0 {
             return Err(ContentError::InvalidRecord("inode serial"));
         }
-        let (fresh, old, touch) = self.stored(serial)?;
-        let created = old.is_none();
-        let mut row = match old.as_deref() {
-            Some(bytes) => wire::row(bytes, serial)?,
-            None if fresh => Row::Count {
-                serial,
-                value: None,
-                count: 0,
-            },
-            None => Row::Effect {
-                serial,
-                value: None,
-                delta: 0,
-            },
-        };
-        if matches!(row, Row::Count { .. }) != fresh {
-            return Err(ContentError::InvalidRecord(
-                "filesystem reference fresh tag",
-            ));
-        }
-        if let Some(bytes) = touch.as_deref() {
-            wire::membership(bytes)?;
-        }
-        if old.is_some() != touch.is_some() {
-            return Err(ContentError::InvalidRecord(
-                "filesystem reference row missing",
-            ));
-        }
-        let before = row;
-        mutation(&mut row)?;
-        // Even an unchanged touched witness is an exact coupled guard. It is not
-        // a second resident set and a lost witness cannot reset an existing row.
-        let changes = vec![
-            wire::change(wire::ROW, serial, old, Some(row.encode()?.to_vec())),
-            wire::change(wire::TOUCH, serial, touch, Some(vec![1])),
-        ];
+        self.settled()?;
+        let old = self.state.read(wire::ROW, serial)?;
+        let before = old.as_deref().map(Tally::decode).transpose()?;
+        let before = before.unwrap_or_default();
+        let after = before.plus(Tally { gained: 0, lost: 1 })?;
         Ok(Transition {
+            serial,
             before,
-            row,
-            changes,
-            created,
+            after,
+            old,
         })
-    }
-    pub fn prepare_removed(&self, serial: u64) -> ContentResult<Transition> {
-        self.prepare(serial, meaning::removed)
     }
     pub fn apply_transition(
         &mut self,
-        mut transition: Transition,
-        additional: Vec<ConstructionRecordChange>,
+        transition: Transition,
+        mut changes: Vec<ConstructionRecordChange>,
     ) -> ContentResult<()> {
-        let touched = if transition.created {
-            self.touched
-                .checked_add(1)
-                .ok_or(ContentError::LengthOverflow)?
-        } else {
-            self.touched
-        };
-        transition.changes.extend(additional);
-        transition.changes.sort_by_key(|change| change.key);
-        self.state.apply(transition.changes)?;
+        let created = u64::from(transition.old.is_none());
+        let touched = self
+            .touched
+            .checked_add(created)
+            .ok_or(ContentError::LengthOverflow)?;
+        changes.push(wire::change(
+            wire::ROW,
+            transition.serial,
+            transition.old,
+            Some(transition.after.encode()),
+        ));
+        changes.sort_by_key(|change| change.key);
+        self.state.apply(changes)?;
+        self.highest = self.highest.max(transition.serial);
         self.touched = touched;
-        self.work.rows_touched = self
-            .work
-            .rows_touched
-            .saturating_add(u64::from(transition.created));
+        self.work.rows_touched = self.work.rows_touched.saturating_add(created);
         Ok(())
     }
     pub fn note_retained_binding(&mut self, serial: u64) -> ContentResult<()> {
-        self.note(serial, Step::Retained)
+        self.defer(serial, Tally { gained: 1, lost: 0 })
     }
     pub fn note_removed_binding(&mut self, serial: u64) -> ContentResult<()> {
-        self.note(serial, Step::Removed)
-    }
-    pub fn note_value(&mut self, serial: u64, value: InodeValue) -> ContentResult<()> {
-        self.note(serial, Step::Value(value))
-    }
-    fn note(&mut self, serial: u64, step: Step) -> ContentResult<()> {
-        if serial == 0 {
-            return Err(ContentError::InvalidRecord("inode serial"));
-        }
-        self.defer(serial, step)
+        self.defer(serial, Tally { gained: 0, lost: 1 })
     }
 }

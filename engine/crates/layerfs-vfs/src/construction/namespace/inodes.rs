@@ -1,12 +1,13 @@
 //! One captured inode row to one typed value: file root, symlink target, metadata.
 use super::records::{add, key, read_number, Facts, Shared, HEADER};
-use crate::construction::file::Predecessor;
+use crate::construction::file::{kept, Paged, Predecessor};
 use crate::construction::outcome::nanos;
 use crate::{
     BaseView, CapturedFileEdits, FileDigests, OverlayCapturedNamespace, OverlayOperationRecords,
-    Workspace,
+    Workspace, WorkspaceError,
 };
 use layerfs_content::{
+    construct_bytes_with_predecessor,
     filesystem::{
         name::symlink::emit_symlink,
         tree::attribute::{
@@ -17,7 +18,7 @@ use layerfs_content::{
     },
     object::inode_leaf::{InodeKind as CanonicalKind, InodeMetadata, InodeValue},
     AuthenticatedObjects, ConstructionCapacities, ConstructionPolicy, ContentError, ContentResult,
-    FileView, FinalizedConsumer, ObjectId,
+    FileView, FinalizedConsumer, ObjectId, PredecessorBase,
 };
 use layerfs_overlay::{IndexedOperationRecordScope, Inode, InodeKind};
 use layerfs_telemetry::timer::{Active, TimingScope};
@@ -42,6 +43,14 @@ pub(crate) struct Builder<'s, 'a, P: OverlayCapturedNamespace + OverlayOperation
     /// Store pays a round trip per demand.
     pub batched: bool,
 }
+/// What is at hand of a fresh file's content before it is built.
+pub(crate) enum Known {
+    Nothing,
+    /// A saved root that holds its exact bytes.
+    Saved(ObjectId),
+    /// Its complete bytes, read with those of its neighbours.
+    Bytes(Vec<u8>),
+}
 fn canonical(kind: InodeKind) -> CanonicalKind {
     match kind {
         InodeKind::File => CanonicalKind::RegularFile,
@@ -51,8 +60,8 @@ fn canonical(kind: InodeKind) -> CanonicalKind {
 }
 impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Builder<'_, '_, P> {
     /// `stored` is the immutable base record of a live base inode and None for
-    /// a fresh one; `reuse` is a saved root holding a fresh file's exact
-    /// bytes; `predecessor` is the file a rename put a fresh file in place
+    /// a fresh one; `known` is what the page gave of a fresh file's content;
+    /// `predecessor` is the file a rename put a fresh file in place
     /// of, or the base file at its path (#88); `window` is its page's base
     /// files, kept or opened together (#810 F5). Base roots are kept except a
     /// file's constructed content and the patched metadata; the supplied
@@ -63,7 +72,7 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Builder<'_,
         inode: &Inode,
         stored: Option<InodeValue>,
         fresh: bool,
-        reuse: Option<ObjectId>,
+        known: Known,
         predecessor: Predecessor,
         window: &super::base_files::Window,
         consumer: &mut dyn FinalizedConsumer,
@@ -84,18 +93,21 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Builder<'_,
                 ))
             }
         };
-        let content_root = match (inode.kind, stored, reuse) {
+        let content_root = match (inode.kind, stored, known) {
             // A fresh file whose bytes a saved root already holds reuses
             // that object: neither read nor built again (#364).
-            (InodeKind::File, None, Some(root)) => {
+            (InodeKind::File, None, Known::Saved(root)) => {
                 add(&mut self.shared.borrow_mut().work.files_reused, 1);
                 root
             }
             // A base file whose bytes the capture left as they are keeps
             // its base content root: nothing is read or built (#810 F5).
             (InodeKind::File, Some(stored), _) if window.kept(inode.serial) => stored.content_root,
+            (InodeKind::File, None, Known::Bytes(bytes)) => {
+                self.small_file(inode.serial, &bytes, predecessor, consumer, timing)?
+            }
             (InodeKind::File, _, _) => self.file(
-                inode.serial,
+                inode,
                 stored.is_none(),
                 predecessor,
                 &window.files,
@@ -174,12 +186,13 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Builder<'_,
     }
     /// The existing changed-file constructor under its own file scope. It
     /// returns the base root when the content is unchanged. A fresh file has
-    /// no base, so it takes the direct route with no edit records. A failure
+    /// no base, so it takes the direct route with no edit records, and so does
+    /// a small file whose base version is small. A failure
     /// keeps the file's whole custody. A fresh file is offered its recorded
     /// predecessor as a delta base.
     fn file(
         &self,
-        serial: u64,
+        inode: &Inode,
         fresh: bool,
         predecessor: Predecessor,
         files: &crate::base::BaseFiles,
@@ -188,6 +201,7 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Builder<'_,
     ) -> ContentResult<ObjectId> {
         self.shared.borrow().ready()?;
         let started = Instant::now();
+        let serial = inode.serial;
         let scope = IndexedOperationRecordScope {
             owner: self.facts.operation,
             file_scope: serial,
@@ -199,6 +213,7 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Builder<'_,
                 self.facts.reader,
                 serial,
                 scope,
+                Some(inode),
                 predecessor,
                 self.policy,
                 self.capacities,
@@ -212,7 +227,11 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Builder<'_,
                 self.facts.reader,
                 serial,
                 scope,
-                Some(files),
+                Paged {
+                    inode: Some(inode),
+                    window: Some(files),
+                    whole_below: self.policy.small_file_threshold_bytes(),
+                },
             ) {
                 Ok(prepared) => prepared,
                 Err(custody) => return Err(self.shared.borrow_mut().file(custody)),
@@ -253,6 +272,45 @@ impl<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Sized> Builder<'_,
             Err(original) => {
                 self.shared.borrow_mut().file(attempt.custody);
                 Err(original)
+            }
+        }
+    }
+    /// A fresh file from its complete bytes: the object its captured runs give,
+    /// and on a failure the custody their construction keeps.
+    fn small_file(
+        &self,
+        serial: u64,
+        bytes: &[u8],
+        predecessor: Predecessor,
+        consumer: &mut dyn FinalizedConsumer,
+        timing: &TimingScope<'_, Active>,
+    ) -> ContentResult<ObjectId> {
+        self.shared.borrow().ready()?;
+        let started = Instant::now();
+        let built = predecessor.root(self.base).and_then(|root| {
+            let client = self.base.client();
+            let offered = root.map(|root| PredecessorBase::new(client.as_ref(), root));
+            let (policy, capacities) = (self.policy, self.capacities);
+            let scope = timing.child("file");
+            construct_bytes_with_predecessor(policy, capacities, bytes, offered, consumer, scope)
+                .map_err(WorkspaceError::Content)
+        });
+        let mut owner = self.shared.borrow_mut();
+        add(&mut owner.work.file_ns, nanos(started));
+        match built {
+            Ok(file) => {
+                add(&mut owner.work.files_constructed, 1);
+                Ok(file.root)
+            }
+            Err(original) => {
+                let scope = IndexedOperationRecordScope {
+                    owner: self.facts.operation,
+                    file_scope: serial,
+                };
+                let reader = self.facts.reader;
+                let custody =
+                    kept::refused(self.provider, reader, serial, scope, self.base, original);
+                Err(owner.file(custody))
             }
         }
     }

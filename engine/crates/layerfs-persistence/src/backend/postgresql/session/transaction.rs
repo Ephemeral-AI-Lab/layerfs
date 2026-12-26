@@ -82,7 +82,7 @@ impl TypedQuery<'_> {
 }
 
 pub(crate) struct Transaction<'a> {
-    state: RefCell<&'a mut State>,
+    pub(super) state: RefCell<&'a mut State>,
     uncertain: Cell<bool>,
     /// The first statement the server refused with a SQLSTATE: what a
     /// `COMMIT` of the aborted transaction it left reports (#768).
@@ -107,6 +107,8 @@ pub(crate) struct Transaction<'a> {
     /// Locators this transaction was told to expect lookups of
     /// (`metadata::locations::expect_locations`).
     pub(crate) located: RefCell<super::super::metadata::locations::HeldLocations>,
+    /// Replies to statements sent before the body asks for them.
+    pub(super) ahead: RefCell<super::ahead::Ahead>,
 }
 
 impl Transaction<'_> {
@@ -139,6 +141,7 @@ impl Transaction<'_> {
                 packs: RefCell::default(),
                 values: RefCell::default(),
                 located: RefCell::default(),
+                ahead: RefCell::default(),
             };
             body(&tx)
         });
@@ -183,7 +186,7 @@ impl Transaction<'_> {
         oid: i64,
         corrupt: &mut bool,
     ) -> Result<Vec<Record>, BackendError> {
-        self.admit()?;
+        self.apart()?;
         let start = Instant::now();
         let mut state = self.state.borrow_mut();
         self.checked(state.client.batch_execute("SAVEPOINT verify_relation"))?;
@@ -216,7 +219,10 @@ impl Transaction<'_> {
         )?;
         self.checked(result)?.iter().map(rows::record).collect()
     }
-    fn checked<T>(&self, result: Result<T, super::driver::Error>) -> Result<T, BackendError> {
+    pub(super) fn checked<T>(
+        &self,
+        result: Result<T, super::driver::Error>,
+    ) -> Result<T, BackendError> {
         result.map_err(|e| {
             let error = if self.diagnostic && e.code().is_some_and(|c| c.code() == "42501") {
                 BackendError::ReadOnly
@@ -240,12 +246,29 @@ impl Transaction<'_> {
         }
     }
 
+    /// Whether this is a transaction of this session, with its `BEGIN`.
+    pub(super) fn in_transaction(&self) -> bool {
+        self.unfenced() && self.single.is_none() && !self.diagnostic
+    }
+
+    /// [`Self::admit`] for a statement that [`Self::query`] does not send:
+    /// no reply sent ahead is used after it.
+    fn apart(&self) -> Result<(), BackendError> {
+        self.ahead.borrow_mut().end()?;
+        self.admit()
+    }
+
     /// One statement with engine-neutral parameters and owned results.
     pub(crate) fn query(&self, sql: &str, params: Vec<Param>) -> Result<Vec<Record>, BackendError> {
         self.admit()?;
         let start = Instant::now();
         let mut state = self.state.borrow_mut();
         let text = self.fenced(sql);
+        let answered = match self.ahead.borrow_mut().next(&text, &params)? {
+            None => state.client.answered(&text, &params),
+            reply => reply,
+        };
+        let round_trips = u64::from(answered.is_none());
         let statement = state.statement(&text);
         let statement = self.checked(statement)?;
         if statement.params().len() != params.len() {
@@ -259,7 +282,7 @@ impl Transaction<'_> {
             bytes += size;
         }
         let refs: Vec<&(dyn ToSql + Sync)> = bound.iter().map(|b| b.as_ref()).collect();
-        let result = state.client.query(&statement, &refs);
+        let result = answered.unwrap_or_else(|| state.client.query(&statement, &refs));
         let mut returned_bytes = 0u64;
         let result = self.checked(result).and_then(|rows| {
             returned_bytes = rows.iter().map(rows::row_bytes).sum();
@@ -272,7 +295,7 @@ impl Transaction<'_> {
         });
         let work = &mut state.work;
         work.statements += 1;
-        work.round_trips += 1;
+        work.round_trips += round_trips;
         work.bound_bytes += bytes;
         work.statement_ns += start.elapsed().as_nanos() as u64;
         if let Ok(rows) = &result {
@@ -289,7 +312,7 @@ impl Transaction<'_> {
         params: &[&(dyn ToSql + Sync)],
         bytes: u64,
     ) -> Result<Vec<Row>, BackendError> {
-        self.admit()?;
+        self.apart()?;
         let start = Instant::now();
         let mut state = self.state.borrow_mut();
         let text = self.fenced(sql);
@@ -363,6 +386,7 @@ impl Transaction<'_> {
         if queries.is_empty() {
             return Ok(Vec::new());
         }
+        self.ahead.borrow_mut().end()?;
         let flight_bytes = queries
             .iter()
             .map(TypedQuery::flight_bytes)
@@ -436,7 +460,7 @@ impl Transaction<'_> {
         types: &[Type],
         rows: impl FnOnce(&mut super::driver::CopyRows<'_>) -> Result<(), postgres::Error>,
     ) -> Result<u64, BackendError> {
-        self.admit()?;
+        self.apart()?;
         let start = Instant::now();
         let mut state = self.state.borrow_mut();
         let result = (|| {
@@ -456,7 +480,7 @@ impl Transaction<'_> {
 
     /// A script of statements without parameters (schema creation).
     pub(crate) fn batch(&self, sql: &str) -> Result<(), BackendError> {
-        self.admit()?;
+        self.apart()?;
         let mut state = self.state.borrow_mut();
         let result = state.client.batch_execute(sql);
         state.work.statements += 1;
@@ -751,8 +775,10 @@ impl Session {
                     packs: RefCell::default(),
                     values: RefCell::default(),
                     located: RefCell::default(),
+                    ahead: RefCell::default(),
                 };
-                let result = body(&tx);
+                let result = body(&tx)
+                    .and_then(|value| tx.ahead.borrow_mut().end().map(|()| value).map_err(E::from));
                 let uncertain = tx.uncertain.get()
                     || result.as_ref().err().is_some_and(OutcomeError::uncertain);
                 (result, uncertain, tx.refused.get())
@@ -920,6 +946,7 @@ pub(super) fn immutable<T, E: From<BackendError> + OutcomeError>(
             packs: RefCell::default(),
             values: RefCell::default(),
             located: RefCell::default(),
+            ahead: RefCell::default(),
         };
         let result = body(&tx);
         let uncertain = tx.uncertain.get();

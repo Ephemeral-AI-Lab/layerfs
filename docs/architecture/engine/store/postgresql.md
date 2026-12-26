@@ -51,7 +51,8 @@ There is no `postgresql` cargo feature: every build serves both Store kinds.
  open_writable / open_read_only / attach_read_only(selection)
    one simple-query round trip, as selection.check says:
      Full : REPEATABLE READ snapshot; exact table set; live column
-            definition from information_schema vs the recorded text;
+            definition (the rows of information_schema.columns, read
+            from pg_class, pg_attribute and pg_type) vs the recorded text;
             history_meta and policy rows; server_version
      Light: one autocommit statement; history_meta and policy rows,
             recorded source length, acquisition tables by to_regclass,
@@ -82,14 +83,29 @@ one call at a time. Before a held session serves another call,
 answered within `READER_CHECK_TIMEOUT` (5 s, counted in
 `SqlWork::round_trips`), and compares what it reads with the open: the
 schema and format version, the recorded binding and the catalog id derived
-from it, `catalog_incarnation` and the policy. A quarantined session, a
+from it, `catalog_incarnation` and the policy. It does not ask when its
+backend started, as the open does: a connection keeps its backend, and
+`pg_stat_activity` took the server most of the check's time (1.0 of 1.2 ms).
+A quarantined session, a
 closed or silent connection, a late answer, a compaction swap, an upgrade,
 or a schema dropped and initialized again (even at the same incarnation,
 for another binding) quarantines it. The control layer's pool then closes
 the Store's other idle sessions and opens one new session for the call, at
-most one check per call: a route decision taken before any byte of the
-call's operation is sent, as the mount reader's `usable()` above is, so
-nothing is retried. The control layer's pool owns the sessions
+most one check per call: a route decision, as the mount reader's `usable()`
+above is, so nothing is retried. A read's first statement goes in the
+check's message when the connection has prepared it: the history context of a
+file read or of one Branch (`HistoryCatalog::read_context`), else the project
+by its name (`FirstRead`,
+[`first.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/first.rs)):
+one round trip answers both. The check alone decides, and the 5 s are its
+own: once it passed, the read's reply is waited for on that session as a
+read's sent alone is, with no limit but the connection's, so a read that
+takes longer than the check may is still sent once. The call takes the
+reply where it would have sent the statement. It answers that call's first
+statement only: any other use of the session (another statement, the next
+check, `usable()`) forgets it, so it never answers a later read with what
+was true at the check. A session that fails its check is closed at once and
+takes the reply with it. The control layer's pool owns the sessions
 ([PostgreSQL credentials](../../control/stores-and-projects/sqlite-and-postgresql.md#credentials)).
 The in-process Store service still owns writable sessions and the Light
 checks for its control and pooled readers. The Sandbox reach and held-head
@@ -358,7 +374,7 @@ order, before the new connection serves anything:
 | 2. Read the new backend | The Store's generation, `pg_backend_pid()` and the backend start in one statement | a moved generation `Stale` |
 | 3. Take held keys again | The advisory keys of every intent the session still holds (`held_ops`: its live mounts) went with the old connection. They are taken again, all or none, in the statement a registration uses (`gc_lock_session`, generation and backend checked) | a refused key `Busy`, a moved generation `Stale`, a key on another backend (a transaction-pooling proxy) `Integrity`: the new connection is closed, the writer stays quarantined and the call fails. The intent rows were never touched, so they kept refusing removals and compaction |
 | 4. Release orphaned rows | Two kinds of intent row no caller will release: a mount whose admission reply was lost (it may have committed its row and never reached its caller), and an op whose release found the writer quarantined and could not be sent (its owner has closed; the closed connection gave its keys back, so it left `held_ops` and step 3 does not take them again). Each was recorded inside the turn that found it; its row is deleted by the owner release's generation-checked statement, by op id (token `reopen`). This step runs only when step 1 proved every closed connection's backend gone, so no admission `COMMIT` can land after the delete; otherwise every orphan waits for a later reopen | An orphan whose delete was answered is forgotten (a definite refusal leaves the row). One whose delete may not have run (a lost reply, its prepare's included) stays, with those not yet attempted, and the reopen fails. The delete names one op and is a no-op once the row is gone, so sending it at a later reopen never touches another op's row |
-| 5. Prepare again | The statements prepared at open, the daemon's mount statements (`prepare_mounts`) and the SDK's create statements (`prepare_sdk_writes`, #818 W4), are prepared on the new connection in one flight | as any prepare |
+| 5. Prepare again | What the closed connection had prepared ahead of its use is prepared on the new one in one flight ([below](#statements-prepared-ahead)): on the writer a daemon's Commit statements (`prepare_mounts`) or those of a change of files (`prepare_sdk_writes`, #818 W4), on the mount admission peer, which reopens for itself, those of a mount and an owner release. A reader's are prepared at their next use | as any prepare |
 
 **Custody never straddles a reopen.** Every change to `held_ops` and the
 orphans happens inside a writer turn, together with the statement that
@@ -439,16 +455,17 @@ role that can read its own backends' starts (the default) never meets it.
 
 | `Mode` | `BEGIN` | Lane row | Used by |
 | --- | --- | --- | --- |
-| `Read` | `REPEATABLE READ READ ONLY` | no | history reads, policy, signatures |
+| `Read` | `REPEATABLE READ READ ONLY` | no | history reads, policy |
 | `Write` | `READ COMMITTED` + `synchronous_commit` + `lock_timeout` | Store advisory key (shared for per-Branch writes, exclusive for Store-wide mutations); nested in a held per-Branch lane: no `store_lane FOR UPDATE` (#389) | history writes, allocation, acquisition writes |
 | `Stage` | `READ COMMITTED` + `synchronous_commit` | no | schema create |
-| `Publish` | as `Write` | lock-free (`UNIQUE (object_id)` + `ON CONFLICT DO NOTHING`, sharded `store_totals`; compaction is excluded by the Store GC key, #389) | one Save publication, up to 16 MiB − 1 |
+| `Publish` | as `Write` + `jit` and `enable_seqscan` off + `plan_cache_mode` = `force_generic_plan` (one plan per statement, below) | lock-free (`UNIQUE (object_id)` + `ON CONFLICT DO NOTHING`, sharded `store_totals`; compaction is excluded by the Store GC key, #389) | one Save publication, up to 16 MiB − 1 |
 | `Snapshot` | `REPEATABLE READ` + `synchronous_commit` + `jit` off | no | the garbage-collection mark: reads history, locators and packs from one snapshot and writes only `kept_node` |
 | `Immutable` | none; autocommit statements (and `typed_flight` read-only flights) | no | locates, pack reads, inode values, combined `node_roots` |
-| `Statement` | none; exactly one autocommit statement (`typed_flight` refused) | no | Init's acquisition reads (owner joined), `branch_snapshot`, a Branch by id or name, a Branch page (`branches_from`), a Commit or Layer by id, a LayerStack by id or name, a project's `project.remove_file` markers (alone or with a node's serial), a read call's context (`read_context_*`), `digest_roots` (up to `FILE_DIGEST_WINDOW` = 1,024 contents) |
+| `Statement` | none; exactly one autocommit statement (`typed_flight` refused) | no | Init's acquisition reads (owner joined), the signature ring, `branch_snapshot`, a Branch by id or name, a Branch page (`branches_from`), a Commit or Layer by id, a LayerStack by id or name, a project's `project.remove_file` markers (alone or with a node's serial), a read call's context (`read_context_*`), `digest_roots` (up to `FILE_DIGEST_WINDOW` = 1,024 contents) |
 | `Admit` | as `Publish`: `READ COMMITTED` + `synchronous_commit` + `lock_timeout` | never | a mount's GC registration ([GC admission](#gc-admission)) |
 | `Bare` | none; exactly one autocommit statement that may write, sent as written | no | the GC session keys and the owner's release; each carries its own generation check ([GC admission](#gc-admission)) |
-| Fused | as `Write`, sent in one pipelined message with the generation fence and a per-attempt token | Store advisory key shared + per-Branch advisory key (`pg_advisory_xact_lock_shared` / `pg_advisory_xact_lock`) after lock-free Packs/Hints and before Rows; never `store_lane FOR UPDATE` (#389) | a Workspace Commit over its bound head ([Fused Commit](#fused-commit)) |
+| Alone | as `Publish`, or as `Write` with the lane row for the inode reservation; one statement, sent in one pipelined message with the generation fence, a per-attempt token and the `COMMIT` | as its `BEGIN` | a Save's block allocation, the return of ordinals it did not use when it publishes nothing else, the inode reservation ([below](#a-transaction-of-one-statement)) |
+| Fused | as `Publish`, sent in one pipelined message with the generation fence and a per-attempt token | Store advisory key shared + per-Branch advisory key (`pg_advisory_xact_lock_shared` / `pg_advisory_xact_lock`) after lock-free Packs/Hints and before Rows; never `store_lane FOR UPDATE` (#389) | a Workspace Commit over its bound head ([Fused Commit](#fused-commit)) |
 
 Source: [`transaction.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/transaction.rs),
 [`profile.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/profile.rs).
@@ -477,6 +494,69 @@ one Commit and serial at a time, is not sent there). Statements outside a transa
 schema (`{s}` in [`postgresql/history`](../../../../engine/crates/layerfs-persistence/sql/postgresql/history)).
 Writes are never `SERIALIZABLE` and never retried.
 
+**One plan per statement.** The server plans a prepared statement for the
+values it is given, at each execution, while it judges that cheaper than one
+plan for any values. Planning a read of a few ids took several times as long
+as the read, and a publish's rows statement took 6 to 8 ms to plan and under
+1 ms to run. The reads by key sent outside a transaction (`locate`, the chain
+statements, the pack ranges, the inode values) therefore take their arrays
+from a sub-select (`hidden` in
+[`prepare.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/prepare.rs)):
+the planner sees no array, both plans cost the same, and from the sixth
+execution on a connection the server keeps the one for any values. A publish,
+a mount's registration and the fused Commit ask for that plan from the first
+execution on, with sequential scans off. One plan suits every number of ids,
+because each reaches its table by one probe of a key (`LATERAL ... OFFSET
+0`). It suits every size of the Store too: a condition beside each key that
+is true for every row, `(x.pack_id>0 OR to_tsvector('') IS NULL)`, prices a
+scan by the row without ever running its second half, so that a plan made
+while a table was small does not scan it once it has grown. The history's
+reads of many rows by key (the name hints, a window of main's Layers, the
+ids of a prefix), whose plan for any values the server may keep too, and the
+one join a publish sends (the lists it clears) carry such a condition as
+well. A read of one row by its id carries none.
+[`kept_plans.rs`](../../../../engine/crates/layerfs-persistence/tests/postgresql/kept_plans.rs)
+checks the plans, that they are kept, their rows, and that a plan kept since
+the tables had 51 rows still goes by the keys at 5,000.
+
+**Statements sent ahead.** A history write often knows its next statements
+before the first of them answers: a fork reads the stack, its epoch and head,
+the base's line and the free name, then inserts the Branch and reads it back.
+The code still asks them one after the other, but first names the run
+(`Transaction::ahead` in
+[`statement/transaction.rs`](../../../../engine/crates/layerfs-persistence/src/history/statement/transaction.rs)),
+and a PostgreSQL transaction sends the run in one pipelined message
+([`ahead.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/ahead.rs)):
+one round trip instead of one each, plus one that prepares what the
+connection has not prepared yet. It is the same transaction on the same
+connection, behind the same advisory keys, with the same statements in the
+same order. Each is a request of its own, so under `READ COMMITTED` it takes
+its snapshot when the server comes to it, after the statement before it ended,
+exactly as when the client sent it then: a row another writer committed in
+between is seen, and a row lock is waited for, as before. The locks are held
+for less time, because no network wait lies between the statements.
+
+A reply is handed out only to the statement it belongs to: same text, same
+parameters, next in the order. A caller that asks anything else drops the rest,
+and one dropped write refuses the transaction (`Integrity`), which rolls back.
+A refusal is the refusal of its own statement; what was sent behind it answers
+`25P02` and no caller gets that, because the transaction ends at the refusal.
+A lost reply is `Unknown` for the whole message and quarantines the session,
+as it is for one statement. SQLite sends nothing ahead: there the list is not
+even built (`HistoryStatements::sends_ahead`).
+
+| Write | Runs | Round trips before → after |
+| --- | --- | --- |
+| fork from a Layer / a Commit | its reads; then the row, the snapshot and the epoch | 11 → 4 / 14 → 4 |
+| publish (`add_layer`) of a Branch published before, no other merged into it since | its reads and checks; the Layer's rows with the first reads of what it absorbs; the head's move | 26 → 8 |
+| merge to a new Branch / into a Branch | its reads; then the rows, the snapshot and the epoch | 17 → 6 / 15 → 6 |
+| a Commit's row and its parents' lines | the two together | 2 → 1 |
+
+[`sent_ahead.rs`](../../../../engine/crates/layerfs-persistence/tests/history/sent_ahead.rs)
+pins these counts (a publish makes a few more for each Branch merged into its
+own, which no test counts), plays one random history on both engines, refuses a
+statement in the middle of a run, and cuts the connection at every message.
+
 The mark runs with the server's JIT compiler off: the planner's estimate for
 the history closure crosses the JIT threshold, and compiling it cost about
 400 ms for a statement that runs in about 10 ms. Inside its snapshot the mark
@@ -494,7 +574,12 @@ most 8 KiB apart (`SPAN_FILL`) into spans. The server fetches each span from the
 once and cuts the ranges out of it in memory, so the TOAST chunks under a run
 of record headers are read once per span and not once per range. The rows
 that come back are exactly the ranges asked for: the bytes between two
-ranges of a span never leave the server.
+ranges of a span never leave the server. A span of one range is sent as it
+was fetched, not cut again. Each row names its range by an ordinal and is sent
+as it is made, since a sort by that ordinal would hold every body of the reply
+once more in the server. The client puts the rows in their places (`placed`);
+an absent one is `Missing`, one that comes twice or that was not asked for
+`Malformed`.
 
 The inode value read (`values_sql`) joins each run of asked ordinals
 `LATERAL`: one backward probe of `inode_value_block_pkey` finds the last
@@ -614,6 +699,30 @@ to the server's own temporary files, not the client's. The client reads
 `kept_node` back a page of 1,024 rows at a time and holds no list of it in
 a compaction's mark.
 
+### A transaction of one statement
+
+A Save takes its pack ids and ordinals with one `UPDATE` of the Store's one
+`store_policy` row, and gives unused ordinals back with another. Each was a
+`BEGIN`, a statement and a `COMMIT`: three round trips, for two of which the
+row every other Save needs stayed locked. They go in one message now, as the
+inode reservation did (#818 W4)
+([`alone.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/alone.rs)):
+
+```text
+ 1  BEGIN and its settings
+ 2  the generation fence; set_config('layerfs.attempt', nonce, true)
+ 3  the statement, which compares the token before it writes
+ 4  the token compared again; COMMIT
+```
+
+The row is locked for the server's work alone. The answers are the
+transaction's: a moved generation is `StaleStore`, the lock timeout `Busy`, a
+block past the last id `Capacity`, and none of them has written anything.
+If `BEGIN` failed and the statement ran on its own it finds no token and
+fails. A lost reply quarantines the session and answers unknown; nothing is
+sent again, so ids may be lost and are never given twice. Inside a held lane
+the statements run in that transaction as before.
+
 ### Generation fence
 
 The session keeps the `catalog_incarnation` its open read
@@ -664,13 +773,15 @@ paths that can observe a compaction swap (spec §5.2, §10):
   statements for larger sets and diagnostic drivers before any request. The existing paired `inode_values_pair` read
   charges one bounded packed block per ordinal. Grouped pack-range reads
   consume one statement's replies before sending the next statement.
-  Single-snapshot catalog reads `layer_stack`, `branch`, and `branches_from`
-  (`branch_from_page_checked` / `branch_next_page_checked`) also run as fenced
-  `Mode::Statement` autocommit reads on PostgreSQL instead of `Mode::Read`
-  transactions. The fence's join may reorder rows, so the reader sorts the
-  bounded Branch page by name after decoding. These three reads make one
-  attempt and preserve an uncertain result. They do not take the existing
-  single-statement replay exception.
+  Single-snapshot catalog reads `layer_stack`, `branch`, `branches_from`
+  (`branch_from_page_checked` / `branch_next_page_checked`), `nodes_between`
+  (a Commit by a prefix of its id) and `publications` (a window of main's
+  Layers with their Branches' names and their Commits' messages) also run as
+  fenced `Mode::Statement` autocommit reads on PostgreSQL instead of
+  `Mode::Read` transactions. The fence's join may reorder rows, so the reader
+  sorts the bounded Branch page by name and the window by height after
+  decoding. These reads make one attempt and preserve an uncertain result.
+  They do not take the existing single-statement replay exception.
 - **`Bare` statements** are sent as written: each GC admission statement
   that needs the check reads `history_meta` itself and refuses before it
   takes a key or deletes a row ([GC admission](#gc-admission)).
@@ -1083,59 +1194,97 @@ intent; merge, Init and the removals follow the same rule
 | [`round_trips.rs`](../../../../engine/crates/layerfs-store-service/tests/mount/round_trips.rs) | `LAYERFS_TEST_POSTGRES_URL=… cargo +1.85.1 test --locked -p layerfs-store-service --test mount round_trips` | Pinned connects, round trips, statements and transactions of a first and a repeated mount by Branch id and a mount by name, per session, on SQLite and PostgreSQL; the control reader is untouched. Also a mounted Workspace's first and second one-file Commit, an UpToDate Commit and the unmount: no Commit reads on the control or Workspace reader (whiteout facts kept from the mount, validation from the built objects). A merge Commit reads the merged root back through the Workspace reader, and the Commit after it reads nothing there |
 | [`admission.rs`](../../../../engine/crates/layerfs-store-service/tests/removal/admission.rs) | `cargo +1.85.1 test --locked -p layerfs-store-service --test removal admission` | `a_pooled_registration_refuses_the_mount`: a pooled refusal reaches the caller of a mount; a catalog without admission still mounts. `a_pooled_connection_refuses_a_shared_intent`: the same for a merge |
 
-### Mount statements prepared at open
+### Statements prepared ahead
 
 A statement is prepared once per connection, on its first use, at one round
-trip each (`State::statement`). Since #768 step A the mount's statements are
-prepared before the mount, in one flight each
+trip each (`State::statement`). Since #768 step A what a mount, a Commit and
+a change of files send is prepared before, in one flight or with the check
+of a session's open
 ([`mount.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/history/mount.rs),
 [`prepare.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/prepare.rs)):
 
-- **The writer**, when the daemon opens its Store
+- **A daemon's writer**, when the daemon opens its Store
   ([`open.rs`](../../../../engine/crates/layerfs-store-service/src/store/open.rs)
   `OpenedStore::prepare_mounts`, called by the daemon's owner after
-  `open_store_observed`): the mount admission's and the owner release's
-  statements. Some name tables without the schema, as the transactions that
-  run them resolve them through `SET LOCAL search_path`, so the flight is
-  one read transaction: its `BEGIN` batch, the prepares and `COMMIT`, one
-  round trip. Step A ran it in every Store open; since the review only the
-  daemon, which mounts, pays it: a Store opened for an SDK call, an install
-  or a restore does not (`mount_round_trips` `store.open` [1, 1, 1, 1] and
-  `store.prepare` [0, 1, 0, 1]; the open was [1, 9, 5, 1] until #776
-  deleted the four in-place migration probes, 2 round trips each). A mount on a service that did not prepare
-  them prepares the message's statements at first use, in the message's
-  own turn ([Mount admission in one message](#mount-admission-in-one-message)).
-- **The writer, when the SDK opens a Store** (#818 W4,
-  `StoreService::open_postgres` → `OpenedStore::prepare_sdk_writes`): the
-  statements a first create sends after its bind (`mount::create_texts`).
-  A create is an SDK write that does not take the fused Commit. The texts
-  are:
-  - the serial reservation's one message (`allocation_reserve`);
-  - the Save's block allocation, pack `COPY` and object rows;
-  - the bindings' insert;
-  - the statements of the Commit's write transaction (`commit_branch`).
+  `open_store_observed`): what its Commits send (`mount::commit_texts`).
+  Some of it names tables without the schema, as the transactions that run
+  it resolve them through `SET LOCAL search_path`, so the flight is one read
+  transaction: its `BEGIN` batch, the prepares and `COMMIT`, one round trip.
+  The same call opens the mount admission peer (below). Step A ran it in
+  every Store open; since the review only the daemon, which mounts, pays it:
+  a Store opened for an SDK call, an install or a restore does not
+  (`mount_round_trips` `store.open` [1, 1, 1, 1] and `store.prepare`
+  [1, 2, 1, 2], the flight and then the peer's connection and its check; the
+  open was [1, 9, 5, 1] until #776 deleted the four in-place migration
+  probes, 2 round trips each).
+- **The writer, for a change of files** (#818 W4,
+  `OpenedStore::prepare_sdk_writes`): what a file call sends after it bound
+  its private Workspace (`mount::change_texts`). The host worker's held
+  writable service (#819 P-B writes) prepares them once, with its first
+  file-changing call. The texts are:
+  - the serial reservation's one message (`allocation_reserve`) and the
+    Save's block allocation;
+  - the statements of the fused Commit's message ([Fused Commit](#fused-commit));
+  - the reads of the Save: the chain locates, the pack ranges (all or none,
+    and each pack on its own), a pack's head, the pack directories, the
+    inode value blocks and the signature ring, each in its fenced
+    autocommit form;
+  - the Commit or Layer the change follows, by id.
 
-  They go in one flight, one read transaction like the daemon's. Reads sent
-  as autocommit statements are not in it. The host worker's held writable
-  service (#819 P-B writes) prepares them once, at its open; the read-only
-  service (`StoreService::open_postgres_read_only`, #819 P-A/P-B reads)
-  sends no writes and prepares none. One round trip per SDK open; a
-  first create then saves 16 round trips (`write.new_file` cold 96 → 80).
-  A reopened writer prepares them again with the mount statements, in one
-  flight (step 5 below).
+  They go in one flight, one read transaction like the daemon's; the daemon
+  prepares them with the statements of a captured Commit
+  (`mount::commit_texts`). A reopened writer prepares them again, in one
+  flight (step 5 of the [reopen](#writer-reopen)).
+- **The mount admission peer**, in the message of its own backend check
+  ([below](#what-an-opens-check-brings-along)): the statements a mount and
+  an owner release send (`mount::writer_texts`): the snapshot (by id and by
+  name), the markers, the admission message's lock and insert statements
+  and those of the separate path. A daemon opens it with its Store, any
+  other service at its first mount, and no mount prepares anything itself.
 - **A pooled reader**, when it opens (at its first demand borrowed from the
   pool, or after readiness for the prefilled idle reader,
-  `Store::prefill_reader`): the snapshot by Branch id and by name, the
-  markers, and the root's first demand (the chain locate, the pack ranges,
-  the inode value blocks), each in its fenced autocommit form. The control
-  reader prepares none.
-- **Since step B** the snapshot (by id and by name) and the markers run on
-  the writer, so the writer's open flight prepares them with the admission
-  message's lock and insert statements and the separate path's texts; a
-  Workspace reader prepares only the root's first demand.
+  `Store::prefill_reader`): what a demand for objects sends (the chain
+  locates, the pack ranges and directories, the inode value blocks,
+  `mount::reader_texts`), each in its fenced autocommit form, in the
+  message of the open's check. A read-only service
+  (`StoreService::open_postgres_read_only`, #819 P-A/P-B reads) opens the
+  same way when it is told the call it opens for. A control reader that is
+  not prepares none.
 
-A prepare changes nothing on the server: a refused one fails the open as
-its one attempt, and one whose reply is lost quarantines the session.
+A prepare changes nothing on the server: a refused one fails the open or the
+call whose flight it is, as its one attempt (in the message of a check it
+does not, see below), and one whose reply is lost quarantines the session.
+
+#### What an open's check brings along
+
+A new session's open runs one check: the Store's contract for a reader or a
+writer, the backend and the generation for a mount admission peer
+([`schema.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/schema.rs),
+[`reopen.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/reopen.rs)).
+What the session's owner sends next is known by then, so it goes in the same
+message, on the one connection
+([`first.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/first.rs),
+`Ahead`):
+
+```text
+ 1  the check, as it was sent alone
+ 2  BEGIN READ ONLY; SET LOCAL search_path        one read transaction for
+ 3  a prepare for each statement the owner uses   the prepares, as above
+ 4  COMMIT
+ 5  the call's first read, with the types of its values given, when the
+    session opens for a call that has one
+```
+
+Each request ends in its own `Sync`. The check decides as before: when it
+refuses the session, nothing of the rest is looked at and the connection is
+closed. A statement the server does not prepare is no refusal of the open:
+it is prepared again where it is first used, and refused there. The reply to
+the first read waits on the connection, as the one a held session's check
+brings ([Session](#session)); it is an autocommit read with the generation
+joined, taken after the check on the same connection, so it sees at least
+what a read sent after the check would have waited for. One statement is
+open on the connection at a time, as before, and no transaction is held
+longer: the prepares' read transaction begins and ends in the message.
 
 ```text
                                   before step A    after step A
@@ -1607,7 +1756,8 @@ transaction open; the lane, the rows and `COMMIT` go out only once the
 previous wave's publication answers that it committed, so waves upload
 together and commit in the order they were sent. A previous wave that did
 not commit, or whose outcome is unknown, rolls the next back before its rows
-are sent. Registration runs with `SET LOCAL jit TO off`: a connection's
+are sent. Registration begins as every publish does
+([Transactions](#transactions)); `jit` is off in it because a connection's
 first executions of the rows statement were planned above `jit_above_cost`
 and spent ~200 ms compiling a statement that runs in a few.
 
@@ -1620,8 +1770,9 @@ statement to `COMMIT`, never while it waits for the previous wave.
 
 [Publication peers](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/publication.rs)
 
-**Namespace Init's Saves (#818 I3c).** Init's three Saves (prerequisite,
-files, tree) are built with `Save::publishing_in_flights`, a flag of their
+**Namespace Init's Saves (#818 I3c), a merge's and a publication's.** Init's
+three Saves (prerequisite, files, tree) and the one Save of a `branch.merge` or
+`branch.publish` are built with `Save::publishing_in_flights`, a flag of their
 own apart from captured output: every publication, finish included, goes
 through the same flight where eligible (`publish_captured_tail`: an
 untrusted completion is uncertain, the ordinary publication's custody) and
@@ -2155,7 +2306,7 @@ write transaction when upgraded; 1, 1, 0 when current.
 ## Mount admission peer and bounded release (#862)
 
 - **Dedicated lazy admission connection (Option C).** A writable `Session` opens a dedicated `admission_peer` connection lazily on `prepare_mount_writes` (daemon open) or first mount admission (`Session::mount_session`). Workspace mount snapshots (`branch_snapshot_with_stack_name`, `branch_snapshot_named`), mount registration (`gc_register_mount`, `gc_register(Mount)`), and mount owner release (`gc_release`) run on that peer, so mounting or unmounting a Workspace never queues behind an unrelated publication write in the main writer's in-process `Admission` FIFO. Short-lived CLI/SDK opens that never mount open zero extra connections (`store.open` stays `[1, 1, 1, 1]`). Non-mount intents (`init`, `merge`, `removal`, `compaction`) stay on the main publication writer.
-- **What stays on the writer.** A Commit's head read (`branch_snapshot`) runs on the writer, never the peer: it does not queue behind a mount, and a quarantined writer reopens (ending its lost backends) before it reads. `prepare_mount_writes` prepares it on the writer first, so a daemon's `store.prepare` is `[1, 3, 1, 2]` (the writer's prepare flight, then the peer's connect, backend read and mount prepares) and every Commit pin is unchanged.
+- **What stays on the writer.** A Commit's head read (`branch_snapshot`) runs on the writer, never the peer: it does not queue behind a mount, and a quarantined writer reopens (ending its lost backends) before it reads. `prepare_mount_writes` prepares it on the writer first, so a daemon's `store.prepare` is `[1, 2, 1, 2]` (the writer's prepare flight, then the peer's connect and its backend read with the mount prepares) and every Commit pin is unchanged.
 - **The peer is a session of its own.** The writer's reopen reopens only the writer. A quarantined peer reopens in its own next turn (a mount, an unmount or a mount snapshot), within its own one-call budget: that is when its mount keys are taken again and its orphans deleted. Until then the mount rows keep refusing removals and compaction. A peer that cannot reopen (a key it cannot take again, a refused connection) fails only mount calls; the writer's Commits go on. The peer's connection is opened with no lock held, so a slow connect never stalls the writer's calls that look for the peer.
 - **Bounded `lock_timeout` on owner release.** `history/release.rs` wraps `gc_intent_release_owner` in a single-flight pipelined `READ COMMITTED` transaction with `SET LOCAL synchronous_commit`, `SET LOCAL lock_timeout`, and `layerfs.attempt`, followed by `COMMIT` and `mount/unlock.sql` (still 1 round trip). An operator lock on `gc_intent` or `history_meta` returns `HistoryError::Busy` (`55P03`) within `lock_timeout_ms` without quarantining the session; `set_config('layerfs.released', ..., false)` rolls back on abort so session advisory keys remain held. Reopen orphan cleanup (`session/reopen.rs::release_orphans`) uses the same bounded transaction. On a new connection the delete is first prepared under `lock_timeout` too, since parsing it locks `gc_intent`. A `Busy` keeps that orphan and the ones after it for a later reopen, and the reopen goes on rather than failing, so an operator lock never holds the session quarantined. The reopen's re-prepare (`prepare_again`) is bounded the same way; a statement it could not prepare is prepared at its first use.
 - **Publication contract.** Publication paths (`Storage::publish`, `commit_branch`, fused Commit) never read `gc_intent`; verified at runtime by holding `ACCESS EXCLUSIVE` on `gc_intent` during fused and non-fused publications and checking `pg_stat_user_tables` scan deltas.

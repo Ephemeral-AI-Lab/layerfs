@@ -263,6 +263,7 @@ impl Overlay {
             }
         }
         if let Some((serial, parent, name)) = moved_directory {
+            self.touched.borrow_mut().mark_moved(*serial);
             let key = *serial as u64;
             let held = self
                 .open

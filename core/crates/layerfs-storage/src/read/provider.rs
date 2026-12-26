@@ -38,11 +38,22 @@ pub struct Reader<'a> {
 }
 impl<'a> Reader<'a> {
     pub(crate) fn new(storage: &'a Storage, after_save: bool) -> StorageResult<Self> {
+        let decoder = Decoder::new()?;
+        let state = match after_save {
+            true => ReadState::over(storage.reads.take()),
+            false => ReadState::new(),
+        };
         Ok(Self {
             storage,
-            state: RefCell::new((Decoder::new()?, ReadState::new())),
+            state: RefCell::new((decoder, state)),
             after_save,
         })
+    }
+    /// Ends a reader that continued a Save: what it holds of the Store's packs
+    /// stays for the next Save of the handle ([`crate::policy::KEPT_READ_BYTES`]).
+    pub fn leave(self) {
+        let (packs, groups) = self.state.into_inner().1.into_reads();
+        self.storage.leave_reads(packs, groups);
     }
     /// Actual pooled reconstruction work across this operation’s read demands.
     pub fn pooled_read_counters(&self) -> crate::encoding::pool::PoolReadCounters {
@@ -220,7 +231,15 @@ pub struct ReadCache(Decoder, KeptReads);
 impl ReadCache {
     /// Empty caches and a fresh decode arena.
     pub fn new() -> StorageResult<Self> {
-        Ok(Self(Decoder::new()?, KeptReads::new()))
+        Self::over(KeptReads::new())
+    }
+    /// The caches an earlier owner left, and a fresh decode arena.
+    pub fn over(kept: KeptReads) -> StorageResult<Self> {
+        Ok(Self(Decoder::new()?, kept))
+    }
+    /// The caches, for a later owner; the arena goes back.
+    pub fn into_kept(self) -> KeptReads {
+        self.1
     }
 }
 /// [`ReadCache`]'s pack, group and pooled-value caches without its decode

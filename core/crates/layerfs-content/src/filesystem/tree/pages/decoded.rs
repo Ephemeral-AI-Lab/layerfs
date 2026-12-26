@@ -1,15 +1,22 @@
-//! Decoded inode and directory pages kept for reuse (#364 item 3).
+//! Decoded inode, directory and file mapping pages kept for reuse (#364
+//! item 3, layerfs-project#412).
 //!
 //! A read decodes a whole canonical page to find one row. A provider may
 //! keep the decoded rows of pages it already authenticated, so a later read
 //! of the same immutable page skips the copy and the decode. Nothing else is
 //! skipped: the page-intrinsic checks ran when the page was decoded, and
 //! every check that depends on where a read found the page (root or not,
-//! the level and largest key its parent summarized, the left sibling's key)
-//! runs again on every use. The cache holds a fixed budget of charged bytes
-//! and releases the least recently used pages first; an evicted page costs
-//! the same read and decode again and nothing else. No read needs it.
+//! the level and largest key, or the bytes and extents, its parent
+//! summarized, the left sibling's key) runs again on every use. The cache
+//! holds a fixed budget of charged bytes and releases the least recently used
+//! pages first; an evicted page costs the same read and decode again and
+//! nothing else. No read needs it.
+//!
+//! The mapping pages of files stored in chunks have a fixed share of the
+//! budget ([`MAPPING_SHARE`]) and release their own oldest within it, so the
+//! reads of one huge file never push out the pages of the trees.
 use crate::error::{ContentError, ContentResult};
+use crate::file::mapping::{decode_node_with_context, ExtentNode};
 use crate::filesystem::limits::MAXIMUM_PAGE_BYTES;
 use crate::filesystem::name::path::PathName;
 use crate::filesystem::tree::pages::format::{
@@ -22,6 +29,12 @@ use std::sync::{Arc, Mutex};
 /// Charged bytes of decoded pages one daemon keeps: a fixed accounting of
 /// the stored rows (see [`DecodedPages::charge`]), not a measured allocation.
 pub const DECODED_PAGE_BYTES: usize = 16 * 1024 * 1024;
+/// File mapping pages hold at most this part of the budget: 2 MiB of a
+/// daemon's, about 400 pages, which map some 800 MB. A read that finds a page
+/// here does not touch its canonical bytes, which leave the reader's cache
+/// meanwhile, so random reads spread over more than that ask for pages again:
+/// with half of this, 4 to 8 % more often than without kept pages (#412).
+const MAPPING_SHARE: usize = 8;
 /// What one kept page is charged beyond its rows: its map entry and its place
 /// in the order of use.
 const PAGE_CHARGE: usize = 128;
@@ -37,6 +50,8 @@ pub struct DecodedWork {
     pub evictions: u64,
     /// Charged bytes kept now.
     pub charged: usize,
+    /// Those of file mapping pages among them.
+    pub mapping_bytes: usize,
     /// Pages kept now.
     pub pages: usize,
 }
@@ -67,12 +82,67 @@ impl Role {
     }
 }
 
+/// Pages of one kind in the order they were last used.
+struct Kept<P> {
+    /// Each page, its place in `order` and its charge.
+    pages: IdentityMap<(Arc<P>, u32, usize)>,
+    order: Recency<ObjectId>,
+    charged: usize,
+}
+impl<P> Default for Kept<P> {
+    fn default() -> Self {
+        Self {
+            pages: IdentityMap::default(),
+            order: Recency::default(),
+            charged: 0,
+        }
+    }
+}
+impl<P> Kept<P> {
+    fn insert(&mut self, id: ObjectId, page: Arc<P>, charge: usize) {
+        self.pages.insert(id, (page, self.order.add(id), charge));
+        self.charged += charge;
+    }
+    /// Releases the page used longest ago; false when none is kept.
+    fn release_oldest(&mut self) -> bool {
+        let pages = &mut self.pages;
+        let moved = |id, to| {
+            if let Some((_, place, _)) = pages.get_mut(&id) {
+                *place = to;
+            }
+        };
+        let Some(oldest) = self.order.pop_oldest(moved) else {
+            return false;
+        };
+        if let Some((_, _, released)) = self.pages.remove(&oldest) {
+            self.charged -= released;
+        }
+        true
+    }
+}
+
 #[derive(Default)]
 struct State {
-    /// Each page, its place in `order` and its charge.
-    pages: IdentityMap<(Arc<Decoded>, u32, usize)>,
-    order: Recency<ObjectId>,
+    /// Inode and directory pages.
+    trees: Kept<Decoded>,
+    /// Pages of file mappings.
+    mappings: Kept<ExtentNode>,
     work: DecodedWork,
+}
+impl State {
+    fn charged(&self) -> usize {
+        self.trees.charged + self.mappings.charged
+    }
+    /// Releases pages until `charge` fits `budget`: those of trees, which
+    /// have what the mappings' share leaves, then those of mappings.
+    fn make_room(&mut self, charge: usize, budget: usize) {
+        while self.charged() + charge > budget {
+            if !self.trees.release_oldest() && !self.mappings.release_oldest() {
+                break;
+            }
+            self.work.evictions += 1;
+        }
+    }
 }
 
 /// Decoded pages by object identity, within a fixed budget.
@@ -90,9 +160,15 @@ impl DecodedPages {
     }
     /// Cumulative counters and the current charge.
     pub fn work(&self) -> DecodedWork {
-        self.state
-            .lock()
-            .map_or_else(|_| DecodedWork::default(), |state| state.work)
+        self.state.lock().map_or_else(
+            |_| DecodedWork::default(),
+            |state| DecodedWork {
+                charged: state.charged(),
+                mapping_bytes: state.mappings.charged,
+                pages: state.trees.pages.len() + state.mappings.pages.len(),
+                ..state.work
+            },
+        )
     }
     fn state(&self) -> ContentResult<std::sync::MutexGuard<'_, State>> {
         self.state
@@ -104,40 +180,70 @@ impl DecodedPages {
     /// The kept page of `id` when it was decoded with `role`'s grammar.
     fn get(&self, id: ObjectId, role: Role) -> ContentResult<Option<Arc<Decoded>>> {
         let mut state = self.state()?;
-        let State { pages, order, work } = &mut *state;
-        let Some((page, place, _)) = pages.get(&id).filter(|(page, ..)| Role::of(page) == role)
-        else {
+        let State { trees, work, .. } = &mut *state;
+        let found = trees.pages.get(&id);
+        let Some((page, place, _)) = found.filter(|(page, ..)| Role::of(page) == role) else {
             return Ok(None);
         };
-        order.touch(*place);
+        trees.order.touch(*place);
         work.hits += 1;
         Ok(Some(page.clone()))
     }
     fn put(&self, id: ObjectId, page: Arc<Decoded>) -> ContentResult<()> {
         let charge = Self::charge(&page);
         let mut state = self.state()?;
-        let State { pages, order, work } = &mut *state;
-        work.misses += 1;
-        if charge > self.budget || pages.contains_key(&id) {
+        state.work.misses += 1;
+        if charge > self.budget || state.trees.pages.contains_key(&id) {
             return Ok(());
         }
-        while work.charged + charge > self.budget {
-            let moved = |id, to| {
-                if let Some((_, place, _)) = pages.get_mut(&id) {
-                    *place = to;
-                }
+        state.make_room(charge, self.budget);
+        state.trees.insert(id, page, charge);
+        Ok(())
+    }
+    /// The kept mapping page of `id`, its entry count checked where its reader
+    /// found it: as the root of a mapping or as an inner page. The reader
+    /// compares it with the summary that named it.
+    pub(crate) fn mapping(
+        &self,
+        (id, root): (ObjectId, bool),
+    ) -> ContentResult<Option<Arc<ExtentNode>>> {
+        let page = {
+            let mut state = self.state()?;
+            let State { mappings, work, .. } = &mut *state;
+            let Some((page, place, _)) = mappings.pages.get(&id) else {
+                return Ok(None);
             };
-            let Some(oldest) = order.pop_oldest(moved) else {
-                break;
-            };
-            if let Some((_, _, released)) = pages.remove(&oldest) {
-                work.charged -= released;
-                work.evictions += 1;
-            }
+            mappings.order.touch(*place);
+            work.hits += 1;
+            page.clone()
+        };
+        page.check_count(root)?;
+        Ok(Some(page))
+    }
+    /// Those of the mapping pages `ids` that are not kept: a caller that
+    /// fetches pages ahead of their use needs no others. The kept ones count as
+    /// used now, so that those it fetches do not push them out before their use.
+    pub fn lacks_mappings(&self, mut ids: Vec<ObjectId>) -> ContentResult<Vec<ObjectId>> {
+        let Kept { pages, order, .. } = &mut self.state()?.mappings;
+        ids.retain(|id| {
+            let kept = pages.get(id).map(|(_, place, _)| order.touch(*place));
+            kept.is_none()
+        });
+        Ok(ids)
+    }
+    fn put_mapping(&self, id: ObjectId, page: &Arc<ExtentNode>) -> ContentResult<()> {
+        let charge = PAGE_CHARGE + page.entry_bytes();
+        let share = self.budget / MAPPING_SHARE;
+        let mut state = self.state()?;
+        state.work.misses += 1;
+        if charge > share || state.mappings.pages.contains_key(&id) {
+            return Ok(());
         }
-        pages.insert(id, (page, order.add(id), charge));
-        work.charged += charge;
-        work.pages = pages.len();
+        while state.mappings.charged + charge > share && state.mappings.release_oldest() {
+            state.work.evictions += 1;
+        }
+        state.make_room(charge, self.budget);
+        state.mappings.insert(id, page.clone(), charge);
         Ok(())
     }
     /// The rows' inline width plus every name's bytes, and [`PAGE_CHARGE`].
@@ -158,6 +264,34 @@ impl DecodedPages {
     }
 }
 
+/// The pages `wanted` names, in order: `kept` ones, and the rest read as one
+/// batch and given to `decode`.
+fn collect<W, P>(
+    reader: &dyn AuthenticatedObjects,
+    wanted: &[W],
+    id: impl Fn(&W) -> ObjectId,
+    kept: impl Fn(&W) -> ContentResult<Option<Arc<P>>>,
+    decode: impl Fn(&W, &[u8]) -> ContentResult<Arc<P>>,
+) -> ContentResult<Vec<Arc<P>>> {
+    let mut found = wanted.iter().map(kept).collect::<ContentResult<Vec<_>>>()?;
+    let missing = (wanted.iter().zip(&mut found)).filter(|(_, slot)| slot.is_none());
+    let missing: Vec<_> = missing.collect();
+    if !missing.is_empty() {
+        let ids: Vec<ObjectId> = missing.iter().map(|(page, _)| id(page)).collect();
+        let canonical = reader.read_canonical_shared_batch(&ids)?;
+        if canonical.len() != ids.len() {
+            return Err(ContentError::BatchCardinality {
+                requested: ids.len(),
+                returned: canonical.len(),
+            });
+        }
+        for ((page, slot), bytes) in missing.into_iter().zip(canonical) {
+            *slot = Some(decode(page, &bytes)?);
+        }
+    }
+    Ok(found.into_iter().flatten().collect())
+}
+
 /// The decoded pages of `ids`, in order: kept ones from the reader's cache,
 /// the rest read as one batch, size-checked, decoded with `role`'s grammar
 /// and kept. Without a cache every page is read and decoded, as before.
@@ -167,60 +301,21 @@ pub(crate) fn pages(
     role: Role,
 ) -> ContentResult<Vec<Arc<Decoded>>> {
     let cache = reader.decoded_pages();
-    let mut found: Vec<Option<Arc<Decoded>>> = match cache {
-        Some(cache) => ids
-            .iter()
-            .map(|id| cache.get(*id, role))
-            .collect::<ContentResult<_>>()?,
-        None => vec![None; ids.len()],
+    let kept = |id: &ObjectId| cache.map_or(Ok(None), |cache| cache.get(*id, role));
+    let decode = |id: &ObjectId, canonical: &[u8]| {
+        if canonical.len() > MAXIMUM_PAGE_BYTES {
+            return Err(ContentError::ObjectLimitExceeded {
+                limit: MAXIMUM_PAGE_BYTES,
+                actual: canonical.len(),
+            });
+        }
+        let page = Arc::new(role.decode(canonical)?);
+        if let Some(cache) = cache {
+            cache.put(*id, page.clone())?;
+        }
+        Ok(page)
     };
-    let missing: Vec<ObjectId> = ids
-        .iter()
-        .zip(&found)
-        .filter(|(_, page)| page.is_none())
-        .map(|(id, _)| *id)
-        .collect();
-    if missing.is_empty() {
-        return Ok(found.into_iter().flatten().collect());
-    }
-    let mut read = read(reader, &missing, role)?.into_iter();
-    for slot in found.iter_mut().filter(|slot| slot.is_none()) {
-        *slot = read.next();
-    }
-    Ok(found.into_iter().flatten().collect())
-}
-
-/// Pages the cache does not hold, read as one batch, size-checked, decoded
-/// and kept.
-fn read(
-    reader: &dyn AuthenticatedObjects,
-    ids: &[ObjectId],
-    role: Role,
-) -> ContentResult<Vec<Arc<Decoded>>> {
-    let canonical = reader.read_canonical_shared_batch(ids)?;
-    if canonical.len() != ids.len() {
-        return Err(ContentError::BatchCardinality {
-            requested: ids.len(),
-            returned: canonical.len(),
-        });
-    }
-    let cache = reader.decoded_pages();
-    ids.iter()
-        .zip(canonical)
-        .map(|(id, bytes)| {
-            if bytes.len() > MAXIMUM_PAGE_BYTES {
-                return Err(ContentError::ObjectLimitExceeded {
-                    limit: MAXIMUM_PAGE_BYTES,
-                    actual: bytes.len(),
-                });
-            }
-            let page = Arc::new(role.decode(&bytes)?);
-            if let Some(cache) = cache {
-                cache.put(*id, page.clone())?;
-            }
-            Ok(page)
-        })
-        .collect()
+    collect(reader, ids, |id| *id, kept, decode)
 }
 
 /// One page as [`pages`] answers it.
@@ -234,12 +329,41 @@ pub(crate) fn page(
             return Ok(page);
         }
     }
-    read(reader, std::slice::from_ref(&id), role)?
+    pages(reader, &[id], role)?
         .pop()
         .ok_or(ContentError::BatchCardinality {
             requested: 1,
             returned: 0,
         })
+}
+
+/// Mapping page `id` from its authenticated `canonical` bytes, decoded with
+/// every check where its reader found it and kept in `cache`. The reader
+/// compares it with the summary that named it.
+pub(crate) fn mapping_page(
+    cache: Option<&DecodedPages>,
+    (id, root): (ObjectId, bool),
+    canonical: &[u8],
+) -> ContentResult<Arc<ExtentNode>> {
+    let page = Arc::new(decode_node_with_context(canonical, root)?);
+    if let Some(cache) = cache {
+        cache.put_mapping(id, &page)?;
+    }
+    Ok(page)
+}
+
+/// The mapping pages `wanted` names, in order, each an identity and whether
+/// it is the root of its mapping: kept ones from the reader's cache, the rest
+/// read as one batch, decoded and kept. The caller compares each with the
+/// summary that named it.
+pub fn mapping_pages(
+    reader: &dyn AuthenticatedObjects,
+    wanted: &[(ObjectId, bool)],
+) -> ContentResult<Vec<Arc<ExtentNode>>> {
+    let cache = reader.decoded_pages();
+    let kept = |page: &_| cache.map_or(Ok(None), |cache| cache.mapping(*page));
+    let decode = |page: &_, canonical: &[u8]| mapping_page(cache, *page, canonical);
+    collect(reader, wanted, |page| page.0, kept, decode)
 }
 
 impl Decoded {

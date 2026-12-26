@@ -60,24 +60,52 @@ impl OwnerClient {
     ) -> Result<layerfs_overlay::WorkspaceState, OwnerError> {
         self.call_deferred(route, move |db| db.state())
     }
-    /// One window of the active generation's changed inodes.
-    pub fn active_inodes(
-        &self,
-        route: Route,
-        after: u64,
-    ) -> Result<Vec<layerfs_overlay::Inode>, OwnerError> {
-        self.call(route, ServiceClass::General, None, move |db| {
-            db.active_inodes(after)
-        })
-    }
-    /// One window of the active generation's changed name bindings.
-    pub fn active_directory_entries(
+    /// One window of the changed names the installed base does not hold yet
+    /// (`Overlay::changed_names`).
+    pub fn changed_names(
         &self,
         route: Route,
         after: Option<(u64, Vec<u8>)>,
-    ) -> Result<Vec<layerfs_overlay::DirectoryEntry>, OwnerError> {
+        rows: usize,
+    ) -> Result<Vec<layerfs_overlay::ChangedName>, OwnerError> {
         self.call(route, ServiceClass::General, None, move |db| {
-            db.active_directory_entries(after.as_ref().map(|(p, n)| (*p, n.as_slice())))
+            db.changed_names(after.as_ref().map(|(p, n)| (*p, n.as_slice())), rows)
+        })
+    }
+    /// One window of the changed inodes the installed base does not hold yet.
+    pub fn changed_inodes(
+        &self,
+        route: Route,
+        after: u64,
+        rows: usize,
+    ) -> Result<Vec<layerfs_overlay::Inode>, OwnerError> {
+        self.call(route, ServiceClass::General, None, move |db| {
+            db.changed_inodes(after, rows)
+        })
+    }
+    /// One window of the changed names that bind directories with a change below
+    /// them, and of those that bind `wanted` (`Overlay::changed_folders`).
+    pub fn changed_folders(
+        &self,
+        route: Route,
+        from: Option<layerfs_overlay::NameRow>,
+        down: bool,
+        wanted: std::sync::Arc<std::collections::BTreeSet<u64>>,
+    ) -> Result<layerfs_overlay::ChangedFolders, OwnerError> {
+        self.call(route, ServiceClass::General, None, move |db| {
+            db.changed_folders(from.as_ref(), down, &wanted)
+        })
+    }
+    /// How one window of bindings stands in the current view, and where the
+    /// kernel last saw `directories` (`Overlay::standings`).
+    pub fn standings(
+        &self,
+        route: Route,
+        bindings: Vec<layerfs_overlay::KernelLink>,
+        directories: Vec<u64>,
+    ) -> Result<layerfs_overlay::Standings, OwnerError> {
+        self.call(route, ServiceClass::General, None, move |db| {
+            db.standings(&bindings, &directories)
         })
     }
     /// The serials of one window of `changed` that a changed active row

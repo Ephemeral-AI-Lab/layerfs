@@ -59,7 +59,12 @@ use super::super::session::attempt::nonce;
 use super::statements;
 use crate::backend::error::{BackendError, TRANSACTION_POOLED};
 use crate::backend::postgresql::{
-    metadata::{chains, values},
+    metadata::{
+        allocation::{alone_sql, give_back_sql},
+        chains,
+        signatures::signatures_sql,
+        values,
+    },
     objects::read,
     session::{
         connection::{Session, SessionKey},
@@ -139,20 +144,42 @@ pub(crate) fn writer_texts(schema: &str) -> Result<Vec<String>, BackendError> {
     Ok(texts)
 }
 
-/// The writer's own read a daemon's Commit sends outside the lane: the
-/// Branch head (`branch_snapshot`). It stays on the writer, not the mount
-/// admission peer (#862), so it never queues behind a mount, and a
+/// What a change of files sends on the writer's session: the inode
+/// reservation, the block allocation, the statements of the fused Commit, and
+/// the reads of its Save and of the node it follows. A file call prepares
+/// them when it binds its first private Workspace, a daemon with
+/// [`commit_texts`].
+pub(crate) fn change_texts(schema: &str) -> Result<Vec<String>, BackendError> {
+    let mut texts = vec![super::reserve::text(schema)];
+    texts.extend([alone_sql(schema), give_back_sql(schema)]);
+    texts.extend(super::fused::texts(schema));
+    let reads = [
+        chains::ROOTS.replace("{schema}", schema),
+        chains::PACKS.replace("{schema}", schema),
+        read::head_sql(schema),
+        read::ranges_sql(schema),
+        read::classified_sql(schema),
+        values::values_sql(schema),
+        signatures_sql(schema),
+    ];
+    texts.extend(reads.iter().map(|sql| fenced(sql, schema)));
+    for key in ["commit_commit_by_id", "layerstack_layer_by_id"] {
+        texts.push(qualified(key, schema)?);
+    }
+    Ok(texts)
+}
+
+/// What a daemon's Commits send on the writer's session: a change of files
+/// ([`change_texts`]), the captured pages' packs, the digests' rows, and the
+/// Branch head (`branch_snapshot`). The head read stays on the writer, not the
+/// mount admission peer (#862), so it never queues behind a mount, and a
 /// quarantined writer reopens (ending its lost backends) before it reads.
 pub(crate) fn commit_texts(schema: &str) -> Result<Vec<String>, BackendError> {
-    let mut texts = vec![
-        qualified("branch_snapshot", schema)?,
-        super::reserve::text(schema),
-        crate::backend::postgresql::metadata::allocation::ALLOCATE.to_owned(),
-    ];
-    texts.extend(super::fused::texts(schema));
-    texts.extend(reader_texts(schema));
-    let joined_meta = format!("{}\n{}", chains::ROOTS, chains::WHOLE_PACKS);
-    texts.push(fenced(&joined_meta.replace("{schema}", schema), schema));
+    let mut texts = vec![qualified("branch_snapshot", schema)?];
+    texts.extend(change_texts(schema)?);
+    for packs in [chains::WHOLE_PACKS, chains::WHOLE_PACKS_ALL] {
+        texts.push(with_roots(packs, schema));
+    }
     for key in ["digest_insert_rows", "digest_roots"] {
         if let Some(sql) = statements::arrays(key) {
             texts.push(sql.replace("{s}", schema));
@@ -161,77 +188,47 @@ pub(crate) fn commit_texts(schema: &str) -> Result<Vec<String>, BackendError> {
     Ok(texts)
 }
 
-/// A Workspace reader's statements at mount, each a fenced autocommit read:
-/// the first demand of the root (the chain locate, the pack ranges and the
-/// inode value blocks). The snapshot and the markers are the writer's.
-fn reader_texts(schema: &str) -> Vec<String> {
-    let joined_all = format!("{}\n{}", chains::ROOTS, chains::WHOLE_PACKS_ALL);
+/// The chain statement that also returns `packs`, a fenced autocommit read.
+pub(crate) fn with_roots(packs: &str, schema: &str) -> String {
+    let joined = format!("{}\n{packs}", chains::ROOTS);
+    fenced(&joined.replace("{schema}", schema), schema)
+}
+
+/// What a session's demands for objects send, each a fenced autocommit read:
+/// the chain locates, the pack ranges, the inode value blocks and the pack
+/// directories. A Workspace's snapshot and markers are the writer's.
+pub(crate) fn reader_texts(schema: &str) -> Vec<String> {
     vec![
         fenced(&chains::ROOTS.replace("{schema}", schema), schema),
-        fenced(&joined_all.replace("{schema}", schema), schema),
+        with_roots(chains::WHOLE_PACKS_ALL, schema),
         fenced(&read::ranges_sql(schema), schema),
         fenced(&values::values_sql(schema), schema),
+        fenced(&chains::PACKS.replace("{schema}", schema), schema),
     ]
 }
 
-/// The writer's statements a first create sends after its bind (#818 W4;
-/// a create is an SDK write that does not take the fused Commit): the serial
-/// reservation's one message (`reserve`), the Save's block allocation, pack
-/// `COPY` and object rows, the bindings' insert, and the statements
-/// of the Commit's write transaction (`commit::commit_branch`). Reads sent
-/// as autocommit statements are not here.
-pub(crate) fn create_texts(schema: &str) -> Result<Vec<String>, BackendError> {
-    let mut texts = vec![
-        super::reserve::text(schema),
-        crate::backend::postgresql::metadata::allocation::ALLOCATE.to_owned(),
-        crate::backend::postgresql::objects::publish::COPY.to_owned(),
-        crate::backend::postgresql::objects::publish::ROWS.to_owned(),
-        // As `Mechanics::history_arrays` sends it.
-        statements::arrays("hint_insert_blocks")
-            .ok_or(BackendError::Integrity)?
-            .replace("{s}", schema),
-    ];
-    for key in [
-        "commit_snapshot_epoch",
-        "position_next_serial",
-        "commit_insert_commit",
-        "lineage_parent",
-        "lineage_insert_commit",
-        "commit_advance_branch",
-        "gc_epoch_share",
-    ] {
-        // As a write transaction sends it (`Mechanics::history`).
-        texts.push(match statements::qualified(key) {
-            Some(sql) => sql.replace("{s}", schema),
-            None => statements::statement(key)?.to_owned(),
-        });
-    }
-    Ok(texts)
-}
-
 impl Session {
-    /// Prepares the writer's create statements ([`create_texts`]) in one
-    /// flight: the SDK's Store open sends it (#818 W4), so a first create
-    /// prepares none of them.
+    /// Prepares what the writer sends for a change of files
+    /// ([`change_texts`]) in one flight, which the SDK's first file-changing
+    /// call asks for (#818 W4).
     pub(crate) fn prepare_sdk_writes(&self) -> Result<(), BackendError> {
-        self.prepare(&create_texts(&self.settings.schema)?)?;
+        self.prepare(&change_texts(&self.settings.schema)?)?;
         // A reopened writer prepares them again (`Session::reopen`).
         self.sdk_writes.store(true, Ordering::SeqCst);
         Ok(())
     }
 
-    /// Prepares the mount admission peer's mount and unmount statements in one
-    /// flight (#768, #862 Option C): opens the dedicated admission connection
-    /// here so mounts pay zero connects and zero prepares. The writer keeps
-    /// the Commit's head read ([`commit_texts`]), prepared on it first.
+    /// Prepares a daemon's Commit statements on the writer ([`commit_texts`])
+    /// and opens the mount admission peer, whose check prepares the mount and
+    /// unmount statements (#768, #862 Option C), so mounts pay zero connects
+    /// and zero prepares.
     pub(crate) fn prepare_mount_writes(&self) -> Result<(), BackendError> {
-        // #274 WS5A: pipeline Commit head read + fused Commit write + Save read
-        // statements in the writer's single startup prepare flight (1 RTT),
-        // eliminating cold Parse round trips on the first and second Commits.
+        // #274 WS5A: one startup prepare flight (1 RTT) eliminates the cold
+        // Parse round trips of the first and second Commits.
         self.prepare(&commit_texts(&self.settings.schema)?)?;
         // A reopened writer prepares them again (`Session::reopen`).
         self.commit_reads.store(true, Ordering::SeqCst);
-        let peer = self.mount_session()?;
+        self.mount_session()?;
         // A pooler probe deferred to the peer's first query (a selection that
         // mounts) that an earlier peer never ran runs now, on its own
         // connection, before any mount.
@@ -243,15 +240,7 @@ impl Session {
         if let Some((opened_pid, nonce)) = pending {
             self.probe_transaction_pooler(opened_pid, &nonce)?;
         }
-        peer.prepare(&writer_texts(&peer.settings.schema)?)?;
-        // A reopened admission session prepares them again (`Session::reopen`).
-        peer.mount_writes.store(true, Ordering::SeqCst);
         Ok(())
-    }
-
-    /// Prepares a Workspace reader's mount statements in one flight.
-    pub(crate) fn prepare_mount_reads(&self) -> Result<(), BackendError> {
-        self.prepare(&reader_texts(&self.settings.schema))
     }
 }
 

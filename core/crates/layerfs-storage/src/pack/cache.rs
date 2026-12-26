@@ -76,6 +76,23 @@ impl PackCache {
     pub fn work(&self) -> PackCacheWork {
         self.work
     }
+    /// These bodies for the next owner, at most `limit` bytes of them, the
+    /// most recently used. A pack never changes while its Store is open. A
+    /// compaction stores a changed pack under the same id, and what is kept
+    /// here does not outlive one: it closes the held Store or changes its
+    /// generation. Each use still checks the pack's descriptor. The counts and
+    /// options of this owner end with it.
+    pub(crate) fn handed_on(mut self, limit: usize) -> StorageResult<Self> {
+        while self.retained > limit {
+            self.evict(&BTreeSet::new())?;
+        }
+        Ok(Self {
+            entries: self.entries,
+            retained: self.retained,
+            clock: self.clock,
+            ..Self::default()
+        })
+    }
     /// Releases bodies at an explicit private-write or owner boundary.
     pub fn clear(&mut self) {
         self.entries.clear();

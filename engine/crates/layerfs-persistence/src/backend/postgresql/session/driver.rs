@@ -2,17 +2,19 @@
 //! tokio-postgres on a current-thread runtime of their own.
 use super::{
     connection::{Connector, Dial},
-    pipeline::{self, Bound, Flight},
+    first::{Answered, First},
+    pipeline::{self, Bound, Flight, Reply},
     rows,
     tls::Tls,
 };
-use crate::backend::error::BackendError;
+use crate::backend::{error::BackendError, seam::Param};
 use crate::PostgresSelection;
 use postgres::{types::ToSql, Row, SimpleQueryMessage, SimpleQueryRow, Statement};
 use std::{
-    future::Future,
-    pin::Pin,
+    future::{poll_fn, Future},
+    pin::{pin, Pin},
     str::FromStr,
+    task::Poll,
     time::{Duration, Instant},
 };
 
@@ -108,6 +110,9 @@ pub(crate) struct Ordinary {
     /// server error; set at the connect): how long the connection has been
     /// silent, which the idle reader's check reads (#768).
     heard: std::cell::Cell<Instant>,
+    /// What the last check brought with it ([`Driver::serves`]), for the
+    /// first statement of its call.
+    pub(super) answered: std::cell::Cell<Option<Answered>>,
 }
 
 pub(crate) struct Diagnostic {
@@ -508,33 +513,92 @@ impl Driver {
                 let check = client.client.simple_query("");
                 let check = async { tokio::time::timeout(timeout, check).await };
                 // No answer in time: whether the connection works is unknown.
-                let answered = matches!(client.runtime.block_on(check), Ok(Ok(_)));
-                if answered {
-                    client.heard.set(Instant::now());
-                }
-                answered
+                let answer =
+                    (client.runtime.block_on(check).ok()).map(|answer| answer.map_err(Error::from));
+                client.heard_from(answer.as_slice());
+                matches!(answer, Some(Ok(_)))
             }
             Self::Diagnostic(client) => client.run(client.client.batch_execute("")).is_ok(),
             Self::Closed => false,
         }
     }
-    /// The first row `sql` answers within `timeout` (one round trip): a
-    /// held session's readiness check, never a retry. `None` when no row
-    /// answered in time.
-    pub(crate) fn first_row(&mut self, sql: &str, timeout: Duration) -> Option<SimpleQueryRow> {
+    /// Whether `judge` takes the first row `sql` answers within `timeout` (one
+    /// round trip): a held session's readiness check, never a retry. `first`
+    /// travels in the same message and shares neither the time nor the
+    /// verdict: once the session is taken, its reply is waited for as any
+    /// read's is, and [`Self::answered`] gives it.
+    pub(crate) fn serves(
+        &mut self,
+        sql: &str,
+        timeout: Duration,
+        first: Option<First>,
+        judge: impl FnOnce(SimpleQueryRow) -> bool,
+    ) -> bool {
+        let Self::Ordinary(client) = self else {
+            return false;
+        };
+        client.answered.take();
+        let bound = first.as_ref().and_then(First::values);
+        let values: Vec<&(dyn ToSql + Sync)> =
+            (bound.iter().flatten().map(|value| value.as_ref())).collect();
+        let c = &client.client;
+        let read = async {
+            match (&first, &bound) {
+                (Some(first), Some(_)) => Some(c.query(&first.statement, &values).await),
+                _ => None,
+            }
+        };
+        let taken = client.runtime.block_on(async {
+            let (mut check, mut read) = (pin!(c.simple_query(sql)), pin!(read));
+            // Each is sent when first polled: both go in one message.
+            let mut reply = Poll::Pending;
+            let check = poll_fn(|cx| {
+                let checked = check.as_mut().poll(cx);
+                if checked.is_pending() && reply.is_pending() {
+                    reply = read.as_mut().poll(cx);
+                }
+                checked
+            });
+            let messages = tokio::time::timeout(timeout, check).await.ok()?.ok()?;
+            client.heard.set(Instant::now());
+            let row = messages.into_iter().find_map(|message| match message {
+                SimpleQueryMessage::Row(row) => Some(row),
+                _ => None,
+            });
+            match (judge(row?), reply) {
+                (false, _) => None,
+                (true, Poll::Ready(reply)) => Some(reply),
+                (true, Poll::Pending) => Some(read.await),
+            }
+        });
+        let Some(reply) = taken else {
+            return false;
+        };
+        let reply = reply.map(|reply| reply.map(Reply::Rows).map_err(Error::from));
+        client.heard_from(reply.as_slice());
+        let answered = (first.zip(reply)).map(|(first, reply)| Answered::to(first, reply));
+        client.answered.set(answered);
+        true
+    }
+    /// The reply to `sql` with `params` if the last check brought it
+    /// ([`Self::serves`]) and nothing was asked since. It answers that call
+    /// alone: any other statement forgets it.
+    pub(crate) fn answered(
+        &mut self,
+        sql: &str,
+        params: &[Param],
+    ) -> Option<Result<Vec<Row>, Error>> {
         let Self::Ordinary(client) = self else {
             return None;
         };
-        let query = client.client.simple_query(sql);
-        let answer = client
-            .runtime
-            .block_on(async { tokio::time::timeout(timeout, query).await });
-        let messages = answer.ok()?.ok()?;
-        client.heard.set(Instant::now());
-        messages.into_iter().find_map(|message| match message {
-            SimpleQueryMessage::Row(row) => Some(row),
-            _ => None,
-        })
+        let answered = client.answered.take()?;
+        answered.is(sql, params).then(|| answered.rows())
+    }
+    /// Forgets that reply: the call it came with is over.
+    pub(crate) fn forget_answer(&mut self) {
+        if let Self::Ordinary(client) = self {
+            client.answered.take();
+        }
     }
     /// How long the server has not answered on this connection: zero for
     /// the diagnostic driver and a closed one.
@@ -660,6 +724,7 @@ impl Ordinary {
                 connection,
                 runtime,
                 heard: std::cell::Cell::new(Instant::now()),
+                answered: std::cell::Cell::new(None),
             }),
             Ok(Err(error)) => Err(Dial::Driver(error)),
             Err(_) => {
@@ -676,8 +741,10 @@ impl Ordinary {
         answer
     }
     /// Notes that the server answered when any of `replies` is its reply or
-    /// a server error.
-    fn heard_from<T>(&self, replies: &[Result<T, Error>]) {
+    /// a server error. They end the time of a reply kept for a call
+    /// ([`Driver::answered`]).
+    pub(super) fn heard_from<T>(&self, replies: &[Result<T, Error>]) {
+        self.answered.take();
         if replies.iter().any(|reply| match reply {
             Ok(_) => true,
             Err(error) => error.code().is_some(),

@@ -1,8 +1,6 @@
 //! The numbered lines of the changes applied to the private Workspace.
-use super::mutation::Mutation;
 use crate::filesystem::tree::positional::REPLY_BUDGET;
-use layerfs_content::compare::{as_text, text::diff_lines, LineOp, MAXIMUM_TEXT_BYTES};
-use layerfs_content::object::inode_leaf::InodeKind;
+use layerfs_content::compare::{text::diff_lines, LineOp};
 use layerfs_protocol::sdk::SdkValue;
 
 #[derive(Default)]
@@ -13,22 +11,10 @@ pub(super) struct Preview {
 }
 
 impl Preview {
-    /// A preview can be omitted without refusing a successfully applied edit.
-    pub fn text(&self, mutation: &Mutation<'_>, path: &str) -> Option<String> {
-        if self.omitted {
-            return None;
-        }
-        let file = mutation.resolve(path).ok()?;
-        if file.kind != InodeKind::RegularFile || file.logical_len > MAXIMUM_TEXT_BYTES {
-            return None;
-        }
-        let bytes = mutation
-            .read(file.serial, 0, file.logical_len as u32)
-            .ok()?;
-        if bytes.len() as u64 != file.logical_len {
-            return None;
-        }
-        as_text(&bytes).map(str::to_owned)
+    /// Whether it still takes lines: once a change's do not fit, all are
+    /// omitted, which refuses no change.
+    pub fn open(&self) -> bool {
+        !self.omitted
     }
 
     pub fn record(&mut self, path: &str, index: usize, before: Option<&str>, after: Option<&str>) {

@@ -26,6 +26,7 @@ const CONTEXT: u32 = 0x4653_0000;
 const PARENT: u32 = CONTEXT + 1;
 const ROOT: u32 = CONTEXT + 2;
 const COUNT: u32 = CONTEXT + 3;
+const ROW: u32 = CONTEXT + 5;
 const LENGTHS: u32 = CONTEXT + 0x30;
 const PROVISIONAL: u32 = CONTEXT + 0x31;
 const CERTIFIED: u32 = CONTEXT + 0x32;
@@ -41,8 +42,10 @@ struct Records {
     corrupt_root: bool,
     missing_root: bool,
     missing_count: bool,
-    disappear_replayed_root: bool,
+    /// The first rebuilt root is lost before the pass that reads them back.
+    lose_root: bool,
     root_reads: usize,
+    root_pages: usize,
     fail_count_read: Option<usize>,
     count_reads: usize,
     maximum_job: usize,
@@ -81,11 +84,6 @@ impl IndexedConstructionBacking for Records {
         }
         if key.kind == ROOT {
             self.root_reads += 1;
-            if self.disappear_replayed_root && self.root_reads == 2 {
-                self.values.remove(&key);
-                self.terminal = true;
-                return Ok(None);
-            }
         }
         if key.kind == COUNT {
             self.count_reads += 1;
@@ -115,13 +113,23 @@ impl IndexedConstructionBacking for Records {
         kind: u32,
         after: Option<[u8; 32]>,
     ) -> ContentResult<Option<layerfs_content::IndexedRecordPage>> {
-        let index = match kind {
-            PROVISIONAL if !self.spare_binding_capacity => 0,
-            CERTIFIED if !self.spare_binding_capacity => 1,
+        match kind {
+            PROVISIONAL | CERTIFIED if self.spare_binding_capacity => return Ok(None),
+            PROVISIONAL | CERTIFIED | ROW | ROOT => self.enter()?,
             _ => return Ok(None),
-        };
-        self.enter()?;
-        self.binding_pages[index] += 1;
+        }
+        match kind {
+            PROVISIONAL => self.binding_pages[0] += 1,
+            CERTIFIED => self.binding_pages[1] += 1,
+            ROOT => {
+                self.root_pages += 1;
+                if self.lose_root {
+                    let lost = self.values.keys().find(|key| key.kind == ROOT).copied();
+                    self.values.remove(&lost.expect("a rebuilt root"));
+                }
+            }
+            _ => {}
+        }
         let mut bytes = 0;
         let mut page = Vec::new();
         for (key, value) in &self.values {
@@ -225,9 +233,10 @@ impl IndexedConstructionBacking for Records {
     fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {
         self.enter()?;
         // The rooted proof enumerates the placements classification sealed.
-        assert!(
-            kind == CONTEXT + 6 || kind == CONTEXT + 0x20,
-            "only sealed touched membership and sealed placements use this cursor"
+        assert_eq!(
+            kind,
+            CONTEXT + 0x20,
+            "only sealed placements use this cursor: rows and roots are paged"
         );
         Ok(self
             .values
@@ -554,8 +563,9 @@ fn exact_context_marker_refuses_reuse_before_new_effects_and_retains_original_ba
 
 #[test]
 fn original_parent_count_and_post_accept_root_failures_stop_without_another_job() {
-    let fixture = directory_fixture(2, false);
-    for kind in [PARENT, COUNT, ROOT] {
+    // The parents' records are written only when a new one is left out.
+    for (kind, left_out) in [(PARENT, true), (COUNT, false), (ROOT, false)] {
+        let fixture = directory_fixture(2, left_out);
         let mut records = Records {
             fail_apply: Some(kind),
             ..Default::default()
@@ -921,12 +931,15 @@ fn a_backed_update_checks_each_name_once_and_asks_no_file_for_a_root() {
     .unwrap();
     assert_eq!((actual.root, actual.value), (expected.root, expected.value));
     assert_eq!(rows.1.get(), new.len());
-    // Both directories while they are replayed, and the one with a value.
-    assert_eq!(records.root_reads, 2 + 1);
+    // The final rows read both rebuilt roots as one page, and none by itself.
+    assert_eq!((records.root_pages, records.root_reads), (1, 0));
+    // Only the five new files changed a binding.
+    let rows = records.values.keys().filter(|key| key.kind == ROW).count();
+    assert_eq!(rows, new.len());
 }
 
 #[test]
-fn disappearing_replayed_root_cannot_be_overwritten_by_a_supplied_directory_value() {
+fn a_lost_rebuilt_root_cannot_be_replaced_by_a_supplied_directory_value() {
     let mut session = Session::new(1).unwrap();
     let file = session.allocate();
     session
@@ -966,7 +979,7 @@ fn disappearing_replayed_root_cannot_be_overwritten_by_a_supplied_directory_valu
     };
     let rows = Rows::of(&input);
     let mut records = Records {
-        disappear_replayed_root: true,
+        lose_root: true,
         ..Default::default()
     };
     let mut sink = TreeStore::new();
@@ -981,10 +994,7 @@ fn disappearing_replayed_root_cannot_be_overwritten_by_a_supplied_directory_valu
             "filesystem rebuilt root missing"
         ))
     );
-    assert_eq!(
-        records.root_reads, 2,
-        "original root was replayed before the missing lookup"
-    );
+    assert_eq!(records.root_pages, 1);
     assert_eq!(records.after_failure, 0);
     assert!(
         sink.order()

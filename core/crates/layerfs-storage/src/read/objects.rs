@@ -74,6 +74,18 @@ impl ReadState {
             packs: crate::encoding::PackCache::new(),
         }
     }
+    /// Over the packs and decoded groups a Save left.
+    pub(super) fn over((packs, groups): (crate::encoding::PackCache, GroupCache)) -> Self {
+        Self {
+            groups,
+            packs,
+            ..Self::new()
+        }
+    }
+    /// These packs and decoded groups, for the next owner.
+    pub(super) fn into_reads(self) -> (crate::encoding::PackCache, GroupCache) {
+        (self.packs, self.groups)
+    }
     /// Exchanges the chain memo with `other`'s.
     pub(super) fn swap_memo(&mut self, other: &mut PoolReader) {
         let memo = self.pool.take_memo();

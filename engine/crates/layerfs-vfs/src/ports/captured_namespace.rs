@@ -18,10 +18,13 @@ pub trait OverlayCapturedNamespace: OverlayCapturedRuns {
         reader: CapturedReader,
         after: u64,
     ) -> WorkspaceResult<Vec<Inode>>;
+    /// The names of every directory, at most `limit` rows in one job, which
+    /// is at most PAGE_ROWS.
     fn captured_directory_entry_page(
         &self,
         reader: CapturedReader,
         after: Option<(u64, Vec<u8>)>,
+        limit: usize,
     ) -> WorkspaceResult<Vec<DirectoryEntry>>;
     /// At most PAGE_ROWS rows of exactly this parent, strictly after `after`
     /// in binary name order, whiteouts included. Empty ends the sequence.
@@ -60,6 +63,27 @@ pub trait OverlayCapturedNamespace: OverlayCapturedRuns {
     ) -> WorkspaceResult<Vec<Option<u64>>> {
         Ok(vec![None; serials.len()])
     }
+    /// Whether each of at most RECORD_ROWS captured files, in serial order, has
+    /// content of its own; false says that every byte is the lower view's. None
+    /// when the provider cannot say: `captured_runs` can.
+    fn captured_written_files(
+        &self,
+        _reader: CapturedReader,
+        _serials: &[u64],
+    ) -> WorkspaceResult<Option<Vec<bool>>> {
+        Ok(None)
+    }
+    /// The complete bytes of captured files, named by serial and size in serial
+    /// order: at most PAGE_ROWS files and READ_WINDOW bytes, in one job. None
+    /// leaves a file to `captured_runs`, and so does a provider that reads no
+    /// files together.
+    fn captured_small_files(
+        &self,
+        _reader: CapturedReader,
+        files: &[(u64, u64)],
+    ) -> WorkspaceResult<Vec<Option<Vec<u8>>>> {
+        Ok(vec![None; files.len()])
+    }
 }
 
 impl OverlayCapturedNamespace for layerfs_overlay::Overlay {
@@ -68,19 +92,22 @@ impl OverlayCapturedNamespace for layerfs_overlay::Overlay {
         reader: CapturedReader,
         after: u64,
     ) -> WorkspaceResult<Vec<Inode>> {
-        self.reader_inodes(reader, after).map_err(Into::into)
+        self.reader_inodes(reader, after, layerfs_overlay::PAGE_ROWS)
+            .map_err(Into::into)
     }
 
     fn captured_directory_entry_page(
         &self,
         reader: CapturedReader,
         after: Option<(u64, Vec<u8>)>,
+        limit: usize,
     ) -> WorkspaceResult<Vec<DirectoryEntry>> {
         self.reader_directory_entries(
             reader,
             after
                 .as_ref()
                 .map(|(parent, name)| (*parent, name.as_slice())),
+            limit,
         )
         .map_err(Into::into)
     }
@@ -91,8 +118,13 @@ impl OverlayCapturedNamespace for layerfs_overlay::Overlay {
         parent: u64,
         after: Option<Vec<u8>>,
     ) -> WorkspaceResult<Vec<DirectoryEntry>> {
-        self.reader_parent_directory_entries(reader, parent, after.as_deref())
-            .map_err(Into::into)
+        self.reader_parent_directory_entries(
+            reader,
+            parent,
+            after.as_deref(),
+            layerfs_overlay::PAGE_ROWS,
+        )
+        .map_err(Into::into)
     }
 
     fn captured_directory_entry(
@@ -122,5 +154,19 @@ impl OverlayCapturedNamespace for layerfs_overlay::Overlay {
         serials: &[u64],
     ) -> WorkspaceResult<Vec<Option<u64>>> {
         layerfs_overlay::Overlay::captured_predecessors(self, reader, serials).map_err(Into::into)
+    }
+    fn captured_written_files(
+        &self,
+        reader: CapturedReader,
+        serials: &[u64],
+    ) -> WorkspaceResult<Option<Vec<bool>>> {
+        layerfs_overlay::Overlay::captured_written_files(self, reader, serials).map_err(Into::into)
+    }
+    fn captured_small_files(
+        &self,
+        reader: CapturedReader,
+        files: &[(u64, u64)],
+    ) -> WorkspaceResult<Vec<Option<Vec<u8>>>> {
+        layerfs_overlay::Overlay::captured_small_files(self, reader, files).map_err(Into::into)
     }
 }

@@ -181,6 +181,10 @@ fn parse(line: &str) -> Rule {
     let negated = line.starts_with('!');
     let body = if negated { &line[1..] } else { line };
     let body = body.strip_suffix('/').unwrap_or(body);
+    // `**/` before one name lets it be anywhere, as the name alone does.
+    let body = (body.strip_prefix("**/"))
+        .filter(|name| !name.contains('/') && !name.contains("**"))
+        .unwrap_or(body);
     let anchored = body.contains('/');
     let body = body.strip_prefix('/').unwrap_or(body);
     let name_only = !anchored && !body.contains("**");
@@ -230,12 +234,24 @@ impl Rule {
         if self.name_only {
             // Only the last name can reach the path end without consuming a slash.
             path = path.rsplit('/').next().unwrap_or_default();
-            if self.literal_name {
-                return self.matches_literal(path.chars());
+        }
+        // A match ends where the path does, so the characters that end the
+        // pattern end the path: most paths of a tree are decided here.
+        let mut tokens = &self.tokens[..];
+        while let [before @ .., Token::Char(last)] = tokens {
+            let Some(rest) = path.strip_suffix(*last) else {
+                return false;
+            };
+            (tokens, path) = (before, rest);
+        }
+        match tokens {
+            [] => path.is_empty(),
+            [Token::Name] if self.name_only => true,
+            _ => {
+                let path: Vec<char> = path.chars().collect();
+                self.matches_positions(tokens, &path, true, &mut Rows::default())
             }
         }
-        let path: Vec<char> = path.chars().collect();
-        self.matches_positions(&path, true, &mut Rows::default())
     }
 
     fn matches_path_or_parent(&self, path: &[char], rows: &mut Rows) -> bool {
@@ -244,11 +260,11 @@ impl Rule {
                 if self.literal_name {
                     self.matches_literal(name.iter().copied())
                 } else {
-                    self.matches_positions(name, true, rows)
+                    self.matches_positions(&self.tokens, name, true, rows)
                 }
             });
         }
-        self.matches_positions(path, false, rows)
+        self.matches_positions(&self.tokens, path, false, rows)
     }
 
     fn matches_literal(&self, mut name: impl Iterator<Item = char>) -> bool {
@@ -258,9 +274,16 @@ impl Rule {
             && name.next().is_none()
     }
 
-    /// Every token advances the union of the eligible starts in two reused rows.
-    /// If a token reaches no position, later tokens cannot reach one.
-    fn matches_positions(&self, path: &[char], whole: bool, rows: &mut Rows) -> bool {
+    /// Every one of `tokens`, the first of the rule's, advances the union of
+    /// the eligible starts in two reused rows. If a token reaches no
+    /// position, later tokens cannot reach one.
+    fn matches_positions(
+        &self,
+        tokens: &[Token],
+        path: &[char],
+        whole: bool,
+        rows: &mut Rows,
+    ) -> bool {
         let n = path.len();
         let Rows { current, next } = rows;
         current.clear();
@@ -274,7 +297,7 @@ impl Rule {
             }
         }
         let mut first = Some(0);
-        for token in &self.tokens {
+        for token in tokens {
             let Some(from) = first else {
                 return false;
             };

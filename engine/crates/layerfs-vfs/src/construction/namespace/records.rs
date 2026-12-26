@@ -6,6 +6,7 @@ use crate::{
 };
 use layerfs_content::{
     filesystem::{FilesystemRootId, InodeScope},
+    object::inode_leaf::{decode_inode_value, encode_inode_value, InodeValue},
     ContentError, ContentResult, EditRecordApply, EditRecordChange, EditRecordExpected,
     EditRecordKey, IndexedEditBacking, ObjectId,
 };
@@ -17,10 +18,8 @@ use std::{cell::RefCell, ops::Deref, time::Instant};
 pub(crate) const CONTEXT: u32 = 0x434E_0000;
 /// Parent serial to its exact captured change count.
 pub(crate) const HEADER: u32 = 0x434E_0001;
-/// Serial to its typed final inode value.
+/// Serial to its typed final inode value, behind its rank among the fresh ones.
 pub(crate) const VALUE: u32 = 0x434E_0002;
-/// Fresh serial to its dense rank in serial order.
-pub(crate) const FRESH: u32 = 0x434E_0003;
 
 /// Exact inputs of one attempt, fixed before the first record is written.
 #[derive(Clone, Copy)]
@@ -32,12 +31,14 @@ pub(crate) struct Facts {
     pub root: FilesystemRootId,
     pub root_serial: u64,
 }
-/// The three declared row totals the sealed context binds.
+/// The three declared row totals the sealed context binds, and the first
+/// fresh serial, 0 without one.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Totals {
     pub headers: u64,
     pub values: u64,
     pub fresh: u64,
+    pub first_fresh: u64,
 }
 pub(crate) struct State<'a, P: OverlayOperationRecords + ?Sized> {
     pub records: IndexedConstructionRecords<'a, P>,
@@ -137,13 +138,28 @@ impl<P: OverlayOperationRecords + ?Sized> State<'_, P> {
         }
         Ok(value)
     }
-    pub fn contains(&mut self, key: EditRecordKey) -> ContentResult<bool> {
+    /// The values of at most `RECORD_ROWS` keys, in the order asked, as one
+    /// record job.
+    pub fn get_many(&mut self, keys: &[EditRecordKey]) -> ContentResult<Vec<Option<Vec<u8>>>> {
         self.ready()?;
         add(&mut self.work.record_jobs, 1);
         let started = Instant::now();
-        let result = self.records.contains(key);
+        let result = self.records.get_many(keys);
         add(&mut self.record_ns, nanos(started));
-        result.map_err(|error| self.content(error))
+        let values = result.map_err(|error| self.content(error))?;
+        self.bounded(values)
+    }
+    /// The values, unless one of them was returned with too much capacity.
+    fn bounded(&mut self, values: Vec<Option<Vec<u8>>>) -> ContentResult<Vec<Option<Vec<u8>>>> {
+        let mut capacities = values.iter().flatten().map(Vec::capacity);
+        match capacities.find(|capacity| *capacity > OPERATION_RECORD_BYTES) {
+            None => Ok(values),
+            Some(actual) => Err(self.content(ContentError::BoundedCapacityExceeded {
+                what: "captured record returned capacity",
+                limit: OPERATION_RECORD_BYTES as u64,
+                actual: actual as u64,
+            })),
+        }
     }
     /// One call of Content's own state over `keys` keys, counted and timed.
     fn backing<T>(
@@ -209,6 +225,22 @@ pub(crate) fn change(kind: u32, serial: u64, value: Vec<u8>) -> EditRecordChange
         value: Some(value),
     }
 }
+/// One sealed inode: its dense rank in serial order when it is fresh.
+pub(crate) type Sealed = (Option<u64>, InodeValue);
+/// A `VALUE` row: 0 for an inode of the base or the rank from 1, eight bytes,
+/// then the canonical value.
+pub(crate) fn encode_value((rank, value): Sealed) -> Vec<u8> {
+    let mut row = number(rank.map_or(0, |rank| rank + 1));
+    row.extend_from_slice(&encode_inode_value(value));
+    row
+}
+pub(crate) fn decode_value(row: &[u8]) -> ContentResult<Sealed> {
+    let (rank, value) = row
+        .split_first_chunk::<8>()
+        .ok_or(ContentError::InvalidRecord("captured namespace value"))?;
+    let rank = u64::from_be_bytes(*rank).checked_sub(1);
+    Ok((rank, decode_inode_value(value)?))
+}
 pub(crate) fn number(value: u64) -> Vec<u8> {
     value.to_be_bytes().to_vec()
 }
@@ -220,7 +252,7 @@ pub(crate) fn read_number(value: &[u8], what: &'static str) -> ContentResult<u64
 }
 /// Exact reader identity, base and totals of this attempt's sealed records.
 pub(crate) fn context(facts: Facts, totals: Totals, sealed: bool) -> Vec<u8> {
-    let mut value = Vec::with_capacity(170);
+    let mut value = Vec::with_capacity(178);
     value.extend_from_slice(&[1, u8::from(sealed)]);
     for number in [
         facts.reader.capture().engine(),
@@ -232,6 +264,7 @@ pub(crate) fn context(facts: Facts, totals: Totals, sealed: bool) -> Vec<u8> {
         totals.headers,
         totals.values,
         totals.fresh,
+        totals.first_fresh,
     ] {
         value.extend_from_slice(&number.to_be_bytes());
     }
@@ -276,19 +309,7 @@ impl<P: OverlayOperationRecords + ?Sized> IndexedEditBacking for Backing<'_, '_,
     fn get_many(&mut self, keys: &[EditRecordKey]) -> ContentResult<Vec<Option<Vec<u8>>>> {
         let mut owner = self.0.borrow_mut();
         let values = owner.backing(keys.len(), |records| records.get_many(keys))?;
-        if let Some(actual) = values
-            .iter()
-            .flatten()
-            .map(Vec::capacity)
-            .find(|capacity| *capacity > OPERATION_RECORD_BYTES)
-        {
-            return Err(owner.content(ContentError::BoundedCapacityExceeded {
-                what: "captured record returned capacity",
-                limit: OPERATION_RECORD_BYTES as u64,
-                actual: actual as u64,
-            }));
-        }
-        Ok(values)
+        owner.bounded(values)
     }
     fn entries_after(
         &mut self,

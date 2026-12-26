@@ -432,6 +432,35 @@ fn read_at(home: &std::path::Path, revision: &str) -> layerfs_home::reply::outco
     layerfs_store::admin::host_worker::postgresql::serve(home, &request)
 }
 
+/// The check of a held session brings the call's first read, which may take
+/// longer than the check itself may: the session answers it, and neither a
+/// second session nor a second read is made of it.
+#[test]
+fn a_first_read_slower_than_the_check_keeps_its_session() {
+    let Some(source) = url() else { return };
+    let _serial = serial();
+    pool::close_idle(Duration::ZERO);
+    let (database, home, _open) = connected(&source);
+    // the first call opens the session and prepares the statement
+    let answer = read_at(&home, "r1").unwrap();
+    assert_eq!(read_at(&home, "r1").unwrap(), answer);
+    let before = database.pids();
+    let limit = layerfs_persistence::READER_CHECK_TIMEOUT;
+    let mut holder = postgres::Client::connect(&database.url(), postgres::NoTls).unwrap();
+    let lock = "BEGIN; LOCK TABLE layerfs.layer_stack IN ACCESS EXCLUSIVE MODE";
+    holder.batch_execute(lock).unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(limit + Duration::from_millis(1500));
+        drop(holder);
+    });
+    let started = std::time::Instant::now();
+    assert_eq!(read_at(&home, "r1").unwrap(), answer);
+    assert!(started.elapsed() > limit, "the read had to wait");
+    release.join().unwrap();
+    assert_eq!(database.pids(), before, "the same session, and no other");
+    pool::close_idle(Duration::ZERO);
+}
+
 #[test]
 fn an_upgrade_renews_the_login_revision() {
     let Some(source) = url() else { return };

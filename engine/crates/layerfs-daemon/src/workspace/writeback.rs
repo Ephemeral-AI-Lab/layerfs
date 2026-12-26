@@ -49,7 +49,7 @@
 //! A file none of its kernel names reaches (none recorded:
 //! opened by a name since unlinked, its other names never looked up; or
 //! each one gone under it, a directory above it renamed by a merge) is
-//! named from the live view instead, as the dirty check names it, its
+//! named from the live view instead (`Service::live_paths`), its
 //! components kept as raw bytes, and walked the same way. A file with no
 //! name left (unlinked) is skipped: it is not committed. One that no name
 //! reaches refuses `Busy` naming what is known. The drain runs on the
@@ -68,7 +68,6 @@
 //! had ended by then.
 use super::{
     registry::{attachable, bound, bound_mut},
-    status::dirty::{DEPTH, WALK},
     Failure, Service, Success,
 };
 use crate::store::BoundWorkspace;
@@ -77,7 +76,7 @@ use layerfs_content::{
     filesystem::FilesystemRootId,
     ObjectId,
 };
-use layerfs_overlay::KernelNames;
+use layerfs_overlay::{KernelNames, CHANGED_ROWS};
 use layerfs_protocol::{
     daemon::{ControlCode, Reply, WorkspaceToken},
     sdk::{SdkRefusal, SdkValue},
@@ -90,6 +89,10 @@ use std::{
 
 /// Paths a write-out refusal names, at most; the count covers the rest.
 const WRITEOUT_PATHS: usize = 16;
+/// Base directories one walk for a live path may list.
+const WALK: usize = 4096;
+/// Most changed bindings one live path follows.
+const DEPTH: usize = 256;
 
 /// A serving writeback mount: its Workspace and mount directory.
 type Serving = (Arc<BoundWorkspace>, PathBuf);
@@ -383,9 +386,9 @@ impl Service {
     }
     /// A file open for writing with no kernel name left that still has
     /// one (opened by a name since unlinked, its other names never looked
-    /// up) is named from the live view instead, as the dirty check names
-    /// it ([`Self::live_paths`]). The walk to it is the same `openat` walk,
-    /// so a stale or hostile path refuses rather than opens anything else.
+    /// up) is named from the live view instead ([`Self::live_paths`]). The
+    /// walk to it is the same `openat` walk, so a stale or hostile path
+    /// refuses rather than opens anything else.
     fn name_unrecorded(
         &self,
         workspace: &BoundWorkspace,
@@ -598,9 +601,9 @@ impl Service {
         Ok(removed)
     }
     /// The live paths of `serials` that have one, as raw components from
-    /// the mount root: a changed binding of the active generation first (all
-    /// of its windows are read), then the local base, walked breadth first
-    /// up to `WALK` directories. Only the base serials the wanted paths need
+    /// the mount root: a changed binding first (every window of them is
+    /// read), then the local base, walked breadth first up to `WALK`
+    /// directories. Only the base serials the wanted paths need
     /// are searched. A limit of this fallback alone: a serial with no binding
     /// of its own takes its base path whole, so a file under a directory this
     /// Workspace renamed gets the directory's old name; its walk then fails
@@ -619,11 +622,13 @@ impl Service {
         let mut after: Option<(u64, Vec<u8>)> = None;
         loop {
             let window = self.job(route, |client, route| {
-                client.active_directory_entries(route, after.clone())
+                client.changed_names(route, after.clone(), CHANGED_ROWS)
             })?;
-            let Some(last) = window.last() else { break };
+            let Some((last, _)) = window.last() else {
+                break;
+            };
             after = Some((last.parent, last.name.clone()));
-            for entry in window {
+            for (entry, _) in window {
                 if let Some(serial) = entry.serial {
                     local
                         .entry(serial)

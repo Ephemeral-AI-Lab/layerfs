@@ -9,11 +9,19 @@ pub(crate) const BODY_LIMIT: usize = 4_000;
 /// Width of the CRC32C trailer.
 pub(crate) const CRC_BYTES: usize = 4;
 
-const fn table() -> [u32; 256] {
-    let mut table = [0u32; 256];
-    let mut byte = 0;
-    while byte < 256 {
+/// `TABLES[zeros][byte]` is the remainder of `byte` with as many zero bytes
+/// after it, so that one step takes eight bytes.
+static TABLES: [[u32; 256]; 8] = tables();
+
+const fn tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
+    let mut at = 0;
+    while at < 8 * 256 {
+        let (zeros, byte) = (at / 256, at % 256);
         let mut crc = byte as u32;
+        if zeros > 0 {
+            crc = tables[zeros - 1][byte];
+        }
         let mut bit = 0;
         while bit < 8 {
             crc = if crc & 1 == 1 {
@@ -23,18 +31,26 @@ const fn table() -> [u32; 256] {
             };
             bit += 1;
         }
-        table[byte] = crc;
-        byte += 1;
+        tables[zeros][byte] = crc;
+        at += 1;
     }
-    table
+    tables
 }
-static TABLE: [u32; 256] = table();
 
 /// CRC32C of `bytes` (reflected, initial and final XOR all ones).
 pub(crate) fn crc32c(bytes: &[u8]) -> u32 {
     let mut crc = u32::MAX;
-    for byte in bytes {
-        crc = TABLE[((crc ^ u32::from(*byte)) & 0xff) as usize] ^ (crc >> 8);
+    let mut words = bytes.chunks_exact(8);
+    for word in &mut words {
+        let mut eight = [0; 8];
+        eight.copy_from_slice(word);
+        let word = u64::from_le_bytes(eight) ^ u64::from(crc);
+        crc = (0..8).fold(0, |sum, at| {
+            sum ^ TABLES[7 - at][(word >> (8 * at)) as usize & 0xff]
+        });
+    }
+    for byte in words.remainder() {
+        crc = TABLES[0][((crc ^ u32::from(*byte)) & 0xff) as usize] ^ (crc >> 8);
     }
     !crc
 }

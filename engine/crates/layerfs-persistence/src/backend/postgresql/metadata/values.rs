@@ -253,10 +253,12 @@ fn value_block(row: &postgres::Row) -> Result<(u32, u32, Vec<u8>), BackendError>
 pub(crate) fn values_sql(schema: &str) -> String {
     format!(
         "SELECT DISTINCT ON (x.first_ordinal) x.first_ordinal,x.last_ordinal,CASE WHEN octet_length(x.body) BETWEEN 9 AND 4000 THEN x.body END \
-         FROM unnest($1::bigint[],$2::bigint[]) r(lo,hi) \
-         CROSS JOIN LATERAL (SELECT coalesce(max(y.first_ordinal),0) AS start FROM {s}.inode_value_block y WHERE y.first_ordinal<=r.lo) a \
+         FROM unnest((SELECT $1::bigint[]),(SELECT $2::bigint[])) r(lo,hi) \
+         CROSS JOIN LATERAL (SELECT coalesce(max(y.first_ordinal),0) AS start FROM {s}.inode_value_block y WHERE y.first_ordinal<=r.lo \
+         AND (y.first_ordinal>0 OR to_tsvector('') IS NULL)) a \
          CROSS JOIN LATERAL (SELECT b.first_ordinal,b.last_ordinal,b.body FROM {s}.inode_value_block b \
-         WHERE b.first_ordinal BETWEEN a.start AND r.hi LIMIT greatest(r.hi-a.start+1,0)) x \
+         WHERE b.first_ordinal BETWEEN a.start AND r.hi \
+         AND (b.first_ordinal>0 OR to_tsvector('') IS NULL) LIMIT greatest(r.hi-a.start+1,0)) x \
          WHERE NOT (x.first_ordinal = ANY($3::bigint[])) ORDER BY x.first_ordinal",
         s = schema
     )

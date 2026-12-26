@@ -65,15 +65,6 @@ pub(crate) fn derived_count(base: u64, delta: i64) -> ContentResult<u64> {
     let count = (i128::from(base) + i128::from(delta)).max(0);
     u64::try_from(count).map_err(|_| ContentError::LengthOverflow)
 }
-pub(crate) fn count(row: Row, base: Option<InodeValue>) -> ContentResult<u64> {
-    match row {
-        Row::Count { count, .. } => Ok(count),
-        Row::Effect { delta, .. } => {
-            let base = base.ok_or(ContentError::InvalidRecord("effect inode record"))?;
-            derived_count(base.namespace_ref_count, delta)
-        }
-    }
-}
 pub(crate) fn finish(row: Row, root: u64, work: &mut ReferenceWork) -> ContentResult<FinalChange> {
     let serial = row.serial();
     let value = match row {

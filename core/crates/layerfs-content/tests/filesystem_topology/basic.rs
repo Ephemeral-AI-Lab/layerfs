@@ -836,9 +836,8 @@ fn a_permutation_of_65_directory_bindings_is_one_linear_walk() {
     // 65 stored directories each take a name another one had: 65 placements
     // under the root, one header and 65 names classified.
     assert_eq!((work.placements, work.peak_window_rows), (65, 66));
-    // Every placement names the root, so each walk is one step, taken once to
-    // prove it and once to mark it: twice the placements, not their square.
-    assert_eq!(work.ancestry_steps, 130);
+    // Every placement names the root, so each walk is one step.
+    assert_eq!(work.ancestry_steps, 65);
     // No placement lands under a stored directory other than the root, so no
     // parent is scanned and no base directory is listed.
     assert_eq!(

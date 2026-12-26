@@ -5,7 +5,11 @@
 #[path = "../support/complete/bytes.rs"]
 mod bytes;
 mod changed_activity;
+mod changed_again;
+mod changed_names;
 mod changed_partial;
+mod changed_random;
+mod changed_record;
 mod commit;
 mod conflict_markers;
 mod failures;

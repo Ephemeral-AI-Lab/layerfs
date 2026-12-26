@@ -410,13 +410,8 @@ pub fn grep<'a>(
     // scanned in walk order, a window of them at a time.
     let mut window = Vec::new();
     let excluded = |file: &str| filters.excluded(file);
-    // Wide windows where a demand costs a round trip (#818 R6).
     let wide = cached.wide();
-    let files = if wide {
-        cache::WIDE_ROOTS
-    } else {
-        cache::ROOTS
-    };
+    let mut files = cache::ROOTS;
     let mut walked = BTreeSet::new();
     let mut first_memo = Some(memo);
     let mut pending_resume = resume;
@@ -473,13 +468,16 @@ pub fn grep<'a>(
                     window.push((file.to_owned(), entry));
                 }
                 if window.len() == files {
-                    page.scan(cached, &mut reuse, &mut window, files)?;
+                    page.scan(cached, &mut reuse, &mut window)?;
+                    if wide {
+                        files = (4 * files).min(cache::GATHERED);
+                    }
                 }
                 Ok(!page.more)
             },
         )?;
         if !page.more {
-            page.scan(cached, &mut reuse, &mut window, files)?;
+            page.scan(cached, &mut reuse, &mut window)?;
         }
         walked.insert(root);
     }
@@ -569,22 +567,23 @@ struct Page<'p> {
 
 impl Page<'_> {
     /// Scans `window`'s files in order until the page is full, their roots
-    /// read together; contents already scanned in this call are not read.
+    /// read a batch at a time as the scan comes to it, the batch before
+    /// dropped; contents already scanned in this call are not read.
     fn scan(
         &mut self,
         cached: &Cached,
         reuse: &mut search::Reuse,
         window: &mut Vec<(String, EntryFacts)>,
-        files: usize,
     ) -> Result<(), SdkRefusal> {
-        let mut ids: Vec<_> = window
+        let mut named = BTreeSet::new();
+        let ids: Vec<_> = window
             .iter()
             .map(|(_, entry)| entry.value.content_root)
-            .filter(|id| !reuse.kept(id))
+            .filter(|id| !reuse.kept(id) && named.insert(*id))
             .collect();
-        ids.sort_unstable();
-        ids.dedup();
-        let mut views = cached.roots(&ids, files)?;
+        let mut batches = cached.batched(&ids)?.into_iter();
+        // The contents not yet scanned, and the views read of the first.
+        let (mut unread, mut views) = (ids.iter().peekable(), Vec::new().into_iter());
         let (pattern, fold) = (self.pattern, self.fold);
         for (file, entry) in window.drain(..) {
             if self.more {
@@ -603,8 +602,22 @@ impl Page<'_> {
             if file_resume.is_some() {
                 self.in_file_resume = None;
             }
-            let view = views.remove(&entry.value.content_root);
-            let scan = if self.options.uses_literal_scan() {
+            let content = entry.value.content_root;
+            let mut view = None;
+            if unread.next_if_eq(&&content).is_some() {
+                if views.len() == 0 {
+                    let batch = batches.next().unwrap_or_default();
+                    views = cached.open(&ids[batch])?.into_iter();
+                }
+                view = views.next();
+            }
+            let absent = file_resume.is_none() && self.options.absent(view.as_ref());
+            if absent {
+                reuse.none(content);
+            }
+            let scan = if absent {
+                Ok(())
+            } else if self.options.uses_literal_scan() {
                 if let Some((start_offset, start_line, _)) = file_resume {
                     search::matches_from(
                         cached,
@@ -622,6 +635,8 @@ impl Page<'_> {
                         Ok(self.line(&file, n, line, 0))
                     })
                 }
+            } else if reuse.kept(&content) {
+                Ok(())
             } else {
                 let (start_offset, start_line, start_following) = file_resume.unwrap_or((0, 1, 0));
                 let mut count = 0;

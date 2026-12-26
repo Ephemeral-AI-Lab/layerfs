@@ -1083,6 +1083,57 @@ fn a_leaf_that_underflows_demands_one_neighbour_and_no_other() {
     tree.check();
 }
 
+/// The rows beneath `id`, every branch page's recorded total checked.
+fn counted(store: &TreeStore, id: ObjectId) -> u64 {
+    match decode_inode_page(store.canonical(id).expect("page")).expect("page") {
+        InodePage::Leaf { entries } => entries.len() as u64,
+        InodePage::Branch {
+            subtree_count,
+            children,
+            ..
+        } => {
+            let children = children.iter().map(|(_, child)| counted(store, *child));
+            let rows = children.sum::<u64>();
+            assert_eq!(rows, subtree_count, "the recorded total of {id}");
+            rows
+        }
+    }
+}
+
+#[test]
+fn a_branch_page_that_underflows_reads_its_neighbour_and_no_child_of_the_two() {
+    // Eleven pages of 64 leaves, the minimum, and one of 96. One row less in
+    // a leaf of 50 leaves its page 63.
+    let mut tree = Tree::<Inodes>::build(SHAPES[2].1);
+    let first_row = |tree: &Tree<Inodes>, page: usize| {
+        let (_, pages) = Inodes::children(&tree.store, tree.root).expect("root");
+        let (_, leaves) = Inodes::children(&tree.store, pages[page].1).expect("page");
+        let row = leaves[7].0 + 16;
+        (pages[page - 1].1, leaves.len(), row)
+    };
+    let (neighbour, leaves, row) = first_row(&tree, 4);
+    assert_eq!(leaves, 64);
+    let applied = tree.apply([(row, None)].into_iter().collect());
+    println!(
+        "SORTED_LOCALIZED_COUNT join: pages_read {} read_waves {}",
+        applied.work.pages_read, applied.work.read_waves
+    );
+    // The root, the page, the leaf and the leaf it joins, the page it joins.
+    assert_eq!((applied.work.pages_read, applied.work.read_waves), (5, 5));
+    assert_eq!(applied.demands[4], [neighbour]);
+    tree.check();
+    assert_eq!(counted(&tree.store, tree.root), tree.model.len() as u64);
+
+    // Page 3 now holds 127 leaves. What follows it does not fit in with it:
+    // the rows of the two are shared out again, and each has its total read.
+    let (_, leaves, row) = first_row(&tree, 4);
+    assert_eq!(leaves, 64);
+    let applied = tree.apply([(row, None)].into_iter().collect());
+    assert_eq!(applied.work.pages_read, 5 + 62 + 127);
+    tree.check();
+    assert_eq!(counted(&tree.store, tree.root), tree.model.len() as u64);
+}
+
 /// A branch page over `children`, recording `count` rows beneath it.
 fn branch(tree: &mut Tree<Inodes>, children: &[ObjectId], count: u64) -> ObjectId {
     let children = children
@@ -1141,5 +1192,42 @@ fn a_recorded_total_its_children_cannot_hold_is_refused() {
     for wrong in [rows - 1, rows + 1] {
         let page = branch(&mut tree, &children, wrong);
         refused(tree.update(Some(page), every()));
+    }
+}
+
+#[test]
+fn a_wrong_total_is_refused_when_two_branch_pages_share_out_their_rows() {
+    let mut tree = Tree::<Inodes>::build(SHAPES[2].1);
+    let page = |tree: &Tree<Inodes>, at: usize| {
+        let (_, pages) = Inodes::children(&tree.store, tree.root).expect("root");
+        Inodes::children(&tree.store, pages[at].1).expect("page").1
+    };
+    // Page 3 takes the 63 leaves page 4 has left, and has 127.
+    let row = page(&tree, 4)[7].0;
+    tree.apply([(row, None)].into_iter().collect());
+    let (level, mut pages) = Inodes::children(&tree.store, tree.root).expect("root");
+    let ids = page(&tree, 3).iter().map(|(_, id)| *id).collect::<Vec<_>>();
+    assert_eq!(ids.len(), 127);
+    let row = page(&tree, 4)[7].0;
+    // The rows page 3 records are right first, and then one too many.
+    let rows = counted(&tree.store, pages[3].1);
+    for wrong in [0, 1] {
+        pages[3].1 = branch(&mut tree, &ids, rows + wrong);
+        let canonical = encode_inode_page(&InodePage::Branch {
+            level,
+            subtree_count: tree.model.len() as u64 + wrong,
+            children: pages.iter().map(|(last, id)| (last + 1, *id)).collect(),
+        })
+        .expect("root");
+        let root = tree.store.insert(ObjectRole::InodeBranch, canonical);
+        assert_eq!(root == tree.root, wrong == 0);
+        let joined = tree.update(Some(root), [(row, None)].into_iter().collect());
+        assert_eq!(
+            joined.map(|applied| applied.work.pages_read),
+            match wrong {
+                0 => Ok(5 + 62 + 127),
+                _ => Err(ContentError::InvalidRecord("tree subtree summary")),
+            }
+        );
     }
 }

@@ -35,10 +35,12 @@
 //! (`postgres_session_current`, a Light check, on the read session or the
 //! write session's writer). A call probes at most one held session: when
 //! that probe fails, every idle session of the Store is closed and the call
-//! opens exactly one new session. That is a route decision taken before any
-//! byte of the call's operation is sent, as a mount reader's `usable()` is,
-//! so nothing is retried. A call whose outcome is `Unknown` or `StaleStore`
-//! drops the session it used.
+//! opens exactly one new session. That is a route decision, as a mount
+//! reader's `usable()` is, taken before any byte of a write is sent and of
+//! a read ([`run_read`]) no more than its first statement, whose reply goes
+//! with the session, so nothing is retried. That statement does not fail the
+//! probe: a session that answered the check is waited for. A call whose
+//! outcome is `Unknown` or `StaleStore` drops the session it used.
 //!
 //! Bounds: [`PER_STORE`] sessions per Store and [`PER_PROCESS`] in all, of
 //! both kinds, idle, lent and reserved. An idle session of the other kind
@@ -54,7 +56,7 @@ use crate::admin::open::args::OpenArgs;
 use crate::admin::record::store::{self, StoreRecord};
 use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_home::secret::wipe::text as wipe;
-use layerfs_protocol::sdk::SdkRefusal;
+use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store_service::StoreService;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -96,10 +98,15 @@ impl Session {
         }
     }
 
-    fn open(kind: Kind, open: &OpenArgs) -> Result<Self, SdkRefusal> {
+    /// A new session of `kind` for the call `next` (a read).
+    fn open(
+        kind: Kind,
+        open: &OpenArgs,
+        next: Option<(&str, &SdkValue)>,
+    ) -> Result<Self, SdkRefusal> {
         Ok(match kind {
             Kind::Read => Self {
-                service: Some(crate::admin::open::service::open_postgres_read(open)?),
+                service: Some(crate::admin::open::service::open_postgres_read(open, next)?),
                 overlay: None,
             },
             Kind::Write => {
@@ -388,7 +395,19 @@ pub fn run(
     open: &OpenArgs,
     call: impl FnOnce(&StoreService) -> Outcome,
 ) -> Outcome {
-    run_kind(home, store, revision, (Kind::Read, open), call)
+    run_kind(home, store, revision, (Kind::Read, open, None), call)
+}
+
+/// [`run`] for a `call` that is `next`, a read method with its arguments:
+/// the held session's check brings what it reads first.
+pub fn run_read(
+    home: &Path,
+    store: &str,
+    revision: &str,
+    (open, next): (&OpenArgs, (&str, &SdkValue)),
+    call: impl FnOnce(&StoreService) -> Outcome,
+) -> Outcome {
+    run_kind(home, store, revision, (Kind::Read, open, Some(next)), call)
 }
 
 /// [`run`] for a write, on a write session.
@@ -399,14 +418,14 @@ pub fn run_write(
     open: &OpenArgs,
     call: impl FnOnce(&StoreService) -> Outcome,
 ) -> Outcome {
-    run_kind(home, store, revision, (Kind::Write, open), call)
+    run_kind(home, store, revision, (Kind::Write, open, None), call)
 }
 
 fn run_kind(
     home: &Path,
     store: &str,
     revision: &str,
-    (kind, open): (Kind, &OpenArgs),
+    (kind, open, next): (Kind, &OpenArgs, Option<(&str, &SdkValue)>),
     call: impl FnOnce(&StoreService) -> Outcome,
 ) -> Outcome {
     let key = layerfs_home::disk::paths::store_dir(home, store);
@@ -430,7 +449,7 @@ fn run_kind(
         )
     })?;
     crate::admin::open::close::reaper()?;
-    let mut lent = checkout(home, store, reservation, revision, dial, open)?;
+    let mut lent = checkout(home, store, reservation, revision, dial, (open, next))?;
     layerfs_home::log::trace::step("store_open");
     let outcome = match lent.service.as_ref().and_then(|held| held.service.as_ref()) {
         Some(service) => call(service),
@@ -449,7 +468,7 @@ fn checkout(
     mut reservation: Reservation,
     revision: &str,
     dial: &str,
-    open: &OpenArgs,
+    (open, next): (&OpenArgs, Option<(&str, &SdkValue)>),
 ) -> Result<Lent, SdkRefusal> {
     drop(reservation.evicted.take());
     let (key, kind) = (reservation.key.clone(), reservation.kind);
@@ -497,7 +516,7 @@ fn checkout(
     };
     let probed = (lent.service.as_ref())
         .and_then(|held| held.service.as_ref())
-        .map(|service| service.opened.postgres_session_current());
+        .map(|service| service.postgres_session_current(next));
     match probed {
         Some(Some(true)) => return Ok(lent),
         Some(_) => {
@@ -510,7 +529,7 @@ fn checkout(
         None => {}
     }
     // a refused new session (a server restart, say) is said plainly
-    let opened = Session::open(kind, open)
+    let opened = Session::open(kind, open, next)
         .map_err(|refusal| crate::backend::postgresql::open::new_session_refused(store, refusal))?;
     lent.service = Some(opened);
     Ok(lent)

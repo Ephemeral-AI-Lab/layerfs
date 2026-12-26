@@ -72,12 +72,15 @@ impl Drop for StoreReader {
 struct State {
     reader: Option<StoreReader>,
     /// This pooled session's storage caches, kept across the demands it serves
-    /// for as long as the session stays in the pool (see [`ReadSession::cached`]).
+    /// for as long as the session stays in the pool (see [`ReadSession::cached`]);
+    /// the control reader's are those its last call left ([`ReadSession::leave`]).
     cache: Option<KeptReads>,
 }
 /// How long a close waits for the demand its reader is running before it
 /// ends that demand with its connection ([`StoreReader::with_stop`]).
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
+/// Bytes of caches the control reader keeps between two calls at most.
+const LEFT_BYTES: usize = 1024 * 1024;
 
 pub(crate) struct ReadSession {
     pub index: usize,
@@ -345,8 +348,9 @@ impl ReadSession {
     /// (3 MiB; each demand's decode arena is its own, as before); otherwise
     /// it is dropped and the next demand starts empty. Session 0 is the
     /// Store's control reader (`ReadSet::new`), which serves every SDK call
-    /// and Store-level operation: it keeps none, and each of its demands
-    /// reads through a fresh reader as before.
+    /// and Store-level operation: its demands read through a fresh reader, or
+    /// through the call's own caches ([`Self::objects_with`]), which one call
+    /// hands to the next ([`Self::leave`]).
     fn cached<T>(
         &self,
         slot: &mut Option<KeptReads>,
@@ -361,6 +365,28 @@ impl ReadSession {
             *slot = None;
         }
         result.map_err(PortError::Storage)
+    }
+    /// The caches the control reader's last call left, for the call that asks
+    /// first; none while another call reads, and that one starts empty.
+    pub fn left(&self) -> Option<KeptReads> {
+        match self.index {
+            0 => self.state.try_lock().ok()?.cache.take(),
+            _ => None,
+        }
+    }
+    /// Keeps a finished call's caches for the control reader's next call, in
+    /// the place of those left before: at most [`LEFT_BYTES`], and none while
+    /// another call reads. What they hold never changes once visible and every
+    /// object read through them is located and authenticated as before.
+    pub fn leave(&self, kept: KeptReads) {
+        if self.index > 0 || kept.retained_bytes() > LEFT_BYTES {
+            return;
+        }
+        if let Ok(mut state) = self.state.try_lock() {
+            if state.reader.is_some() {
+                state.cache = Some(kept);
+            }
+        }
     }
     /// One Branch's snapshot with its project's name, in one read (#768).
     pub fn snapshot(

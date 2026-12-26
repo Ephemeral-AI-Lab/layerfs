@@ -358,9 +358,13 @@ impl OverlayCapturedNamespace for Counting<'_> {
         &self,
         reader: CapturedReader,
         after: Option<(u64, Vec<u8>)>,
+        limit: usize,
     ) -> WorkspaceResult<Vec<DirectoryEntry>> {
         self.read("captured_directory_entry_page");
-        self.read_call(|| self.inner.captured_directory_entry_page(reader, after))
+        self.read_call(|| {
+            self.inner
+                .captured_directory_entry_page(reader, after, limit)
+        })
     }
     fn captured_directory_entries(
         &self,

@@ -205,6 +205,10 @@ Required practices:
 - Use prepared statements for repeated operations and keyset pagination rather
   than growing OFFSET. Inspect covering access where it removes unnecessary
   lookups without unacceptable write/index amplification.
+- PostgreSQL plans a prepared statement again at each execution while it judges
+  that cheaper than one plan for any values. Compare planning with execution time
+  (`pg_stat_statements.track_planning`) for a statement that reads a few keys, and
+  see [one plan per statement](../architecture/engine/store/postgresql.md#transactions).
 - Project metadata/length without payload BLOBs for metadata operations. Binary
   payload remains BLOB; string concatenation is not a safe append/layout strategy.
 - Bound actual touched rows, cells, pages and bytes. A set-based DELETE/UPDATE or

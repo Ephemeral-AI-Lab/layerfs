@@ -1,5 +1,6 @@
-//! Decoded inode and directory pages kept by the shared cache (#364 item 3):
-//! a kept page skips the copy and decode, never an answer or a check.
+//! Decoded inode, directory and file mapping pages kept by the shared cache
+//! (#364 item 3, layerfs-project#412): a kept page skips the copy and decode,
+//! never an answer or a check.
 use crate::common;
 
 use common::name;
@@ -134,4 +135,72 @@ fn a_kept_page_never_answers_a_read_of_another_grammar() {
     let (kept, plain) = (read(1 << 20), read(0));
     assert!(kept.starts_with("Err"), "{kept}");
     assert_eq!(kept, plain);
+}
+
+const MIB: usize = 1 << 20;
+
+/// Reads `length` bytes at `offset` of the large file, checking every byte.
+fn read_large(f: &common::Fixture, base: &BaseView, offset: usize, length: usize) {
+    let mut out = Vec::new();
+    let plan = base.plan_read(8, offset as u64, length as u32).unwrap();
+    plan.emit(&mut out).unwrap();
+    assert!(out == f.bytes[offset..offset + length], "at {offset}");
+}
+
+/// A read away from the one before it asks the shared cache for its chunks
+/// alone: the mapping page above them is kept.
+#[test]
+fn a_random_read_decodes_no_mapping_page_again() {
+    let f = common::fixture();
+    let work_of_reads = |decoded: usize| {
+        let client = client(&f, MIB, decoded);
+        let base = BaseView::open(client.clone(), f.root, f.scope).unwrap();
+        for offset in (0..400_000).step_by(100_000) {
+            read_large(&f, &base, offset, 100_000);
+        }
+        let before = work(&client);
+        for offset in [300_000, 10, 200_000, 100] {
+            read_large(&f, &base, offset, 10);
+        }
+        let after = work(&client);
+        assert_eq!(after.cache_misses, before.cache_misses);
+        (
+            after.cache_hits - before.cache_hits,
+            after.decoded.misses - before.decoded.misses,
+        )
+    };
+    let (plain, kept) = (work_of_reads(0), work_of_reads(MIB));
+    assert_eq!((plain.0 - kept.0, kept.1), (4, 0));
+}
+
+/// Reads that find their mapping pages decoded let the canonical bytes age
+/// out of a full cache. A read-ahead walks the same decoded pages, so it is
+/// one demand, of chunks alone, as is the read before it.
+#[test]
+fn a_read_ahead_walks_the_kept_mapping_pages() {
+    const READ: usize = 128 * 1024;
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let noise = (0..32 * MIB).map(|_| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 24) as u8
+    });
+    let f = common::fixture_with(noise.collect());
+    let demands = |decoded: usize| {
+        let client = client(&f, 16 * MIB, decoded);
+        let base = BaseView::open(client.clone(), f.root, f.scope).unwrap();
+        // From the end to the start: no read continues another, and the cache
+        // holds the first half of the file at the end.
+        for offset in (0..32 * MIB).step_by(READ).rev() {
+            read_large(&f, &base, offset, READ);
+        }
+        let before = work(&client);
+        read_large(&f, &base, 20 * MIB, READ);
+        read_large(&f, &base, 20 * MIB + READ, READ);
+        let after = work(&client);
+        assert!(after.authenticated_bytes - before.authenticated_bytes > 8 * MIB as u64);
+        after.upstream_batches - before.upstream_batches
+    };
+    assert_eq!((demands(16 * MIB), demands(0)), (2, 4));
 }

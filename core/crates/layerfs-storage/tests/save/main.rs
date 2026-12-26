@@ -17,6 +17,7 @@ mod encoder_reuse;
 mod exact_reuse_trust;
 mod files_counted_short;
 mod kept_ids_pooled_chains;
+mod kept_reads;
 mod leaves_counted_short;
 mod memo_lookup;
 #[path = "../support/memory_metadata.rs"]

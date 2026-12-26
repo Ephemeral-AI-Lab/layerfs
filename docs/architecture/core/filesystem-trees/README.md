@@ -86,8 +86,9 @@ the ID of the frozen `layerfs/namespace-profile/scoped-inline/v1` description;
 
 One sorted B+tree engine mutates every page format through the `Format` trait.
 A merge reads only the children its changes reach, the neighbour an underfull
-page joins, and the other children of a branch that splits or joins, at most
-256 per batch; every unread child keeps its ID
+page joins, and, at most 256 per batch, the other children of a branch that
+splits or that does not fit into one page with its neighbour; every unread
+child keeps its ID
 ([`pages/page.rs`](../../../../core/crates/layerfs-content/src/filesystem/tree/pages/page.rs)).
 
 ### Attributes

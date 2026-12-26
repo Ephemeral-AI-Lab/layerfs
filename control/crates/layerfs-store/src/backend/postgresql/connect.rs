@@ -374,7 +374,7 @@ pub fn record_projects(home_dir: &Path, name: &str) -> Result<Vec<String>> {
     let open = OpenArgs::of_record(home_dir, name, &record)?;
     // a listing only reads: one checked read session, no writer and no
     // overlay folder
-    let service = crate::admin::open::service::open_postgres_read(&open)?;
+    let service = crate::admin::open::service::open_postgres_read(&open, None)?;
     let listed = listing::listed(&service, false);
     let _ = service.close();
     let listed = listed?;

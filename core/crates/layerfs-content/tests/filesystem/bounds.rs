@@ -1174,7 +1174,7 @@ fn joined_branch_charges_with(ceilings: FilesystemResources) -> JoinedBranch {
     // table has level-1 branch pages beneath its root.
     let mut session = Session::new(1).expect("empty");
     let directory = session.allocate();
-    let count = 13_000_usize;
+    let count = 8_200_usize;
     let serials = (0..count).map(|_| session.allocate()).collect::<Vec<_>>();
     let mut inodes = vec![InodeUpdate {
         serial: directory,
@@ -1240,9 +1240,10 @@ fn joined_branch_charges_with(ceilings: FilesystemResources) -> JoinedBranch {
 
     // Phase two: unbind the lowest 300 serials. Their inode rows are released, so
     // the inode tree loses leaves and one stored level-1 branch page drops below
-    // the 64-child fill rule. The merge joins it with the branch page after it,
-    // and a joined page needs every child's own summary: the 57 children the
-    // release did not reach, and the neighbour's 64.
+    // the 64-child fill rule. The merge joins it with the branch page after it.
+    // One page cannot hold the children of both, so they are shared out again,
+    // and that needs every child's own summary: the 57 children the release did
+    // not reach, and the neighbour's 100.
     let released = serials[..300]
         .iter()
         .enumerate()
@@ -1280,13 +1281,11 @@ fn joined_branch_charges_with(ceilings: FilesystemResources) -> JoinedBranch {
 #[test]
 fn a_joined_branch_page_reads_its_children_in_one_wave() {
     // The release reads the leaves its changes reach one at a time. The branch
-    // page it leaves underfull is joined with its neighbour, and each of the two
-    // reads the children it has not read yet as one bounded group: 57 for the
-    // underfull page, 64 for the neighbour. Before the merge stopped reading
-    // children no change reaches, the same update issued 104 waves for 300
-    // objects, 134 of them inode pages in 5 waves, among them the whole
-    // 50-child directory page and the whole 64-child branch page as one wave
-    // each. The root it emits is the same.
+    // page it leaves underfull and its neighbour do not fit into one page, so
+    // their children are shared out over two, and each of the two reads the
+    // children it has not read yet as one bounded group: 57 for the underfull
+    // page, 100 for the neighbour. The numbers and the root are those of the
+    // code that read the children of every joined pair.
     let report = joined_branch_charges_with(resources());
     let wide = report
         .waves
@@ -1296,17 +1295,17 @@ fn a_joined_branch_page_reads_its_children_in_one_wave() {
         .collect::<Vec<_>>();
     assert_eq!(
         wide,
-        vec![57, 64],
+        vec![57, 100],
         "both joined branch pages are grouped waves: {:?}",
         report.waves
     );
     assert_eq!(report.waves.len(), 112);
     assert_eq!(report.inode_waves, 12, "the inode engine's own waves");
-    assert_eq!(report.demanded, 249);
-    assert_eq!(report.inode_pages, 131, "the inode pages it read");
+    assert_eq!(report.demanded, 285);
+    assert_eq!(report.inode_pages, 167, "the inode pages it read");
     assert_eq!(
         report.root.to_string(),
-        "78a3b9026cd9d295067684d267051a7ba9246dc9eec7cb6350639dfd4525c259",
+        "323b1881108d00658a86a6d8eaf1f4e6f925880d8a7a510160cdd02a01309d35",
         "and the emitted root is the pre-change value"
     );
 }
@@ -1347,7 +1346,7 @@ fn a_wide_branch_page_reads_the_children_a_change_reaches() {
 #[test]
 fn narrowing_keeps_a_small_scratch_working() {
     // A width the operation cannot afford must narrow, never refuse. Under a
-    // 512 KiB scratch lease the 64 children of a joined branch page cannot be
+    // 512 KiB scratch lease the 100 children of a joined branch page cannot be
     // reserved at once, so the batch narrows to what fits — and the operation
     // still produces the same root. The reservation arithmetic is one child slot
     // of `MAXIMUM_PAGE_BYTES + associations` (8,280 B) plus one decode slot, so a
@@ -1365,7 +1364,7 @@ fn narrowing_keeps_a_small_scratch_working() {
         narrow.demanded, wide.demanded,
         "and never the objects demanded"
     );
-    assert_eq!(wide.peak_wave(), 64);
+    assert_eq!(wide.peak_wave(), 100);
     assert!(
         narrow.peak_wave() < wide.peak_wave(),
         "the batch narrowed: {} against {}",
@@ -1516,12 +1515,12 @@ fn a_grouped_demand_is_one_wave_and_every_page_it_decoded() {
     // "including batched ones").
     //
     // Measured on this fixture (the release that leaves one inode branch page
-    // underfull): the provider serves grouped demands of 57 and 64 inode pages
+    // underfull): the provider serves grouped demands of 57 and 100 inode pages
     // among its point reads.
     let report = joined_branch_charges_with(resources());
     let grouped = report.grouped_objects();
     assert!(
-        grouped >= 57 + 64,
+        grouped >= 57 + 100,
         "the fixture issued its grouped demand waves: {:?}",
         report.waves
     );
@@ -1547,14 +1546,14 @@ fn a_grouped_demand_is_one_wave_and_every_page_it_decoded() {
         report.objects_read
     );
     assert!(
-        report.inode_pages >= 57 + 64,
+        report.inode_pages >= 57 + 100,
         "the joined pages' batched children are pages read: {} reported for \
          {} waves",
         report.inode_pages,
         report.inode_waves
     );
     assert!(
-        report.objects_read >= 57 + 64,
+        report.objects_read >= 57 + 100,
         "the grouped children are objects read as well: {}",
         report.objects_read
     );

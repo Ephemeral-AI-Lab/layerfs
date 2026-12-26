@@ -96,6 +96,11 @@ const READS: &[Read] = &[
         pg_only: false,
     },
     Read {
+        called: "nodes_between",
+        keys: &["commit_identity_range", "layerstack_identity_range"],
+        pg_only: false,
+    },
+    Read {
         called: "commit",
         keys: &["commit_commit_by_id"],
         pg_only: false,
@@ -136,6 +141,11 @@ const READS: &[Read] = &[
         pg_only: false,
     },
     Read {
+        called: "recent",
+        keys: &["hint_blocks_recent"],
+        pg_only: false,
+    },
+    Read {
         called: "commit_roots",
         keys: &["commit_roots_by_ids"],
         pg_only: false,
@@ -155,6 +165,12 @@ const READS: &[Read] = &[
     Read {
         called: "chain_window",
         keys: &["lineage_chain_window"],
+        pg_only: false,
+    },
+    // Main's publications; `first_parent_window` runs it on a real server.
+    Read {
+        called: "publications",
+        keys: &["layerstack_publications"],
         pg_only: false,
     },
     // Init's acquisition reads (#818 I3a); `postgresql_acquisition_reads`
@@ -202,6 +218,13 @@ const READS: &[Read] = &[
     Read {
         called: "work",
         keys: &["acquisition_owner"],
+        pg_only: false,
+    },
+    // The signature ring's text is not in statements.rs and names the schema
+    // itself (`signatures_sql`); `alone_message.rs` counts it.
+    Read {
+        called: "read",
+        keys: &[],
         pg_only: false,
     },
     // The shared facade forwards its caller's closure; the call sites above

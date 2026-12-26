@@ -42,18 +42,26 @@ const NONE: Counts = [0, 0, 0, 0];
 ///   that carries the pack bodies (`locate_with_packs`): `glob.large` cold
 ///   −1 statement, round trips unchanged (the joined statement's prepare
 ///   takes the range read's trip); `grep.large` stays within [`SPREAD`].
+/// - #412: a read finds the caches the last call left: statements
+///   `glob.large.warm` 22 → 15.
 const SQLITE: &[Pin] = &[
     pin("grep.large.cold", NONE, [0, 0, 226, 5], NONE),
     pin("grep.large.warm", NONE, [0, 0, 186, 5], NONE),
     pin("glob.large.cold", NONE, [0, 0, 40, 5], NONE),
-    pin("glob.large.warm", NONE, [0, 0, 22, 5], NONE),
+    pin("glob.large.warm", NONE, [0, 0, 15, 5], NONE),
 ];
 
+/// - #412: a read finds the caches the last call left: round trips
+///   `glob.large.warm` 5 → 1.
+/// - #412: a search reads the folders it comes to next together: round trips
+///   `grep.large.cold` 222 → 193, `grep.large.warm` 185 → 170.
+/// - #412: a search counts the names of the folders it reads together before
+///   it lists them: round trips `grep.large.cold` 193 → 191.
 const POSTGRESQL: &[Pin] = &[
-    pin("grep.large.cold", NONE, [1, 222, 217, 0], NONE),
-    pin("grep.large.warm", NONE, [0, 185, 185, 0], NONE),
+    pin("grep.large.cold", NONE, [1, 191, 185, 0], NONE),
+    pin("grep.large.warm", NONE, [0, 170, 170, 0], NONE),
     pin("glob.large.cold", NONE, [1, 21, 15, 0], NONE),
-    pin("glob.large.warm", NONE, [0, 5, 5, 0], NONE),
+    pin("glob.large.warm", NONE, [0, 1, 1, 0], NONE),
 ];
 
 /// The run-to-run spread allowed on `grep.large`'s round trips and

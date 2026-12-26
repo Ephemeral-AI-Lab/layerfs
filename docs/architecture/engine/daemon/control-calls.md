@@ -81,26 +81,30 @@ mount home, or an adopted target's canonical path) and the negotiated
 
 ## Status
 
-Workspace change reports with a path filter resolve that path against the effective
-Workspace. They walk its visible names in bounded pages, choosing one in-scope
-name per changed inode. A changed binding keeps its own name, including a
-whiteout whose target is gone. When its parent itself was removed, the
-parent's zero-link overlay inode allows the report to recover its committed
-path. A parent still linked elsewhere is named by its live path. A binding
-for the same inode on another page
-suppresses its inode row only if that binding is in scope. Exhausting the subtree
-proves absence. A directory-walk limit leaves the report partial.
+A change report, whole or by the page, lists the rows a Workspace holds above
+its last saved Commit: those of the active generation and, while a Commit runs
+or a refused one folds back, the rows that Commit captured. Of two rows for one
+name or inode the upper one counts. So a change stays in the report until the
+Commit that captured it is saved.
 
-A change report, with or without a path filter and on every page, lists the
-active generation's rows. The changes a Commit captured are not among them
-until it publishes them or, refused, folds them back, though they are still
-uncommitted. A Commit whose merge conflicted does neither: it leaves the
-merge as the local base, in no row, until a later Commit publishes it. So the
-report is `partial` when its first state read finds a capture in flight
-(`captured`) or folding back (`consolidating`), when the local base is not the
-root the Workspace is bound to, or when the active generation at its end is
-not the one it began with: a Commit captured in between. Each page checks its
-own reads
+Each row is named by its path in the Workspace's tree as it is now. Folders are
+found from the changed names, the kernel's own links and the names the Store
+has on record for saved trees, each checked against the committed tree
+([`places.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/places.rs)).
+A name that is not on record, as after a compaction of the Store, is found by
+reading the folders of the committed tree until none is missing. That is exact,
+it costs about 0.2 s in a tree of 16,000 folders, and the next report pays it
+again. A path filter keeps the entries at or below its path; an inode with
+several names is listed by one of them there. A name of a removed folder is an
+entry only when nothing has its path now
+([`gone.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/gone.rs)).
+
+A Commit whose merge conflicted leaves the merge as the local base, in no row,
+until a later Commit publishes it: the report is `partial` until then. It is
+`partial` too when a Commit was saved while it was read, and lists nothing
+then, and when a path was not found. A report for one path is also `partial`
+when anything in the Workspace changed while it was read, because a name that
+moved meanwhile may be missing from it. Each page checks its own reads
 ([`changed.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/changed.rs)).
 
 | Call | Reads | Settles |
@@ -169,23 +173,26 @@ state job: dirty_inodes, dirty_directory_entries, captured,
            consolidating, base_root
 clean if all zero, no capture, nothing consolidating,
          base_root == binding root, no pending merge
-else stream active entries and inodes (64-row windows):
-  changed name -> parent path + name;  changed file -> its path
-  base directory whose mode moved -> its path
-  base paths: bounded base walk (WALK 4096, DEPTH 256)
-state job again after the windows: active moved -> never clean, truncated
+else read the pages of `workspace status` (changed.rs, 257 rows each)
+  until more than 256 changes are found or no row is left, with one
+  pass over the changed names (pass.rs) for all pages at most;
+  none, and nothing captured, folding, moved or pending: clean
+state job again after the pages: active moved -> never clean, truncated
 reply Dirty(DirtyReport { paths <= 256, inodes, entries,
                           pending_merge, truncated })
 ```
 
 The check is an observation before admission; a write after it is closed
-with the Workspace. No-op rows (an unbound local inode, a base directory
-with an unchanged mode) neither refuse nor truncate. An in-flight capture
+with the Workspace. The changes and their paths are those `workspace status`
+lists, so a row that is no change (an unbound local inode, a base directory
+with an unchanged mode, a name taken away and given back) neither refuses nor
+truncates. The times of the folders that such names were taken from are lost
+with the Workspace; a Commit would have kept them. An in-flight capture
 (`captured`) or a failed Commit's capture folding back (`consolidating`)
-refuses unmount and sets `truncated`. The active windows still list later
-changes but cannot enumerate the captured paths. A Commit that captures while
-the check reads does the same: the check compares the active generation at its
-end with the one it began with, since a refused Commit gives its changes back.
+refuses unmount and sets `truncated`, since its rows move while they are
+read. A Commit that captures while the check reads does the same: the check
+compares the active generation at its end with the one it began with, since the
+Commit may have left a merge that conflicted as the local base, in no row.
 If that Commit published, nothing it captured is left, and an Unmount with no
 later change closes. The whole Unmount runs under a maintenance hold, and a
 refused one hands the queue back to the reclaim thread as the hold ends

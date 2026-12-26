@@ -66,11 +66,11 @@ fn a_second_binding_of_a_stored_directory_is_refused_as_multiple_parents() {
     let log = provider.inner.log.borrow();
     // The row was served consistently on every route the producer used.
     assert_eq!(log.bound(7, "second"), Some(Some(6)));
-    assert!(log
-        .parent_pages
+    let of_7: Vec<_> = log.update_names().filter(|row| row.parent == 7).collect();
+    assert!(!of_7.is_empty());
+    assert!(of_7
         .iter()
-        .filter(|page| page.parent == 7)
-        .all(|page| page.rows.iter().any(|row| row.name == b"second")));
+        .all(|row| (&row.name[..], row.serial) == (b"second", Some(6))));
     assert!(log
         .points
         .iter()
@@ -93,10 +93,10 @@ fn a_second_binding_of_a_stored_directory_is_refused_as_multiple_parents() {
         .map(|offer| offer.0)
         .collect();
     evidence(format_args!(
-        "R4-2 multiple parents: offered {} objects, {} after the seal with roles {late:?}, parent pages of 7 = {}, points = {}",
+        "R4-2 multiple parents: offered {} objects, {} after the seal with roles {late:?}, rows of 7 = {}, points = {}",
         consumer.offered.len(),
         consumer.after(sealed),
-        log.parent_pages.iter().filter(|page| page.parent == 7).count(),
+        of_7.len(),
         log.points.len()
     ));
     drop(log);
@@ -173,8 +173,8 @@ fn a_name_under_a_parent_created_and_removed_in_the_capture_is_dropped() {
         "the producer saw the injected row"
     );
     assert_eq!(built.work.headers_dropped, 1);
-    // The root's header is the only one written.
-    assert_eq!(built.work.headers_written, 1);
+    // The root's header is the only other one written.
+    assert_eq!(built.work.headers_written, 2);
     assert_eq!(record(&b, &built.taken, HEADER, ghost), None);
     assert_eq!(record(&b, &built.taken, VALUE, ghost), None);
     assert!(log.parent_pages.iter().all(|page| page.parent != ghost));

@@ -2,9 +2,14 @@
 //! (layerfs-project#448): it gathers up to 64 rows, but reads their contents
 //! at most 128 KiB at a time. Its memo keeps the last 256 objects, as it did
 //! when each row's contents were read alone; read all together, the page's
-//! contents would be in memory twice. A binary of its own: it counts the
-//! heap of the whole process.
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+//! contents would be in memory twice. And `file.grep` of a long literal
+//! needs a few times the literal, not an expression made of it (#412). A
+//! binary of its own: it counts the heap of the whole process, for one test
+//! after the other.
+use std::sync::{
+    atomic::{AtomicUsize, Ordering::Relaxed},
+    Mutex, PoisonError,
+};
 
 #[allow(dead_code)]
 #[path = "../support/installed_store.rs"]
@@ -14,6 +19,7 @@ mod installed;
 mod support;
 
 use layerfs_protocol::sdk::SdkValue;
+use layerfs_store_service::filesystem::text::grep::Options;
 use support::{paths, write, Fixture};
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -35,6 +41,15 @@ unsafe impl std::alloc::GlobalAlloc for Counted {
 }
 #[global_allocator]
 static ALLOCATOR: Counted = Counted;
+static TURN: Mutex<()> = Mutex::new(());
+
+/// What `run` answers, and the most bytes it held at once.
+fn peak<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    let before = LIVE.load(Relaxed);
+    PEAK.store(before, Relaxed);
+    let answer = run();
+    (answer, PEAK.load(Relaxed) - before)
+}
 
 const FILES: usize = 60;
 const BYTES: usize = 120_000;
@@ -59,6 +74,7 @@ fn text(seed: u64) -> String {
 
 #[test]
 fn a_page_of_large_files_reads_their_contents_a_part_at_a_time() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
     let path = |n: usize| format!("f{n:03}");
     let fixture = Fixture::new("diff-page-memory", |source| {
         for n in 0..FILES {
@@ -74,19 +90,40 @@ fn a_page_of_large_files_reads_their_contents_a_part_at_a_time() {
             .collect();
         fixture.apply("work", changes);
     }
-    let before = LIVE.load(Relaxed);
-    PEAK.store(before, Relaxed);
-    let page = fixture.call(
-        "commit.diff",
-        vec![
-            ("from", SdkValue::text("main")),
-            ("ref", SdkValue::text("work")),
-            ("limit", SdkValue::Int(100)),
-        ],
-    );
-    let peak = PEAK.load(Relaxed) - before;
+    let fields = vec![
+        ("from", SdkValue::text("main")),
+        ("ref", SdkValue::text("work")),
+        ("limit", SdkValue::Int(100)),
+    ];
+    let (page, peak) = peak(|| fixture.call("commit.diff", fields));
     assert_eq!(paths(&page).len(), FILES);
     let contents = 2 * FILES * BYTES;
     println!("DIFF_PAGE_MEMORY contents={contents} peak={peak}");
     assert!(peak <= contents + BESIDES, "{peak} for {contents} bytes");
+}
+
+#[test]
+fn a_long_literal_is_searched_for_without_an_expression_made_of_it() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let fixture = Fixture::new("grep-literal-memory", |source| {
+        std::fs::write(source.join("a"), "a small file\n").unwrap();
+        1
+    });
+    let pattern = "abcdefg ".repeat(128 << 10);
+    for fold in [false, true] {
+        let fields = [
+            ("branch", SdkValue::text("main")),
+            ("pattern", SdkValue::text(&pattern)),
+            ("ignoreCase", SdkValue::Bool(fold)),
+        ];
+        let (reply, call) = peak(|| fixture.call("file.grep", fields.to_vec()));
+        assert!(support::items(&reply).is_empty());
+        // As on PostgreSQL, where whole texts are searched first.
+        let args = SdkValue::map(fields);
+        let (_, options) = peak(|| Options::of(&args, &pattern, true).unwrap());
+        println!("GREP_LITERAL_MEMORY fold={fold} call={call} options={options}");
+        assert!(call <= 3 * pattern.len(), "{call} for the call");
+        assert!(options <= pattern.len(), "{options} for its options");
+    }
+    fixture.cleanup();
 }

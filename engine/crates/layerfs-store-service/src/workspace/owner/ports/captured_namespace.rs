@@ -1,7 +1,30 @@
 //! Captured namespace construction over existing bounded original reader jobs.
 use crate::OwnerClient;
-use layerfs_overlay::{CapturedReader, DirectoryEntry, Inode};
+use layerfs_overlay::{CapturedReader, DirectoryEntry, Inode, PAGE_ROWS};
 use layerfs_vfs::{OverlayCapturedNamespace, WorkspaceError, WorkspaceResult};
+
+/// The rows of a page that one job reads. A job holds the Workspace lock, and
+/// a page of `PAGE_ROWS` rows would hold it for about a millisecond.
+const JOB_ROWS: usize = 256;
+
+/// One page of at most `limit` sealed rows, read in jobs of `JOB_ROWS`: whoever
+/// waits for the Workspace comes in between them, and changes none of them.
+/// `read` is given the last row so far and the number of rows to read.
+fn in_jobs<T>(
+    limit: usize,
+    mut read: impl FnMut(Option<&T>, usize) -> WorkspaceResult<Vec<T>>,
+) -> WorkspaceResult<Vec<T>> {
+    let mut page = Vec::new();
+    loop {
+        let rows = (limit - page.len()).min(JOB_ROWS);
+        let next = read(page.last(), rows)?;
+        let ended = next.len() < rows;
+        page.extend(next);
+        if ended || page.len() >= limit {
+            return Ok(page);
+        }
+    }
+}
 
 impl OwnerClient {
     /// This synchronous port serves the constructor thread, never a kernel
@@ -27,21 +50,27 @@ impl OverlayCapturedNamespace for OwnerClient {
         reader: CapturedReader,
         after: u64,
     ) -> WorkspaceResult<Vec<Inode>> {
-        let done = self.captured_namespace_job(|job_client: &crate::OwnerClient, route| {
-            job_client.reader_inodes(route, reader, after)
-        })?;
-        Ok(done)
+        in_jobs(PAGE_ROWS, |last: Option<&Inode>, rows| {
+            let after = last.map_or(after, |last| last.serial);
+            self.captured_namespace_job(|job_client: &crate::OwnerClient, route| {
+                job_client.reader_inodes(route, reader, after, rows)
+            })
+        })
     }
 
     fn captured_directory_entry_page(
         &self,
         reader: CapturedReader,
         after: Option<(u64, Vec<u8>)>,
+        limit: usize,
     ) -> WorkspaceResult<Vec<DirectoryEntry>> {
-        let done = self.captured_namespace_job(|job_client: &crate::OwnerClient, route| {
-            job_client.reader_directory_entries(route, reader, after)
-        })?;
-        Ok(done)
+        in_jobs(limit, |last: Option<&DirectoryEntry>, rows| {
+            let last = last.map(|last| (last.parent, last.name.clone()));
+            let after = last.or_else(|| after.clone());
+            self.captured_namespace_job(|job_client: &crate::OwnerClient, route| {
+                job_client.reader_directory_entries(route, reader, after, rows)
+            })
+        })
     }
 
     fn captured_directory_entries(
@@ -50,10 +79,13 @@ impl OverlayCapturedNamespace for OwnerClient {
         parent: u64,
         after: Option<Vec<u8>>,
     ) -> WorkspaceResult<Vec<DirectoryEntry>> {
-        let done = self.captured_namespace_job(|job_client: &crate::OwnerClient, route| {
-            job_client.reader_parent_directory_entries(route, reader, parent, after)
-        })?;
-        Ok(done)
+        in_jobs(PAGE_ROWS, |last: Option<&DirectoryEntry>, rows| {
+            let last = last.map(|last| last.name.clone());
+            let after = last.or_else(|| after.clone());
+            self.captured_namespace_job(|job_client: &crate::OwnerClient, route| {
+                job_client.reader_parent_directory_entries(route, reader, parent, after, rows)
+            })
+        })
     }
 
     fn captured_directory_entry(
@@ -98,6 +130,32 @@ impl OverlayCapturedNamespace for OwnerClient {
         self.captured_namespace_job(|job_client: &crate::OwnerClient, route| {
             job_client.call(route, crate::ServiceClass::General, None, move |db| {
                 db.captured_predecessors(reader, &serials)
+            })
+        })
+    }
+
+    fn captured_written_files(
+        &self,
+        reader: CapturedReader,
+        serials: &[u64],
+    ) -> WorkspaceResult<Option<Vec<bool>>> {
+        let serials = serials.to_vec();
+        self.captured_namespace_job(|job_client: &crate::OwnerClient, route| {
+            job_client.call(route, crate::ServiceClass::General, None, move |db| {
+                db.captured_written_files(reader, &serials)
+            })
+        })
+    }
+
+    fn captured_small_files(
+        &self,
+        reader: CapturedReader,
+        files: &[(u64, u64)],
+    ) -> WorkspaceResult<Vec<Option<Vec<u8>>>> {
+        let files = files.to_vec();
+        self.captured_namespace_job(|job_client: &crate::OwnerClient, route| {
+            job_client.call(route, crate::ServiceClass::General, None, move |db| {
+                db.captured_small_files(reader, &files)
             })
         })
     }

@@ -25,6 +25,18 @@ pub(crate) struct State {
     /// Walks of base directories its clients follow, for theirs.
     pub(crate) walks: crate::base::walk::Walks,
 }
+impl State {
+    /// `ids`, counted as one demand, when they are a batch for `root`: itself
+    /// first, and others with it.
+    pub(crate) fn demanded(&mut self, root: ObjectId, ids: Vec<ObjectId>) -> Option<Vec<ObjectId>> {
+        if ids.len() < 2 || ids[0] != root {
+            return None;
+        }
+        self.work.cache_misses = self.work.cache_misses.saturating_add(ids.len() as u64);
+        self.work.upstream_batches = self.work.upstream_batches.saturating_add(1);
+        Some(ids)
+    }
+}
 
 /// One bounded immutable cache allowance shared by operation-scoped providers.
 ///
@@ -283,9 +295,9 @@ const fn portable_tag(kind: InodeKind) -> u8 {
 /// allowance is at least `SIBLING_PREFETCH_MIN_CACHE`).
 const EVICTED_GHOST_LIMIT: usize = 4_096;
 const EVICTED_GHOST_CHARGE: usize = 32;
-/// Maximum share of the cache allowance speculative sibling prefetches may
-/// occupy (`capacity / 4`: 16 MiB on a 64 MiB daemon, 4 MiB on a 16 MiB
-/// Store-service cache).
+/// The share of a full cache allowance speculative sibling prefetches may
+/// keep (`capacity / 4`: 16 MiB on a 64 MiB daemon, 4 MiB on a 16 MiB
+/// Store-service cache). Room nobody else needs they use beyond it (#412).
 const PROBATION_DIVISOR: usize = 4;
 /// What a table of 2,048 places holds, about 100 KiB: it keeps its size.
 const KEPT_ENTRIES: usize = 1_792;
@@ -304,9 +316,11 @@ pub(crate) struct Cache {
     /// Each body and its place in `order`.
     objects: IdentityMap<(Arc<Vec<u8>>, u32)>,
     /// Speculative small-file sibling prefetches: `(bytes, fifo_seq, used)`.
-    /// Bounded strictly to `probation_limit` (`capacity / 4`) and evicted in
-    /// insertion FIFO order; 1st demand hit marks `used = true` in place,
-    /// 2nd demand hit promotes into normal LRU (`objects`).
+    /// They may use the allowance's free room; what they hold past
+    /// `probation_limit` (`capacity / 4`) leaves first when anything needs
+    /// it. Evicted in insertion FIFO order; 1st demand hit marks
+    /// `used = true` in place, 2nd demand hit promotes into normal LRU
+    /// (`objects`).
     probation: IdentityMap<(Arc<Vec<u8>>, u64, bool)>,
     probation_order: BTreeMap<u64, ObjectId>,
     probation_charged: usize,
@@ -375,6 +389,18 @@ impl Cache {
         }
         Some(())
     }
+    /// Evicts the oldest of probation until `charge` fits the allowance or
+    /// no more than `keep` is left there.
+    fn shrink_probation(&mut self, charge: usize, keep: usize) -> u64 {
+        let mut evicted = 0_u64;
+        while self.charged > self.capacity - charge && self.probation_charged > keep {
+            if self.evict_one_probation().is_none() {
+                break;
+            }
+            evicted = evicted.saturating_add(1);
+        }
+        evicted
+    }
     /// Updates the byte charge held for directory-keyed sibling groups so
     /// `self.charged <= self.capacity` always holds.
     pub(crate) fn set_sibling_bytes(&mut self, bytes: usize) -> u64 {
@@ -432,10 +458,11 @@ impl Cache {
             }
         })
     }
-    /// Evicts the least recently used entries, of any kind, until `charge`
-    /// fits. The caller has checked that it fits the allowance.
+    /// Evicts what probation holds past its limit, oldest first, then the
+    /// least recently used entries, of any kind, until `charge` fits. The
+    /// caller has checked that it fits the allowance.
     fn make_room(&mut self, charge: usize) -> u64 {
-        let mut evicted = 0_u64;
+        let mut evicted = self.shrink_probation(charge, self.probation_limit);
         while self.charged > self.capacity - charge {
             let Some((tag, id)) = self.take_oldest() else {
                 if self.evict_one_probation().is_some() {
@@ -624,6 +651,24 @@ impl Cache {
             .map(|(value, _)| value.len())
             .or_else(|| self.probation.get(&id).map(|(value, _, _)| value.len()))
     }
+    /// Whether the object is cached; it then counts as used now, or in
+    /// probation as put there now. What fetches ahead of the reads asks this of
+    /// the objects the next reads come to, so that those it fetches push out
+    /// older ones and not these (#412).
+    pub(crate) fn hold(&mut self, id: ObjectId) -> bool {
+        if let Some((_, place)) = self.objects.get(&id) {
+            self.order.touch(*place);
+            return true;
+        }
+        let Some((_, at, _)) = self.probation.get_mut(&id) else {
+            return false;
+        };
+        self.epoch = self.epoch.saturating_add(1);
+        self.probation_order
+            .remove(&std::mem::replace(at, self.epoch));
+        self.probation_order.insert(self.epoch, id);
+        true
+    }
     /// Whether the object is cached and no longer than `limit`.
     pub(crate) fn within(&self, id: ObjectId, limit: usize) -> bool {
         self.objects
@@ -638,8 +683,9 @@ impl Cache {
         let length = value.len();
         self.place(id, length, || value).unwrap_or(0)
     }
-    /// Places one speculative small-file prefetch into the bounded FIFO
-    /// probation segment (`<= capacity / 4`). Returns the number evicted.
+    /// Places one speculative small-file prefetch into the FIFO probation
+    /// segment: into free room, or in a full allowance within its limit
+    /// (`capacity / 4`). Returns the number evicted.
     pub(crate) fn insert_probation(
         &mut self,
         id: ObjectId,
@@ -657,20 +703,12 @@ impl Cache {
             return 0;
         }
         let _ = self.take_evicted_normal(id);
-        let mut evicted = 0_u64;
-        // At 1/4 probation limit, evict only oldest FIFO probation entries so
-        // speculative payloads can never displace more than 1/4 of normal LRU.
-        while self.probation_charged > self.probation_limit - charge {
-            if self.evict_one_probation().is_none() {
-                return evicted;
-            }
-            evicted = evicted.saturating_add(1);
-        }
-        // Under the 1/4 probation limit, evict normal LRU if total allowance is full.
+        // In a full allowance and at its limit, probation makes room for
+        // itself, so speculative payloads never displace more than that limit
+        // of what is used; below it, the least recently used entries do.
+        let mut evicted = self.shrink_probation(charge, self.probation_limit - charge);
         evicted = evicted.saturating_add(self.make_room(charge));
-        if self.charged + charge > self.capacity
-            || self.probation_charged + charge > self.probation_limit
-        {
+        if self.charged + charge > self.capacity {
             return evicted;
         }
         self.epoch = self.epoch.saturating_add(1);
@@ -679,6 +717,24 @@ impl Cache {
         self.probation.insert(id, (value, self.epoch, used));
         self.probation_order.insert(self.epoch, id);
         evicted
+    }
+    /// Places one small file a batch fetched, in probation. One that a `long`
+    /// run fetched is placed like a file read alone while probation holds more
+    /// than its limit and gives the room: so a part of a tree larger than the
+    /// allowance stays from one pass to the next, and nothing in use leaves for
+    /// it (#412). A shorter run may end before it reads what it fetched, so
+    /// that stays a guess and is the first to leave.
+    pub(crate) fn insert_ahead(
+        &mut self,
+        id: ObjectId,
+        value: Arc<Vec<u8>>,
+        long: bool,
+        used: bool,
+    ) -> u64 {
+        if long && self.probation_charged > self.probation_limit {
+            return self.insert(id, value);
+        }
+        self.insert_probation(id, value, used)
     }
     /// Sibling metadata is reserved by the stream owner and cannot be evicted
     /// by an object, length or decoded portable attribute admission.

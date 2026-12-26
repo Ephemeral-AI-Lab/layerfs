@@ -1,7 +1,7 @@
 //! Exact bounded raw-record deletion after the last operation owner releases.
 use crate::{
     db::unsigned,
-    reclaim::{Item, PAGE},
+    reclaim::{garbage::at, Item, PAGE},
     sql, Overlay, OverlayResult, StatementKind, OPERATION_RECORD_BYTES,
 };
 
@@ -13,9 +13,19 @@ impl Overlay {
     /// statement, and the item with the last of them. The page ends before
     /// the first record that is one too many or does not fit: only that key
     /// is read, of the others only how wide their value is.
+    ///
+    /// When it leaves some, the next step looks whether all of them go at once
+    /// (`Self::drop_records`).
     pub(crate) fn clean_operation_record(&self, item: &Item) -> OverlayResult<(u64, u64, bool)> {
         let kind = StatementKind::Reclaim;
         let operation = item.resource;
+        if item.aux == at::LOOK {
+            if let Some(count) = self.drop_records(operation)? {
+                self.finish_item(item)?;
+                return Ok((count, 0, true));
+            }
+            self.advance_item(item, 0, 0, at::PAGES, &[])?;
+        }
         let (mut count, mut bytes) = (0, 0);
         let mut next: Option<Key> = None;
         self.query(
@@ -43,6 +53,9 @@ impl Overlay {
                 &[&operation, file_scope, record, key],
                 32 + (file_scope.len() + key.len()) as u64,
             )?;
+            if item.aux == at::START {
+                self.advance_item(item, 0, 0, at::LOOK, &[])?;
+            }
             return Ok((count, bytes, false));
         }
         if count != 0 {

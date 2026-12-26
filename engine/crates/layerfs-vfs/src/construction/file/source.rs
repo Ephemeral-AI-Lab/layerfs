@@ -8,7 +8,7 @@ use super::{
 use crate::construction::outcome::nanos;
 use crate::{BaseContent, BaseView, OverlayCapturedRuns, OverlayOperationRecords};
 use layerfs_content::{
-    ContentError, ContentResult, Edit, EditSequence, FileRun, FileRuns, IndexedEditSource,
+    ContentError, ContentResult, Edit, EditSequence, FileRun, FileRuns, FileView, IndexedEditSource,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -25,6 +25,8 @@ pub(super) struct Input<'s, 'a, P: OverlayCapturedRuns + OverlayOperationRecords
     position: Cell<u64>,
     restarted: Cell<bool>,
     base: Option<&'s BaseView>,
+    /// The file's committed version, when the source gives the complete file.
+    whole: Option<&'s FileView>,
     /// The committed content last read for a span that could not be retained.
     committed: RefCell<Option<BaseContent>>,
 }
@@ -36,6 +38,7 @@ impl<'s, 'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> Input<'s
         count: usize,
         context: &'s [u8],
         base: Option<&'s BaseView>,
+        whole: Option<&'s FileView>,
     ) -> ContentResult<Self> {
         Ok(Self {
             provider,
@@ -48,10 +51,12 @@ impl<'s, 'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> Input<'s
                 facts.serial,
                 facts.final_size,
                 facts.base_size,
+                whole.is_some(),
             )?),
             position: Cell::new(0),
             restarted: Cell::new(false),
             base,
+            whole,
             committed: RefCell::new(None),
         })
     }
@@ -72,12 +77,28 @@ impl<'s, 'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> Input<'s
         let (Some(root), Some(base), true) = (root, self.base, count != 0) else {
             return Err(ContentError::InvalidRecord("captured committed source"));
         };
-        let mut held = self.committed.borrow_mut();
-        if held.as_ref().is_none_or(|content| content.root() != root) {
-            *held = Some(base.content(root)?);
+        // The version of a whole file is held already, with all of its bytes.
+        let own = self.whole.filter(|file| file.root().to_bytes() == root);
+        if let Some(bytes) = own.map(FileView::whole_file_bytes).transpose()?.flatten() {
+            let end = offset
+                .checked_add(count as u64)
+                .ok_or(ContentError::LengthOverflow)?;
+            let range = offset as usize..end as usize;
+            output[..count].copy_from_slice(bytes.get(range).ok_or(
+                ContentError::InvalidRange {
+                    start: offset,
+                    end,
+                    length: bytes.len() as u64,
+                },
+            )?);
+        } else {
+            let mut held = self.committed.borrow_mut();
+            if held.as_ref().is_none_or(|content| content.root() != root) {
+                *held = Some(base.content(root)?);
+            }
+            let content = held.as_ref().ok_or(ContentError::UnexpectedEof)?;
+            content.read(offset, count as u64, &mut &mut output[..count])?;
         }
-        let content = held.as_ref().ok_or(ContentError::UnexpectedEof)?;
-        content.read(offset, count as u64, &mut &mut output[..count])?;
         let mut owner = self.shared.borrow_mut();
         owner.work.committed_bytes = owner
             .work
@@ -109,6 +130,7 @@ impl<'s, 'a, P: OverlayCapturedRuns + OverlayOperationRecords + ?Sized> Input<'s
                 self.facts.serial,
                 self.facts.final_size,
                 self.facts.base_size,
+                self.whole.is_some(),
             )?;
             let mut owner = self.shared.borrow_mut();
             owner.work.source_resets = owner

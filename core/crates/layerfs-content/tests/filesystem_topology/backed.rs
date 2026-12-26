@@ -12,10 +12,10 @@ use layerfs_content::filesystem::{FilesystemRead, FilesystemResources, Filesyste
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::{ContentError, ObjectRole};
 use support::filesystem::{name_of, synthetic};
-use support::reference_records::{key, PLACED};
+use support::reference_records::{key, Records, PLACED, WALKED};
 use support::topology::{
-    build_backed, build_resident, inode, listing, typed, update_backed, update_resident, Backed,
-    Rowset, Shape, Tree, ROOT,
+    build_backed, build_resident, inode, listing, typed, update_backed, update_backed_in,
+    update_resident, Backed, Rowset, Shape, Tree, ROOT,
 };
 
 const WINDOW: u64 = CLASSIFICATION_WINDOW_ROWS as u64;
@@ -180,8 +180,8 @@ fn a_fresh_directory_with_an_empty_header_gets_a_real_empty_page() {
     assert_eq!(value.namespace_ref_count, 1);
     assert!(listing(&store, result.root, fresh).is_empty());
     let work = result.counters.validation;
-    // One placement, one step up to the stored parent and the same step marked.
-    assert_eq!((work.placements, work.ancestry_steps), (1, 2));
+    // One placement and one step up to the stored parent.
+    assert_eq!((work.placements, work.ancestry_steps), (1, 1));
     assert_eq!((work.territory_directories, work.entries_examined), (0, 0));
     assert_eq!(resident_root(&base.tree, &rows).root, result.root);
 }
@@ -331,8 +331,8 @@ fn no_backed_refusal_depends_on_the_ordering_budget_and_state_stays_one_window()
     let work = result.counters.validation;
     assert_eq!(work.peak_window_rows, WINDOW);
     assert_eq!(work.placements, 72);
-    // Every placed directory is walked once and marked once.
-    assert_eq!(work.ancestry_steps, 144);
+    // Every placed directory is left once.
+    assert_eq!(work.ancestry_steps, 72);
     // `m` and its 70 directories are listed once: 70 names and 70 files.
     assert_eq!(
         (work.territory_directories, work.territory_entries),
@@ -389,7 +389,7 @@ fn a_wide_directory_change_is_classified_in_bounded_windows() {
     let result = accepted(&run);
     let work = result.counters.validation;
     assert_eq!(work.peak_window_rows, WINDOW);
-    assert_eq!((work.placements, work.ancestry_steps), (50, 100));
+    assert_eq!((work.placements, work.ancestry_steps), (50, 50));
     assert_eq!((work.territory_directories, work.entries_examined), (0, 0));
     let resident = resident_root(&tree, &rows);
     assert_eq!(resident.root, result.root);
@@ -419,8 +419,25 @@ fn a_deep_chain_of_fresh_directories_is_one_linear_proof_in_either_serial_order(
         assert_eq!(work.placements, DEPTH);
         // Ascending serials prove one step per directory; descending serials
         // prove the whole chain from its deepest directory once. Either way each
-        // placed directory is stepped over once and marked once.
-        assert_eq!(work.ancestry_steps, 2 * DEPTH, "descending {descending}");
+        // placed directory is left once, and only the long walk marks: every
+        // directory but its start, a full window of marks to a batch. A window
+        // of placements is one of names: a header and a name for each.
+        assert_eq!(work.ancestry_steps, DEPTH, "descending {descending}");
+        let (placements, marks) = ((2 * DEPTH).div_ceil(WINDOW), (DEPTH - 1) / 64);
+        let batches = placements + if descending { marks } else { 0 };
+        assert_eq!(run.records.topology_batches as u64, batches);
+        let written = run.records.values.keys().filter(|key| key.kind == WALKED);
+        assert_eq!(
+            written.count() as u64,
+            if descending { marks * 64 } else { 0 }
+        );
+        // One page of placements for each 64 of them. In ascending order only a
+        // parent on the page before is read by itself.
+        let pages = DEPTH.div_ceil(64);
+        assert_eq!(run.records.topology_enumerations as u64, pages);
+        if !descending {
+            assert_eq!(run.records.topology_reads as u64, pages);
+        }
         assert_eq!((work.territory_directories, work.entries_examined), (0, 0));
         assert_eq!(work.peak_window_rows, WINDOW);
         assert!(run.records.maximum_keys <= 64);
@@ -432,6 +449,33 @@ fn a_deep_chain_of_fresh_directories_is_one_linear_proof_in_either_serial_order(
                 .namespace_ref_count,
             1
         );
+    }
+}
+
+#[test]
+fn a_lost_placement_is_refused_with_pages_and_without() {
+    let base = small();
+    let rows =
+        Rowset::new()
+            .mkdir(base.d, "one", base.tree.next)
+            .mkdir(ROOT, "two", base.tree.next + 1);
+    for (without_pages, refusal) in [
+        (false, "filesystem placement missing"),
+        (true, "filesystem backing record page"),
+    ] {
+        let lost = Records {
+            missing_kind: Some(PLACED),
+            without_pages,
+            ..Records::default()
+        };
+        let run = update_backed_in(&base.tree, &rows, resources(), lost);
+        refused(&run, refusal);
+        let kept = Records {
+            without_pages,
+            ..Records::default()
+        };
+        let run = update_backed_in(&base.tree, &rows, resources(), kept);
+        assert_eq!(accepted(&run).counters.validation.placements, 2);
     }
 }
 
@@ -457,7 +501,7 @@ fn a_move_deep_inside_a_stored_chain_lists_only_the_moved_subtree() {
     let run = update_backed(&tree, &rows, resources());
     let result = accepted(&run);
     let work = result.counters.validation;
-    assert_eq!((work.placements, work.ancestry_steps), (1, 2));
+    assert_eq!((work.placements, work.ancestry_steps), (1, 1));
     assert_eq!(
         (work.territory_directories, work.territory_entries),
         (20, 20)
@@ -508,7 +552,7 @@ fn sparse_changes_across_many_directories_match_the_resident_route() {
     let work = result.counters.validation;
     // Five headers and three bound names.
     assert_eq!(work.peak_window_rows, 8);
-    assert_eq!((work.placements, work.ancestry_steps), (1, 2));
+    assert_eq!((work.placements, work.ancestry_steps), (1, 1));
     // The moved directory alone is listed: one directory, one file.
     assert_eq!((work.territory_directories, work.territory_entries), (1, 1));
     assert_eq!(resident_root(&tree, &rows).root, result.root);
@@ -645,7 +689,7 @@ fn a_move_that_unbinds_first_is_accepted_and_a_restated_binding_is_no_placement(
     let run = update_backed(&base.tree, &rows, resources());
     let result = accepted(&run);
     let work = result.counters.validation;
-    assert_eq!((work.placements, work.ancestry_steps), (1, 2));
+    assert_eq!((work.placements, work.ancestry_steps), (1, 1));
     assert_eq!(work.territory_directories, 0);
     assert!(!run.records.values.contains_key(&key(PLACED, base.d)));
     let store = run.folded(&base.tree);
@@ -876,8 +920,9 @@ fn inverting_a_parent_and_its_child_is_a_legal_move_without_a_base_walk() {
     let result = accepted(&run);
     let work = result.counters.validation;
     assert_eq!(work.placements, 2);
-    // `d` walks through `e` to the root, two steps walked and two marked.
-    assert_eq!(work.ancestry_steps, 4);
+    // `d` walks through `e` to the root: two steps. `e` is marked, and its own
+    // walk ends at once.
+    assert_eq!(work.ancestry_steps, 2);
     assert_eq!((work.territory_directories, work.entries_examined), (0, 0));
     let store = run.folded(&base.tree);
     let mut read = FilesystemRead::new(&store, result.root).expect("result");
@@ -946,7 +991,7 @@ fn a_build_cycle_is_refused_and_a_deep_build_is_one_linear_proof() {
     let (backed, _, records) = build_backed(&rows);
     let backed = backed.expect("a deep build");
     let work = backed.counters.validation;
-    assert_eq!((work.placements, work.ancestry_steps), (DEPTH, 2 * DEPTH));
+    assert_eq!((work.placements, work.ancestry_steps), (DEPTH, DEPTH));
     assert_eq!(work.peak_window_rows, WINDOW);
     assert_eq!((work.territory_directories, work.inode_pages_read), (0, 0));
     assert!(records.maximum_keys <= 64 && records.maximum_job <= 65_536);
@@ -1235,7 +1280,7 @@ fn a_rename_with_the_old_name_recreated_walks_nothing() {
     assert_eq!(walked(&result), (0, 0, 0));
     // The renamed directory takes no step; the fresh one climbs one, twice.
     let work = result.counters.validation;
-    assert_eq!((work.placements, work.ancestry_steps), (2, 2));
+    assert_eq!((work.placements, work.ancestry_steps), (2, 1));
     let resident = resident_root(&tree, &rows);
     assert_eq!(resident.root, result.root);
     assert_eq!(in_place(&resident), (1, 2, 1));
@@ -1454,7 +1499,7 @@ fn one_moved_directory_under_another_ones_stored_child_is_accepted() {
     let run = update_backed(&base.tree, &rows, resources());
     let result = accepted(&run);
     let work = result.counters.validation;
-    assert_eq!((work.placements, work.ancestry_steps), (1, 2));
+    assert_eq!((work.placements, work.ancestry_steps), (1, 1));
     // `m1` and `d1` are listed; `d2` kept its base position and ends the walk.
     assert_eq!((work.territory_directories, work.territory_entries), (2, 1));
     assert_eq!(resident_root(&base.tree, &rows).root, result.root);
@@ -1470,8 +1515,8 @@ fn one_moved_directory_under_another_ones_stored_child_is_accepted() {
     let result = accepted(&run);
     let work = result.counters.validation;
     assert_eq!(work.placements, 2);
-    // `m1` climbs `d2`, `m2` and the root: three steps walked and three marked.
-    assert_eq!(work.ancestry_steps, 6);
+    // `m1` climbs `d2`, `m2` and the root: three steps.
+    assert_eq!(work.ancestry_steps, 3);
     // `m1`, `d1`, `m2` and `d2` are listed; `d2` now also lists `m1`.
     assert_eq!((work.territory_directories, work.territory_entries), (4, 3));
     assert_eq!(resident_root(&base.tree, &rows).root, result.root);
@@ -1509,7 +1554,7 @@ fn a_ring_of_seventy_fresh_and_stored_directories_is_a_cycle() {
     let result = accepted(&run);
     let work = result.counters.validation;
     assert_eq!(work.placements, 70);
-    assert_eq!(work.ancestry_steps, 140);
+    assert_eq!(work.ancestry_steps, 70);
     assert_eq!(work.peak_window_rows, WINDOW);
     assert_eq!(resident_root(&tree, &rows).root, result.root);
 }
@@ -1547,11 +1592,10 @@ fn a_ring_of_seventy_moves_through_territory_is_a_cycle() {
 }
 
 #[test]
-fn a_legal_walk_as_long_as_the_step_bound_allows_is_accepted_and_linear() {
+fn the_longest_legal_walk_is_accepted_and_linear() {
     // m0 under c1, m1 under c2, ..., and the last mover under `/h`: one upward
-    // walk of P placed edges and P - 1 territory steps, against a bound of
-    // 2P + 2. Whichever end the serial order starts from, every edge is walked
-    // once and marked once.
+    // walk of P placed edges and P - 1 territory steps, the longest there is.
+    // Whichever end the serial order starts from, every edge is walked once.
     for count in [70_usize, 140] {
         for descending in [false, true] {
             let (tree, movers, children, h) = movers(count, descending);
@@ -1573,7 +1617,7 @@ fn a_legal_walk_as_long_as_the_step_bound_allows_is_accepted_and_linear() {
             assert_eq!(work.placements, placed);
             assert_eq!(
                 work.ancestry_steps,
-                4 * placed - 2,
+                2 * placed - 1,
                 "count {count} descending {descending}"
             );
             // Every mover and its child are listed once: one name in each
@@ -1586,7 +1630,7 @@ fn a_legal_walk_as_long_as_the_step_bound_allows_is_accepted_and_linear() {
             assert!(run.records.maximum_keys <= 64 && run.records.maximum_job <= 65_536);
             let resident = resident_root(&tree, &rows);
             assert_eq!(resident.root, result.root);
-            assert_eq!(resident.counters.validation.ancestry_steps, 4 * placed - 2);
+            assert_eq!(resident.counters.validation.ancestry_steps, 2 * placed - 1);
         }
     }
 }

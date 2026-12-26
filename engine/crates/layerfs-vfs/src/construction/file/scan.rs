@@ -4,8 +4,8 @@ use super::state::Shared;
 use crate::{OverlayCapturedRuns, OverlayOperationRecords};
 use layerfs_content::{ContentError, ContentResult, FileRun};
 use layerfs_overlay::{
-    CapturedGap, CapturedReader, CapturedRunCursor, CapturedRunReply, CapturedRunStep, InodeKind,
-    LocalRead, READ_REFERENCES, READ_WINDOW,
+    mask_runs, CapturedGap, CapturedReader, CapturedRunCursor, CapturedRunReply, CapturedRunStep,
+    InodeKind, LocalRead, READ_REFERENCES, READ_WINDOW,
 };
 use std::collections::VecDeque;
 
@@ -40,6 +40,10 @@ pub(super) struct Scan {
     /// reached: one job's rows, and one [`READ_WINDOW`] of payload, at most.
     ready: VecDeque<CapturedRunReply>,
     referenced: bool,
+    /// Whether the pass reads the complete file. Else it reads what an edit
+    /// script calls new, and an inherited byte there is an error unless the
+    /// file holds pieces.
+    whole: bool,
 }
 /// Where the bytes of one span of the final file come from.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -73,8 +77,11 @@ impl Scan {
         serial: u64,
         size: u64,
         base_size: u64,
+        whole: bool,
     ) -> ContentResult<Self> {
-        Self::start(reader, serial, size, base_size, false)
+        let mut scan = Self::start(reader, serial, size, base_size, false)?;
+        scan.whole = whole;
+        Ok(scan)
     }
     /// A pass that learns only which bytes are local and never reads them.
     pub fn shapes(
@@ -104,6 +111,7 @@ impl Scan {
             pending: None,
             ready: VecDeque::new(),
             referenced: false,
+            whole: false,
         })
     }
     /// Whether a unit of this pass reported that the file holds pieces.
@@ -118,15 +126,16 @@ impl Scan {
             Pending::Window(read) => Some((read.offset, read.offset + read.data.len() as u64)),
         }
     }
-    /// Moves the cursor to `at`, over ready units that end before it.
+    /// Moves the cursor to `at`, or to the start of the ready unit that holds
+    /// it, over the ready units before: a small change starts inside its unit.
     fn seek(&mut self, at: u64) -> ContentResult<()> {
         while self.cursor.offset() < at {
-            let next = self.ready.front().and_then(|reply| reply.step.next());
-            match next.filter(|next| next.offset() <= at) {
-                Some(next) => {
+            match self.ready.front().and_then(|reply| reply.step.next()) {
+                Some(next) if next.offset() <= at => {
                     self.ready.pop_front();
                     self.cursor = next;
                 }
+                Some(_) => break,
                 None => {
                     self.ready.clear();
                     self.cursor = self
@@ -203,6 +212,7 @@ impl Scan {
                     .ok_or(ContentError::LengthOverflow)?;
             }
             self.referenced |= reply.referenced;
+            let from = self.cursor.offset();
             let valid = |next: CapturedRunCursor| {
                 next.reader() == self.reader
                     && next.serial() == self.serial
@@ -212,7 +222,7 @@ impl Scan {
             match reply.step {
                 CapturedRunStep::Continue(next)
                     if valid(next)
-                        && next.offset() == at
+                        && next.offset() == from
                         && reply.work.metadata_rows != 0
                         && next.metadata_advanced_from(self.cursor) =>
                 {
@@ -224,13 +234,13 @@ impl Scan {
                     length,
                     next,
                 } if valid(next)
-                    && offset == at
-                    && length != 0
+                    && offset == from
+                    && at - from < length
                     && offset.checked_add(length) == Some(next.offset())
                     && next.offset() <= self.size =>
                 {
                     self.pending = Some(Pending::Gap {
-                        start: at,
+                        start: from,
                         end: next.offset(),
                         kind,
                     });
@@ -239,8 +249,8 @@ impl Scan {
                 }
                 CapturedRunStep::Window { read, next }
                     if valid(next)
-                        && read.offset == at
-                        && !read.data.is_empty()
+                        && read.offset == from
+                        && at - from < read.data.len() as u64
                         && read.data.len() <= READ_WINDOW
                         && read.data.capacity() <= READ_WINDOW
                         && read.inherited.capacity() <= READ_WINDOW / 8
@@ -257,7 +267,7 @@ impl Scan {
                             } else {
                                 read.data.len().div_ceil(8)
                             }
-                        && at.checked_add(read.data.len() as u64) == Some(next.offset())
+                        && from.checked_add(read.data.len() as u64) == Some(next.offset())
                         && next.offset() <= self.size =>
                 {
                     self.pending = Some(Pending::Window(read));
@@ -270,13 +280,13 @@ impl Scan {
                     next,
                 } if valid(next)
                     && self.cursor.is_shapes_only()
-                    && offset == at
-                    && length != 0
+                    && offset == from
+                    && at - from < length
                     && offset.checked_add(length) == Some(next.offset())
                     && next.offset() <= self.size =>
                 {
                     self.pending = Some(Pending::Local {
-                        start: at,
+                        start: from,
                         end: next.offset(),
                     });
                     self.cursor = next;
@@ -290,14 +300,14 @@ impl Scan {
                     next,
                 } if valid(next)
                     && reply.referenced
-                    && offset == at
-                    && length != 0
+                    && offset == from
+                    && at - from < length
                     && offset.checked_add(length) == Some(next.offset())
                     && source_offset.checked_add(length).is_some()
                     && next.offset() <= self.size =>
                 {
                     self.pending = Some(Pending::Reference {
-                        start: at,
+                        start: from,
                         end: next.offset(),
                         root,
                         source: source_offset,
@@ -352,62 +362,45 @@ impl Scan {
                 },
             }),
             Pending::Window(read) => {
-                let index = (at - read.offset) as usize;
-                // A byte is inherited (2), supplied by a reference range (1)
-                // or local (0).
-                let bit = |mask: &[u8], at: usize| {
-                    !mask.is_empty() && mask[at / 8] & (1 << (at % 8)) != 0
+                // A byte is inherited, supplied by a reference range or local, and
+                // a span ends where one of the two masks changes.
+                let (index, length) = ((at - read.offset) as usize, read.data.len());
+                let next = |mask: &[u8]| {
+                    let run = mask_runs(mask, index..length).next();
+                    run.unwrap_or(length..length)
                 };
-                let class = |at: usize| {
-                    if bit(&read.inherited, at) {
-                        2
-                    } else {
-                        u8::from(bit(&read.referenced, at))
-                    }
-                };
-                let first = class(index);
-                // The one range that holds a referenced byte bounds its span.
-                let range = if first == 1 {
-                    Some(
-                        read.references
-                            .iter()
-                            .find(|range| range.offset <= at && at - range.offset < range.length)
-                            .ok_or(ContentError::InvalidRecord("captured reference range"))?,
-                    )
-                } else {
-                    None
-                };
-                let limit = range.map_or(read.data.len(), |range| {
-                    read.data
-                        .len()
-                        .min((range.offset + range.length - read.offset) as usize)
-                });
-                // No mask means every byte of the window is local.
-                let mut end = if read.inherited.is_empty() && read.referenced.is_empty() {
-                    read.data.len()
-                } else {
-                    index + 1
-                };
-                while end < limit && class(end) == first {
-                    end += 1;
-                }
-                let end = read.offset + end as u64;
-                Ok(match (first, range) {
-                    (2, _) if at < self.base_size => Span {
-                        end: end.min(self.base_size),
+                let (inherited, referenced) = (next(&read.inherited), next(&read.referenced));
+                let offset = |index: usize| read.offset + index as u64;
+                Ok(if inherited.start == index && at < self.base_size {
+                    Span {
+                        end: offset(inherited.end).min(self.base_size),
                         origin: Origin::Inherited,
-                    },
-                    (_, Some(range)) => Span {
-                        end,
+                    }
+                } else if inherited.start == index {
+                    Span {
+                        end: offset(inherited.end),
+                        origin: Origin::Local,
+                    }
+                } else if referenced.start == index {
+                    // The one range that holds the byte bounds its span.
+                    let range = read
+                        .references
+                        .iter()
+                        .find(|range| range.offset <= at && at - range.offset < range.length)
+                        .ok_or(ContentError::InvalidRecord("captured reference range"))?;
+                    let end = offset(referenced.end.min(inherited.start));
+                    Span {
+                        end: end.min(range.offset + range.length),
                         origin: Origin::Reference {
                             root: range.source,
                             source: range.source_offset + (at - range.offset),
                         },
-                    },
-                    _ => Span {
-                        end,
+                    }
+                } else {
+                    Span {
+                        end: offset(inherited.start.min(referenced.start)),
                         origin: Origin::Local,
-                    },
+                    }
                 })
             }
         }
@@ -429,7 +422,7 @@ impl Scan {
         match span.origin {
             Origin::Local => {}
             // Only the script of a file with pieces replaces inherited bytes.
-            Origin::Inherited if self.referenced => {
+            Origin::Inherited if self.whole || self.referenced => {
                 return Ok(Supply::Committed {
                     root: None,
                     offset: at,

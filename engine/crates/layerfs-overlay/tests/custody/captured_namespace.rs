@@ -126,7 +126,7 @@ fn parent_rows(db: &Overlay, reader: CapturedReader, parent: u64) -> (Vec<Direct
     let (mut rows, mut windows) = (Vec::new(), 0);
     for _ in 0..1024 {
         let page = db
-            .reader_parent_directory_entries(reader, parent, after.as_deref())
+            .reader_parent_directory_entries(reader, parent, after.as_deref(), PAGE_ROWS)
             .unwrap();
         assert!(page.len() <= PAGE_ROWS);
         if page.is_empty() {
@@ -152,6 +152,7 @@ fn all_rows(db: &Overlay, reader: CapturedReader) -> Vec<DirectoryEntry> {
                 after
                     .as_ref()
                     .map(|(parent, name)| (*parent, name.as_slice())),
+                layerfs_overlay::PAGE_ROWS,
             )
             .unwrap();
         let Some(last) = page.last() else {
@@ -203,7 +204,7 @@ fn page_and_point(
     let mut after = 0;
     let mut rows = Vec::new();
     for _ in 0..1024 {
-        let page = db.reader_inodes(reader, after).unwrap();
+        let page = db.reader_inodes(reader, after, PAGE_ROWS).unwrap();
         assert!(page.len() <= PAGE_ROWS);
         if page.is_empty() {
             break;
@@ -218,7 +219,11 @@ fn page_and_point(
         }
         rows.extend(page);
     }
-    assert!(db.reader_inodes(reader, after).unwrap().is_empty());
+    assert!(db.reader_inodes(reader, after, 1).unwrap().is_empty());
+    for limit in [1, 7] {
+        let part = db.reader_inodes(reader, 0, limit).unwrap();
+        assert_eq!(part, rows[..limit.min(rows.len())], "the first {limit}");
+    }
     let mut paged = rows.iter().peekable();
     for serial in universe {
         let row = paged.next_if(|row| row.serial == serial);
@@ -364,7 +369,7 @@ fn parent_cursor_and_name_point_answer_exactly_the_sealed_rows_of_each_parent() 
     // A cursor need not be a row: the window starts strictly after it.
     let window = |parent: u64, after: &[u8]| {
         let rows = db
-            .reader_parent_directory_entries(reader, parent, Some(after))
+            .reader_parent_directory_entries(reader, parent, Some(after), PAGE_ROWS)
             .unwrap();
         let want: Vec<DirectoryEntry> = world
             .names
@@ -424,19 +429,33 @@ fn parent_cursor_and_name_point_answer_exactly_the_sealed_rows_of_each_parent() 
     // Over-long input is refused before any name statement, like the page.
     let captured = db.diagnostics().statements[StatementKind::Capture as usize];
     assert!(matches!(
-        db.reader_parent_directory_entries(reader, 10, Some(&[b'x'; 256])),
+        db.reader_parent_directory_entries(reader, 10, Some(&[b'x'; 256]), 1),
         Err(OverlayError::Invalid("captured name cursor"))
     ));
     assert!(matches!(
-        db.reader_directory_entries(reader, Some((10, &[b'x'; 256][..]))),
+        db.reader_directory_entries(reader, Some((10, &[b'x'; 256][..])), 1),
         Err(OverlayError::Invalid("captured name cursor"))
     ));
+    for limit in [0, layerfs_overlay::PAGE_ROWS + 1] {
+        assert!(matches!(
+            db.reader_directory_entries(reader, None, limit),
+            Err(OverlayError::Invalid("captured window"))
+        ));
+        assert!(matches!(
+            db.reader_parent_directory_entries(reader, 10, None, limit),
+            Err(OverlayError::Invalid("captured window"))
+        ));
+        assert!(matches!(
+            db.reader_inodes(reader, 0, limit),
+            Err(OverlayError::Invalid("captured window"))
+        ));
+    }
     assert!(matches!(
         db.reader_directory_entry(reader, 12, &[b'x'; 256]),
         Err(OverlayError::Invalid("captured name"))
     ));
     assert!(matches!(
-        db.reader_parent_directory_entries(reader, u64::MAX, None),
+        db.reader_parent_directory_entries(reader, u64::MAX, None, 1),
         Err(OverlayError::Invalid(_))
     ));
     assert_eq!(
@@ -565,7 +584,7 @@ fn later_active_rows_install_and_close_leave_reader_answers_until_exact_release(
     assert_eq!(reader.root(), [204; 32]);
     db.release_captured_reader(reader).unwrap();
     assert!(matches!(
-        db.reader_parent_directory_entries(reader, 10, None),
+        db.reader_parent_directory_entries(reader, 10, None, 1),
         Err(OverlayError::Stale)
     ));
     assert!(matches!(
@@ -856,7 +875,7 @@ fn reader_name_and_symlink_jobs_seek_their_sealed_domain_while_the_active_genera
     active.inode(changed, None);
 
     // The reader's first job pays its one-time setup outside the cases.
-    db.reader_parent_directory_entries(reader, 10, Some(b"n0063"))
+    db.reader_parent_directory_entries(reader, 10, Some(b"n0063"), PAGE_ROWS)
         .unwrap();
     // Distinct count-driven cases, no latency, cold-cache or resident claim.
     let mut previous = 0_u64;
@@ -882,7 +901,7 @@ fn reader_name_and_symlink_jobs_seek_their_sealed_domain_while_the_active_genera
         previous = population;
         let before = db.diagnostics();
         let window = db
-            .reader_parent_directory_entries(reader, 10, Some(b"n0063"))
+            .reader_parent_directory_entries(reader, 10, Some(b"n0063"), PAGE_ROWS)
             .unwrap();
         let paged = db.diagnostics();
         let point = db.reader_directory_entry(reader, 10, b"n0064").unwrap();
@@ -955,6 +974,19 @@ fn reader_name_and_symlink_jobs_seek_their_sealed_domain_while_the_active_genera
             current.0, PAGE_ROWS, current.1, current.2, current.3, current.4, current.5, current.6
         ));
     }
+    // A window of sealed rows is planned once, whatever its limit.
+    let windows = |limit| {
+        db.reader_inodes(reader, 0, limit).unwrap();
+        db.reader_directory_entries(reader, None, limit).unwrap();
+        db.reader_parent_directory_entries(reader, 10, None, limit)
+            .unwrap();
+    };
+    windows(1);
+    let before = db.diagnostics();
+    [64, PAGE_ROWS, 64, 1].into_iter().for_each(windows);
+    let planned = db.diagnostics().since(&before);
+    let capture = planned.statements[StatementKind::Capture as usize];
+    assert_eq!((capture.executions, capture.reprepares), (12, 0));
     assert_eq!(db.state().unwrap().dirty_inodes, 4097);
     db.release_base_source(source).unwrap();
     db.release_captured_reader(reader).unwrap();

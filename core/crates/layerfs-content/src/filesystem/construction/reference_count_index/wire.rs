@@ -1,5 +1,5 @@
 //! Versioned raw meanings under the filesystem operation marker.
-use crate::filesystem::construction::reference_count::record::{Row, ROW_BYTES};
+use crate::filesystem::construction::reference_count::meaning::derived_count;
 use crate::filesystem::name::path::PathName;
 use crate::object::inode_leaf::{
     decode_inode_value, encode_inode_value, InodeValue, INODE_VALUE_BYTES,
@@ -7,12 +7,10 @@ use crate::object::inode_leaf::{
 use crate::{ConstructionRecordChange, ConstructionRecordExpected, ConstructionRecordKey};
 use crate::{ContentError, ContentResult, ObjectId};
 
-pub(super) const FRESH: u32 = 0x4653_0004;
-pub(super) const ROW: u32 = FRESH + 1;
-pub(super) const TOUCH: u32 = FRESH + 2;
-pub(super) const WORK: u32 = FRESH + 3;
-pub(super) const FRAME: u32 = FRESH + 4;
-pub(super) const NODE: u32 = FRESH + 5;
+pub(super) const ROW: u32 = 0x4653_0005;
+pub(super) const WORK: u32 = ROW + 2;
+pub(super) const FRAME: u32 = ROW + 3;
+pub(super) const NODE: u32 = ROW + 4;
 
 pub(super) fn key(kind: u32, serial: u64) -> ConstructionRecordKey {
     let mut key = [0; 32];
@@ -48,23 +46,48 @@ pub(super) fn change(
         value,
     }
 }
-pub(super) fn row(bytes: &[u8], serial: u64) -> ContentResult<Row> {
-    let raw: &[u8; ROW_BYTES] = bytes
-        .try_into()
-        .map_err(|_| ContentError::InvalidOrderingRecord("length"))?;
-    let row = Row::decode(raw)?;
-    if row.serial() != serial {
-        return Err(ContentError::InvalidRecord("filesystem reference serial"));
-    }
-    Ok(row)
+
+/// The bindings one inode gained and lost in this operation, as the pages of
+/// its directories reported them.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct Tally {
+    pub gained: u64,
+    pub lost: u64,
 }
-pub(super) fn membership(bytes: &[u8]) -> ContentResult<()> {
-    if bytes != [1] {
-        return Err(ContentError::InvalidRecord(
-            "filesystem reference membership",
-        ));
+impl Tally {
+    pub fn encode(self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(17);
+        bytes.push(1);
+        bytes.extend_from_slice(&self.gained.to_be_bytes());
+        bytes.extend_from_slice(&self.lost.to_be_bytes());
+        bytes
     }
-    Ok(())
+    pub fn decode(bytes: &[u8]) -> ContentResult<Self> {
+        let number = |at: usize| {
+            let raw = bytes.get(at..at + 8)?;
+            Some(u64::from_be_bytes(raw.try_into().ok()?))
+        };
+        match (bytes.first(), number(1), number(9), bytes.len()) {
+            (Some(1), Some(gained), Some(lost), 17) => Ok(Self { gained, lost }),
+            _ => Err(ContentError::InvalidRecord("filesystem reference row")),
+        }
+    }
+    pub fn plus(self, other: Self) -> ContentResult<Self> {
+        let sum = |a: u64, b: u64| a.checked_add(b).ok_or(ContentError::LengthOverflow);
+        Ok(Self {
+            gained: sum(self.gained, other.gained)?,
+            lost: sum(self.lost, other.lost)?,
+        })
+    }
+    /// The signed effect on an existing inode's count.
+    pub fn delta(self) -> ContentResult<i64> {
+        i64::try_from(i128::from(self.gained) - i128::from(self.lost))
+            .map_err(|_| ContentError::LengthOverflow)
+    }
+    /// The bindings of an inode its base gave `base` of them.
+    pub fn count(self, base: u64) -> ContentResult<u64> {
+        derived_count(base, self.delta()?)
+    }
 }
 
 pub(super) struct Item {

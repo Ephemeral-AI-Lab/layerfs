@@ -8,12 +8,11 @@ use crate::filesystem::construction::reference_count_index::{
 use crate::filesystem::{
     construction::{
         input::view::OperationInput,
-        serial_state::{DroppedParents, SerialState},
+        serial_state::{DroppedParents, RebuiltRoots, SerialState},
     },
     objects::FilesystemObjects,
     tree::inode::read::InodeTable,
 };
-use crate::object::inode_leaf::InodeValue;
 use crate::{AuthenticatedObjects, ContentResult};
 
 pub(crate) struct OperationReducer<'s, 'p, 'r, 'b> {
@@ -51,19 +50,6 @@ impl<'s, 'p, 'r, 'b> OperationReducer<'s, 'p, 'r, 'b> {
     pub fn memory(&mut self) -> Option<&mut ReferenceReducer<'r, 'b>> {
         self.memory.as_mut()
     }
-    pub fn check_backing_capacity(&self) -> ContentResult<()> {
-        match &self.memory {
-            Some(memory) => memory.check_backing_capacity(),
-            None => Ok(()),
-        }
-    }
-    pub fn declare_new(&mut self, serial: u64) -> ContentResult<()> {
-        match (&mut self.memory, &mut self.indexed) {
-            (Some(memory), _) => memory.declare_new(serial),
-            (_, Some(indexed)) => indexed.declare_new(serial),
-            _ => unreachable!("one reducer route"),
-        }
-    }
     pub fn note_retained_binding(&mut self, serial: u64) -> ContentResult<()> {
         match (&mut self.memory, &mut self.indexed) {
             (Some(memory), _) => memory.note_retained_binding(serial),
@@ -78,25 +64,16 @@ impl<'s, 'p, 'r, 'b> OperationReducer<'s, 'p, 'r, 'b> {
             _ => unreachable!("one reducer route"),
         }
     }
-    pub fn note_value(&mut self, serial: u64, value: InodeValue) -> ContentResult<()> {
-        match (&mut self.memory, &mut self.indexed) {
-            (Some(memory), _) => memory.note_value(serial, value),
-            (_, Some(indexed)) => indexed.note_value(serial, value),
-            _ => unreachable!("one reducer route"),
-        }
-    }
     pub fn release_indexed(
         &mut self,
         objects: &FilesystemObjects<'_>,
         table: InodeTable,
-        batch: usize,
         root: u64,
     ) -> ContentResult<(ReleaseWork, u64)> {
         release::release(
             objects,
             table,
             self.indexed.as_mut().expect("indexed route"),
-            batch,
             root,
         )
     }
@@ -106,9 +83,10 @@ impl<'s, 'p, 'r, 'b> OperationReducer<'s, 'p, 'r, 'b> {
         table: InodeTable,
         batch: usize,
         root: u64,
+        roots: &'a RebuiltRoots<'_, '_>,
     ) -> ContentResult<OperationRows<'a, 'p>> {
         if let Some(indexed) = &mut self.indexed {
-            // The final pass reads stored rows: every held meaning is written.
+            // The final pass reads stored rows: every held effect is written.
             indexed.flush()?;
         }
         match (&mut self.memory, &self.indexed) {
@@ -117,8 +95,8 @@ impl<'s, 'p, 'r, 'b> OperationReducer<'s, 'p, 'r, 'b> {
             }),
             (_, Some(indexed)) => Ok(OperationRows {
                 route: RowRoute::Indexed(Box::new(IndexedRows::new(
-                    indexed, reader, table, batch, root,
-                ))),
+                    indexed, reader, table, root, roots,
+                )?)),
             }),
             _ => unreachable!("one reducer route"),
         }

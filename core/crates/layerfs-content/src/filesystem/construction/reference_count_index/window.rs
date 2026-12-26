@@ -1,179 +1,81 @@
-//! The reducer's write-behind window: the declarations and the binding and
-//! value meanings of at most 21 serials, read as one job and written as one.
+//! The reducer's write-behind window: the binding effects of a fixed number of
+//! inodes, written in serial order.
 use super::reduce::{IndexedReducer, PASS_ROWS};
-use super::{
-    super::reference_count::{meaning, record::Row},
-    wire,
-};
-use crate::object::inode_leaf::InodeValue;
+use super::wire::{self, Tally};
 use crate::{ContentError, ContentResult};
+use std::collections::BTreeMap;
 
-/// Deferred meanings one window holds at most; a serial may repeat.
-const WINDOW_STEPS: usize = 64;
+/// Inodes the window holds, about 40 KiB. The names of a directory are in
+/// name order and their serials are not: the wider the window, the closer
+/// together lie the rows of one job.
+const WINDOW_ROWS: usize = 1024;
 
-#[derive(Clone, Copy)]
-pub(super) enum Step {
-    Declare,
-    Retained,
-    Removed,
-    Value(InodeValue),
-}
-/// Deferred meanings in arrival order and their distinct serials in key
-/// order, each with whether the input declares it fresh: asked when the
-/// serial enters the window. No list grows with the operation.
+/// Held effects by serial. The map never grows with the operation.
 #[derive(Default)]
-pub(super) struct Window {
-    steps: Vec<(u64, Step)>,
-    serials: Vec<u64>,
-    fresh: Vec<bool>,
-}
+pub(super) struct Window(BTreeMap<u64, Tally>);
 impl Window {
     pub fn is_empty(&self) -> bool {
-        self.steps.is_empty()
+        self.0.is_empty()
     }
-}
-/// One serial of a window. A serial the window declares is written with all
-/// three guards absent; any other is read first and guarded by what was read.
-#[derive(Default)]
-struct Slot {
-    declared: bool,
-    member: Option<Vec<u8>>,
-    stored: (Option<Vec<u8>>, Option<Vec<u8>>),
-    row: Option<Row>,
 }
 impl IndexedReducer<'_, '_> {
-    /// Holds one meaning for the window's single write. The window is written
-    /// first when it is full, and before a second declaration of a serial it
-    /// already holds, which the stored guards must refuse as they always did.
-    pub(super) fn defer(&mut self, serial: u64, step: Step) -> ContentResult<()> {
-        let held = self.window.serials.binary_search(&serial).is_ok();
-        if self.window.steps.len() == WINDOW_STEPS
-            || (!held && self.window.serials.len() == PASS_ROWS)
-            || (held && matches!(step, Step::Declare))
-        {
+    /// Holds one binding effect for the window's write. The window is written
+    /// first when it is full.
+    pub(super) fn defer(&mut self, serial: u64, effect: Tally) -> ContentResult<()> {
+        if serial == 0 {
+            return Err(ContentError::InvalidRecord("inode serial"));
+        }
+        if self.window.0.len() == WINDOW_ROWS && !self.window.0.contains_key(&serial) {
             self.flush()?;
         }
-        if let Err(at) = self.window.serials.binary_search(&serial) {
-            // A declaration was already checked against the input.
-            let fresh = matches!(step, Step::Declare) || self.expected(serial)?;
-            self.window.serials.insert(at, serial);
-            self.window.fresh.insert(at, fresh);
-        }
-        self.window.steps.push((serial, step));
+        let held = self.window.0.entry(serial).or_default();
+        *held = held.plus(effect)?;
+        self.lowered |= effect.lost != 0;
         Ok(())
     }
-    /// Reads the window's undeclared serials in one job, applies every held
-    /// meaning in arrival order — a later meaning of a serial to the result
-    /// of its earlier one — and writes all rows in one guarded job. A refusal
-    /// writes nothing of the window.
+    /// Writes every held effect, [`PASS_ROWS`] inodes to a job.
     pub(crate) fn flush(&mut self) -> ContentResult<()> {
-        if self.window.is_empty() {
-            return Ok(());
-        }
-        let Window {
-            steps,
-            serials,
-            fresh,
-        } = std::mem::take(&mut self.window);
-        let slot = |serial: &u64| {
-            serials
-                .binary_search(serial)
-                .map_err(|_| ContentError::InvalidRecord("filesystem reference window"))
-        };
-        let mut slots = Vec::with_capacity(serials.len());
-        slots.resize_with(serials.len(), Slot::default);
-        let mut first = [true; PASS_ROWS];
-        for (serial, step) in &steps {
-            let index = slot(serial)?;
-            slots[index].declared |= first[index] && matches!(step, Step::Declare);
-            first[index] = false;
-        }
-        let mut keys = Vec::with_capacity(3 * serials.len());
-        for (serial, _) in serials
-            .iter()
-            .zip(&slots)
-            .filter(|(_, slot)| !slot.declared)
-        {
-            keys.extend([wire::FRESH, wire::ROW, wire::TOUCH].map(|kind| wire::key(kind, *serial)));
-        }
-        if !keys.is_empty() {
-            let mut values = self.state.read_keys(&keys)?.into_iter();
-            for slot in slots.iter_mut().filter(|slot| !slot.declared) {
-                let mut next = || values.next().ok_or(ContentError::UnexpectedEof);
-                (slot.member, slot.stored) = (next()?, (next()?, next()?));
+        let mut effects = std::mem::take(&mut self.window.0).into_iter();
+        loop {
+            let rows = effects.by_ref().take(PASS_ROWS).collect::<Vec<_>>();
+            if rows.is_empty() {
+                return Ok(());
             }
+            self.write(rows)?;
         }
-        for (serial, step) in &steps {
-            let index = slot(serial)?;
-            let slot = &mut slots[index];
-            if matches!(step, Step::Declare) {
-                continue;
-            }
-            let mut row = match slot.row {
-                Some(row) => row,
-                None => self.opened(*serial, fresh[index], slot)?,
-            };
-            match step {
-                Step::Retained => meaning::retained(&mut row)?,
-                Step::Removed => meaning::removed(&mut row)?,
-                Step::Value(value) => meaning::value(&mut row, *value),
-                Step::Declare => {}
-            }
-            slot.row = Some(row);
+    }
+    /// Reads the rows of at most [`PASS_ROWS`] inodes in one job, adds the
+    /// effects to them and writes them in one job, each guarded by what was
+    /// read. A refusal writes nothing of the job.
+    fn write(&mut self, effects: Vec<(u64, Tally)>) -> ContentResult<()> {
+        // No row lies past the highest serial one was written for: a serial
+        // above it is not read, and its write is guarded by the row's absence.
+        let read = effects.partition_point(|(serial, _)| *serial <= self.highest);
+        let mut stored = Vec::new();
+        if read > 0 {
+            let keys = effects[..read]
+                .iter()
+                .map(|(serial, _)| wire::key(wire::ROW, *serial))
+                .collect::<Vec<_>>();
+            stored = self.state.read_keys(&keys)?;
         }
+        stored.resize(effects.len(), None);
         let mut created = 0_u64;
-        let mut changes = Vec::with_capacity(3 * serials.len());
-        for (serial, slot) in serials.iter().zip(slots) {
-            created += u64::from(slot.stored.0.is_none() && slot.row.is_some());
-            let row = slot.row.map(|row| row.encode()).transpose()?;
-            let witness = row.is_some().then(|| vec![1]);
-            if slot.declared {
-                changes.push(wire::change(wire::FRESH, *serial, None, Some(vec![1])));
-            }
-            // Even an unchanged touched witness is an exact coupled guard.
-            changes.push(wire::change(
-                wire::ROW,
-                *serial,
-                slot.stored.0,
-                row.map(|row| row.to_vec()),
-            ));
-            changes.push(wire::change(wire::TOUCH, *serial, slot.stored.1, witness));
+        let mut changes = Vec::with_capacity(effects.len());
+        for ((serial, effect), old) in effects.into_iter().zip(stored) {
+            let before = old.as_deref().map(Tally::decode).transpose()?;
+            let after = before.unwrap_or_default().plus(effect)?;
+            created += u64::from(before.is_none());
+            changes.push(wire::change(wire::ROW, serial, old, Some(after.encode())));
+            self.highest = self.highest.max(serial);
         }
         let touched = self
             .touched
             .checked_add(created)
             .ok_or(ContentError::LengthOverflow)?;
-        changes.sort_by_key(|change| change.key);
         self.state.apply(changes)?;
         self.touched = touched;
         self.work.rows_touched = self.work.rows_touched.saturating_add(created);
         Ok(())
-    }
-    /// The row a serial's first held meaning starts from, with the checks a
-    /// single row read makes. A serial this window declared has no stored
-    /// member to check: the one write guards its absence.
-    fn opened(&self, serial: u64, fresh: bool, slot: &Slot) -> ContentResult<Row> {
-        if !slot.declared {
-            self.fresh(fresh, slot.member.as_deref())?;
-        }
-        let stored = self.decoded(
-            serial,
-            fresh,
-            slot.stored.0.as_deref(),
-            slot.stored.1.as_deref(),
-        )?;
-        Ok(stored.unwrap_or(if fresh {
-            Row::Count {
-                serial,
-                value: None,
-                count: 0,
-            }
-        } else {
-            Row::Effect {
-                serial,
-                value: None,
-                delta: 0,
-            }
-        }))
     }
 }

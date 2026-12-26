@@ -318,6 +318,26 @@ impl StorePorts {
     }
 }
 impl StorePorts {
+    /// The control reader, if this operation reads through it and it is open.
+    fn control_reader(&self) -> Option<Arc<ReadSession>> {
+        match self.target {
+            ReaderTarget::Control => self.store.readers.open_control(),
+            ReaderTarget::Workspace(_) => None,
+        }
+    }
+    /// The caches the control reader's last call left, else empty ones
+    /// ([`ReadSession::left`]). A pooled reader keeps its own.
+    pub fn left(&self) -> layerfs_storage::KeptReads {
+        let left = self.control_reader().and_then(|reader| reader.left());
+        left.unwrap_or_default()
+    }
+    /// Leaves this call's caches with the control reader
+    /// ([`ReadSession::leave`]).
+    pub fn leave(&self, kept: layerfs_storage::KeptReads) {
+        if let Some(reader) = self.control_reader() {
+            reader.leave(kept);
+        }
+    }
     /// One object demand through caches the caller keeps across its demands,
     /// under this operation's custody (#352 F-035).
     /// The demand's canonical bytes are at most `budget`, refused before

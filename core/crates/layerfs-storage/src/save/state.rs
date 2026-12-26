@@ -211,6 +211,7 @@ impl<'a> State<'a> {
             pages: resolved,
             pool,
         } = storage.take_carried();
+        let (packs, groups) = storage.reads.take();
         let mut state = Self {
             storage,
             pending: PendingBatch::new(storage.capacities()),
@@ -219,8 +220,8 @@ impl<'a> State<'a> {
             packer: Packer::new(),
             compression: Kept::new(&IDLE_ENCODE)?,
             decode: Kept::new(&IDLE_DECODE)?,
-            groups: GroupCache::new(),
-            packs: crate::encoding::PackCache::new(),
+            groups,
+            packs,
             pool,
             resolved,
             stored_full: Resolved::new(SAVE_PENDING_BASE_BYTES),

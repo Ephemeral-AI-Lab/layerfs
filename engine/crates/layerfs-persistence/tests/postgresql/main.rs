@@ -1,5 +1,6 @@
 mod aborted_commit;
 mod acquisition;
+mod alone_message;
 mod captured_save_fault;
 #[path = "../../../../../core/crates/layerfs-storage/tests/support/chain_counts.rs"]
 mod chain_count_script;
@@ -9,11 +10,13 @@ mod chains;
 mod commit_round_trips;
 mod history_scaling;
 mod identical_ids;
+mod kept_plans;
 mod leaf_ordinals;
 mod own_reads;
 #[path = "../../../../../core/crates/layerfs-storage/tests/support/race_script.rs"]
 mod race_script;
 mod random_races;
+mod range_rows;
 mod reserve_message;
 mod save_flight_fault;
 mod stale_lists;

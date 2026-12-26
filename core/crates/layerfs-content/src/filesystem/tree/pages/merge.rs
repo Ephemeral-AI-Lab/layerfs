@@ -4,10 +4,11 @@
 //! the final partition. A child whose key range holds no change is emitted as the
 //! identity its parent row records, without being read: an update reads the
 //! children its changes reach, the neighbour an underfull one joins, and the
-//! other children of a branch page only when that page splits or is joined. The
-//! new parent's totals are the stored parent's totals less the children that
-//! were read plus what replaced them. Input order is checked once: a duplicate
-//! or unsorted change fails the attempt instead of being normalized.
+//! other children of a branch page only when that page splits or when it and its
+//! neighbour do not fit into one. The new parent's totals are the stored
+//! parent's totals less the children that were read plus what replaced them.
+//! Input order is checked once: a duplicate or unsorted change fails the attempt
+//! instead of being normalized.
 
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::tree::pages::budget::{Budget, Lease};
@@ -153,7 +154,27 @@ impl<'o, 'e, F: Format> Engine<'o, 'e, F> {
         self.node(left).map(Some)
     }
 
-    /// Merges one underfull neighbour pair and re-partitions them together.
+    /// True when all rows of two neighbouring branch pages are filled children
+    /// that one page can hold: joining the two moves rows and splits nothing.
+    fn joins(left: &Page<F::Key, F::Value>, right: &Page<F::Key, F::Value>) -> bool {
+        let rows = left.entries.len() + right.entries.len();
+        let size = super::format::EMPTY_PAGE_BYTES + left.widths + right.widths;
+        let filled = |entry: &Entry<F::Key, F::Value>| {
+            let items = entry
+                .pending
+                .as_ref()
+                .map_or(entry.items, |page| page.entries.len());
+            entry.unread || F::filled(entry.size, items, left.level - 1)
+        };
+        rows <= F::page_items(left.level)
+            && F::fits(size, rows, left.level)
+            && left.entries.iter().chain(&right.entries).all(filled)
+    }
+
+    /// Merges one underfull neighbour pair and re-partitions them together. Two
+    /// branch pages that fit into one are joined under the sum of the totals they
+    /// record: a total that was recorded wrong is carried on and not found here,
+    /// as in a page no change reaches, because their children are not read.
     #[allow(clippy::type_complexity)]
     pub(crate) fn merge(
         &mut self,
@@ -161,8 +182,8 @@ impl<'o, 'e, F: Format> Engine<'o, 'e, F> {
         right: Node<F::Key, F::Value>,
         output: &mut dyn FnMut(&mut Self, Node<F::Key, F::Value>) -> ContentResult<()>,
     ) -> ContentResult<()> {
-        let mut left = self.materialize(left)?;
-        let right = self.materialize(right)?;
+        let mut left = self.open(left)?;
+        let mut right = self.open(right)?;
         if left.level != right.level {
             return Err(ContentError::WrongLogicalRole);
         }
@@ -176,6 +197,24 @@ impl<'o, 'e, F: Format> Engine<'o, 'e, F> {
                 }
             }
         } else {
+            // The joined page's totals are those of the two. Only when their
+            // rows are shared out between pages again must each row carry its
+            // own, for which the children not read so far are read.
+            if !Self::joins(&left, &right) {
+                self.resolve(&mut left)?;
+                self.resolve(&mut right)?;
+            }
+            let carried = match (left.carried, right.carried) {
+                (Some(left), Some(right)) => Some((
+                    left.0
+                        .checked_add(right.0)
+                        .ok_or(ContentError::LengthOverflow)?,
+                    left.1
+                        .checked_add(right.1)
+                        .ok_or(ContentError::LengthOverflow)?,
+                )),
+                (left, right) => left.or(right),
+            };
             let mut page = self.page(left.level)?;
             page.hint = hint;
             let mut pending = None;
@@ -199,6 +238,7 @@ impl<'o, 'e, F: Format> Engine<'o, 'e, F> {
                     output(self, node)?;
                 }
             }
+            page.carried = carried;
             left = page;
         }
         output(self, self.node(left)?)
