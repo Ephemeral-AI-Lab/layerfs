@@ -303,6 +303,9 @@ impl Visibility {
         // A marker may hide an ancestor of the common literal folders.
         // Keep those ancestors, but skip disjoint markers before any lookup.
         let leading = globs.leading();
+        if walk::excluded_prefix(leading.as_deref(), &excluded).is_some() {
+            return Ok(0);
+        }
         let outside = |path: &str| {
             leading
                 .as_deref()

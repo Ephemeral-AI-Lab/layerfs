@@ -232,8 +232,13 @@ every `node_modules` folder and the walk does not enter it. In the long
 answer, `skipped_hidden` counts the remaining matches hidden by
 `project hide-path` across the full query. The count is independent of page
 size and cursor position. The short answer still filters hidden paths but
-skips the count. A cursor can be resumed in either form. Each call uses
-the project's current removal markers.
+skips the count. Both forms skip an excluded literal prefix before
+looking it up. A missing literal prefix in the pattern yields no matches.
+An explicit search `path` that does not exist returns `NotFound`. If a
+required folder cannot be read, the call reports the read error. For
+example, a missing directory page returns `Failed` and a content provider
+failure returns `Unknown`. A cursor can be resumed in either form. Each
+call uses the project's current removal markers.
 See the [Store visibility walk](../../../../engine/crates/layerfs-store-service/src/filesystem/tree/visibility.rs).
 
 ```console

@@ -74,12 +74,46 @@ pub(super) fn agrees(folders: &str, path: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// Every match lies under this literal folder. Check its exclusion
+/// before reading any of its ancestors for either glob walk.
+pub(super) fn excluded_prefix(
+    within: Option<&str>,
+    excluded: &impl Fn(&str) -> bool,
+) -> Option<String> {
+    within
+        .and_then(|folders| folders.strip_suffix('/'))
+        .filter(|folder| !folder.is_empty())
+        .map(|folder| format!("/{folder}"))
+        .filter(|folder| excluded(folder))
+}
+
+/// Validate the resume path without looking up a directory. Even a walk
+/// pruned by an exclusion must reject an out-of-scope or invalid cursor.
+fn resume_names<'p>(
+    start: &str,
+    after: &'p str,
+) -> Result<impl Iterator<Item = Result<PathName, SdkRefusal>> + 'p, SdkRefusal> {
+    let rest = if start == "/" {
+        after.strip_prefix('/')
+    } else if after == start {
+        Some("")
+    } else {
+        after.strip_prefix(start).and_then(|s| s.strip_prefix('/'))
+    }
+    .ok_or_else(|| args::invalid("resume path is outside the query path"))?;
+    Ok(rest.split('/').filter(|s| !s.is_empty()).map(|component| {
+        PathName::new(component).map_err(|_| args::invalid("invalid resume component"))
+    }))
+}
+
 pub struct Walker<'a> {
     /// Directory pages and the inode table's upper pages, read once per walk.
     memo: Memo<'a>,
     snap: &'a root::Snap,
     stack: Vec<Frame>,
-    top: Option<(String, EntryFacts)>,
+    /// The first file or a refusal resolving the literal prefix. A cursor
+    /// can skip the file, but never the refusal.
+    top: Option<Result<(String, EntryFacts), SdkRefusal>>,
     /// Folders every descended folder agrees with, from [`leading`].
     within: Option<String>,
     /// Names a directory page takes at most.
@@ -168,7 +202,7 @@ impl<'a> Walker<'a> {
     ) -> Self {
         let (mut stack, mut top) = (Vec::new(), None);
         if entry.value.kind != InodeKind::Directory {
-            top = Some((path.to_owned(), entry));
+            top = Some(Ok((path.to_owned(), entry)));
         } else {
             match within.as_deref() {
                 None => stack.push(Frame::new(path.to_owned(), entry)),
@@ -176,12 +210,17 @@ impl<'a> Walker<'a> {
                 Some(folders) => {
                     let deeper = format!("/{}", folders.trim_end_matches('/'));
                     let start = if deeper.len() > path.len() {
-                        // A name the lookup refuses cannot be walked into.
-                        root::find(&memo, &snap.tree, &deeper)
-                            .ok()
-                            .flatten()
-                            .filter(|entry| entry.value.kind == InodeKind::Directory)
-                            .map(|entry| (deeper, entry))
+                        match root::find(&memo, &snap.tree, &deeper) {
+                            Ok(found) => found
+                                .filter(|entry| entry.value.kind == InodeKind::Directory)
+                                .map(|entry| (deeper, entry)),
+                            // An impossible literal name matches nothing.
+                            Err(error) if error.code == "InvalidInput" => None,
+                            Err(error) => {
+                                top = Some(Err(error));
+                                None
+                            }
+                        }
                     } else {
                         Some((path.to_owned(), entry))
                     };
@@ -216,7 +255,7 @@ impl<'a> Walker<'a> {
         let Some(after) = after else {
             return Ok(walker);
         };
-        if let Some((ref top_path, _)) = walker.top {
+        if let Some(Ok((ref top_path, _))) = walker.top {
             if !inclusive || top_path != after {
                 walker.top = None;
             }
@@ -225,32 +264,20 @@ impl<'a> Walker<'a> {
         let Some(start_path) = walker.stack.first().map(|frame| frame.path.clone()) else {
             return Ok(walker);
         };
-        let rest = if start_path == "/" {
-            after.strip_prefix('/')
-        } else if after == start_path {
-            Some("")
-        } else {
-            after
-                .strip_prefix(&start_path)
-                .and_then(|s| s.strip_prefix('/'))
-        }
-        .ok_or_else(|| args::invalid("resume path is outside the query path"))?;
-        let components: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
-        let last_idx = components.len().saturating_sub(1);
+        let mut names = resume_names(&start_path, after)?.peekable();
         let mut current = start_path;
-        for (idx, component) in components.iter().enumerate() {
-            let name =
-                PathName::new(component).map_err(|_| args::invalid("invalid resume component"))?;
+        while let Some(name) = names.next() {
+            let name = name?;
             let Some(frame) = walker.stack.last_mut() else {
                 break;
             };
             frame.after = Some(name.clone());
             current = layerfs_content::compare::tree::join(&current, &name);
             let found = root::find(&walker.memo, &snap.tree, &current)?;
-            if idx == last_idx && inclusive {
+            if inclusive && names.peek().is_none() {
                 if let Some(entry) = found {
                     if entry.value.kind != InodeKind::Directory {
-                        walker.top = Some((current, entry));
+                        walker.top = Some(Ok((current, entry)));
                     } else if walker.within.as_deref().is_none_or(|w| agrees(w, &current)) {
                         walker.stack.push(Frame::new(current, entry));
                     }
@@ -281,7 +308,7 @@ impl<'a> Walker<'a> {
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<(String, EntryFacts)>, SdkRefusal> {
         if let Some(top) = self.top.take() {
-            return Ok(Some(top));
+            return top.map(Some);
         }
         while let Some(frame) = self.stack.last_mut() {
             if frame.pending.len() == 0 && !frame.exhausted {
@@ -376,6 +403,19 @@ pub fn walk_excluding_after<'a>(
     excluded: impl Fn(&str) -> bool,
     mut visit: impl FnMut(&str, EntryFacts) -> Result<bool, SdkRefusal>,
 ) -> Result<(), SdkRefusal> {
+    if let Some(prefix) = excluded_prefix(within.as_deref(), &excluded) {
+        if let Some(after) = after {
+            let start = if prefix.len() > path.len() {
+                &prefix
+            } else {
+                path
+            };
+            for name in resume_names(start, after)? {
+                name?;
+            }
+        }
+        return Ok(());
+    }
     let mut walker = Walker::from_entry_after(memo, snap, path, entry, within, after, inclusive)?;
     if wide {
         walker.window = WIDE_DIRECTORY_WINDOW;

@@ -823,3 +823,106 @@ fn a_damaged_folder_page_or_inode_leaf_refuses_the_listing() {
     assert_eq!(refusal.code, "Failed", "{refusal:?}");
     fixture.cleanup();
 }
+
+#[test]
+fn glob_refuses_a_damaged_literal_prefix_even_without_the_hidden_count() {
+    let fixture = Fixture::new("glob-prefix-read", |source| {
+        fs::create_dir_all(source.join("src/sub")).unwrap();
+        for file in ["src/sub/a.rs", "src/sub/b.rs"] {
+            fs::write(source.join(file), "").unwrap();
+        }
+        4
+    });
+    fixture.fork("work");
+    hide(&fixture, "/src/sub/b.rs");
+    let glob = |f: &Fixture, pattern: &str, omit: bool, resume: bool| {
+        let mut args = vec![
+            ("branch", text("work")),
+            ("pattern", text(pattern)),
+            ("omitHiddenCount", SdkValue::Bool(omit)),
+        ];
+        if resume {
+            args.push(("afterPath", text("/src/sub/a.rs")));
+        }
+        f.try_call("file.glob", args)
+    };
+    let pattern = "src/sub/*.rs";
+    for omit in [false, true] {
+        let answer = glob(&fixture, pattern, omit, false).unwrap();
+        assert_eq!(paths(&answer), ["/src/sub/a.rs"]);
+        let absent = glob(&fixture, "missing/sub/*.rs", omit, false).unwrap();
+        assert!(paths(&absent).is_empty());
+        for after in ["/elsewhere/a.rs", "/src/sub/..", "/src/subdir/a.rs"] {
+            let invalid = fixture.try_call(
+                "file.glob",
+                vec![
+                    ("branch", text("work")),
+                    ("pattern", text(pattern)),
+                    ("omitHiddenCount", SdkValue::Bool(omit)),
+                    ("exclude", text("src")),
+                    ("afterPath", text(after)),
+                ],
+            );
+            assert_eq!(invalid.unwrap_err().code, "InvalidInput");
+        }
+    }
+    let folder = {
+        let store = &fixture.service.store;
+        let stack = lookup::project(store, PROJECT).unwrap();
+        let (reader, snap) = root::open(store, &stack, "work").unwrap();
+        let cached = Cached::new(&reader).unwrap();
+        cached
+            .entry(snap.root, "/src")
+            .unwrap()
+            .unwrap()
+            .value
+            .content_root
+    };
+    let host = fixture.close();
+    damage(&host, folder);
+    let fixture = reopen(host);
+    for omit in [false, true] {
+        // A fixed prefix inside an excluded subtree needs no read.
+        for excluded in ["src", "src/sub"] {
+            let skipped = fixture.call(
+                "file.glob",
+                vec![
+                    ("branch", text("work")),
+                    ("pattern", text(pattern)),
+                    ("omitHiddenCount", SdkValue::Bool(omit)),
+                    ("exclude", text(excluded)),
+                ],
+            );
+            assert!(paths(&skipped).is_empty());
+            assert_eq!(skipped.get_int("removed_count"), (!omit).then_some(0));
+        }
+        for resume in [false, true] {
+            let error = glob(&fixture, pattern, omit, resume).unwrap_err();
+            assert_eq!(error.code, "Failed", "{error:?}");
+        }
+    }
+    fixture.cleanup();
+}
+
+#[test]
+fn glob_requires_a_boolean_to_skip_the_hidden_count() {
+    let fixture = Fixture::new("glob-omit-type", |source| {
+        fs::write(source.join("a.rs"), "").unwrap();
+        1
+    });
+    fixture.fork("work");
+    for bad in [SdkValue::Int(1), text("true"), SdkValue::Null] {
+        let error = fixture
+            .try_call(
+                "file.glob",
+                vec![
+                    ("branch", text("work")),
+                    ("pattern", text("*.rs")),
+                    ("omitHiddenCount", bad),
+                ],
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "InvalidInput", "{error:?}");
+    }
+    fixture.cleanup();
+}
