@@ -491,7 +491,7 @@ With more than one pair, a refused pair is named first in the message,
 | Refusal | When | Next |
 | --- | --- | --- |
 | `NotFound` | the old text is not in the file (raised `NoMatch`), or the path is missing | |
-| `InvalidInput` | the old text occurs more than once without `--replace-all` (`matches`, a count); the file is not text or not a file | `fix`: the same edit with `--replace-all` |
+| `InvalidInput` | the old text occurs more than once without `--replace-all` (`matches`, a count); the file is not text or not a file | `fix`: the same edit with `--replace-all`, its `--expected`, `--unchanged-since` and `-m` kept |
 
 ```console
 $ layerfs file edit shop/api agent /docs/a.txt --old-string two --new-string three -m 'edit a'
@@ -526,7 +526,8 @@ Node    await layerfs.file.rm(project, branch, path, { recursive, expected, unch
 | call | writes one call-log line; MCP `work` |
 
 `/` is refused. A folder that is not empty needs `--recursive`
-(`InvalidInput` with a `fix` that adds it); it is then removed depth first,
+(`InvalidInput` with a `fix` that adds it and keeps the call's `--expected`,
+`--unchanged-since` and `-m`); it is then removed depth first,
 one page of entries per level at a time
 ([`change/recursive.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/recursive.rs)).
 

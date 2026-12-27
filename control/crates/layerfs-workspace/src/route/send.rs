@@ -5,8 +5,8 @@
 //! the Sandbox when none runs there (records layout 4).
 use layerfs_home::names::{WorkspaceAt, WorkspaceName, WorkspaceRef};
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::shell_word;
 use layerfs_home::reply::outcome::{refused, with_fix, Outcome};
+use layerfs_home::reply::outcome::{second_name, shell_option, shell_word};
 use layerfs_machine::route::Unreached;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::family::sandbox_of;
@@ -69,14 +69,15 @@ pub struct Mounted {
 /// or reserved is refused `InvalidInput` with a `fix` naming `--name`; the
 /// mount it repeats is of `project` into Sandbox `sandbox`.
 pub fn default_name(project: &str, sandbox: &str, branch: &str) -> Result<WorkspaceName> {
-    let place = format!("--sandbox {}", shell_word(sandbox));
+    let place = || format!("--sandbox {}", shell_word(sandbox));
     default_name_of((project, &place), branch, "")
 }
 
-/// [`default_name`] of a mount at `place` (`--sandbox S` or `--host`)
-/// whose `fix` keeps the options `flag`.
+/// [`default_name`] of a mount at `place` (`--sandbox S`, or `--host` and
+/// its `--path`, made only for a refusal) whose `fix` keeps the options
+/// `flag`.
 fn default_name_of(
-    (project, place): (&str, &str),
+    (project, place): (&str, &dyn Fn() -> String),
     branch: &str,
     flag: &str,
 ) -> Result<WorkspaceName> {
@@ -102,7 +103,8 @@ fn default_name_of(
             format!(
                 "layerfs workspace mount {project} {branch} {place} --name <name>{flag}",
                 project = shell_word(project),
-                branch = shell_word(branch)
+                branch = shell_word(branch),
+                place = place(),
             ),
         )
     })
@@ -222,9 +224,13 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
         true => layerfs_home::names::HOST_ENVIRONMENT,
         false => request.sandbox.as_str(),
     };
-    let place = match request.host {
-        true => "--host".to_owned(),
-        false => format!("--sandbox {}", shell_word(name)),
+    // every suggested mount is at the same place: the Sandbox, or this
+    // host and the `--path` the refused mount gave (#1653); made only for
+    // a refusal
+    let place = || match (request.host, request.path.as_deref()) {
+        (true, Some(path)) => format!("--host --path {}", shell_word(path)),
+        (true, None) => "--host".to_owned(),
+        (false, _) => format!("--sandbox {}", shell_word(name)),
     };
     if branch == "main" {
         // main is the project's line of Layers, not a Branch (#535 terminal pass)
@@ -233,13 +239,18 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
             "main is the project's published line, not a Branch, and is not mounted: fork a Branch from it and mount that",
         );
         // a runnable line (RC-4): fork a Branch no other has the name of
-        // from main, then mount it
+        // from main, then mount it under the name the call gave, when that
+        // is a valid one
         let work = unused_work(&home, events, project);
+        let given = request.name.as_deref();
+        let named = given.filter(|name| WorkspaceName::parse(name).is_ok());
         return Err(with_fix(
             refusal,
             format!(
-                "layerfs branch fork {project} {work} && layerfs workspace mount {project} {work} {place}{flag}",
+                "layerfs branch fork {project} {work} && layerfs workspace mount {project} {work} {place}{named}{flag}",
                 project = shell_word(project),
+                place = place(),
+                named = shell_option("--name", named),
             ),
         ));
     }
@@ -320,24 +331,21 @@ pub fn mount(home: &Path, events: &mut Events<'_>, request: &MountRequest) -> Re
         caller: request.caller.clone(),
     };
     // a daemon that gave no answer in time (one-root §3.4a): the same
-    // mount again is the fix; its message says `--force` closes them
-    let retry = format!(
-        "layerfs workspace mount {project} {branch} {place} --name {named}{flag}",
-        project = shell_word(project),
-        branch = shell_word(branch),
-        named = shell_word(&named)
-    );
+    // mount again is the fix; its message says `--force` closes them. A
+    // taken name: the same mount under another one. Made only for these
+    // refusals.
+    let again = |named: &str| {
+        format!(
+            "layerfs workspace mount {project} {branch} {place} --name {named}{flag}",
+            project = shell_word(project),
+            branch = shell_word(branch),
+            place = place(),
+            named = shell_word(named)
+        )
+    };
     let taken = |refusal: SdkRefusal| match refusal.code.as_str() {
-        "Busy" if refusal.detail.get_bool("unanswered") => with_fix(refusal, retry),
-        "Exists" => with_fix(
-            refusal,
-            format!(
-                "layerfs workspace mount {project} {branch} {place} --name {named}-2{flag}",
-                project = shell_word(project),
-                branch = shell_word(branch),
-                named = shell_word(&named)
-            ),
-        ),
+        "Busy" if refusal.detail.get_bool("unanswered") => with_fix(refusal, again(&named)),
+        "Exists" => with_fix(refusal, again(&second_name(&named))),
         _ => refusal,
     };
     let asked = Asked {

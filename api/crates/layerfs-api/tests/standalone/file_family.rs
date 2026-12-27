@@ -835,6 +835,181 @@ fn a_taken_branch_name_says_so_and_offers_another() {
     std::fs::remove_dir_all(folder).unwrap();
 }
 
+/// The words a shell makes of the fix line `line`: each argument as the
+/// command it runs gets it.
+fn words(line: &str) -> Vec<String> {
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("printf '%s\\0' {line}"))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{line}: {out:?}");
+    let out = String::from_utf8(out.stdout).unwrap();
+    out.split_terminator('\0').map(str::to_owned).collect()
+}
+
+/// A refusal's `fix` is the call again with what the refusal asks for
+/// and every guard and option the call gave, each one shell word (#1653):
+/// `rm --recursive` and `edit --replace-all` keep `--expected`,
+/// `--unchanged-since` and `-m`; `merge --into` keeps `--units`,
+/// `--expected` and `-m`, and the publish of a merge into main (only for
+/// the refusal a publish fixes) its `--expected`. The name offered for a
+/// taken one of 62 or 63 bytes is at most 63 bytes, and a fork takes it.
+#[test]
+fn a_fix_keeps_the_guards_and_options_of_the_call() {
+    let (home, folder) = project();
+    write(&home, "/src/a.txt", t("x\n"));
+    let at = head(&write(&home, "/dup.txt", t("a\na\n")));
+    let message = "it's \"done\"\n$HOME";
+    let guards = [
+        ("expected", t(&at)),
+        ("unchanged_since", t(&at[..12])),
+        ("message", t(message)),
+    ];
+    let kept = [
+        "--expected",
+        at.as_str(),
+        "--unchanged-since",
+        &at[..12],
+        "-m",
+        message,
+    ];
+    let code = |refusal: &SdkRefusal| layerfs_home::reply::outcome::public_code(&refusal.code);
+    let line = |head: &[&str]| -> Vec<String> {
+        let all = head.iter().chain(kept.iter());
+        all.map(|word| (*word).to_owned()).collect()
+    };
+    let mut rm = vec![p(), dev(), ("path", t("/src"))];
+    rm.extend(guards.iter().cloned());
+    let full = refused(&home, "file.rm", &rm);
+    assert_eq!(code(&full), "InvalidInput", "{full:?}");
+    let want = [
+        "layerfs",
+        "file",
+        "rm",
+        "shop/api",
+        "dev",
+        "/src",
+        "--recursive",
+    ];
+    assert_eq!(words(&fix(&full)), line(&want), "{full:?}");
+    let mut edit = vec![
+        p(),
+        dev(),
+        ("path", t("/dup.txt")),
+        ("old_string", t("a")),
+        ("new_string", t("it's b")),
+    ];
+    edit.extend(guards.iter().cloned());
+    let twice = refused(&home, "file.edit", &edit);
+    assert_eq!(code(&twice), "InvalidInput", "{twice:?}");
+    let want = [
+        "layerfs",
+        "file",
+        "edit",
+        "shop/api",
+        "dev",
+        "/dup.txt",
+        "--old-string",
+        "a",
+        "--new-string",
+        "it's b",
+        "--replace-all",
+    ];
+    assert_eq!(words(&fix(&twice)), line(&want), "{twice:?}");
+    // a taken name of 61 to 63 bytes: the one offered is at most 63
+    let main = ok(&home, "branch.get", &[p(), ("branch", t("main"))]);
+    let main = main.get_text("commit").unwrap().to_owned();
+    let units = SdkValue::List(vec![SdkValue::map([
+        ("name", t("it's src")),
+        ("patterns", SdkValue::List(vec![t("/src/**")])),
+    ])]);
+    let names = [
+        ("b".repeat(62), format!("{}-2", "b".repeat(61))),
+        ("c".repeat(63), format!("{}-2", "c".repeat(61))),
+        (
+            format!("{}-2", "d".repeat(61)),
+            format!("{}-3", "d".repeat(61)),
+        ),
+        ("e".repeat(60), format!("{}-2", "e".repeat(60))),
+    ];
+    for (taken, offered) in &names {
+        let fork = [p(), ("name", t(taken)), ("from", t("main"))];
+        ok(&home, "branch.fork", &fork);
+        let mut fork = fork.to_vec();
+        fork.push(("at", t(&main[..12])));
+        let again = refused(&home, "branch.fork", &fork);
+        assert_eq!(code(&again), "Exists", "{again:?}");
+        let offered = offered.as_str();
+        let want = [
+            "layerfs",
+            "branch",
+            "fork",
+            "shop/api",
+            offered,
+            "main",
+            "--at",
+            &main[..12],
+        ];
+        assert_eq!(words(&fix(&again)), want, "{again:?}");
+        let merge = [
+            p(),
+            dev(),
+            ("from", t("main")),
+            ("into", t(taken)),
+            ("units", units.clone()),
+            ("expected", t(&at)),
+            ("message", t(message)),
+        ];
+        let again = refused(&home, "branch.merge", &merge);
+        assert_eq!(code(&again), "Exists", "{again:?}");
+        let got = words(&fix(&again));
+        let want = [
+            "layerfs", "branch", "merge", "shop/api", "dev", "main", "--into", offered,
+        ];
+        assert_eq!(got[..8], want, "{again:?}");
+        assert_eq!(got[8], "--units", "{again:?}");
+        assert_eq!(layerfs_home::json::parse(&got[9]).ok(), Some(units.clone()));
+        assert_eq!(got[10..], ["--expected", at.as_str(), "-m", message]);
+        assert!(offered.len() <= 63, "{offered}");
+        ok(&home, "branch.fork", &[p(), ("name", t(offered))]);
+    }
+    // main moves only by publish, which keeps the head the merge expects
+    let into_main = [
+        p(),
+        ("branch", t("main")),
+        ("from", t("dev")),
+        ("expected", t(&main)),
+    ];
+    let publish = refused(&home, "branch.merge", &into_main);
+    assert_eq!(code(&publish), "InvalidInput", "{publish:?}");
+    let want = [
+        "layerfs",
+        "branch",
+        "publish",
+        "shop/api",
+        "dev",
+        "--expected",
+        main.as_str(),
+    ];
+    assert_eq!(words(&fix(&publish)), want, "{publish:?}");
+    // other refusals of a merge into main offer no publish: units that are
+    // not a list, and main merged into itself
+    for (from, units) in [("dev", t("x")), ("main", SdkValue::List(Vec::new()))] {
+        let merge = [
+            p(),
+            ("branch", t("main")),
+            ("from", t(from)),
+            ("units", units),
+        ];
+        let refusal = refused(&home, "branch.merge", &merge);
+        assert_eq!(code(&refusal), "InvalidInput", "{refusal:?}");
+        assert_eq!(refusal.detail.get_text("fix"), None, "{refusal:?}");
+    }
+    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
 /// `commit.diff --with patch` (conformance R1 F7): every hunk row keeps
 /// `op` and `text` in the short form, a blank line's empty `text` too, and
 /// an added text file answers its lines as `+` hunks.

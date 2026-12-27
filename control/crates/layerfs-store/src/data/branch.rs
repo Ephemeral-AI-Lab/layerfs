@@ -8,6 +8,7 @@ use layerfs_home::reply::cursor;
 use layerfs_home::reply::events::Events;
 use layerfs_home::reply::outcome::failed;
 use layerfs_home::reply::outcome::{refused, with_fix, Outcome};
+use layerfs_home::reply::outcome::{second_name, shell_option, shell_word};
 use layerfs_home::reply::values::shown;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
@@ -212,13 +213,16 @@ pub fn get(home: &Path, events: &mut Events<'_>, request: &BranchGet) -> Outcome
 /// `branch.fork`: a new Branch from a Branch's head or one of its Commits.
 pub fn fork(home: &Path, events: &mut Events<'_>, request: &BranchFork) -> Outcome {
     let (from, at) = (request.from.as_deref(), request.at.as_deref());
-    let again = format!(
-        "layerfs branch fork {} {}-2{}{}",
-        request.project,
-        request.name,
-        from.map(|from| format!(" {from}")).unwrap_or_default(),
-        at.map(|at| format!(" --at {at}")).unwrap_or_default(),
-    );
+    let again = || {
+        format!(
+            "layerfs branch fork {} {}{}{}",
+            shell_word(&request.project),
+            shell_word(&second_name(&request.name)),
+            from.map(|from| format!(" {}", shell_word(from)))
+                .unwrap_or_default(),
+            shell_option("--at", at),
+        )
+    };
     let value = on_project(home, events, &request.project, StoreOp::Fork(request))
         .map_err(|refusal| taken(next_fields(refusal), again))?;
     let take = |key: &str| value.get(key).cloned().unwrap_or_default();
@@ -232,13 +236,17 @@ pub fn fork(home: &Path, events: &mut Events<'_>, request: &BranchFork) -> Outco
 }
 
 /// `refusal`, and when it is a taken name the call again under another
-/// name as its `fix`.
-fn taken(refusal: SdkRefusal, again: String) -> SdkRefusal {
+/// name ([`second_name`]) as its `fix`, made only then.
+fn taken(refusal: SdkRefusal, again: impl FnOnce() -> String) -> SdkRefusal {
     match refusal.code == "NameTaken" {
-        true => with_fix(refusal, again),
+        true => with_fix(refusal, again()),
         false => refusal,
     }
 }
+
+/// How the engine words its refusal of a merge into main without `into`
+/// (`layerfs-store-service` `history/branch.rs`), the one a publish fixes.
+const MAIN_ONLY_BY_PUBLISH: &str = "main moves only by branch publish";
 
 /// The rows of a list, or none.
 fn rows(value: Option<&SdkValue>) -> Vec<SdkValue> {
@@ -248,26 +256,44 @@ fn rows(value: Option<&SdkValue>) -> Vec<SdkValue> {
     }
 }
 
-/// `branch.merge`: `from` merged into `branch`, or into a new Branch.
+/// `branch.merge`: `from` merged into `branch`, or into a new Branch. A
+/// taken `into` is refused with the merge into another name as its `fix`,
+/// and a merge into main with the publish of `from`; each keeps the
+/// options of the call that it takes, and is made only for its refusal
+/// (#1653).
 pub fn merge(home: &Path, events: &mut Events<'_>, request: &BranchMerge) -> Outcome {
-    let again = format!(
-        "layerfs branch merge {} {} {} --into {}-2",
-        request.project,
-        request.branch,
-        request.from,
-        request.into.as_deref().unwrap_or_default(),
-    );
-    // main moves only by publish: publishing `from` is the merge into it
-    let publish = format!(
-        "layerfs branch publish {} {}",
-        request.project, request.from
-    );
+    let (project, expected) = (&request.project, request.expected.as_deref());
+    let again = |into: &str| {
+        let units = request.units.as_ref().map(layerfs_home::json::print);
+        format!(
+            "layerfs branch merge {} {} {} --into {}{}{}{}",
+            shell_word(project),
+            shell_word(&request.branch),
+            shell_word(&request.from),
+            shell_word(&second_name(into)),
+            shell_option("--units", units.as_deref()),
+            shell_option("--expected", expected),
+            shell_option("-m", request.message.as_deref()),
+        )
+    };
+    // main moves only by publish: publishing `from` is the merge into it,
+    // and the head the merge expects of main is the one publish expects
+    let publish = || {
+        format!(
+            "layerfs branch publish {} {}{}",
+            shell_word(project),
+            shell_word(&request.from),
+            shell_option("--expected", expected),
+        )
+    };
     let into_main = request.branch == "main" && request.into.is_none();
     let value =
         on_project(home, events, &request.project, StoreOp::Merge(request)).map_err(|refusal| {
-            match into_main && refusal.code == "InvalidInput" {
-                true => with_fix(next_fields(refusal), publish),
-                false => taken(next_fields(refusal), again),
+            let main_only = refusal.message.starts_with(MAIN_ONLY_BY_PUBLISH);
+            match (into_main && main_only, request.into.as_deref()) {
+                (true, _) => with_fix(next_fields(refusal), publish()),
+                (false, Some(into)) => taken(next_fields(refusal), || again(into)),
+                (false, None) => next_fields(refusal),
             }
         })?;
     let take = |key: &str| value.get(key).cloned().unwrap_or_default();

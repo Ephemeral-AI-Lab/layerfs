@@ -1,7 +1,7 @@
 //! `file.edit`: one text, or every occurrence of it, replaced in a file.
 use super::read::{run, take};
 use super::requests::FileEdit;
-use super::write::{answer, base, of_change, on_main, word};
+use super::write::{answer, base, kept, of_change, on_main, word};
 use layerfs_home::reply::events::Events;
 use layerfs_home::reply::outcome::{with_fix, Outcome};
 use layerfs_protocol::sdk::SdkValue;
@@ -9,7 +9,8 @@ use std::path::Path;
 
 /// `file.edit`: one text, or with `replace_all` every occurrence of it,
 /// replaced in a file, as one Commit. More than one occurrence without
-/// `replace_all` is refused with a `fix` that adds it.
+/// `replace_all` is refused with a `fix` that adds it and keeps the call's
+/// guards and message.
 pub fn edit(home: &Path, events: &mut Events<'_>, request: &FileEdit) -> Outcome {
     let mut args = base(&request.branch, &request.guard);
     let edits = request
@@ -32,12 +33,13 @@ pub fn edit(home: &Path, events: &mut Events<'_>, request: &FileEdit) -> Outcome
             true if request.edits.len() == 1 && !request.replace_all => with_fix(
                 refusal,
                 format!(
-                    "layerfs file edit {} {} {} --old-string {} --new-string {} --replace-all",
+                    "layerfs file edit {} {} {} --old-string {} --new-string {} --replace-all{}",
                     word(&request.project),
                     word(&request.branch),
                     word(&request.path),
                     word(&request.edits[0].0),
                     word(&request.edits[0].1),
+                    kept(&request.guard),
                 ),
             ),
             _ => match request.edits.len() {

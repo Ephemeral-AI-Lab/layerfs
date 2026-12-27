@@ -163,6 +163,36 @@ pub fn shell_word(text: &str) -> String {
     }
 }
 
+/// ` <flag> <word>` of `value` in a fix line, `value` one shell word
+/// ([`shell_word`]); nothing when it is not given.
+pub fn shell_option(flag: &str, value: Option<&str>) -> String {
+    value
+        .map(|value| format!(" {flag} {}", shell_word(value)))
+        .unwrap_or_default()
+}
+
+/// The most bytes a name of the home or a Branch's name takes.
+const NAME_MAX: usize = 63;
+
+/// The name a fix offers for the taken name `name` (a Branch's or a
+/// Workspace's): `name-2`, `name` cut at its end, on a character
+/// boundary, so the whole is at most 63 bytes, the longest such a name may
+/// be; `-3` in place of `-2` when that gives `name` itself. It is a valid
+/// name other than `name`; whether it is free is the next call's to say.
+pub fn second_name(name: &str) -> String {
+    (2_u32..)
+        .map(|n| {
+            let suffix = format!("-{n}");
+            let mut end = name.len().min(NAME_MAX.saturating_sub(suffix.len()));
+            while !name.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}{suffix}", &name[..end])
+        })
+        .find(|offered| offered != name)
+        .unwrap_or_default()
+}
+
 /// `refusal` with one field the caller's next call needs, answered flat
 /// beside `error` and `message`: the head as `commit` on a `Conflict`, the
 /// `op` on a `Busy` or `Unresolved`, the `paths` on a `Dirty`.

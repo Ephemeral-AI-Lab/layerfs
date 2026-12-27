@@ -161,7 +161,7 @@ one short write through the Store's single writer and reads no tree.
 
 | Refusal | When | Next |
 | --- | --- | --- |
-| `Exists` | the name is taken (raised `NameTaken`), a removed Branch's name included until compaction | `fix`: the same fork with `<name>-2` |
+| `Exists` | the name is taken (raised `NameTaken`), a removed Branch's name included until compaction | `fix`: the same fork with `<name>-2`, `<name>` cut so the whole is at most 63 bytes (`-3` when that gives `<name>`) |
 | `InvalidInput` | `name` is `main` (raised `ReservedName`); a prefix that more than one Commit starts with (`matches`) | |
 | `NotFound` | `from` names no Branch or Commit; `--at` is not in `from`'s history | |
 | `Unknown` | the reply was lost | `branch get <project> <name>` says whether it was made; a second fork is `Exists` |
@@ -232,8 +232,8 @@ the final publish holds it.
 | Refusal | When | Next |
 | --- | --- | --- |
 | `Conflict` | conflicting paths: nothing is changed, and `conflicts` lists them (a `/.lww` rule holding a `#` after whitespace, whose note is then part of its pattern, is named in the message and in `lwwComments`); or `branch`'s head is not `--expected`, with `commit` naming the head | merge again from the head |
-| `Exists` | the `--into` name is taken | `fix`: the same merge with `--into <into>-2` |
-| `InvalidInput` | merging into `main` without `--into`; the sides share no history (raised `NoMergeBase`); a bad `--units`; an ambiguous prefix (`matches`) | |
+| `Exists` | the `--into` name is taken | `fix`: the same merge, its `--units`, `--expected` and `-m` kept, with `--into <into>-2`, cut as a fork's is |
+| `InvalidInput` | merging into `main` without `--into`; the sides share no history (raised `NoMergeBase`); a bad `--units`; an ambiguous prefix (`matches`) | into `main` (the refusal "main moves only by branch publish"), `fix`: `layerfs branch publish <project> <from>`, with the merge's `--expected`; the other refusals have no `fix` |
 | `NotFound` | `branch` or `from` is missing | |
 | `Failed` | a Store without merge scratch, or another failure that ran once | |
 
