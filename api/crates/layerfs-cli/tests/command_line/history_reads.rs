@@ -304,7 +304,10 @@ fn empty_added_and_removed_files_round_trip_patch() {
         patch.contains("--- a/existing-newline.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-\n"),
         "{patch}"
     );
-    assert!(patch.contains("--- a/seed.txt\n+++ b/seed.txt\n@@ "), "{patch}");
+    assert!(
+        patch.contains("--- a/seed.txt\n+++ b/seed.txt\n@@ "),
+        "{patch}"
+    );
 
     // Round-trip through `file apply --patch` on a fresh fork from main.
     ok(call(&home, &["branch", "fork", "s/p", "replay", "main"]));
@@ -314,26 +317,42 @@ fn empty_added_and_removed_files_round_trip_patch() {
     ));
     let added_empty = json::parse(&ok(call(
         &home,
-        &["file", "read", "s/p", "replay", "/added-empty.txt", "--json"],
+        &[
+            "file",
+            "read",
+            "s/p",
+            "replay",
+            "/added-empty.txt",
+            "--json",
+        ],
     )))
     .unwrap();
     assert_eq!(added_empty.get_text("text"), Some(""));
-    assert!(
-        !call(&home, &["file", "stat", "s/p", "replay", "/existing-empty.txt"])
-            .status
-            .success()
-    );
+    assert!(!call(
+        &home,
+        &["file", "stat", "s/p", "replay", "/existing-empty.txt"]
+    )
+    .status
+    .success());
     let added_nl = json::parse(&ok(call(
         &home,
-        &["file", "read", "s/p", "replay", "/added-newline.txt", "--json"],
+        &[
+            "file",
+            "read",
+            "s/p",
+            "replay",
+            "/added-newline.txt",
+            "--json",
+        ],
     )))
     .unwrap();
     assert_eq!(added_nl.get_text("text"), Some("\n"));
-    assert!(
-        !call(&home, &["file", "stat", "s/p", "replay", "/existing-newline.txt"])
-            .status
-            .success()
-    );
+    assert!(!call(
+        &home,
+        &["file", "stat", "s/p", "replay", "/existing-newline.txt"]
+    )
+    .status
+    .success());
     let seed = json::parse(&ok(call(
         &home,
         &["file", "read", "s/p", "replay", "/seed.txt", "--json"],
@@ -345,7 +364,9 @@ fn empty_added_and_removed_files_round_trip_patch() {
     ok(call(&home, &["file", "mkdir", "s/p", "dev", "/added-dir"]));
     let detail_out = call(
         &home,
-        &["commit", "diff", "s/p", "dev", "--with", "patch", "--detail"],
+        &[
+            "commit", "diff", "s/p", "dev", "--with", "patch", "--detail",
+        ],
     );
     assert!(detail_out.status.success(), "{}", text(&detail_out.stderr));
     let detail_err = text(&detail_out.stderr);
