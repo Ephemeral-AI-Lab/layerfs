@@ -4,19 +4,21 @@
 
 ## Decision requested
 
-Integrate NFSv3 into the **native Windows LayerFS daemon** to provide read-write
-Workspaces over an existing SQLite Store and stored Branch on local NTFS. A
-user edits through the Windows client, explicitly Commits through the existing
-Workspace control path, and continues using the same Workspace. Keep a read-only
-mode for browsing and diagnostics; it is a milestone, not the final boundary.
+Approve **native Windows NFSv3 as a first-class LayerFS Workspace route**,
+at the same support level as macOS NFS and Linux FUSE for the shared host
+Workspace workflow. The native Windows LayerFS daemon owns the Workspace.
+A user installs the supported product, prepares or opens a local NTFS SQLite
+Store and stored Branch, edits through the Windows client, explicitly Commits
+through the existing Workspace control path, and continues on the same mount.
+Keep read-only as a mode and an early milestone, not the delivery target.
 
 The daemon is required. Omitting it in a feasibility exercise was a test shortcut,
 not a proposed product architecture. This RFC introduces neither a standalone
 export product nor a parallel Workspace control protocol.
 
-Approve the lifecycle and qualification requirements below before choosing
-command syntax or enabling a supported Windows route. This is not a proposal
-to publish file writes directly into a Branch or build a second NFS engine.
+Approve the shared behavior and support obligations below before choosing
+command syntax or enabling the route. This is not a proposal to publish file
+writes directly into a Branch or build a second NFS engine.
 
 ## Existing capability and missing proof
 
@@ -35,35 +37,79 @@ The [Windows WSL2 guide](../../install/windows-wsl2.md),
 [machine support table](../../../control/SUPPORT.json) and existing Unix routes
 remain authoritative until an implementation is accepted and qualified.
 
+## What equal support requires
+
+The [platform baseline](support.md) compares the routes the product has today.
+Equal support is a release obligation for the declared **native Workspace
+route**, not an assertion that every platform has the same kernel, Store kinds,
+or execution backends.
+
+- **Same shared workflow and correctness.** From a clean supported host, use
+  public LayerFS operations to provision or adopt an eligible Store, prepare a
+  project and Branch, and mount and manage Workspaces. Ordinary applications
+  can read and write without Exec registration. Commit, reuse of the mounted
+  Workspace, independent overlapping Workspaces, ordinary and explicit forced
+  unmount, discard and stale-mount recovery keep the applicable outcomes and
+  failure custody of the [shared Workspace calls](../../architecture/api/sdk/workspace.md).
+  Read-only use, detached-only Commit and a single-Workspace restriction are
+  preview limits, not qualification of the full workflow.
+- **Same public delivery and support.** Ship version-matched native artifacts
+  through the ordinary release process. Document install, prerequisites,
+  supported upgrades, public CLI and API reach, diagnostics and refusals in
+  the versioned manual. Declare Windows builds, editions, architectures,
+  Client for NFS baseline and trust boundary in the support matrix. Do not
+  require WSL2, an internal helper or a manually assembled Store for normal
+  use; the existing WSL2 route remains available where documented.
+- **Same qualification and upkeep.** Apply the
+  [release requirements](../../policy/release-policy.md#release-requirements)
+  with the [native Windows gates](validation.md#review-gates) as required
+  evidence. Keep the Windows route in the covering regressions and subsequent
+  release qualification and use the same correctness, security and
+  maintenance standards to triage reports. A failed or unrun required case
+  cannot qualify as equal support. Label narrower previews as such; they do
+  not complete this RFC.
+
 ## Scope
 
 | Area | Proposed boundary |
 | --- | --- |
-| Unit | The native Windows LayerFS daemon owns each Workspace, NFS export, Store connection and mount registration. First qualification covers one independently bound Workspace; this imposes no daemon-wide Workspace cap or bulk tree materialization. |
+| Unit | The native Windows LayerFS daemon owns each Workspace, NFS export, Store access and mount registration. A Workspace binds one stored Branch; multiple admitted Workspaces remain independent. A single-Workspace bring-up does not qualify the supported route. No bulk tree materialization or new total cap. |
 | Modes | Explicit read-write or read-only NFS client admission; report the selected mode at readiness and never silently permit client writes in read-only mode. This policy does not freeze the Workspace, change Store custody or revoke authorized daemon control. |
-| Writes | NFS mutations publish only into that Workspace. Another Workspace sees them only after successful LayerFS publication. Unsupported operations stay explicitly unsupported. |
+| Writes | NFS mutations change only that Workspace. An independently bound reader can see an explicitly published Branch result; a previously bound Workspace does not auto-follow the head. Unsupported operations stay explicitly unsupported. |
 | Commit | An operator-controlled local operation uses the existing engine Commit path. No automatic Commit on NFS flush, application close, drive unmount or process exit. |
-| Control | Reuse daemon-authorized Workspace status, Commit and unmount calls, including explicit discard. Adapt native startup, records, routing and transport; do not create a second control plane or expose publication through NFS. Exact Windows command syntax needs an implementation, not an invented recipe here. |
+| Control | Reuse public Workspace mount/list/status and change reporting, daemon-authorized Commit and unmount including explicit discard, and supported operator diagnostics. Adapt native startup, records, routing and transport; do not create a second control plane or expose publication through NFS. Exact Windows syntax needs an implementation. |
 | Network | IPv4 loopback TCP data; optional daemon-owned TCP+UDP port 111 discovery. No LAN, UDP NFS or system RPC registration. |
-| Storage | Existing private local NTFS SQLite Store, one Windows kernel, Normal profile; separate disposable Workspace backing. |
+| Storage | Public setup and admission of private local NTFS SQLite Stores, under one Windows kernel, Normal profile and separate disposable Workspace backing. Support both a fresh setup and a compatible existing local Store; no new on-disk format. |
 
 Native daemon bootstrap and the minimal control/API/record routing needed to
-reach it are in scope, not optional future work. General native Windows machine,
-worker or Sandbox feature parity is not implied. Do not add PostgreSQL, network
-or cross-kernel SQLite access, NFSv4, Network Lock Manager, Kerberos or POSIX
-compatibility claims as incidental work. Writable files do not establish network
-file-lock semantics.
+reach it are in scope, as are the native Store and Branch setup pieces needed
+for the public workflow. The first-class designation attaches to this route,
+not to every row in the machine support matrix. Native worker/Sandbox execution,
+other Store kinds for this route and wider filesystem or protocol compatibility
+are separate capabilities. Publish a capability matrix that distinguishes
+supported behavior, reviewed gaps and platform-specific mechanisms. Include
+public bindings and host invocation/cancellation modes: ordinary process
+access does not qualify `workspace.exec`. Do not classify a missing common
+capability as platform-specific to pass its gate. Do not claim whole-platform
+parity without evidence. Do not add network or cross-kernel SQLite access,
+LAN NFS, NFSv4, Network Lock Manager or Kerberos as incidental work. Document
+Windows name, case, link, metadata and lock behavior; do not silently weaken
+the common file and Workspace contract.
 
 ## Intended operator workflow
 
-1. Use the Workspace call path to select the existing Store and Branch through
-   owner-controlled records, choose the mode, and admit private scratch. Do not accept Store authority
+1. Install the native product and satisfy the documented Windows client
+   prerequisites. Through public LayerFS operations, prepare or adopt the local
+   Store and create or select the project/Branch. Use the Workspace call path
+   to choose the mode and admit private scratch. Do not accept Store authority
    or a database path from an NFS request.
 2. Start or reach the native daemon; bind the Workspace, protect its base
-   through the mount registration, and start the requested listeners. Publish
-   readiness only when the complete requested route is usable.
-3. Mount with the installed Windows Client for NFS in the ordinary session
-   used by Explorer. LayerFS need not install the feature or issue the mount.
+   through the mount registration, and start the requested listeners. An
+   export ready for attachment is not a mounted Workspace.
+3. Attach through the supported host mount workflow using Windows Client for
+   NFS in the ordinary session used by Explorer. Confirm and track the actual
+   mount before reporting success. LayerFS need not install the OS feature;
+   any required operator steps belong in the public workflow.
 4. Read and edit files. Successful changes are in the live Workspace, not
    automatically in the Branch. Read-only mode refuses changing procedures.
 5. In read-write mode, request status and explicitly Commit. Prepare the client
@@ -72,8 +118,12 @@ file-lock semantics.
    same export usable.
 6. Request normal Workspace unmount through the daemon after qualified client
    preparation/detach. Dirty or uncertain state remains owned on refusal. Use
-   the existing explicit discard choice only to abandon changes. A control
-   caller ending, being cancelled or losing stdin does not unmount its Workspace.
+   explicit discard or an admitted force operation with its documented loss
+   behavior, not an inferred clean result. A control caller ending, being
+   cancelled or losing stdin does not unmount its Workspace.
+7. Keep a second admitted Workspace usable while the first Commits or unmounts.
+   Verify isolation through both Windows client mounts and the Branch reader.
+   Shared listeners or discovery must not turn one unmount into global teardown.
 
 A Branch head advanced elsewhere does not silently replace the live view.
 In either NFS mode, an authorized Workspace Commit follows existing merge and
@@ -129,13 +179,15 @@ protection. NTFS admission must preserve the [one-kernel rule](../../../AGENTS.m
 private ownership, path and sidecar identity, and coordinated writers. Review
 all newly admitted entry points and any new native unsafe boundary separately.
 
-**Private control does not authenticate NFS data.** The proposed anonymous or
-AUTH_SYS data route has no Windows account authentication or encryption. Other
-local processes can reach loopback. Keep export paths and handles confidential,
-but do not present their secrecy as a per-account access check. The initial
-trust model is a host whose local processes are trusted with the exported
-Workspace; release to a hostile multi-user environment requires stronger data
-admission and separate approval. Authorizing Commit alone is insufficient.
+**Private control does not authenticate NFS data.** Loopback and anonymous
+or AUTH_SYS NFS do not authenticate Windows accounts. Qualify private local
+admission for the supported route: other processes must not gain access to an
+ungranted Workspace merely by reaching the listener. The
+[platform baseline](support.md#current-routes-and-evidence) distinguishes
+a private per-mount admission path on macOS from Linux FUSE's default UID gate.
+Prove that the Windows route protects its admission through attachment and
+operation. A trusted-host-only demo with no proven admission is a preview,
+not peer support. Prove account isolation separately if claimed.
 
 **Workspace unmount is not discard.** Qualify client quiescence/flush/detach,
 request admission/draining and final dirty state while the export can receive
@@ -153,8 +205,10 @@ backing. A published Branch and an unknown publication outcome have different
 custody from that scratch. Retain root protection when safe owner death cannot
 be proved; PID disappearance or elapsed time is not a cleanup protocol. Require
 a declared abrupt-exit behavior before a preview, not a fabricated durability
-or automatic-recovery promise. Caller cancellation/EOF or NFS disconnect sends
-no implicit Commit/discard. This is per-Workspace lifecycle integration, not a
+or automatic-recovery promise. The supported route must let an operator
+safely clear stale mounts and records after proven owner death and rebind
+published history. Caller cancellation/EOF or NFS disconnect sends no
+implicit Commit/discard. This is per-Workspace lifecycle integration, not a
 daemon-wide graceful drain or an executor supervisor.
 
 ## Optional discovery and client compatibility
@@ -164,6 +218,11 @@ both `127.0.0.1:111` transports. Answer NULL, GETPORT and DUMP with protocol
 mappings, not export names; advertise MOUNT v3 and NFSv3 over TCP. No SET,
 UNSET or CALLIT. Fail startup if either requested socket conflicts; never take
 over a service or silently change mode. Direct TCP remains usable without it.
+Discovery is a mechanism choice, not a waiver of built-in client support.
+The supported client route must admit independent live Workspace mappings.
+GETPORT cannot choose a TCP port by export name; qualify shared routing or
+another supported attachment design rather than reserving the host for one
+Workspace.
 
 The wire references are [NFSv3/MOUNT](https://www.rfc-editor.org/rfc/rfc1813.html),
 [Portmapper v2, §3](https://www.rfc-editor.org/rfc/rfc1833.html), and
@@ -176,10 +235,11 @@ all Windows releases or universal Explorer semantics.
 
 | Slice | Reviewable result | Required proof |
 | --- | --- | --- |
-| P1. Native daemon and read path | Port daemon startup/control/routing, admit NTFS, bind an existing Branch and serve direct TCP with an explicit read-only mode. | W1 native build/control portion, W2 read-only cases and W6. Useful feasibility evidence, not completion of writable or Windows-client qualification. |
+| P1. Native daemon and read path | Port daemon startup/control/routing, admit NTFS, bind an existing Branch and serve direct TCP with an explicit read-only mode. | W1 native build/control portion, W2 read-only cases and W6. Early qualification, not supported-route completion. |
 | P2. Writable Workspace | Reuse daemon-backed NFS mutations and existing control calls; qualify dirty-unmount custody before offering writable use. | W2, W5 and W7 control/trust cases. Do not ship an edit-only path that cannot safely finish its Workspace lifecycle. |
 | P3. Explicit Commit | Through daemon control: client preparation, existing engine outcomes, base install/refresh and continuing edits. | W3, W4, W5. This completes the essential data-to-history workflow, subject to platform qualification. |
-| P4. Windows client and release | Optional discovery, built-in client checks, trust declaration and Unix non-regression. | W1, W7, W8 and every applicable earlier gate on the public candidate. |
+| P4. Native client and concurrent Workspaces | Built-in client attachment and verified trust boundary, independent overlapping Workspaces and a public Store/Branch setup path. | W1, W6, W7 and W9, with the core workflow repeated through the Windows client. |
+| P5. Supported release and upkeep | Supply the native release artifacts, support inventory, versioned manual and maintenance checks. | W8 and W10, plus every applicable earlier gate on the pinned release candidate. |
 
 The [acceptance plan](validation.md#review-gates) defines these gates. Build
 before running scoped tests; follow the existing bounded test procedure. No
@@ -187,23 +247,28 @@ runtime test or compatibility claim is supplied by this documentation change.
 
 ## Decisions for reviewers
 
-- **D1 — Goal:** accept read-write plus explicit Commit as the target, with
-  read-only as a mode and milestone rather than the endpoint?
+- **D1 — Support level:** accept the first-class native Workspace route and
+  its shared workflow, release and upkeep obligations? Preview restrictions
+  are milestones only.
 - **D2 — Daemon integration:** which native bootstrap, control transport and
-  record/Workspace routing changes carry the existing calls on Windows? The
-  daemon requirement is fixed; unrelated worker/Sandbox parity is separate.
+  record/Workspace routing changes carry the existing calls on Windows, and
+  which public operations provide eligible Store/Branch setup? Daemon ownership
+  is fixed; no standalone export is an alternative.
 - **D3 — Client boundary:** what proves capture preparation and post-install
-  visibility, and is a detached-client-only preview useful while that is built?
+  visibility on the same mount? A detached-client preview is not that proof.
 - **D4 — Safe finish:** what client/admission proof makes normal Workspace
   unmount safe, while keeping explicit discard, caller cancellation and abrupt
   daemon death distinct? No daemon-wide graceful drain is proposed.
-- **D5 — Trust and storage:** approve local trusted-process access and the exact
-  NTFS/unsafe scope, or require stronger data admission before enabling writes?
-- **D6 — Qualification:** which Windows edition/client baseline is promised, and
-  should direct TCP land before optional discovery? How does the daemon own the
-  advertised mapping without one Workspace unmount affecting another export?
+- **D5 — Trust and storage:** what protects an ungranted Workspace through
+  Windows client attachment and operation, which limits must be disclosed,
+  and what are the exact NTFS and native unsafe boundaries?
+- **D6 — Attachment:** how does the daemon map the declared Windows client
+  to independently owned Workspaces without one unmount interrupting another?
+- **D7 — Release ownership:** which Windows/architecture/client rows and
+  upgrade paths will the versioned manual claim, and who runs the native and
+  shared-route regressions before acceptance and on later releases?
 
 Keeping WSL2 alone avoids a native support surface but misses the native edit
-goal. Shipping only read-only browsing is smaller but cannot satisfy it. A full
-native machine or an unrelated protocol would add a different product decision;
-neither is a prerequisite for reusing the existing writable NFS engine.
+goal. Shipping only read-only browsing could be a preview but cannot satisfy
+peer support. Reuse the existing writable NFS engine; do not require an unrelated
+protocol or claim support for a native machine/Sandbox that has not been qualified.

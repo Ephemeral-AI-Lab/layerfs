@@ -15,8 +15,8 @@ Workspace, Store access and mount registration.
    Workspace in [`Mounted`][mounted]. Reuse the [`MountServices`][ports]
    contract in the native Windows daemon, with a live mount registration.
    Keep the serving path demand-loaded.
-2. For the read-only milestone, supply a fresh single-component path and set `read_only: true` before
-   serving requests. [MOUNT v3][mount] already checks the path,
+2. For the read-only milestone, supply a fresh single-component path and set
+   `read_only: true` before serving requests. [MOUNT v3][mount] checks the path,
    ignoring trailing slashes, and returns empty DUMP and EXPORT lists.
    Keep the path out of diagnostics. A caller that knows it can request
    the root handle. Loopback and AUTH_SYS provide no account isolation.
@@ -50,8 +50,9 @@ server's MNT, LOOKUP and READ counters separately for the two runs. A drive
 letter or cached read alone cannot establish which server answered. This
 sequence does not exercise macOS client mounting.
 
-Read-only is an early milestone. The RFC targets writable Workspaces;
-concurrent drive mappings are separate from the first qualification.
+Read-only is an early milestone. This exercise does not qualify the
+[supported route](RFC.md#what-equal-support-requires), which needs the
+writable lifecycle and independent overlapping Windows Workspaces.
 
 - **Writable Workspace.** The [NFS COMMIT procedure][commit] reports the
   write verifier. It does not publish a LayerFS Commit. Qualify client
@@ -60,8 +61,10 @@ concurrent drive mappings are separate from the first qualification.
 - **Concurrent drives.** GETPORT specifies a program, version and transport.
   It carries no export path. Two exports on the same address cannot select
   different ports by share name in that query. Define how discovery,
-  handle ownership and independent shutdown work before testing two
-  simultaneous mappings. Unmapping one must leave the other usable.
+  handle ownership and independent shutdown work. The
+  [release gate](validation.md#review-gates) needs simultaneous mappings;
+  unmapping one must leave the other usable. This is an integration requirement,
+  not evidence that the existing one-export server already provides it.
 
 [server]: ../../../engine/crates/layerfs-nfs/src/server.rs
 [attach]: ../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs

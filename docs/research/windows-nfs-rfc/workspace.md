@@ -2,9 +2,11 @@
 
 > **Status:** Proposal for review; no target release selected. Not a released product contract.
 
-The target is one native Windows NFSv3 Workspace on one existing stored
-Branch in a private local NTFS SQLite Store. The current implementation
-cited here is `cdf1350d20946e99c19ad807dd46ba016e0c7b09`; its
+Each native Windows NFSv3 Workspace binds a stored Branch in a private local
+NTFS SQLite Store. The [first-class route](RFC.md#what-equal-support-requires)
+must qualify independent overlapping Workspaces, not just one mounted view.
+The current Unix implementation cited here is
+`cdf1350d20946e99c19ad807dd46ba016e0c7b09`; its
 [kernel routes](../../architecture/engine/kernel-routes/README.md#picture)
 do not include native Windows. This is not a command recipe.
 
@@ -21,8 +23,10 @@ Use the existing [Workspace API](../../architecture/api/sdk/workspace.md#workspa
 daemon registry and [authenticated control channel](../../architecture/engine/bridge/README.md)
 for mount, status, Commit and unmount. Windows daemon startup, secure
 control transport, record ownership and enough native routing to reach the
-owning daemon are in scope. No standalone exporter or parallel control
-protocol. General Windows machine, worker and Sandbox parity is not implied.
+owning daemon are in scope. The public route also covers Store/Branch setup,
+Workspace listing, change reporting and diagnostics; a private seeded fixture
+is not the operator path. No standalone exporter or parallel control protocol.
+This contract does not qualify native worker or Sandbox execution.
 
 Select **read/write** or **read-only** explicitly before readiness and make
 the intended mode explicit in the client workflow. The export enforces its
@@ -163,4 +167,10 @@ and leftover backing is not a resumable Workspace.
   stop, explicit discard and interrupted cleanup. The current [owner token](../../../engine/crates/layerfs-store-service/src/history/gc_admission.rs#L214-L238)
   fallback is PID plus unknown boot. Until Windows can prove a holder gone
   without PID-reuse ambiguity, retain it and report reclamation may be blocked.
-  See the [acceptance plan](validation.md) for the full evidence gates.
+- Prove two client-visible Workspaces remain independent in registration,
+  handle routing, file view and request draining. Commit or close one while
+  the other remains mounted and usable. Check behavior with the declared
+  client discovery path; shared endpoints are not shared Workspace custody.
+
+See the [acceptance plan](validation.md) for these gates and the separate
+public artifact, upgrade and regression checks.
