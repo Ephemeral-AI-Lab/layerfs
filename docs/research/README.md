@@ -19,6 +19,7 @@ here is supporting context.
 - [Agent guide history](history/agents-guides/README.md): status text moved out of the agent guides (2026-11-16)
 
 - [LayerFS vs Btrfs on 157 snapshots](layerfs-vs-btrfs-157/REPORT.md): why Btrfs used more space in the 1.0.0 dsh-dedup comparison
+- [Windows NFSv3 Branch export RFC](windows-nfs-rfc/README.md): proposed native read-only loopback route, experiment observations and acceptance gates
 
 The AgentFS study, the vision paper, the V2 and V3 history, the extent
 normalization analysis and the 0.1.6 sandbox snapshot review were removed
