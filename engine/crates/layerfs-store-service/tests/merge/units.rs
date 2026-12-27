@@ -2066,3 +2066,196 @@ fn units_that_decide_nothing_keep_the_merged_tree_and_stamp() {
     assert!(!outside(&merged, "/nm").is_empty());
     fixture.cleanup();
 }
+
+// The unit selects just one file in each swapped directory. The second
+// winner has the moved bytes unchanged, not the old bytes at that path.
+fn swapped_parents(with_lww: bool) {
+    let f = Fixture::new(
+        if with_lww {
+            "f057-leaf-lww"
+        } else {
+            "f057-leaf"
+        },
+        |src| {
+            for i in 0..2 {
+                fs::create_dir(src.join(format!("d{i}"))).unwrap();
+                for j in 0..2 {
+                    fs::write(src.join(format!("d{i}/f{j}")), format!("base-{i}-{j}")).unwrap();
+                }
+            }
+            if with_lww {
+                fs::write(src.join(".lww"), "*\n").unwrap();
+            }
+            6 + usize::from(with_lww)
+        },
+    );
+    let swap = |side: &str| {
+        vec![
+            mv("/d0", "/hold"),
+            mv("/d1", "/d0"),
+            mv("/hold", "/d1"),
+            write("/clock0", side),
+            write("/clock1", side),
+        ]
+    };
+    let mut left = swap("l");
+    left.extend([write("/d0/f0", "a0"), write("/d1/f0", "a1")]);
+    sides(&f, ("l", left), ("r", swap("r")));
+    f.apply("l", vec![write("/clock0", "left wins")]);
+    f.apply("r", vec![write("/clock1", "right wins")]);
+    let rules = SdkValue::List(vec![
+        group("g0", &["/d0/f0", "/clock0"]),
+        group("g1", &["/d1/f0", "/clock1"]),
+    ]);
+    for (name, branch, with, first, second) in [
+        ("lr", "l", "r", "ours", "theirs"),
+        ("rl", "r", "l", "theirs", "ours"),
+    ] {
+        let reply = f.call(
+            "branch.merge",
+            vec![
+                ("branch", text(branch)),
+                ("with", text(with)),
+                ("name", text(name)),
+                ("units", rules.clone()),
+            ],
+        );
+        assert_eq!(units_of(&reply)[0].get_text("kept"), Some(first));
+        assert_eq!(units_of(&reply)[1].get_text("kept"), Some(second));
+        for (path, expected) in [
+            ("/d0/f0", "a0"),
+            ("/d1/f0", "base-0-0"),
+            ("/d0/f1", "base-1-1"),
+            ("/d1/f1", "base-0-1"),
+        ] {
+            assert_eq!(read(&f, name, path).as_deref(), Some(expected), "{path}");
+        }
+        assert_eq!(reply.get("lww"), Some(&bare(&[])));
+    }
+    f.cleanup();
+}
+
+#[test]
+fn agreed_moves_keep_leaf_choices() {
+    swapped_parents(false);
+}
+
+#[test]
+fn agreed_moves_keep_leaf_choices_before_lww() {
+    swapped_parents(true);
+}
+
+// Both names must still refer to one inode, including when an alias is
+// outside the moved directory.
+fn moved_alias(with_lww: bool, outside: bool) {
+    let label = match (with_lww, outside) {
+        (true, true) => "f057-alias-out",
+        (true, false) => "f057-alias-lww",
+        _ => "f057-alias",
+    };
+    let alias = if outside { "/alias" } else { "/dst/alias" };
+    let f = Fixture::new(label, |src| {
+        fs::create_dir(src.join("src")).unwrap();
+        fs::write(src.join("src/f0"), "base").unwrap();
+        fs::hard_link(
+            src.join("src/f0"),
+            src.join(if outside { "alias" } else { "src/alias" }),
+        )
+        .unwrap();
+        if with_lww {
+            fs::write(src.join(".lww"), "*\n").unwrap();
+        }
+        3 + usize::from(with_lww)
+    });
+    let edits = |bytes: &str| {
+        vec![
+            mv("/src", "/dst"),
+            write("/dst/f0", bytes),
+            write("/marker", bytes),
+        ]
+    };
+    sides(&f, ("l", edits("left")), ("r", edits("right")));
+    f.apply("l", vec![write("/marker", "latest")]);
+    let rules = SdkValue::List(vec![group("all", &["/src", "/dst", "/marker"])]);
+    for (name, branch, with, winner) in [("lr", "l", "r", "ours"), ("rl", "r", "l", "theirs")] {
+        let reply = f.call(
+            "branch.merge",
+            vec![
+                ("branch", text(branch)),
+                ("with", text(with)),
+                ("name", text(name)),
+                ("units", rules.clone()),
+            ],
+        );
+        assert_eq!(units_of(&reply)[0].get_text("kept"), Some(winner));
+        let inode = |path| {
+            let stat = f.call(
+                "file.stat",
+                vec![("branch", text(name)), ("path", text(path))],
+            );
+            int(&stat, "inode")
+        };
+        assert_eq!(read(&f, name, "/dst/f0").as_deref(), Some("left"));
+        assert_eq!(read(&f, name, alias).as_deref(), Some("left"));
+        assert_eq!(inode("/dst/f0"), inode(alias));
+        let tree = view(&f, reply.get_text("root").unwrap());
+        assert!(under(&tree, "/src").is_empty(), "{tree:?}");
+        assert_eq!(reply.get("lww"), Some(&bare(&[])));
+    }
+    f.cleanup();
+}
+
+#[test]
+fn agreed_moves_keep_both_link_names() {
+    moved_alias(false, false);
+}
+
+#[test]
+fn agreed_moves_keep_both_link_names_before_lww() {
+    moved_alias(true, false);
+}
+
+#[test]
+fn agreed_moves_keep_the_link_outside_the_directory() {
+    moved_alias(true, true);
+}
+
+#[test]
+fn overlapping_file_cycles_still_revert_by_name() {
+    let f = Fixture::new("f057-files-cycle", |src| {
+        for name in ["a", "b", "c"] {
+            fs::write(src.join(name), name).unwrap();
+        }
+        3
+    });
+    let mut left = vec![
+        mv("/a", "/tmp"),
+        mv("/b", "/a"),
+        mv("/c", "/b"),
+        mv("/tmp", "/c"),
+    ];
+    let mut right = vec![mv("/b", "/tmp"), mv("/c", "/b"), mv("/tmp", "/c")];
+    left.extend([write("/a", "lb"), write("/b", "lc"), write("/c", "la")]);
+    right.extend([write("/a", "ra"), write("/b", "rc"), write("/c", "rb")]);
+    sides(&f, ("l", left), ("r", right));
+    for (name, branch, with, winner) in [("lr", "l", "r", "theirs"), ("rl", "r", "l", "ours")] {
+        let reply = f.call(
+            "branch.merge",
+            vec![
+                ("branch", text(branch)),
+                ("with", text(with)),
+                ("name", text(name)),
+                ("units", bare(&["/a", "/b", "/c"])),
+            ],
+        );
+        assert_eq!(units_of(&reply).len(), 3);
+        for unit in units_of(&reply) {
+            assert_eq!(unit.get_text("kept"), Some(winner));
+        }
+        for (path, expected) in [("/a", "ra"), ("/b", "rc"), ("/c", "rb")] {
+            assert_eq!(read(&f, name, path).as_deref(), Some(expected));
+        }
+        assert_eq!(reply.get("lww"), Some(&bare(&[])));
+    }
+    f.cleanup();
+}

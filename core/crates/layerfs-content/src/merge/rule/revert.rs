@@ -115,6 +115,8 @@ enum Kept {
 struct Frame {
     path: String,
     listing: Listing,
+    /// Both sides moved this directory here with the same name bindings.
+    common_move: bool,
     /// Whether a surviving change below needs this directory.
     kept: Kept,
     out: ChangeWriter,
@@ -260,6 +262,7 @@ pub fn revert_units_with_peer(
     let mut frames = vec![Frame {
         path: "/".to_owned(),
         listing: Listing::Outside,
+        common_move: false,
         kept: Kept::Outside,
         out: ChangeWriter::new(side.root_serial()),
     }];
@@ -300,6 +303,18 @@ pub fn revert_units_with_peer(
                 }
             }
         }
+        // A common directory serial can still have two different listings.
+        let common = if let Some(dir) =
+            s.filter(|e| moves && peer.directories.removed && relinked && is_directory(Some(*e)))
+        {
+            revert
+                .resolver
+                .entry(PEER, path)?
+                .filter(|e| e.serial == dir.serial)
+                .map(|e| e.value.content_root == dir.value.content_root)
+        } else {
+            None
+        };
         let Some(unit) = lost else {
             // An ordinary deletion takes its time from its parent. Restore
             // the other metadata once, keeping that time for all siblings.
@@ -324,21 +339,16 @@ pub fn revert_units_with_peer(
                 }
             }
             if let Some(s) = s.filter(|s| is_directory(Some(*s))) {
-                // A retained name must not follow its directory to a
-                // different path during ordinary serial-based merge.
-                // If both sides moved it here, reverting the losing move
-                // can delete the whole directory, including selected edits.
+                // A retained name must not follow its directory elsewhere.
                 let split = moves
-                    && b.map(|e| e.serial) != Some(s.serial)
+                    && relinked
                     && (matches!(parent.listing, Listing::Split)
                         || spill.get(UNIT_MOVE, single(s.serial))?.is_some()
                         || (won
                             && revert.resolver.value(BASE, s.serial)?.is_some()
-                            && (revert
-                                .resolver
-                                .entry(PEER, path)?
-                                .is_some_and(|entry| entry.serial == s.serial)
-                                || revert
+                            && match common {
+                                Some(same) => !same,
+                                None => revert
                                     .required_directory(
                                         reader,
                                         &spill,
@@ -346,7 +356,8 @@ pub fn revert_units_with_peer(
                                         path,
                                         peer_kept,
                                     )?
-                                    .is_some())));
+                                    .is_some(),
+                            }));
                 let (serial, listing) = if split {
                     let serial = revert.fresh_serial(&changes, fresh)?;
                     changes.fresh(serial)?;
@@ -360,6 +371,7 @@ pub fn revert_units_with_peer(
                 frames.push(Frame {
                     path: path.clone(),
                     listing,
+                    common_move: !split && common == Some(true),
                     kept,
                     out: ChangeWriter::new(serial),
                 });
@@ -376,11 +388,9 @@ pub fn revert_units_with_peer(
                 {
                     revert.checks.conflict(path, ConflictKind::Type)?;
                 }
-                // A losing revert can drop the peer's copy of the same
-                // move, or reset its serial while undoing a swap. Keep
-                // the selected bytes separate in both cases. A serial
-                // still under a different name can be a genuine link.
+                // A common move keeps the child on its original inode.
                 let moved = member.is_some()
+                    && !parent.common_move
                     && (won || parent.kept != Kept::Outside)
                     && file.value.namespace_ref_count == 1
                     && relinked
@@ -436,6 +446,7 @@ pub fn revert_units_with_peer(
                         };
                         frames.push(Frame {
                             path: path.clone(),
+                            common_move: false,
                             listing: Listing::Missing {
                                 required,
                                 serial,
@@ -464,6 +475,18 @@ pub fn revert_units_with_peer(
             }
             continue;
         };
+        // Keep the agreed location and restore the value from the
+        // original inode. The old occupant of this path may belong to
+        // a different unit. Direct file swaps still revert by name.
+        let common_move = common == Some(true);
+        let child = parent.common_move && relinked && !is_directory(*s);
+        let mut base = *b;
+        if let Some(entry) = s.filter(|_| common_move || child) {
+            if let Some(value) = revert.resolver.value(BASE, entry.serial)? {
+                base = Some(EntryFacts { value, ..entry });
+            }
+        }
+        let b = &base;
         let absent = b.is_some()
             && peer.root != input.side
             && (s.is_none() || !is_directory(*b))
@@ -508,6 +531,7 @@ pub fn revert_units_with_peer(
                 };
                 frames.push(Frame {
                     path: path.clone(),
+                    common_move: false,
                     listing: Listing::Conditional {
                         dir,
                         fresh: replacement,
@@ -584,6 +608,7 @@ pub fn revert_units_with_peer(
         frames.push(Frame {
             path: path.clone(),
             listing,
+            common_move,
             kept: Kept::Empty,
             out: ChangeWriter::new(serial),
         });
@@ -704,8 +729,7 @@ struct Revert<'r, 'records> {
     resolver: Resolver<'r>,
     cross_links: Vec<u64>,
     checks: &'r mut UnitChecks<'records>,
-    // A restored serial bound elsewhere is a cross link only when the
-    // reverted tree binds it more often than the base does.
+    // Restored serials count as cross links only above their base link count.
     moved: Vec<(usize, u64, u64)>,
 }
 
