@@ -241,15 +241,27 @@ fn equal_bindings_in_different_inode_scopes_can_have_different_kinds() {
     file.bind(1, "dist", 2);
     let a = directory.build_in(13);
     let b = file.build_in(14);
-    let client = Arc::new(CanonicalClient::new(Arc::new(a.store), CACHE));
+    let cache = Arc::new(layerfs_vfs::CanonicalCache::new(CACHE));
+    let client = Arc::new(CanonicalClient::with_cache(
+        Arc::new(a.store),
+        None,
+        cache.clone(),
+    ));
     let first = layerfs_vfs::BaseView::open(client.clone(), a.root, a.scope).unwrap();
     let second = layerfs_vfs::BaseView::open(client, b.root, b.scope).unwrap();
     let left = first.stat(1).unwrap().value;
     let right = second.stat(1).unwrap().value;
     assert_eq!(left.content_root, right.content_root);
     assert_eq!(first.subdirs(left), Ok(1));
+    let memory = Arc::new(CanonicalClient::resident(cache.clone()));
+    let other = second.with_client(memory.clone());
+    assert_eq!(other.subdirs(right), Err(NOT_REMEMBERED));
     assert_eq!(second.subdirs(right), Ok(0));
     assert_eq!(first.subdirs(left), Ok(1));
+    assert_eq!(other.subdirs(right), Ok(0));
+    assert_eq!(first.with_client(memory).subdirs(left), Ok(1));
+    let work = cache.diagnostics().unwrap();
+    assert_eq!((work.directory_counts, work.directory_count_scans), (2, 2));
 }
 
 #[test]
@@ -744,6 +756,35 @@ fn remembered_counts_are_bounded_and_an_evicted_one_is_derived_again() {
         (work().directory_counts, work().directory_count_scans),
         (DIRECTORY_COUNT_CAPACITY, capacity + 5)
     );
+
+    // d00004 is now oldest. Touch it, then reuse a slot for the same
+    // bindings in another scope, where FILE names a directory instead.
+    let mut plan = Plan::new();
+    plan.directory(1);
+    plan.directory(FILE);
+    plan.bind(1, "f00004", FILE);
+    let peer = plan.build_in(14);
+    let client = Arc::new(CanonicalClient::with_cache(
+        Arc::new(peer.store),
+        None,
+        b.cache.clone(),
+    ));
+    let other = layerfs_vfs::BaseView::open(client, peer.root, peer.scope).unwrap();
+    let value = other.inode(1).unwrap().value;
+    assert_eq!(
+        value.content_root,
+        base.inode(104).unwrap().value.content_root
+    );
+    derive(4);
+    assert_eq!(other.subdirs(value), Ok(1));
+    derive(4);
+    assert_eq!(other.subdirs(value), Ok(1));
+    assert_eq!(
+        (work().directory_counts, work().directory_count_scans),
+        (DIRECTORY_COUNT_CAPACITY, capacity + 6)
+    );
+    derive(5);
+    assert_eq!(work().directory_count_scans, capacity + 7);
     b.overlay.kernel_forget(mount, 100, 1).unwrap();
     b.overlay.revoke_kernel_mount(mount).unwrap();
 }

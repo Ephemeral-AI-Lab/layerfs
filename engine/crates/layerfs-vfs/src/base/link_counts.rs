@@ -14,15 +14,16 @@ use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::object::Recency;
 use layerfs_content::AuthenticatedObjects;
 use layerfs_content::{ContentError, ContentResult, ObjectId};
-use std::collections::BTreeMap;
+use std::hash::{BuildHasher, RandomState};
 
 /// Remembered counts. A fixed number of entries for the whole daemon, shared
 /// by every Workspace through the canonical cache owner: it does not grow
-/// with directories, files or mutations. One entry is 148 logical bytes. The
-/// 64-byte key occurs in both the map and the order of use. Its count,
-/// position and two links add 20 bytes, giving 2,424,832 at capacity. This is
-/// accounting of the stored values, not a measured allocation.
+/// with directories, files or mutations. At capacity each 80-byte count has
+/// two bytes of bucket heads and ten of recency (slot and two links), or
+/// 1,507,328 logical bytes in all, excluding padding and allocation overhead.
 pub const DIRECTORY_COUNT_CAPACITY: usize = 16_384;
+const END: u16 = u16::MAX;
+const _: () = assert!(DIRECTORY_COUNT_CAPACITY <= END as usize);
 /// Changed directories one Commit remembers counts for, one inode demand.
 pub(crate) const REMEMBERED_DIRECTORIES: usize = 256;
 /// Bindings whose kinds a derivation resolves together.
@@ -37,41 +38,96 @@ const NOT_REMEMBERED: ContentError = ContentError::ProviderFailure {
 
 pub(crate) type CountKey = (InodeScope, ObjectId);
 
-/// Least-recently-used counts by scope and directory content root. Eviction loses a remembered
-/// answer and nothing else: the next demand derives it again.
+/// A slot never moves. Only its place in the order of use can change.
+struct Count {
+    key: CountKey,
+    count: u64,
+    place: u32,
+    bucket: u16,
+    next: u16,
+}
+
+/// The index and the order of use name slots, keeping the full key only once.
+/// Eviction reuses the oldest slot and loses only a derivable answer.
 #[derive(Default)]
 pub(crate) struct DirectoryCounts {
-    /// Each count and its place in `order`.
-    counts: BTreeMap<CountKey, (u64, u32)>,
-    order: Recency<CountKey>,
+    hash: RandomState,
+    heads: Vec<u16>,
+    slots: Vec<Count>,
+    order: Recency<u16>,
 }
 impl DirectoryCounts {
-    pub(crate) fn get(&mut self, root: CountKey) -> Option<u64> {
-        let (count, place) = self.counts.get(&root)?;
-        self.order.touch(*place);
-        Some(*count)
+    fn bucket(&self, key: &CountKey) -> u16 {
+        let hash = self.hash.hash_one((key.0.object(), key.1));
+        (hash as usize % DIRECTORY_COUNT_CAPACITY) as u16
     }
-    pub(crate) fn insert(&mut self, root: CountKey, count: u64) {
-        if let Some((kept, place)) = self.counts.get_mut(&root) {
-            *kept = count;
-            self.order.touch(*place);
+
+    /// A bucket selects candidates only. Both identities must match on
+    /// every hit, including updates of a count supplied by a Commit.
+    fn find(&mut self, bucket: u16, key: &CountKey) -> Option<u16> {
+        let mut slot = *self.heads.get(bucket as usize)?;
+        while slot != END {
+            let entry = &self.slots[slot as usize];
+            if entry.key == *key {
+                self.order.touch(entry.place);
+                return Some(slot);
+            }
+            slot = entry.next;
+        }
+        None
+    }
+
+    pub(crate) fn get(&mut self, key: CountKey) -> Option<u64> {
+        let slot = self.find(self.bucket(&key), &key)?;
+        Some(self.slots[slot as usize].count)
+    }
+
+    pub(crate) fn insert(&mut self, key: CountKey, count: u64) {
+        let bucket = self.bucket(&key);
+        if let Some(slot) = self.find(bucket, &key) {
+            self.slots[slot as usize].count = count;
             return;
         }
-        while self.counts.len() >= DIRECTORY_COUNT_CAPACITY {
-            let moved = |root, to| {
-                if let Some((_, place)) = self.counts.get_mut(&root) {
-                    *place = to;
-                }
-            };
-            let Some(oldest) = self.order.pop_oldest(moved) else {
-                break;
-            };
-            self.counts.remove(&oldest);
+        if self.heads.is_empty() {
+            self.heads.resize(DIRECTORY_COUNT_CAPACITY, END);
         }
-        self.counts.insert(root, (count, self.order.add(root)));
+        let full = self.slots.len() == DIRECTORY_COUNT_CAPACITY;
+        let slot = if full {
+            self.evict()
+        } else {
+            self.slots.len() as u16
+        };
+        // Read the head after eviction: the victim may be in this bucket.
+        let entry = Count {
+            key,
+            count,
+            place: self.order.add(slot),
+            bucket,
+            next: self.heads[bucket as usize],
+        };
+        if full {
+            self.slots[slot as usize] = entry;
+        } else {
+            self.slots.push(entry);
+        }
+        self.heads[bucket as usize] = slot;
     }
+
+    fn evict(&mut self) -> u16 {
+        let moved = |slot: u16, to| self.slots[slot as usize].place = to;
+        let slot = self.order.pop_oldest(moved).expect("full count cache");
+        let Count { bucket, next, .. } = self.slots[slot as usize];
+        let mut link = &mut self.heads[bucket as usize];
+        while *link != slot {
+            let current = *link;
+            link = &mut self.slots[current as usize].next;
+        }
+        *link = next;
+        slot
+    }
+
     pub(crate) fn len(&self) -> usize {
-        self.counts.len()
+        self.slots.len()
     }
 }
 impl BaseView {

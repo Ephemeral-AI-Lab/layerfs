@@ -17,7 +17,7 @@ use std::{
 
 pub(crate) struct State {
     pub(crate) cache: Cache,
-    /// Derived child-directory counts of base directories, by content root.
+    /// Derived child-directory counts by inode scope and directory content root.
     pub(crate) counts: crate::base::link_counts::DirectoryCounts,
     pub(crate) work: crate::ClientWork,
     /// Sequential read streams its clients follow, for read-ahead.
