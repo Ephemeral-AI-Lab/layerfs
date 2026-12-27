@@ -84,6 +84,25 @@ to free a port, or delete unknown locks, sidecars or backing files.
    failed client read. Record what can be lost, what stays protected and which
    operations remain refused while custody is unresolved.
 
+### Abrupt loss around unmount (W5 and W6)
+
+Use separate private fixtures for each position below. Record the original
+daemon identity, the Workspace, any client mapping and an independently
+verified Branch head. Stop only the test daemon and verify its exit. A
+failed connection or a reused PID or drive letter proves no ownership.
+Run the direct TCP and Windows client cases separately.
+
+| Point of interruption | Evidence to retain |
+| --- | --- |
+| After acknowledged terminal unmount, before daemon shutdown | Confirm the original mapping and Workspace have gone. Exercise explicit cleanup. Account for every remaining runtime file. Where the runtime is reclaimed, verify that only the idle instance disappeared and a sibling instance stayed usable. |
+| With an acknowledged Commit followed by an unpublished edit | Record the lost Workspace and any remaining mapping. Verify the head and committed bytes through a fresh daemon and Workspace. The later edit must be absent from the Branch. Report what happened to its backing separately, without promising recovery. |
+| With an unmount in flight or its result missing | Preserve the uncertain outcome. Check that cleanup cannot replay the request, infer discard or detach a replacement mapping. Resolve client and server ownership independently before reclamation. |
+
+Also interrupt cleanup with an open file, changed backing or an unexpected
+entry. Check which files survived, what the caller was told and whether the
+published Branch is still readable. Distinguish clean release, partial cleanup
+and retained state in the evidence.
+
 ## Review gates
 
 | Gate | Required evidence |
