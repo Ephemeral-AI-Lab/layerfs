@@ -1,60 +1,86 @@
-# Windows NFS experiment observations
+# Windows NFS feasibility evidence and gaps
 
 > **Status:** Research; informative and not a product contract.
 
-## How to read this record
+## Evidence boundary
 
 This is a first-party summary of an internal feasibility exercise, not a
-published implementation, rerunnable test receipt or support qualification.
-The references explain the platform and protocol behavior; they do not
-independently reproduce the observations. An implementation submitted for
-review must provide its own [public evidence and recipe](validation.md).
+published implementation, rerunnable receipt or Windows support qualification.
+The standalone foreground exercise omitted the LayerFS daemon only to isolate
+NFS feasibility. That omission establishes no product design: the target must
+integrate the native Windows daemon and existing Workspace calls. Public
+references explain platform behavior and the existing LayerFS design; they do
+not independently reproduce the observations. A future public candidate needs
+its own [commands and evidence](validation.md).
 
-## Observed on one Windows machine
+## What was observed
 
-| Case | What was observed | What it does not establish |
+| Case | Observation | Limit |
 | --- | --- | --- |
-| Native serving | A foreground process running without elevation on Windows 11 Pro for Workstations exported a stored Branch from a local NTFS-backed LayerFS SQLite Store. It used an ordinary medium-integrity context. | It does not qualify other Windows editions, NTFS layouts, native Store operations or a Windows Sandbox. |
-| Independent NFS client | A wire client mounted the export, looked up a known file, read the expected 41 bytes and reached EOF. | This was not a test of the built-in Windows client reading those bytes. |
-| Windows Client for NFS | The operator mounted the export with `mount.exe` and reported that the drive appeared in ordinary Explorer when mapped from non-elevated PowerShell. An elevated mapping did not provide that visibility in the ordinary session. | This was a one-machine mount and visibility check, not a complete Explorer read, write-refusal, name-compatibility or reconnect campaign. |
-| Discovery and stop | Local port queries over TCP and UDP directed the client to the TCP service. The tests exercised operation without discovery and refusal when a requested discovery bind conflicted. Normal Enter or stdin EOF shutdown closed the listener and released the owned export state in the observed cases. | It does not prove crash or reboot recovery, or that an abrupt stop permits reclaiming Store data. |
+| Native serving | A non-elevated foreground process on one Windows 11 Pro for Workstations machine served a stored Branch from a local NTFS SQLite Store in an ordinary medium-integrity context. | No claim about other editions, general native Store operations or a Windows Sandbox. |
+| Independent client | A wire client mounted the export, looked up a known file, read the expected 41 bytes and reached EOF. | This is not a Windows client byte check or a writable Workspace run. |
+| Windows client | The operator mounted with Client for NFS and saw the drive in ordinary Explorer after using non-elevated PowerShell. The elevated mapping was not visible there. | Mount and visibility only; not mutation, Commit, reconnect or name compatibility. |
+| Discovery and orderly stop | TCP/UDP port queries directed the client to a TCP service; scoped checks covered default no-discovery operation, a requested bind conflict and orderly Enter/EOF stop. | Those read-only lifecycle observations do not qualify dirty-stop behavior, forced-exit recovery or a writable control plane. |
 
-The built-in client observation is consistent with [Microsoft's mount command
-reference][mount] and its [logon-session explanation for drive mapping][uac].
-The independent client exercised MOUNT, LOOKUP and READ as described by
-[RFC 1813][nfs]. [RFC 1833][portmap] explains why Portmapper can advertise
-a TCP service while answering queries itself over TCP and UDP.
+The mount observation is consistent with [Microsoft's mount reference][mount]
+and [logon-session mapping behavior][uac]. [RFC 1813][nfs] describes the wire
+operations; [RFC 1833][portmap] explains discovery over TCP and UDP for a TCP
+service. They do not prove this candidate or Windows compatibility.
 
-## What caused the failures we examined
+## Existing public implementation to reuse
 
-- **Process integrity, not just account permissions.** The initial build
-  output had Low integrity. A native read/write open received access denied
-  even though ordinary PowerShell under the same account could open the
-  database. SQLite fell back to read-only. Building and serving from an
-  ordinary output location restored writable admission without changing
-  Windows ACLs or UAC. [Microsoft's Mandatory Integrity Control documentation][mic]
-  describes the additional integrity check; [SQLite's open API][sqlite-open]
-  describes a read/write request that falls back to read-only.
-- **A read-only export still has a writer boundary.** The mounted root
-  needs a live Store registration. Writer-lock admission was checked
-  independently of the integrity failure. Refusing an unexpectedly read-only
-  SQLite handle preserves that boundary; do not report the Store as corrupt
-  or serve without a registration. [Microsoft describes LockFileEx access
-  requirements][lock], and the [LayerFS SQLite guide](../../architecture/engine/store/sqlite.md#lane)
-  describes the current writer lane.
-- **Scratch names can collide.** A prior scratch artifact caused an exclusive
-  create to fail. A newly prepared private directory avoided the collision.
-  The run did not establish who created the old file or that it was safe to
-  remove. A fresh directory is not a remedy for a stale Store registration.
+- [NFS configuration and procedures](../../architecture/engine/kernel-routes/nfs.md)
+  already support writable exports over Workspace mount ports. The route is
+  currently used by macOS; read-only is a policy, not a protocol limitation.
+- [Workspace](../../architecture/engine/workspace/README.md) supplies the
+  mutable view and operation ownership. Its writes are not direct Branch
+  publication. [Commit](../../architecture/engine/commit/README.md) supplies
+  capture, merge/publication and installation while later mutations survive.
+- Current NFS WRITE reports publication, not disk durability, and protocol
+  COMMIT is separate from LayerFS Commit. The existing Unix route also has
+  flush/refresh integration; it is not evidence that those hooks work on Windows.
+  The [server refresh path](../../../engine/crates/layerfs-nfs/src/server.rs)
+  uses a Unix path API, and [Commit attempt creation](../../../engine/crates/layerfs-store-service/src/workspace/commit/run.rs)
+  reads a Unix platform source. Both belong to native adaptation and must
+  preserve existing semantics, rather than being bypassed to obtain a build.
 
-## Evidence limits
+These are reasons to reuse the engine, not to implement another writable
+filesystem or restrict the final Windows goal to browsing. The proposed
+[Workspace contract](workspace.md) identifies the new adaptation boundary.
 
-Controlled wire tests included refusal of a mutating request and orderly
-shutdown. They did not establish that the Windows drive refuses every write
-operation or that an untrusted local process is isolated. The Windows runs
-were scoped: they did not complete the full workspace checks or a separate
-macOS/Linux regression run. No performance, power-loss durability, abrupt
-exit recovery or released compatibility baseline is claimed.
+## Failures examined in the feasibility exercise
+
+- **Process integrity.** Low-integrity build output could not obtain a native
+  writable open even though ordinary PowerShell under the same account could.
+  SQLite fell back to read-only. A normal-integrity build/output location
+  restored writable admission without ACL or UAC changes. [Mandatory Integrity
+  Control][mic] adds checks beyond an account's DACL; [SQLite's open API][sqlite-open]
+  documents read/write requests that fall back to read-only.
+- **Store writer custody.** Even a read-only export needs a root registration.
+  Writer-lock admission and refusal of unexpectedly read-only handles were
+  checked separately from the integrity problem. [LockFileEx access][lock] and
+  the [current writer lane](../../architecture/engine/store/sqlite.md#lane)
+  explain why export mode is not a substitute for coordinated Store access.
+- **Scratch collision.** An existing artifact caused an exclusive create to
+  fail; a fresh private directory avoided the collision. Its original owner
+  and safe removal were not established. Fresh scratch cannot repair an
+  uncertain Store registration.
+
+## Windows proofs still missing
+
+Native daemon startup, control transport, record/Workspace routing and the full
+daemon-backed lifecycle remain unqualified. Controlled wire checks included a
+mutation refusal and orderly shutdown, but
+did not demonstrate Windows writes. File mutation and exact readback, explicit
+Commit, moved-head merge, continuing edits after installation, client-cache
+preparation and visibility, dirty-stop refusal and explicit discard all need
+new evidence. So do crash/lost-reply custody, the declared client baseline and
+relevant macOS/Linux regression.
+
+No performance or power-loss guarantee is inferred. Normal remains the only
+Store profile; Durable execution is not authorized. The [proposal](RFC.md)
+makes writable operation the target and the [acceptance plan](validation.md)
+keeps missing evidence visible instead of turning it into a permanent non-goal.
 
 [mount]: https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/mount
 [uac]: https://learn.microsoft.com/en-us/troubleshoot/windows-client/networking/mapped-drives-not-available-from-elevated-command
