@@ -946,6 +946,31 @@ fn an_unreadable_owner_is_not_proof_of_death() {
     history.gc_release(&op(40)).unwrap();
 }
 
+/// A pid the kernel cannot answer for is no proof of death: `/proc` names no
+/// such process and signal 0 cannot confirm it (as for a process `hidepid`
+/// hides), so its owner keeps holding the Branch. Needs no special `/proc`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn an_owner_the_kernel_cannot_answer_for_is_not_proof_of_death() {
+    require_pid_namespace!();
+    let temp = Temp::new("admission-unanswered-owner");
+    let history = catalog(&temp);
+    let (project_id, branch) = project(&history);
+    let runtime = runtime(u32::MAX, 1, this_namespace());
+    let boot = format!("boot:{:032x}:test:46", this_boot());
+    let mount = placed_mount(project_id, branch, 46, this_namespace(), this_boot())
+        .owned(Some(&runtime), Some(&boot));
+    history.gc_register(&mount).unwrap();
+    let refusal = history
+        .gc_remove_branch(branch, 1_000, &removal(project_id, 47))
+        .expect_err("an owner nothing answers for holds");
+    assert!(
+        matches!(refusal, HistoryError::MountsActive(_)),
+        "{refusal:?}"
+    );
+    history.gc_release(&op(46)).unwrap();
+}
+
 /// #776 G2: a zero (or `unknown`) recorded boot is missing evidence, not an
 /// earlier boot: a local SQLite Store does not adopt it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
