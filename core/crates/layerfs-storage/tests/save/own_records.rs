@@ -298,7 +298,7 @@ fn small(nth: usize, at: usize) -> FinalizedObject {
     FinalizedObject::new(ObjectRole::WholeFile, canonical).unwrap()
 }
 fn small_bytes(nth: usize, at: usize) -> Vec<u8> {
-    let mut bytes = support::noise((nth + 2) * 8 * 1024).split_off((nth + 1) * 8 * 1024);
+    let mut bytes = support::noise_at((nth + 1) * 8 * 1024, 8 * 1024);
     for edit in 0..at {
         bytes[edit * 97..][..8].copy_from_slice(&(edit as u64 + 1).to_le_bytes());
     }

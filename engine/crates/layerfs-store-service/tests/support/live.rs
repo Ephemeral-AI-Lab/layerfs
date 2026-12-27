@@ -149,6 +149,17 @@ pub fn try_change(workspace: &BoundWorkspace, change: Change<'_>) -> Result<(), 
                 mode: 0o755,
             })
         }
+        Change::Rename(from, to) => {
+            let ((parent, name), (new_parent, new_name)) = (split(from)?, split(to)?);
+            apply(Operation::Rename {
+                parent,
+                name,
+                new_parent,
+                new_name,
+                replace: false,
+                destination_path: None,
+            })
+        }
         Change::Unlink(path) => {
             let (parent, name) = split(path)?;
             apply(Operation::Unlink { parent, name })

@@ -8,11 +8,14 @@
 //!
 //! The permits are the process's, so every test here takes one lock.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "../../../layerfs-machine/tests/support/shortened.rs"]
+mod shortened;
 use layerfs_home::disk::{self, paths, write_record};
 use layerfs_home::names::MachineName;
 use layerfs_os::process::LocalProcess;
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_sandbox::record::{DaemonRecord, Local};
+use shortened::shortened;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -22,6 +25,11 @@ use {
     layerfs_inspect::{self, Window},
     layerfs_sandbox::route::inspect::{HARD, PERMITS, SOFT},
 };
+
+/// The soft budget and the deadline of the tests that shorten them.
+const SOFT_NOW: Duration = Duration::from_millis(1_500);
+const HARD_NOW: Duration = Duration::from_millis(2_250);
+const SHORT: (&str, u64) = ("LAYERFS_TEST_INSPECT_SOFT_MS", 1_500);
 
 static PROCESS: Mutex<()> = Mutex::new(());
 static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -136,8 +144,12 @@ fn code(outcome: Result<SdkValue, layerfs_protocol::sdk::SdkRefusal>) -> String 
 
 #[test]
 fn the_third_request_is_busy_and_a_stuck_one_is_abandoned_at_the_hard_deadline() {
-    let _turn = serial();
     assert_eq!((PERMITS, SOFT.as_secs(), HARD.as_secs()), (2, 4, 6));
+    let name = "the_third_request_is_busy_and_a_stuck_one_is_abandoned_at_the_hard_deadline";
+    if !shortened(name, &[SHORT]) {
+        return;
+    }
+    let _turn = serial();
     let home = new_home("busy");
     running_sandbox(&home, "started\n");
     let window = Window::default();
@@ -146,8 +158,8 @@ fn the_third_request_is_busy_and_a_stuck_one_is_abandoned_at_the_hard_deadline()
         ["started"]
     );
 
-    // two reads that do not come back for 7.5 s
-    let stuck = Duration::from_millis(7500);
+    // two reads that do not come back until past the deadline
+    let stuck = HARD_NOW + Duration::from_millis(1_500);
     let (done, answers) = mpsc::channel();
     let started = Instant::now();
     for _ in 0..2 {
@@ -189,8 +201,11 @@ fn the_third_request_is_busy_and_a_stuck_one_is_abandoned_at_the_hard_deadline()
         let (outcome, after) = answers.recv_timeout(Duration::from_secs(8)).unwrap();
         let refusal = outcome.unwrap_err();
         assert_eq!(refusal.code, "Unavailable", "{refusal:?}");
-        assert!(refusal.message.contains("abandoned"), "{refusal:?}");
-        assert!(after >= HARD && after < stuck, "{after:?}");
+        assert!(
+            refusal.message.contains("in 2.25 s and was abandoned"),
+            "{refusal:?}"
+        );
+        assert!(after >= HARD_NOW && after < stuck, "{after:?}");
     }
     // the abandoned helpers still hold both permits: still `Busy`
     assert_eq!(layerfs_inspect::running(), 2);
@@ -212,6 +227,10 @@ fn the_third_request_is_busy_and_a_stuck_one_is_abandoned_at_the_hard_deadline()
 
 #[test]
 fn work_past_its_soft_budget_answers_what_it_has_so_far() {
+    let name = "work_past_its_soft_budget_answers_what_it_has_so_far";
+    if !shortened(name, &[SHORT]) {
+        return;
+    }
     let _turn = serial();
     let started = Instant::now();
     // a walk of many units, as a folder listing is
@@ -219,7 +238,7 @@ fn work_past_its_soft_budget_answers_what_it_has_so_far() {
         let mut entries = 0;
         while !budget.spent() {
             entries += 1;
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(20));
         }
         Ok(SdkValue::map([
             ("entries", SdkValue::Int(entries)),
@@ -229,7 +248,7 @@ fn work_past_its_soft_budget_answers_what_it_has_so_far() {
     })
     .unwrap();
     let after = started.elapsed();
-    assert!(after >= SOFT && after < HARD, "{after:?}");
+    assert!(after >= SOFT_NOW && after < HARD_NOW, "{after:?}");
     assert_eq!(answer.get_text("reason"), Some("deadline"));
     assert!(answer.get_int("entries").unwrap() > 40, "{answer:?}");
     assert_eq!(

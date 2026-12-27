@@ -286,6 +286,10 @@ fn removing_one_alias_leaves_the_other_and_removing_the_last_removes_it() {
         None,
         "the last binding removal removes the inode from the new filesystem"
     );
+    assert_eq!(
+        read.stat(&LogicalPath::root()).expect("root").kind,
+        InodeKind::Directory
+    );
 }
 
 #[test]

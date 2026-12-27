@@ -10,6 +10,7 @@
 //! chains, lists that are short or gone, and random runs of all of these.
 #![allow(dead_code)]
 use crate::race_script::leaf_of;
+use crate::turn::{this_turn, turn};
 use layerfs_content::{
     file::{encode_whole_file_payload, mapping::encode_chunk_object},
     object::encode_bytes_object,
@@ -24,6 +25,7 @@ use layerfs_storage::{
     Storage, StorageError,
 };
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -85,11 +87,7 @@ fn edited(kind: usize, tag: u64, at: usize, last: u64) -> FinalizedObject {
             format!("{tag} {row} {} {last}", edits(row))
         });
     }
-    let mut dice = Dice::new(tag);
-    let mut bytes: Vec<u8> = (0..=len / 6)
-        .flat_map(|_| dice.next().to_le_bytes()[..6].to_vec())
-        .collect();
-    bytes.truncate(len);
+    let mut bytes = Dice::new(tag).bytes(len);
     for edit in 0..at {
         let place = edit * 131 % (len - 16);
         bytes[place..][..8].copy_from_slice(&(edit as u64 + 1).to_le_bytes());
@@ -594,10 +592,7 @@ fn small(role: ObjectRole, tag: u64, at: usize) -> FinalizedObject {
         let value = |row: u64| format!("{tag} {row} {}", if row == 0 { at } else { 0 });
         return leaf_of(tag, 12, value);
     }
-    let mut dice = Dice::new(tag);
-    let mut bytes: Vec<u8> = (0..100)
-        .flat_map(|_| dice.next().to_le_bytes()[..6].to_vec())
-        .collect();
+    let mut bytes = Dice::new(tag).bytes(600);
     bytes[200..208].copy_from_slice(&(at as u64).to_le_bytes());
     let canonical = match role {
         ObjectRole::Chunk => encode_chunk_object(&bytes).unwrap(),
@@ -621,7 +616,7 @@ pub fn emptied(mut alone: Alone, role: ObjectRole, phases: std::ops::Range<usize
             .save(&kept, &level.collect::<Vec<_>>(), false)
             .unwrap();
     }
-    for phase in phases {
+    for phase in this_turn(&format!("emptied {role:?}"), phases) {
         // Its walk leaves `phase` entries and one before the others begin.
         let lead = on(
             small(role, 0, 1_000 + phase),
@@ -680,6 +675,14 @@ impl Dice {
     }
     fn of(&mut self, below: usize) -> usize {
         (self.next() % below as u64) as usize
+    }
+    fn bytes(&mut self, len: usize) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(len + 6);
+        while bytes.len() < len {
+            bytes.extend_from_slice(&self.next().to_le_bytes()[..6]);
+        }
+        bytes.truncate(len);
+        bytes
     }
 }
 
@@ -774,17 +777,38 @@ pub fn random(mut alone: Alone, seed: u64, disturb: Option<&dyn Fn(u64)>) -> Vec
             stored.extend(objects);
         }
     }
+    alone.check();
+    AT_THE_CAPS.with_borrow_mut(|[offered, stored]| {
+        offered.extend(alone.on_the_cap.keys().cloned());
+        stored.extend(alone.at_the_cap.keys().cloned());
+    });
     alone.end(&format!("random {seed}"))
 }
 
+thread_local! {
+    /// The roles the random runs of a thread offered an object of on a base at
+    /// the cap, and those they stored a record of there.
+    static AT_THE_CAPS: RefCell<[BTreeSet<String>; 2]> = const {
+        RefCell::new([BTreeSet::new(), BTreeSet::new()])
+    };
+}
+
 /// Runs the seeds, or `LAYERFS_COUNT_SEEDS` of them from `LAYERFS_COUNT_FIRST`
-/// (0) on, and fails with all that broke.
+/// (0) on, and fails with all that broke. The seeds asked for here, all of them,
+/// must get to the cap of a file, a page and a leaf: elsewhere a wrong count
+/// does no harm. A run's turn of them must store something at a cap.
 pub fn randoms(what: &str, seeds: std::ops::Range<u64>, each: impl Fn(u64) -> Vec<String>) {
     let knob = |name: &str| std::env::var(name).ok().map(|value| value.parse().unwrap());
     let first: u64 = knob("LAYERFS_COUNT_FIRST").unwrap_or(0);
-    let seeds = knob("LAYERFS_COUNT_SEEDS").map_or(seeds, |count: u64| first..first + count);
+    let asked = knob("LAYERFS_COUNT_SEEDS").map(|count: u64| first..first + count);
+    let (own, every) = (asked.is_none(), turn().is_none());
+    AT_THE_CAPS.take();
+    let seeds: Vec<u64> = match asked {
+        Some(asked) => asked.collect(),
+        None => this_turn(what, seeds),
+    };
     let mut broken = Vec::new();
-    for seed in seeds.clone() {
+    for &seed in &seeds {
         broken.extend(
             each(seed)
                 .into_iter()
@@ -792,6 +816,15 @@ pub fn randoms(what: &str, seeds: std::ops::Range<u64>, each: impl Fn(u64) -> Ve
         );
     }
     println!("COUNTS {what}: seeds {seeds:?}, broken {}", broken.len());
+    AT_THE_CAPS.with_borrow(|caps| {
+        println!("COUNTS {what}: offered on a base at the cap and stored there {caps:?}");
+        for role in ["WholeFile", "DirectoryLeaf", "InodeLeaf"] {
+            let reached = caps.iter().all(|roles| roles.contains(role));
+            let kept = !(own && every) || reached;
+            assert!(kept, "{role} never got to its cap: {caps:?}");
+        }
+        assert!(!own || !caps[1].is_empty(), "nothing was stored at a cap");
+    });
     none(broken);
 }
 /// `run` for each of `kinds`, by a plain Save and a captured one, and all that
@@ -801,8 +834,9 @@ pub fn each(
     run: impl Fn(usize, bool) -> Vec<String>,
 ) -> Vec<String> {
     let both = |kind| [(kind, false), (kind, true)];
-    let runs = kinds.flat_map(both);
-    runs.flat_map(|(kind, captured)| run(kind, captured))
+    let runs = this_turn("kinds", kinds.flat_map(both));
+    runs.into_iter()
+        .flat_map(|(kind, captured)| run(kind, captured))
         .collect()
 }
 /// Fails with what broke.

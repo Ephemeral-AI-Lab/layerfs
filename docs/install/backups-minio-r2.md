@@ -155,8 +155,27 @@ layerfs file read shop/api dev /README.md
 The restored Store has the same projects, branches, commits and tree roots
 as the source, and takes new commits. Restoring over an existing Store
 works only for an idle Store unchanged since its last backup or restore
-through that bucket; otherwise it is refused `Conflict` (back it up first
-or restore under a new name).
+through that bucket, and only when the file holds all that the Store does.
+Otherwise it is refused `Conflict`, nothing is replaced, and the `fix` it
+answers restores the file under a new name.
+
+To go back to an older backup on purpose, restore it under a new name too:
+
+```bash
+layerfs backup restore lab shop shop-restored
+```
+
+To have the older copy as `shop` itself, back the newer Store up under another
+file name first. Remove it only once that backup has answered; `&&` sees to it:
+
+```bash
+layerfs backup create shop lab --file shop-newer &&
+  layerfs store remove shop &&
+  layerfs backup restore lab shop shop
+```
+
+Do not back the Store up first with a plain `backup create shop lab`: it
+replaces the file `shop` you want to go back to.
 
 `file read` answers text files only; to check binary files, compare commit
 `root` hashes (`commit list`), which cover every byte.
@@ -247,7 +266,7 @@ secret is never printed.
 | `InvalidInput: multipart part size … outside …` / `above the provider's request limit` | `--part-size` out of range |
 | `Failed: no Store <file> on the remote: remote file missing` | no backup of that name under the prefix |
 | `Exists: … written by another home` | another home owns that file; use another file name |
-| `Conflict: …` | the bucket copy or the local Store changed since this home's last transfer |
+| `Conflict: …` | the bucket copy or the local Store changed since this home's last transfer, or (restore) the file lacks what the Store holds: restore it [under a new name](#6-restore-and-inspect) |
 | `Busy: another backup.create of Store … is running` | wait for it to finish |
 | `Failed: remote file integrity: … sha256 mismatch` | the object is damaged; nothing installed, the existing Store is untouched |
 | `Unknown: …` (create) | the request was sent and its answer lost; the object may or may not have been replaced. LayerFS never resends. Run `backup list` and restore the copy to check it |

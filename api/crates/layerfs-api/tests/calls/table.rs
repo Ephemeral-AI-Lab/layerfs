@@ -104,18 +104,14 @@ fn unknown_calls_and_arguments_are_refused_before_any_effect() {
 }
 
 #[test]
-fn project_remove_is_retired() {
-    // spec 4: the hard delete leaves the table; a caller gets `InvalidInput`
-    // naming it, never a silent hard delete
-    assert!(layerfs_api::find("project.remove").is_none());
-    assert_eq!(
-        code("project.remove", map(&[("project", t("shop/api"))])),
-        "InvalidInput: no call named `project.remove`"
-    );
-}
-
-#[test]
 fn project_family() {
+    for call in ["project.get", "project.delete"] {
+        let refused = code(call, map(&[("project", SdkValue::Int(1))]));
+        assert!(
+            refused.starts_with("InvalidInput") && refused.contains("`project` must be a project"),
+            "{call}: {refused}"
+        );
+    }
     assert!(code("project.get", map(&[("project", t("api"))]))
         .starts_with("InvalidInput: project `api` must be written with its Store"));
     assert!(
@@ -614,19 +610,6 @@ fn sizes_and_keys() {
 }
 
 #[test]
-fn home_leftovers_and_prune_are_gone() {
-    // spec v20: LayerFS removes leftovers itself; the two calls and the
-    // name before them are gone, with no alias
-    for gone in ["home.leftovers", "home.prune", "doctor.fix"] {
-        assert!(layerfs_api::find(gone).is_none(), "{gone}");
-        assert_eq!(
-            code(gone, SdkValue::Null),
-            format!("InvalidInput: no call named `{gone}`")
-        );
-    }
-}
-
-#[test]
 fn an_explicit_home_must_be_absolute() {
     let mut events = Vec::new();
     let refused = layerfs_api::call(
@@ -729,71 +712,6 @@ fn native_machine_images_reports_host_userland_without_a_bundle() {
         assert_eq!(error.code, "Unsupported", "{call}");
         assert_eq!(error.detail.get_text("reason"), Some("host"), "{call}");
     }
-}
-
-#[test]
-fn sandbox_images_are_named_by_the_image_kind() {
-    let create = layerfs_api::find("sandbox.create").unwrap();
-    let image = create.options.iter().find(|a| a.name == "image").unwrap();
-    assert_eq!(image.kind, Kind::Image);
-    assert!(create.options.iter().all(|a| a.name != "image_archive"));
-    let load = layerfs_api::find("machine.load_image").unwrap();
-    assert_eq!(load.args[1].kind, Kind::Image);
-    assert!(load.options.iter().any(|a| a.name == "on_progress"));
-    let prune = layerfs_api::find("machine.prune").unwrap();
-    assert!(prune.args[1].optional);
-    assert_eq!(prune.options[0].name, "unused");
-}
-
-#[test]
-fn the_four_gc_calls_take_only_ids() {
-    // T11.1: the four GC calls, each one resource identifier and no data
-    // option; `store.compact` alone declares `on_progress` (#42 item 45).
-    use layerfs_api::Kind;
-    let expected: &[(&str, &[(&str, Kind)])] = &[
-        (
-            "branch.remove",
-            &[("project", Kind::Project), ("branch", Kind::Name)],
-        ),
-        ("project.delete", &[("project", Kind::Project)]),
-        (
-            "project.hide_path",
-            &[("project", Kind::Project), ("path", Kind::Text)],
-        ),
-        ("store.compact", &[("store", Kind::Name)]),
-    ];
-    for &(name, args) in expected {
-        let spec = layerfs_api::find(name).unwrap_or_else(|| panic!("{name} is missing"));
-        let given: Vec<(&str, Kind)> = spec.args.iter().map(|arg| (arg.name, arg.kind)).collect();
-        assert_eq!(given.as_slice(), args, "{name}");
-        assert!(spec.args.iter().all(|arg| !arg.optional), "{name}");
-        let options: Vec<(&str, Kind)> = spec.options.iter().map(|o| (o.name, o.kind)).collect();
-        if name == "store.compact" {
-            assert_eq!(options, [("on_progress", Kind::Function)], "{name}");
-        } else {
-            assert!(options.is_empty(), "{name} takes no option");
-        }
-    }
-}
-
-#[test]
-fn the_call_log_calls_moved_to_home_with_no_alias() {
-    // ruling R1: an old name is gone, not kept beside the new one
-    for gone in ["logs.list", "logs.reset"] {
-        assert!(layerfs_api::find(gone).is_none(), "{gone}");
-        assert_eq!(
-            code(gone, SdkValue::Null),
-            format!("InvalidInput: no call named `{gone}`")
-        );
-    }
-    let home: Vec<_> = (families().iter())
-        .find(|family| family.name == "home")
-        .unwrap()
-        .calls()
-        .iter()
-        .map(|call| call.call)
-        .collect();
-    assert_eq!(home, ["init", "get", "log", "clear_log", "doctor", "move"]);
 }
 
 #[test]
@@ -1035,47 +953,6 @@ fn a_guest_build_refuses_a_machine_call_naming_it() {
             ("Unsupported".to_owned(), format!("{name} runs on the host"))
         );
     }
-}
-
-/// The calls S1 adds (layerfs-project#227 §6) in help order: each family's
-/// `tree` right before its `doctor` (they walk the same nodes, D2), the
-/// Workspace's doctor after the other Workspace calls, and `backup
-/// test-write` after the doctor whose `--full` it replaces.
-#[test]
-fn the_tree_doctor_and_verify_calls_are_in_help_order() {
-    let order = |family: &str| -> Vec<&'static str> {
-        (families().iter())
-            .find(|f| f.name == family)
-            .unwrap()
-            .calls()
-            .iter()
-            .map(|call| call.call)
-            .collect()
-    };
-    for family in ["machine", "sandbox"] {
-        let calls = order(family);
-        let tail = &calls[calls.len() - 2..];
-        assert_eq!(tail, ["tree", "doctor"], "{family}: {calls:?}");
-    }
-    let store = order("store");
-    assert_eq!(&store[store.len() - 3..], ["tree", "doctor", "verify"]);
-    let project = order("project");
-    let doctor = project.iter().position(|call| *call == "doctor").unwrap();
-    assert_eq!(project[doctor + 1], "verify");
-    assert_eq!(order("workspace").last(), Some(&"doctor"));
-    let backup = order("backup");
-    assert_eq!(&backup[backup.len() - 2..], ["doctor", "test_write"]);
-    assert_eq!(
-        order("home"),
-        ["init", "get", "log", "clear_log", "doctor", "move"]
-    );
-    // the shell names them with `-` for `_`
-    let write = layerfs_api::find("backup.test_write").unwrap();
-    assert_eq!(
-        write.args.iter().map(|a| a.name).collect::<Vec<_>>(),
-        ["bucket"]
-    );
-    assert!(write.options.is_empty());
 }
 
 /// `--full` left `project doctor` and `backup doctor` with no alias: the

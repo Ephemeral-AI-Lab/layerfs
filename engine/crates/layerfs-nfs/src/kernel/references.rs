@@ -24,6 +24,10 @@ impl Kernel {
         self.held_reference(serial)?;
         Ok(serial)
     }
+    /// Whether this export encoded `handle`; restores no reference.
+    pub fn encoded(&self, handle: &[u8]) -> bool {
+        self.handles.decode(handle).is_ok()
+    }
     /// Ensures the export holds `serial`'s reference, resolving a collected
     /// serial again; marks it used.
     pub(crate) fn held_reference(&self, serial: u64) -> Result<(), Status> {

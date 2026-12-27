@@ -30,7 +30,7 @@ use std::{
 /// How long the reply stays held once the Commit was sent, unless the Commit
 /// answers first. A drain that does not wait answers in milliseconds; one that
 /// does has no answer to give before the release, however long this is.
-const COMMIT_RUNS: Duration = Duration::from_secs(1);
+const COMMIT_RUNS: Duration = Duration::from_millis(300);
 /// Both the change and the Commit end in milliseconds after the release. This
 /// only bounds ones that do not.
 const END: Duration = Duration::from_secs(20);

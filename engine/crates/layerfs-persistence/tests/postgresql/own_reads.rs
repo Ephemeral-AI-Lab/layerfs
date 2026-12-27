@@ -3,8 +3,8 @@
 //! real Store. A Commit's producer reads its own pages back like this.
 //!
 //! Needs `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it.
-use crate::chains::{decode, hinted, lists, noise, row, storage, url, whole, Store};
-use crate::unsettled_bases::{cap, version, Race, Raced};
+use crate::chains::{decode, hinted, lists_of, noise, row, storage, url, Store};
+use crate::unsettled_bases::{cap, unlike_files, version, Race, Raced, LATER};
 use layerfs_content::{
     file::mapping::encode_chunk_object, FinalizedConsumer, FinalizedObject, ObjectId, ObjectRole,
 };
@@ -44,21 +44,27 @@ fn reads_its_own(tag: &str, theirs: Option<usize>, held: bool) {
     let base = version(cap());
     let own = hinted(version(cap() + 1), &base);
     let mut objects = vec![base.clone()];
-    objects.extend((0..160).map(|seed| whole(&noise(seed + 31, 128 * 1024 - 1))));
+    objects.extend(unlike_files(0..LATER as u64));
     objects.push(own.clone());
-    objects.extend((0..2_600).map(|seed| {
+    objects.extend((0..650).map(|seed| {
         let bytes = encode_chunk_object(&noise(seed + 5_000, 32 * 1024)).unwrap();
         FinalizedObject::new(ObjectRole::Chunk, bytes).unwrap()
     }));
+    // The first wave is in flight until the Save was handed the second file.
+    let place = LATER + 1;
+    assert_eq!(objects[place].id(), own.id());
+    race.until(place);
     let save = mine.begin_save().unwrap();
     let mut sink = save.captured_sink();
     for object in &objects {
+        race.gives();
         assert!(
             sink.accept(object.clone()).is_ok(),
             "{:?}",
             save.take_failure()
         );
     }
+    race.assert_reached(place);
     let mut rows = Vec::<LocatedObject>::new();
     let session = store.open();
     session
@@ -88,17 +94,15 @@ fn reads_its_own(tag: &str, theirs: Option<usize>, held: bool) {
     // By the records themselves, not by the Save's counters or the lists.
     let depth = |object: &FinalizedObject| {
         let pack = row(&store, object.id()).location.pack_id;
-        decode(pack, &lists(&store).remove(&object.id()).unwrap().1).len()
+        let mut chain = lists_of(&store, &[object.id()]);
+        decode(pack, &chain.remove(&object.id()).unwrap().1).len()
     };
-    println!(
-        "READ {tag}: base depth {}, own depth {}",
-        depth(&base),
-        depth(&own)
-    );
-    assert_eq!(depth(&base), theirs.unwrap_or(0));
+    let (base_depth, own_depth) = (depth(&base), depth(&own));
+    println!("READ {tag}: base depth {base_depth}, own depth {own_depth}");
+    assert_eq!(base_depth, theirs.unwrap_or(0));
     assert_eq!(
-        depth(&own),
-        (depth(&base) + 1) % (cap() + 1),
+        own_depth,
+        (base_depth + 1) % (cap() + 1),
         "whole at the cap"
     );
     let reader = Storage::new(store.open().storage.clone()).unwrap();

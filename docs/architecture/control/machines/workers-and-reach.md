@@ -63,7 +63,7 @@ and `bundle/linux-<arch>/` (the sealed Linux bundle: `layerfs`,
 from nowhere else: no cache folder, no record and no call chooses them
 ([`setup/bundle.rs`](../../../../control/crates/layerfs-machine/src/setup/bundle.rs)).
 
-The [nightly workflow](../../../../.github/workflows/nightly.yml) builds host and
+The [release workflow](../../../../.github/workflows/nightly.yml) builds host and
 bundle archives at one commit. [`install.sh`](../../../../install.sh) assembles
 them under one release and links `~/.local/bin/layerfs` through `current` to
 its `bin/layerfs`. Both lookups resolve the links before choosing the folder.

@@ -489,3 +489,73 @@ fn a_bound_workspace_leaves_the_watcher_asleep() {
     assert_eq!(status.code(), Some(0), "{status:?}");
     assert!(marked(&launched));
 }
+
+/// `--flush-volume <dir>` flushes the volume that holds the folder and ends,
+/// serving nothing; a folder that is not there, or none named, fails.
+#[test]
+fn the_flush_mode_flushes_one_volume_and_ends() {
+    let run = |words: &[&std::ffi::OsStr]| {
+        Command::new(env!("CARGO_BIN_EXE_layerfs-daemon"))
+            .args(words)
+            .output()
+            .unwrap()
+    };
+    let flag = std::ffi::OsStr::new("--flush-volume");
+    let folder = std::env::temp_dir();
+    let done = run(&[flag, folder.as_os_str()]);
+    assert!(done.status.success() && done.stdout.is_empty(), "{done:?}");
+    assert!(!run(&[flag]).status.success());
+    let extra = [flag, folder.as_os_str(), folder.as_os_str()];
+    assert!(!run(&extra).status.success());
+    #[cfg(target_os = "macos")]
+    assert!(!run(&[flag, folder.join("layerfs-absent").as_os_str()])
+        .status
+        .success());
+}
+
+/// A daemon on a Mac runs the write-back before a status in a child of its
+/// own program: with the served folder gone the child's exit status is in the
+/// refusal, which a flush in the daemon's own process would not have.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_drain_writes_back_in_a_child_of_the_daemon_s_program() {
+    let folder = directory("write-back");
+    let setup = ready_setup(&folder, "write-back");
+    let DaemonStore::Sqlite {
+        install: Some(manifest),
+        ..
+    } = &setup.store
+    else {
+        panic!("missing SQLite fixture");
+    };
+    let branch = BranchId::from_bytes(manifest.branch).unwrap();
+    let mut command = command(&folder, &setup, &[], false);
+    command
+        .env("LAYERFS_NFS_MOUNT", "/usr/bin/true")
+        .env("LAYERFS_NFS_UNMOUNT", "/usr/bin/true")
+        .env_remove("LAYERFS_NFS_FLUSH");
+    let launched = started(command, folder, true);
+    let mut connection = control(launched.address.unwrap());
+    let workspace = WorkspaceId::from_authority([53; 32]).unwrap();
+    let bound = exchange(&mut connection, 2, Request::Mount { workspace, branch });
+    let Reply::Bound { token, .. } = bound else {
+        panic!("mount: {bound:?}");
+    };
+    let ready = exchange(&mut connection, 3, Request::Attach(token));
+    let Reply::Ready(ready) = ready else {
+        panic!("attach: {ready:?}");
+    };
+    let drained = exchange(&mut connection, 4, Request::Drain(token));
+    assert_eq!(drained, Reply::Drained(token));
+    fs::remove_dir(&ready.directory).unwrap();
+    let refused = exchange(&mut connection, 5, Request::Drain(token));
+    let Reply::Refused(refusal) = refused else {
+        panic!("drain: {refused:?}");
+    };
+    assert_eq!(refusal.phase, "drain");
+    assert!(
+        refusal.detail.starts_with("exit status: 1") && refusal.detail.contains("sync_volume_np"),
+        "{}",
+        refusal.detail
+    );
+}

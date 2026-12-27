@@ -55,13 +55,13 @@ Both modules work on checked immutable roots and open no database
 The same timestamp pass prepares Layer publication roots. Full Store verification
 qualifies a differing Layer root against its source Commit by allowing only
 file and symlink mtime changes ([`branch_time.rs`](../../../../core/crates/layerfs-content/src/merge/branch_time.rs)).
-| Commit onto a moved head | `merge_roots`, `stamp_workspace_merge`, `paths_with_markers`, `root_changes` | merged root, each file with new content at [the merge's time](merge.md#workspace-commit-merge-times); a conflicted root is installed with markers | [`commit/merge.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/merge.rs) |
+| Commit onto a moved head | `merge_roots`, `stamp_workspace_merge`, `MarkedFiles`, `root_changes` | merged root, each file with new content at [the merge's time](merge.md#workspace-commit-merge-times); a conflicted root is installed with markers | [`commit/merge.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/merge.rs) |
 
 A conflict is decided, not left open: text files get marker blocks, binary,
 too-large or type conflicts keep one side, and each path is listed with a `ConflictKind`.
 `branch.merge` refuses a conflicted result; merge-on-commit installs it as the
-Workspace's base and refuses the next Commit while a listed file still holds a
-complete marker block ([Merge](merge.md)). The Workspace's view changes where
+Workspace's base and refuses the next Commit while a file it marked still holds a
+complete marker block, also after a rename ([Merge](merge.md#conflict-markers)). The Workspace's view changes where
 the merge changed it; a merge whose changes rows written after the capture
 cover is not installed at all, clean or conflicted (`LiveConflict`,
 [Commit](../../engine/commit/README.md#what-it-does)).

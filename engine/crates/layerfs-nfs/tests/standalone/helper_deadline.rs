@@ -25,6 +25,15 @@ fn base(label: &str) -> PathBuf {
     root.join(format!("helper-{}-{label}", std::process::id()))
 }
 fn run_case(label: &str, helper: Helper, before: impl FnOnce()) -> (String, MountPhase) {
+    run_case_within(label, helper, HELPER_WAIT, before)
+}
+/// [`run_case`] with a helper deadline of `wait` in place of [`HELPER_WAIT`].
+fn run_case_within(
+    label: &str,
+    helper: Helper,
+    wait: Duration,
+    before: impl FnOnce(),
+) -> (String, MountPhase) {
     let base = base(label);
     fs::create_dir_all(base.join("src")).unwrap();
     fs::create_dir_all(base.join("mounts")).unwrap();
@@ -34,7 +43,7 @@ fn run_case(label: &str, helper: Helper, before: impl FnOnce()) -> (String, Moun
         &base.join("work"),
         Duration::from_secs(5),
     );
-    let service = rig.service(Arc::new(ExportServing::start(ExportServingConfig::new(
+    let mut config = ExportServingConfig::new(
         base.join("mounts"),
         501,
         20,
@@ -44,7 +53,10 @@ fn run_case(label: &str, helper: Helper, before: impl FnOnce()) -> (String, Moun
             force: Helper::words("true").unwrap(),
             flush: None,
         },
-    ))));
+    );
+    assert_eq!(config.helper_wait, HELPER_WAIT, "the default deadline");
+    config.helper_wait = wait;
+    let service = rig.service(Arc::new(ExportServing::start(config)));
     let token = match service
         .execute_control(&Request::Mount {
             workspace: WorkspaceId::from_authority([33; 32]).unwrap(),
@@ -121,14 +133,16 @@ fn exited_helper_does_not_wait_for_a_descendants_pipe_eof() {
 fn timed_out_helper_returns_retained_and_does_not_replay() {
     // STOP makes the helper ignore TERM; KILL must reap it without wait().
     // A normal process cannot ignore SIGKILL: this tests the actual deadline,
-    // not the kernel's uninterruptible U state.
-    let (reply, phase) = run_case(
+    // not the kernel's uninterruptible U state. The deadline is 300 ms here;
+    // the reply names the one that was set.
+    let (reply, phase) = run_case_within(
         "timeout",
         Helper(vec!["sh".into(), "-c".into(), "kill -STOP $$".into()]),
+        Duration::from_millis(300),
         || {},
     );
     assert!(
-        reply.contains("Retained") && reply.contains("60s"),
+        reply.contains("Retained") && reply.contains("300ms"),
         "{reply}"
     );
     assert_eq!(phase, MountPhase::Retained);

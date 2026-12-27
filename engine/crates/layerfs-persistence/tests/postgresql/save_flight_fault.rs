@@ -3,7 +3,7 @@
 //!
 //! A clean finish publishes in one flight (fewer round trips than the same
 //! Save published ordinarily, the same Store rows). A drop or a kill at
-//! every server message of the finish (reservation, prepares and the flight)
+//! every reply ([`steps`]) of the finish (reservation, prepares and the flight)
 //! leaves the publication atomic: the Store is exactly as before or exactly
 //! as the clean finish left it; a dropped reply is never a success; a
 //! success always acknowledges stored rows; the session never reconnects or
@@ -17,7 +17,9 @@ use crate::chains;
 use layerfs_persistence::{PostgresHandles, PostgresSelection};
 use layerfs_storage::Storage;
 use std::time::{Duration, Instant};
-use support::pg::fault_proxy::{Fault, FaultProxy, Window};
+use support::pg::fault_proxy::{
+    assert_reached, flight, steps, this_turn, Fault, FaultProxy, Window,
+};
 use support::pg::{url, Schema};
 
 const BINDING: &[u8] = b"save-flight-fault";
@@ -63,11 +65,12 @@ fn wait_backend_gone(admin: &mut postgres::Client, pid: i32) {
 
 struct Sample {
     messages: Window,
+    before: [i64; 7],
     state: [i64; 7],
     round_trips: u64,
 }
 
-/// One Save of three whole files on a new Store, finished with `damage`
+/// One Save of three whole files on an emptied Store, finished with `damage`
 /// armed; `flights` sets `publishing_in_flights`.
 fn sample(
     schema: &Schema,
@@ -77,8 +80,7 @@ fn sample(
     damage: Option<(u64, Fault)>,
     clean: Option<&Sample>,
 ) -> Sample {
-    schema.drop_schema();
-    drop(schema.create(BINDING, CURSOR));
+    chains::empty(&mut schema.admin());
     let selection = PostgresSelection::new(proxied_url, &schema.name);
     let writer = PostgresHandles::open_writable(&selection, BINDING, CURSOR).unwrap();
     let storage = Storage::new(writer.storage.clone()).unwrap();
@@ -116,7 +118,8 @@ fn sample(
             let fired = messages.fired.as_ref().expect("the armed fault fired");
             let clean = clean.unwrap();
             assert_eq!(fired.at, at);
-            assert_eq!(fired.kind, clean.messages.log[at as usize].1);
+            assert_reached(&clean.messages.log, &messages.log, at, "the finish");
+            assert_eq!(before, clean.before, "the same setup");
             if fault == Fault::HoldKill {
                 assert_eq!(fired.killed, Some(true), "the target backend died");
             }
@@ -135,14 +138,16 @@ fn sample(
                 assert_eq!(after, clean.state, "the publication is atomic: {at}");
             }
             eprintln!(
-                "save_flight_fault {fault:?} at {at} {} {:?}",
+                "save_flight_fault {fault:?} at {at} {} {:?}, stored {}",
                 fired.kind,
-                result.as_ref().map(|outcome| outcome.inserted)
+                result.as_ref().map(|outcome| outcome.inserted),
+                after != before
             );
         }
     }
     Sample {
         messages,
+        before,
         state: after,
         round_trips: after_work.round_trips - before_work.round_trips,
     }
@@ -152,6 +157,7 @@ fn sweep(tag: &str, fault: Fault) {
     let Some(url) = url() else { return };
     let (proxy, proxied_url) = FaultProxy::start(&url);
     let schema = Schema::new(url, tag);
+    drop(schema.create(BINDING, CURSOR));
     let ordinary = sample(&schema, &proxy, &proxied_url, false, None, None);
     let clean = sample(&schema, &proxy, &proxied_url, true, None, None);
     assert_eq!(clean.state, ordinary.state, "the same rows either way");
@@ -163,9 +169,11 @@ fn sweep(tag: &str, fault: Fault) {
     );
     eprintln!(
         "save_flight_clean messages {} round_trips {} (ordinary {})",
-        clean.messages.seen, clean.round_trips, ordinary.round_trips
+        flight(&clean.messages.log),
+        clean.round_trips,
+        ordinary.round_trips
     );
-    for at in 0..clean.messages.seen {
+    for at in this_turn(tag, steps(&clean.messages.log, fault)) {
         sample(
             &schema,
             &proxy,

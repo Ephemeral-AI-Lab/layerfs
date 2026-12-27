@@ -24,6 +24,9 @@
 #[path = "../support/verify/adversary.rs"]
 #[allow(dead_code)]
 mod adversary;
+#[allow(dead_code)]
+#[path = "../../../../../core/crates/layerfs-storage/tests/support/turn.rs"]
+mod turn;
 #[path = "../support/verify/core.rs"]
 #[allow(dead_code)]
 mod verify768;
@@ -217,6 +220,10 @@ fn run(store: &TestStore, lost: &mut Lost, name: &str, shape: Shape, k: Option<i
     }
 }
 
+/// Several waves of new files, so the Save publishes more than once and the
+/// trigger refuses packs of an earlier and of the last publication.
+const BIG: Shape = Shape::Plain { files: 4_200 };
+
 fn sweep(store: &TestStore, tag: &str, shape: Shape, ks: std::ops::RangeInclusive<i64>) {
     let kind = store.kind;
     let mut lost = Lost::default();
@@ -227,8 +234,16 @@ fn sweep(store: &TestStore, tag: &str, shape: Shape, ks: std::ops::RangeInclusiv
         "Y_FAILED_SAVE_CLEAN {{\"kind\":\"{kind:?}\",\"shape\":\"{shape:?}\",\"packs\":{},\"publishes\":{:?}}}",
         clean.packs_inserted, clean.publishes
     );
+    if matches!(shape, Shape::Plain { .. }) {
+        assert!(
+            clean.publishes.is_some_and(|n| n > 1),
+            "{kind:?}: one publication: {:?}",
+            clean.publishes
+        );
+    }
     let mut refused = 0;
-    for k in ks.filter(|k| *k <= clean.packs_inserted.max(1)) {
+    let ks = ks.filter(|k| *k <= clean.packs_inserted.max(1));
+    for k in turn::this_turn(tag, ks) {
         let outcome = run(store, &mut lost, &format!("{tag}-k{k}"), shape, Some(k));
         if matches!(outcome.verdict, Verdict::Refused(_)) {
             refused += 1;
@@ -248,7 +263,7 @@ fn sweep(store: &TestStore, tag: &str, shape: Shape, ks: std::ops::RangeInclusiv
 fn sqlite_big_change_fails_in_each_batch() {
     adversary::tmp();
     let store = TestStore::sqlite("y-fs-big", SEED);
-    sweep(&store, "big", Shape::Plain { files: 6_000 }, 1..=99);
+    sweep(&store, "big", BIG, 1..=99);
 }
 
 #[test]
@@ -266,7 +281,7 @@ fn postgres_big_change_fails_in_early_batches() {
     let Some(store) = TestStore::postgres("y-fs-big-a", SEED) else {
         return;
     };
-    sweep(&store, "big", Shape::Plain { files: 6_000 }, 1..=4);
+    sweep(&store, "big", BIG, 1..=4);
 }
 
 #[test]
@@ -275,7 +290,7 @@ fn postgres_big_change_fails_in_late_batches() {
     let Some(store) = TestStore::postgres("y-fs-big-b", SEED) else {
         return;
     };
-    sweep(&store, "big", Shape::Plain { files: 6_000 }, 5..=99);
+    sweep(&store, "big", BIG, 5..=99);
 }
 
 #[test]

@@ -1,8 +1,11 @@
 //! Position-derived full-byte oracles with fixed memory windows.
 use std::io::{self, Write};
 pub const WINDOW: usize = 128 * 1024;
-pub const DENSE: u64 = 500_000_000;
-pub const SPARSE: u64 = 1_000_000_019;
+/// Past the 64 MiB cache, and more than 16,384 extents, so the file's mapping has
+/// two branch levels above its leaves (the oracle checks that).
+pub const DENSE: u64 = 330_000_000;
+/// The same for a file of holes, whose chunks are of the largest size.
+pub const SPARSE: u64 = 540_000_019;
 pub const ISLANDS: [(u64, &[u8]); 3] = [
     (0, b"start\0\xff"),
     (500_000_003, b"middle-island"),

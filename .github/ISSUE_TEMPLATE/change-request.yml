@@ -1,0 +1,69 @@
+name: Change request
+description: Something works as intended and should work differently; nothing is built before the owner's Implementation approval.
+title: "{change} "
+labels:
+  - change
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Follow [contribute-to-layerfs › issue](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/skills/contribute-to-layerfs/contribute/issue.md#a-change).
+        If LayerFS does not do what its docs promise, that is a bug report instead. Build nothing until the owner
+        comments `Implementation approval` on the issue.
+  - type: textarea
+    id: today
+    attributes:
+      label: Today
+      description: What it does now, with a command and its output.
+    validations:
+      required: true
+  - type: textarea
+    id: instead
+    attributes:
+      label: Instead
+      description: What it should do, with the same command.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why
+      description: Why the difference is worth it for people who already use it.
+    validations:
+      required: true
+  - type: textarea
+    id: who
+    attributes:
+      label: Who has to change something
+      description: Scripts, agents, SDK users, an older layerfs with a newer daemon; or nobody, and why.
+    validations:
+      required: true
+  - type: textarea
+    id: public
+    attributes:
+      label: Public change
+      description: The class (breaks, adds or differs) and the names that change, from guides/public-changes.md of the skill.
+    validations:
+      required: true
+  - type: textarea
+    id: over
+    attributes:
+      label: Way over
+      description: What the old form answers from now on.
+    validations:
+      required: true
+  - type: textarea
+    id: ai
+    attributes:
+      label: AI use
+      description: Harness, model and what it did; or None.
+    validations:
+      required: true
+  - type: input
+    id: labels
+    attributes:
+      label: Proposed labels
+      description: One priority (P0–P3), the type `change`, then topics, from the label table in docs/policy/code-review.md.
+      placeholder: P3, change, api/sdk
+    validations:
+      required: true

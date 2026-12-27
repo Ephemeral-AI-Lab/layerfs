@@ -26,8 +26,8 @@ means for a round-trip change, how #810/#816 checked it, and what bending breaks
 - A reorder or new cache whose pull request shows trip counts but no root and
   Save comparison against the control arm.
 - A batched path that runs on SQLite too, with no gate and no new SQLite pin.
-- A new pipelined message with no drop and kill sweep, or a sweep that counts
-  fewer server messages than the clean run sends.
+- A new pipelined message with no drop and kill sweep, or a sweep that leaves
+  out a reply of the clean run.
 - A buffer, cache or statement sized by the whole change or batch.
 - A pin edited in a commit whose message does not say what moved it.
 
@@ -107,10 +107,12 @@ Owner: [AGENTS.md §4](../../../AGENTS.md#4-code-build-and-docs) and
   packs and 9,949 locations registered and the Branch at its old head.
 - **The one sanctioned second path.** A fused Commit refused as a race (nothing
   written) continues once on the separate path, never after an unknown outcome.
-- **Check.** Drop and kill every server message of every new or changed
-  message: `layerfs-store-service/tests/commit_fault_*` (invariants in
-  `support/fault_sweep.rs`; `_wide_{drop,kill}_{0..3}`, `_directories`,
-  `_base_files_*`, `_race_*`) and persistence `postgresql_captured_save_fault.rs`.
+- **Check.** Drop and kill every step of every new or changed message: each
+  reply's distinct messages, as `fault_proxy::steps` picks them, over the five
+  turns or with `LAYERFS_TEST_TURN=all`, and once every server message with
+  `LAYERFS_TEST_TURN=all LAYERFS_SWEEP_ALL=1`:
+  `layerfs-store-service/tests/commit_fault*` (invariants in
+  `support/fault/sweep.rs`; `_wide`, `directories`, `base_files_*`, `race_*`) and persistence `postgresql_captured_save_fault.rs`.
   Passes: 202 Commit positions at `7e6caa86b2`, 101 + 101 on the grouped
   directory read, 34 + 34 on the captured Save flight.
 
@@ -180,7 +182,7 @@ and [§3](../../policy/agent-measurement-policy.md#3-running-a-measurement).
 2. SQLite statements unchanged cell for cell, or new SQLite pins with identical roots; batched path behind the provider flag.
 3. No format change, server-side walk, extra connection or lane change.
 4. Nothing new inside the lane; in-lane work does not grow with tree size.
-5. Drop and kill sweeps at every server message of each new or changed message; failed reads publish no history.
+5. Drop and kill sweeps at every step of each new or changed message, once with `LAYERFS_TEST_TURN=all LAYERFS_SWEEP_ALL=1`; failed reads publish no history.
 6. Every window and statement has a named row or byte bound; peak RSS ≤ +10% per cell.
 7. Small-Commit, mount and unmount pins unchanged, or moved with the measured cause in the commit message.
 8. One sample per arm, cold state declared, commands under 120 s.

@@ -420,6 +420,15 @@ fn an_unreported_write_out_refusal_names_commit_and_discard() {
         unreported.detail.get_text("phase"),
         Some("unmount:writeback")
     );
+    let held = unmount_fix(refused("Failed", "unmount:flush"), "sb:w", false, true);
+    assert_eq!(
+        held.detail.get_text("fix"),
+        Some(
+            "layerfs workspace unmount sb:w # once no program writes there. If it is refused \
+             again: layerfs workspace commit sb:w keeps the changes so far, then layerfs \
+             workspace unmount sb:w --discard drops what was written after it"
+        )
+    );
     let dirty = unmount_fix(refused("Dirty", "unmount"), "sb:w", false, true);
     assert_eq!(
         dirty.detail.get_text("fix"),

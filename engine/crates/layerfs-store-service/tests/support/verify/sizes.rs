@@ -46,6 +46,10 @@
 //! on every backend is printed (`FAIL ...` lines, with the exact refusal),
 //! then the test fails listing them all. A panic inside a cell is caught
 //! and reported the same way.
+#[allow(dead_code)]
+#[path = "../../../../../../core/crates/layerfs-storage/tests/support/turn.rs"]
+mod turn;
+
 use super::adversary::{
     apply, commit, commit_forced, seed_tree, verdict, Kind, Node, Op, TestStore, Tree, Verdict,
 };
@@ -871,7 +875,13 @@ pub fn run(kind: Kind, label: &str, seed: &[(String, Vec<u8>)], cells: &[Cell], 
             begun.elapsed().as_secs_f64()
         );
         let mut tainted = false;
-        for (index, cell) in cells.iter().enumerate() {
+        // A cell asked for by name is due in every run.
+        let cells = cells.iter().enumerate().collect::<Vec<_>>();
+        let cells = match only {
+            Some(_) => cells,
+            None => turn::this_turn(label, cells),
+        };
+        for (index, cell) in cells {
             if only
                 .as_ref()
                 .is_some_and(|only| !cell.name.contains(only.as_str()))

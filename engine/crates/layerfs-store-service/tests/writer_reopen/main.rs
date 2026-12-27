@@ -1,7 +1,6 @@
 #[allow(dead_code)]
 #[path = "../support/verify/adversary.rs"]
 mod adversary;
-mod audit_cost;
 mod control_reader;
 mod custody;
 #[allow(dead_code)]

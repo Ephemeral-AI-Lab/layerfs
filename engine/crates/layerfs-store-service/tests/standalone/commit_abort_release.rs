@@ -1,4 +1,4 @@
-// The slot release's #768 fault sweeps in reverse order and the held release
+// The slot release's #768 fault sweeps in both orders and the held release
 // (module `release_faults` of tests/commit_abort/), a binary of their own so
 // each stays well under the 120 s test ceiling (see tests/commit_abort/main.rs).
 #[allow(dead_code)]

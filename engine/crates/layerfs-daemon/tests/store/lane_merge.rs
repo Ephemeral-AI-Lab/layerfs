@@ -588,14 +588,16 @@ fn more_than_the_lane_bound_is_refused_and_counted() {
 
 /// #352 F-073: in the lane, a file's bytes are compared only up to the text
 /// bound, so the hold does not grow with a file's size. Worst case: the
-/// Workspace and the Commit that landed hold 64 MiB files of the same length
+/// Workspace and the Commit that landed hold 9 MiB files of the same length
 /// that differ only in their last bytes, and the base differs from both at
-/// the first byte. Above the bound the roots decide, as before F-073: a
+/// the first byte. 9 MiB is past the lane's 1 MiB and the merge's 8 MiB. Above
+/// the bound the roots decide, as before F-073: a
 /// conflict. The file holds NUL bytes, so since #1265 its first 8,000 bytes
 /// make it `binary`, and the lane does not refuse it.
 #[test]
 fn the_lane_does_not_compare_a_large_file_byte_by_byte() {
-    const LENGTH: usize = 64 * 1024 * 1024;
+    const LENGTH: usize = 9 * 1024 * 1024;
+    const { assert!(LENGTH as u64 > layerfs_content::compare::text::MAXIMUM_MERGE_TEXT_BYTES) };
     let fixture = fixture("lane-merge-large");
     let ours: Vec<u8> = (0..LENGTH).map(|n| (n % 251) as u8).collect();
     let mut base = ours.clone();

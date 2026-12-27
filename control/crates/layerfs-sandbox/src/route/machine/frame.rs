@@ -7,6 +7,7 @@
 //! untyped request had. What opens its Store is [`Host::open_args`].
 use super::call::{Call, Deploy, Host, Message, Op, Started};
 use crate::deploy::Choice;
+use crate::record::WorkspaceScope;
 use layerfs_home::reply::outcome::refused;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store::admin::open::args::{OpenArgs, PgSelection};
@@ -39,9 +40,9 @@ pub struct Sent {
     /// one's record and, for a PostgreSQL Store an operation dials, its
     /// resolved server.
     pub others: Vec<(String, StoreRecord, Option<PgSelection>)>,
-    /// The project a folder-scoped Workspace call's Workspace must be of
+    /// The scope a folder-scoped Workspace call's Workspace must be of
     /// (D4), checked by the worker before any effect.
-    pub scope: Option<String>,
+    pub scope: Option<WorkspaceScope>,
 }
 
 fn text(value: &str) -> SdkValue {
@@ -232,7 +233,7 @@ pub fn encode(sent: &Sent) -> Result<SdkValue, SdkRefusal> {
             .collect();
         frame.push(("others", SdkValue::List(others)));
     }
-    frame.extend(sent.scope.as_deref().map(|scope| ("scope", text(scope))));
+    frame.extend((sent.scope.as_ref()).map(|scope| ("scope", text(&scope.to_string()))));
     let more = fields(&sent.call, &sent.message, sent.sandbox.as_deref());
     frame.push(("more", map(more)));
     Ok(map(frame))
@@ -250,7 +251,8 @@ fn choice(choice: &Choice) -> SdkValue {
 
 /// The host operation a worker is sent (`sandbox.host`'s arguments
 /// `frame`): refused before any effect when it names no operation the
-/// worker runs. Every other field is read as sent and checked where it is
+/// worker runs, or a `scope` that cannot be read, which would otherwise go
+/// unchecked. Every other field is read as sent and checked where it is
 /// used.
 pub fn decode(frame: &SdkValue) -> Result<Sent, SdkRefusal> {
     let op = frame
@@ -261,6 +263,11 @@ pub fn decode(frame: &SdkValue) -> Result<Sent, SdkRefusal> {
             "InvalidInput",
             format!("the worker runs no Sandbox operation {op}"),
         ));
+    };
+    let scope = match frame.get("scope") {
+        None => None,
+        Some(SdkValue::Text(scope)) => Some(WorkspaceScope::parse(scope)?),
+        Some(_) => return Err(refused("InvalidInput", "scope must be text")),
     };
     let store = frame.get_text("store").unwrap_or("").to_owned();
     let project = frame.get_text("project").unwrap_or("").to_owned();
@@ -304,7 +311,7 @@ pub fn decode(frame: &SdkValue) -> Result<Sent, SdkRefusal> {
         postgresql: frame.get("postgresql").map(PgSelection::read),
         reach_hint: frame.get_text("reach_hint").map(str::to_owned),
         others,
-        scope: frame.get_text("scope").map(str::to_owned),
+        scope,
     })
 }
 

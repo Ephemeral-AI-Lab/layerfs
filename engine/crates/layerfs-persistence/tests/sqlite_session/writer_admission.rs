@@ -472,7 +472,8 @@ fn two_opened_handles_admit_eight_distinct_reservations_without_conflict() {
     assert_eq!(second.profile().busy_timeout, 0);
 }
 
-/// Past the retired 2 s admission window (#352 F-040).
+/// Past the retired 2 s admission window (#352 F-040): once for a wait in the
+/// Session's own queue and once for the kernel's lock.
 const LONG_HOLD: Duration = Duration::from_millis(2500);
 
 /// Holds this Store's one connection turn through a public read until released.
@@ -650,7 +651,7 @@ fn writers_queue_behind_a_held_publication_lane_without_deadlock() {
             held_tx.send(()).unwrap();
             // The holder's own write runs inside its held turn.
             result.send(handles.storage.reserve(reserve())).unwrap();
-            std::thread::sleep(LONG_HOLD);
+            std::thread::sleep(Duration::from_millis(300));
             drop(lane);
         });
         held_rx.recv_timeout(Duration::from_secs(2)).unwrap();

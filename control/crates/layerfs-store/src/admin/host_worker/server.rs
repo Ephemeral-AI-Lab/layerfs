@@ -22,8 +22,12 @@ const FAULTS: bool = true;
 #[cfg(not(feature = "worker-fault"))]
 const FAULTS: bool = false;
 
-const IDLE: Duration = Duration::from_secs(60);
-const IDLE_CHECK: Duration = Duration::from_secs(5);
+/// How long a worker stays with no call before it ends itself: 60 s.
+/// `LAYERFS_TEST_HOST_WORKER_IDLE_MS` (hidden, for tests only) shortens it.
+pub const IDLE: Duration = Duration::from_secs(60);
+/// How often a quiet worker looks at its idle time: 5 s, and at least
+/// twelve times in a shortened one.
+pub const IDLE_CHECK: Duration = Duration::from_secs(5);
 /// How long an idle worker keeps listening after it removed its socket
 /// names, so a `connect` that already resolved a name lands in a listen
 /// queue that is still read.
@@ -288,6 +292,8 @@ impl HostServer {
         // only once quiet with every listen queue empty. A caller after the removal
         // finds no endpoint and starts the next worker once this one exits.
         let mut unpublished: Option<Instant> = None;
+        let idle = layerfs_machine::test_wait("LAYERFS_TEST_HOST_WORKER_IDLE_MS", IDLE);
+        let idle_check = IDLE_CHECK.min(idle / 12).max(Duration::from_millis(1));
         loop {
             let mut activity = self.lock();
             if activity.draining {
@@ -295,7 +301,7 @@ impl HostServer {
             }
             if activity.quiet() {
                 match unpublished {
-                    None if activity.last_call.elapsed() >= IDLE => {
+                    None if activity.last_call.elapsed() >= idle => {
                         drop(activity);
                         unpublish();
                         unpublished = Some(Instant::now());
@@ -315,7 +321,7 @@ impl HostServer {
             }
             // a full write endpoint accepts again once a waiting writer
             // that went away is dropped: checked here, at least every
-            // `IDLE_CHECK`
+            // `idle_check`
             if !activity.accepts(WRITES) {
                 activity.writes.purge_gone();
             }
@@ -336,7 +342,7 @@ impl HostServer {
             let check = if unpublished.is_some() {
                 UNPUBLISHED
             } else {
-                IDLE_CHECK
+                idle_check
             };
             match poll(&mut ready, check.as_millis() as u16) {
                 Ok(_) => {}

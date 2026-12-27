@@ -53,9 +53,10 @@ impl Dice {
         (self.next() % below as u64) as usize
     }
     fn bytes(&mut self, len: usize) -> Vec<u8> {
-        let mut bytes: Vec<u8> = (0..len / 6 + 1)
-            .flat_map(|_| self.next().to_le_bytes()[..6].to_vec())
-            .collect();
+        let mut bytes = Vec::with_capacity(len + 6);
+        for _ in 0..len / 6 + 1 {
+            bytes.extend_from_slice(&self.next().to_le_bytes()[..6]);
+        }
         bytes.truncate(len);
         bytes
     }
@@ -183,17 +184,13 @@ pub fn version_of(kind: usize, tag: u64, at: usize) -> FinalizedObject {
     Family { kind, tag }.version(at)
 }
 
-/// Files unlike any other, which fill the waves.
-fn unlike() -> &'static [FinalizedObject] {
-    static FILES: OnceLock<Vec<FinalizedObject>> = OnceLock::new();
-    FILES.get_or_init(|| {
-        (0..400)
-            .map(|nth| {
-                let bytes = Dice::new((1 << 40) | nth).bytes((128 << 10) - 1);
-                let canonical = encode_whole_file_payload(&bytes).unwrap();
-                FinalizedObject::new(ObjectRole::WholeFile, canonical).unwrap()
-            })
-            .collect()
+/// Files unlike any other, which fill the waves: the `nth` of them, made once.
+fn unlike(nth: usize) -> &'static FinalizedObject {
+    static FILES: [OnceLock<FinalizedObject>; 400] = [const { OnceLock::new() }; 400];
+    FILES[nth].get_or_init(|| {
+        let bytes = Dice::new((1 << 40) | nth as u64).bytes((128 << 10) - 1);
+        let canonical = encode_whole_file_payload(&bytes).unwrap();
+        FinalizedObject::new(ObjectRole::WholeFile, canonical).unwrap()
     })
 }
 
@@ -619,7 +616,7 @@ pub fn race(seed: u64, setup: Setup, prepare: impl Fn(&Storage, bool), may_refus
     }
     placed.sort_by_key(|(place, _)| *place);
     let mut placed = placed.into_iter().peekable();
-    for (nth, file) in unlike()[..span].iter().enumerate() {
+    for (nth, file) in (0..span).map(unlike).enumerate() {
         while placed.peek().is_some_and(|(place, _)| *place <= nth) {
             objects.push(placed.next().unwrap().1);
         }

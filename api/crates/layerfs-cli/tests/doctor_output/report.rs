@@ -154,36 +154,3 @@ fn doctor_fail_on_gates_on_the_rollup() {
     }
     std::fs::remove_dir_all(home.parent().unwrap()).unwrap();
 }
-
-#[test]
-fn home_leftovers_and_home_prune_are_gone() {
-    // spec v20: LayerFS removes leftovers itself; the two calls are gone
-    // with no alias, and so is the name before them (R1)
-    let home = home_path("gone");
-    home::open(&home).unwrap();
-    for words in [
-        &["home", "leftovers"][..],
-        &[
-            "home",
-            "leftovers",
-            "--machine",
-            layerfs_api::names::HOST_MACHINE,
-        ],
-        &["home", "prune", "native:image_tmp:x"],
-        &["doctor", "fix", "native:image_tmp:x"],
-    ] {
-        let out = layerfs(&home, words);
-        assert_eq!(out.status.code(), Some(2), "{words:?}: {out:?}");
-    }
-    let help = String::from_utf8(layerfs(&home, &["help", "home"]).stdout).unwrap();
-    assert!(
-        help.lines()
-            .any(|l| l.split_whitespace().next() == Some("doctor")),
-        "{help}"
-    );
-    assert!(
-        !help.contains("leftovers") && !help.contains("home prune"),
-        "{help}"
-    );
-    std::fs::remove_dir_all(home.parent().unwrap()).unwrap();
-}

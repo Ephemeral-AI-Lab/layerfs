@@ -2,19 +2,14 @@
 
 > **Status:** Current general guide.
 
-Choose a nightly prerelease or [build from source](#1-prerequisites) on macOS,
-Linux or Windows inside WSL2. The stable
-[`v2.0.0`](https://github.com/Ephemeral-AI-Lab/layerfs/releases/tag/v2.0.0)
-release is source-only.
+Install the latest release or [build from source](#1-prerequisites) on macOS,
+Linux or Windows inside WSL2.
 
-## Install a nightly prerelease
+## Install a release
 
-The [nightly workflow](../../.github/workflows/nightly.yml) checks `main` daily
-at 23:00 UTC+8 and publishes a prerelease when the commit changes. Once the
-first nightly is available, run this in a terminal (inside the Linux home
-on WSL2, with `LAYERFS_ROOT` and the install folder outside `/mnt`). A nightly
-is a build of `main` that no test suite ran on. The Linux tools need glibc 2.35
-or newer (Ubuntu 22.04, Debian 12).
+Run this in a terminal (inside the Linux home on WSL2, with `LAYERFS_ROOT` and
+the install folder outside `/mnt`). The Linux tools need glibc 2.35 or newer
+(Ubuntu 22.04, Debian 12).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Ephemeral-AI-Lab/layerfs/main/install.sh | sh
@@ -32,8 +27,11 @@ To pass options, replace `| sh` with `| sh -s -- --no-bundle`, for example.
 - `--bundle auto` matches the host CPU. `--bundle none` or `--no-bundle` skips
   the large image. Linux host mounts and Docker Sandboxes need the bundle.
   A release installed with its bundle keeps it.
-- `--version TAG` picks a dated nightly or a stable release with the same
-  assets. Use `--repo OWNER/REPO` only for a fork you trust to supply code.
+- `--nightly` installs the newest nightly prerelease instead. The
+  [release workflow](../../.github/workflows/nightly.yml) builds one from
+  `main` at 23:00 UTC+8 on a day `main` changed, and no test suite runs on it.
+- `--version TAG` picks one release, stable (`v2.0.1` or later: `v2.0.0` is
+  source-only) or nightly. Use `--repo OWNER/REPO` only for a fork you trust to supply code.
 - `--prefix DIR` puts `releases/<tag>/` and `current` under DIR.
 - Rerun to upgrade. The older release stays (about 1.4 GB with its bundle),
   because a running machine still uses it. `layerfs machine start docker`
@@ -289,12 +287,13 @@ or from a unit that runs after Docker starts.
 
 ## 6. Add the agent skills
 
-Two skills teach a coding agent to use LayerFS. Each is a folder in the clone:
+Three skills teach a coding agent to use LayerFS. Each is a folder in the clone:
 
 | Skill | For |
 | --- | --- |
 | [`develop-in-layerfs`](../../skills/develop-in-layerfs/SKILL.md) | working on any project inside LayerFS: import it once, then per task a Branch, edits, builds and tests in a Sandbox, and delivery to `main` |
-| [`contribute-to-layerfs`](../../skills/contribute-to-layerfs/SKILL.md) | filing an issue or opening a pull request on a LayerFS repository, with evidence from the call log; it needs `develop-in-layerfs` |
+| [`contribute-to-layerfs`](../../skills/contribute-to-layerfs/SKILL.md) | filing an issue or opening a pull request on a LayerFS repository, with evidence from the call log; it needs the other two |
+| [`maintain-layerfs`](../../skills/maintain-layerfs/SKILL.md) | reviewing or landing a pull request on a LayerFS repository; it needs the other two |
 
 ### Add them
 
@@ -303,25 +302,26 @@ Copy each folder where your agent looks for skills. From your project's folder:
 ```bash
 # Claude Code, this project only
 mkdir -p .claude/skills
-cp -R ~/layerfs/skills/develop-in-layerfs ~/layerfs/skills/contribute-to-layerfs .claude/skills/
+cp -R ~/layerfs/skills/develop-in-layerfs ~/layerfs/skills/contribute-to-layerfs ~/layerfs/skills/maintain-layerfs .claude/skills/
 ```
 
 ```bash
 # Claude Code, every project
 mkdir -p ~/.claude/skills
-cp -R ~/layerfs/skills/develop-in-layerfs ~/layerfs/skills/contribute-to-layerfs ~/.claude/skills/
+cp -R ~/layerfs/skills/develop-in-layerfs ~/layerfs/skills/contribute-to-layerfs ~/layerfs/skills/maintain-layerfs ~/.claude/skills/
 ```
 
 ```bash
 # Codex and other agents that read .agents/skills
 mkdir -p .agents/skills
-cp -R ~/layerfs/skills/develop-in-layerfs ~/layerfs/skills/contribute-to-layerfs .agents/skills/
+cp -R ~/layerfs/skills/develop-in-layerfs ~/layerfs/skills/contribute-to-layerfs ~/layerfs/skills/maintain-layerfs .agents/skills/
 ```
 
-Add `contribute-to-layerfs` only if you will contribute to LayerFS. After a `git pull`
-in the clone, copy again to update.
+Add `contribute-to-layerfs` and `maintain-layerfs`, together, only if you will contribute to LayerFS. After a `git pull`
+in the clone, copy again to update. `maintain-layerfs` was called
+`review-layerfs` until 2026-12-27: if you copied that one, delete its folder.
 
-With Node 22 or newer, the clone's installer can add both skills instead, to
+With Node 22 or newer, the clone's installer can add all three instead, to
 `.claude/skills/` and `.agents/skills/`, and later tell you when a copy is out of
 date (`list`) or bring it up to date (`update`). It needs nothing from npm:
 

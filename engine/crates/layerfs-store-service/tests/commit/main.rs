@@ -13,6 +13,7 @@ mod lane_rules;
 mod live;
 mod live_merge;
 mod markers;
+mod markers_moved;
 mod merge_times;
 mod owner_jobs;
 mod pending_merge;
