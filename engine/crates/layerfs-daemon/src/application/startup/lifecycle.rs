@@ -183,18 +183,11 @@ impl Application {
                 url,
                 schema,
                 synchronous_commit,
-                blob_config,
                 authority,
             } => Some((
-                layerfs_persistence::StoreSelection::Postgres({
-                    let mut selection = postgres(url, schema, synchronous_commit).with_mounts();
-                    selection.blobs = blob_config
-                        .as_deref()
-                        .map(layerfs_persistence::HybridBlobConfig::from_private_record)
-                        .transpose()
-                        .map_err(|e| ApplicationError::Store(e.into()))?;
-                    selection
-                }),
+                layerfs_persistence::StoreSelection::Postgres(
+                    postgres(url, schema, synchronous_commit).with_mounts(),
+                ),
                 authority.binding.as_slice(),
                 authority.cursor_key,
             )),

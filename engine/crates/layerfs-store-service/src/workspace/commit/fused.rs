@@ -337,7 +337,6 @@ impl BoundWorkspace {
             self.publish_apart(tail, hints, retained)?;
             return Ok(None);
         }
-        let _uploads = committer.publication_scope();
         let mut saved = match &tail {
             Some(_) => None,
             None => Some(

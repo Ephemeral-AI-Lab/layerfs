@@ -122,17 +122,10 @@ pub(crate) fn swap(
         // first; the owner and both ACL levels are replayed on the NEW tables
         // after `SET SCHEMA`, when they are the schema's tables again. A
         // `GRANT` before the move would name the table that is about to go.
-        let mut acls = vec![
+        let acls = [
             ("pack", read_acl(tx, schema, "pack")?),
             ("object_location", read_acl(tx, schema, "object_location")?),
         ];
-        if tx.blobs.is_some() {
-            acls.push((
-                "object_delta_base",
-                read_acl(tx, schema, "object_delta_base")?,
-            ));
-            super::retirement::activate(tx, op_id, tuple.generation + 1)?;
-        }
         tx.batch(&retire_and_move(tx, schema, &scratch)?)?;
         // Owner, PUBLIC grants, grant options and column ACLs, on the tables
         // that are now live.
@@ -251,16 +244,11 @@ fn retire_and_move(tx: &Transaction<'_>, schema: &str, scratch: &str) -> History
         "SELECT i.relname::text FROM pg_index x \
            JOIN pg_class i ON i.oid=x.indexrelid JOIN pg_class t ON t.oid=x.indrelid \
            JOIN pg_namespace n ON n.oid=t.relnamespace \
-          WHERE n.nspname=$1 AND t.relname IN ('pack','object_location','object_delta_base') ORDER BY 1",
+          WHERE n.nspname=$1 AND t.relname IN ('pack','object_location') ORDER BY 1",
         vec![Param::Text(schema.to_owned())],
     )?;
     let mut sql = String::new();
-    let tables: &[&str] = if tx.blobs.is_some() {
-        &["object_delta_base", "object_location", "pack"]
-    } else {
-        &["object_location", "pack"]
-    };
-    for table in tables {
+    for table in ["object_location", "pack"] {
         sql.push_str(&format!(
             "ALTER TABLE {schema}.{table} RENAME TO {RETIRED}{table};"
         ));
@@ -275,12 +263,12 @@ fn retire_and_move(tx: &Transaction<'_>, schema: &str, scratch: &str) -> History
             quote_ident(&retired)
         ));
     }
-    for table in tables {
+    for table in ["object_location", "pack"] {
         sql.push_str(&format!(
             "ALTER TABLE {scratch}.{table} SET SCHEMA {schema};"
         ));
     }
-    for table in tables {
+    for table in ["object_location", "pack"] {
         sql.push_str(&format!(
             "ALTER TABLE {schema}.{RETIRED}{table} SET SCHEMA {scratch};"
         ));

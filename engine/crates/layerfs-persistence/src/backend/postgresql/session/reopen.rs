@@ -402,7 +402,6 @@ impl Session {
             .replace("{s}", schema);
         let rows = super::transaction::immutable(
             state,
-            self.settings.blobs.as_ref(),
             schema,
             Some(Cell::new(false)),
             None,

@@ -27,11 +27,7 @@ pub(super) fn check(
         "SELECT count(*)::bigint,COALESCE(bool_and(healthy<>0),false)::int::bigint,COALESCE(bool_and(btrim(regexp_replace(replace(definition,current_schema()||'.',''), '[[:space:]]+', ' ', 'g'))=$4),false)::int::bigint FROM ({}) actual WHERE kind=$1 AND relation=$2 AND name=$3",
         OBJECTS.trim().trim_end_matches(';')
     );
-    for &(kind, table, name, definition) in EXPECTED.iter().chain(if tx.blobs.is_some() {
-        super::expected::HYBRID
-    } else {
-        &[]
-    }) {
+    for &(kind, table, name, definition) in EXPECTED {
         options.check()?;
         if !acquisition && table.starts_with("init_") {
             continue;
@@ -77,11 +73,7 @@ pub(crate) fn check_table_objects(
         OBJECTS.trim().trim_end_matches(';')
     );
     let mut failures = Vec::new();
-    for &(kind, table, name, definition) in EXPECTED.iter().chain(if tx.blobs.is_some() {
-        super::expected::HYBRID
-    } else {
-        &[]
-    }) {
+    for &(kind, table, name, definition) in EXPECTED {
         if !kinds.contains(&kind) || (table != "_" && !tables.contains(&table)) {
             continue;
         }

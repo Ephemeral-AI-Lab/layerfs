@@ -18,10 +18,15 @@ use std::sync::{atomic::AtomicBool, Arc};
 /// `identity`'s binding and cursor key. `Ok(false)` when the schema
 /// exists already (nothing written).
 pub fn create_schema(postgresql: &PgSelection, identity: &Identity) -> Result<bool, SdkRefusal> {
+    use crate::backend::postgresql::open::selection;
     use layerfs_history::HistoryCatalogConfig;
     use layerfs_project::store::{CreateRequest, InitError, ProjectApi};
     use layerfs_storage::port::PersistenceError;
-    let selection = postgresql.persistence()?;
+    let selection = selection(
+        postgresql.url()?,
+        &postgresql.schema()?,
+        &postgresql.setting()?,
+    );
     let made = ProjectApi::new().create_postgresql_store(CreateRequest {
         store: layerfs_persistence::StoreSelection::Postgres(selection),
         policy: layerfs_storage::StoragePolicy::frozen_default(),
@@ -117,6 +122,7 @@ fn run(
     stop: Option<Arc<AtomicBool>>,
     counters: Arc<layerfs_project::InitCounters>,
 ) -> Result<(Added, Vec<u8>), SdkRefusal> {
+    use crate::backend::postgresql::open::selection;
     use layerfs_history::{BranchId, HistoryName, LayerStackId};
     use layerfs_project::store::{AddRequest, ProjectApi};
     let history = |text: &str| HistoryName::new(text).map_err(layerfs_home::reply::outcome::failed);
@@ -125,7 +131,11 @@ fn run(
     let branch = BranchId::from_authority(crate::data::project::init::worker::sixteen(random()?));
     let request = AddRequest {
         source: source.to_path_buf(),
-        store: layerfs_persistence::StoreSelection::Postgres(postgresql.persistence()?),
+        store: layerfs_persistence::StoreSelection::Postgres(selection(
+            postgresql.url()?,
+            &postgresql.schema()?,
+            &postgresql.setting()?,
+        )),
         binding: identity.binding.clone(),
         cursor_key: identity.cursor_key,
         stack,

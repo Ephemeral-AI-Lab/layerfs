@@ -20,7 +20,6 @@ mod cleanup;
 mod op;
 mod receipt;
 pub(crate) mod repack;
-mod retirement;
 mod run;
 mod swap;
 mod sync;

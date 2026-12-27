@@ -404,9 +404,6 @@ fn sqlite_fused_commit() {
 }
 
 /// The PostgreSQL Store of one test, its schema dropped when it ends.
-#[cfg(feature = "hybrid")]
-#[path = "hybrid_fused.rs"]
-mod hybrid_fused;
 struct Pg {
     url: String,
     schema: String,

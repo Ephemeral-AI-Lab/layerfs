@@ -173,7 +173,6 @@ pub(crate) fn round(
         Some(request.op_id),
         Some(&scratch),
     )?;
-    super::retirement::drain(session)?;
     let shrink = swapped
         .physical_before
         .saturating_sub(swapped.physical_after);
@@ -557,9 +556,7 @@ impl PostgresHandles {
             std::sync::atomic::Ordering::SeqCst,
         );
         metrics.generation_before = u64::try_from(generation).unwrap_or(0);
-        let leftover = settle_leftover(&session, &schema, metrics)?;
-        super::retirement::drain(&session)?;
-        if let Some(receipt) = leftover {
+        if let Some(receipt) = settle_leftover(&session, &schema, metrics)? {
             return Ok(receipt);
         }
         let intent = GcIntent::operation(

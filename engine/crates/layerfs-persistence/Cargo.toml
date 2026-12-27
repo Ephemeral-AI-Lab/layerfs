@@ -65,7 +65,6 @@ required-features = ["object-store"]
 
 [features]
 object-store = ["dep:opendal-core", "dep:opendal-service-s3", "dep:opendal-http-transport-reqwest", "dep:reqwest", "dep:http", "tokio/rt-multi-thread"]
-hybrid = ["object-store"]
 # Test-only fault switches for store upgrade and SQLite WAL checkpointer
 # panic recovery tests (#214). Never a default feature; checked by the
 # boundary guard.
