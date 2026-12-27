@@ -9,17 +9,20 @@ use layerfs_content::ObjectId;
 use layerfs_history::records::GcScopeKind;
 use layerfs_history::*;
 use layerfs_persistence::SqliteHandles;
-use layerfs_protocol::sdk::SdkValue;
+use layerfs_protocol::sdk::{SdkCall, SdkRefusal, SdkValue};
 use layerfs_storage::location::{InodeValueRow, LocatedObject, SignatureRow};
 use layerfs_storage::port::{
     AcquiredPackRead, PackPersistence, PackReadPlan, PersistedPack, PersistedPackRead,
     PersistenceError, Publication, Published, Reserve, Reserved,
 };
 use layerfs_storage::{ReservationBlocks, Storage, StoragePolicy};
+use layerfs_store_service::families::{call_streamed, Source};
 use layerfs_store_service::history::whiteout::KEPT_REMOVAL_BYTES;
 use layerfs_store_service::store::{ReaderFactory, Store, StoreReader};
-use layerfs_store_service::{lookup, OwnerConfig};
-use std::sync::atomic::{AtomicBool, Ordering};
+use layerfs_store_service::telemetry::{mark_phases, Recording};
+use layerfs_store_service::{lookup, Owner, OwnerConfig, OwnerError};
+use nix::sys::resource::{getrlimit, setrlimit, Resource};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 type Answer<T> = Result<T, PersistenceError>;
@@ -68,10 +71,12 @@ impl PackPersistence for Failing {
 }
 
 /// A reader's history, whose read of a project's path markers is refused
-/// `Busy` while `fail` is set. The markers a bind reads are another read.
+/// `Busy` while `fail` is set, and whose read of the markers a bind needs is
+/// refused while `bind` is.
 struct FailingHistory {
     inner: Arc<dyn HistoryCatalog>,
     fail: Arc<AtomicBool>,
+    bind: Arc<AtomicBool>,
 }
 
 impl HistoryCatalog for FailingHistory {
@@ -97,7 +102,17 @@ impl HistoryCatalog for FailingHistory {
         merge_branch(request: &BranchMergeRequest) -> HistoryResult<BranchSnapshot>;
         reserve_inodes(request: &ReserveRequest) -> HistoryResult<Reservation>;
         node_history_serial(node: NodeId) -> HistoryResult<Option<u64>>;
-        node_path_removals(stack: LayerStackId, node: NodeId) -> HistoryResult<Option<(u64, Vec<PathRemovalRecord>)>>;
+    }
+
+    fn node_path_removals(
+        &self,
+        stack: LayerStackId,
+        node: NodeId,
+    ) -> HistoryResult<Option<(u64, Vec<PathRemovalRecord>)>> {
+        if self.bind.load(Ordering::SeqCst) {
+            return Err(HistoryError::Busy);
+        }
+        self.inner.node_path_removals(stack, node)
     }
 
     fn path_removals(&self, stack: LayerStackId) -> HistoryResult<Vec<PathRemovalRecord>> {
@@ -109,23 +124,32 @@ impl HistoryCatalog for FailingHistory {
 }
 
 /// A project of one file `/a` with Branch `left`, whose control reader
-/// (session 0) fails while the flag is set. The readers Workspaces borrow
-/// stay whole.
-fn fixture(label: &str) -> (Fixture, Arc<AtomicBool>) {
+/// (session 0) fails while the first flag is set. The readers Workspaces
+/// borrow fail only their bind's markers, while the second is.
+fn fixture(label: &str) -> (Fixture, Arc<AtomicBool>, Arc<AtomicBool>) {
     let mut fixture = Fixture::new(label, |source| {
         std::fs::write(source.join("a"), "a\n").unwrap();
         1
     });
     fixture.fork("left");
     let fail = Arc::new(AtomicBool::new(false));
-    let (config, flag) = (fixture.host.config.clone(), fail.clone());
+    let bind = Arc::new(AtomicBool::new(false));
+    let (config, flag, bind_flag) = (fixture.host.config.clone(), fail.clone(), bind.clone());
     let writer =
         SqliteHandles::open_writable(config.clone(), installed::BINDING, installed::CURSOR)
             .unwrap();
     let factory: ReaderFactory = Arc::new(move |session| {
         let read =
             SqliteHandles::open_read_only(config.clone(), installed::BINDING, installed::CURSOR)?;
-        let history = Arc::new(read.history);
+        let history = Arc::new(FailingHistory {
+            inner: Arc::new(read.history),
+            fail: if session == 0 {
+                flag.clone()
+            } else {
+                Arc::default()
+            },
+            bind: bind_flag.clone(),
+        });
         if session != 0 {
             return Ok(StoreReader::new(Storage::new(read.storage)?, history));
         }
@@ -133,10 +157,6 @@ fn fixture(label: &str) -> (Fixture, Arc<AtomicBool>) {
             inner: read.storage,
             fail: flag.clone(),
         }))?;
-        let history = Arc::new(FailingHistory {
-            inner: history,
-            fail: flag.clone(),
-        });
         Ok(StoreReader::new(storage, history))
     });
     let control = factory(0).unwrap();
@@ -153,7 +173,7 @@ fn fixture(label: &str) -> (Fixture, Arc<AtomicBool>) {
         )
         .unwrap(),
     );
-    (fixture, fail)
+    (fixture, fail, bind)
 }
 
 /// Runs `method` with `fields` on `left` once more than there are call slots,
@@ -249,11 +269,302 @@ fn a_change_with_no_space_for_its_overlay_is_capacity() {
     fixture.cleanup();
 }
 
+/// Set in the children of [`under_file_limit`].
+const LIMITED: &str = "LAYERFS_TEST_LIMITED_OVERLAY";
+
+/// Runs the test `name` of this file, with `value` in [`LIMITED`], in a child
+/// process whose files end at `blocks` blocks of 512 bytes. An ignored SIGXFSZ
+/// stays ignored after exec: a write past the limit fails with an error, as on
+/// a failing disk.
+fn under_file_limit(name: &str, value: &std::ffi::OsStr, blocks: u32) {
+    let child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "ulimit -f {blocks} && trap '' XFSZ && exec \"$0\" \"$@\""
+        ))
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("refused_change::{name}"), "--nocapture"])
+        .env(LIMITED, value)
+        .output()
+        .unwrap();
+    let output = [child.stdout, child.stderr].concat();
+    let output = String::from_utf8_lossy(&output);
+    assert!(
+        child.status.success() && output.contains("CHILD DONE"),
+        "{output}"
+    );
+}
+
+/// The input of a streamed write that runs `during` before its last piece.
+struct During<F> {
+    pieces: u32,
+    during: F,
+}
+
+impl<F: FnMut()> Source for During<F> {
+    fn next(&mut self) -> Result<Option<SdkValue>, SdkRefusal> {
+        Ok(None)
+    }
+    fn piece(&mut self) -> Result<Option<&[u8]>, SdkRefusal> {
+        self.pieces += 1;
+        match self.pieces {
+            1 => Ok(Some(b"one ")),
+            2 => {
+                (self.during)();
+                Ok(Some(b"two"))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+/// Nothing is left of the calls that ended: no overlay file, no Workspace
+/// kept with its Commit, and no row that holds a Branch.
+fn nothing_left(fixture: &Fixture) {
+    let overlays: Vec<String> = std::fs::read_dir(&fixture.host.directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".sqlite") && name != "overlay.sqlite")
+        .collect();
+    assert_eq!(overlays, Vec::<String>::new());
+    assert_eq!(fixture.service.retained(), 0);
+    let store = &fixture.service.store;
+    let stack = lookup::project(store, "installed").unwrap();
+    for name in ["left", "held"] {
+        let branch = lookup::branch(store, &stack, name).unwrap();
+        let held = (store.history())
+            .gc_intents(GcScopeKind::Branch, branch.id.as_slice())
+            .unwrap();
+        assert_eq!(held.len(), 0, "{name}");
+    }
+}
+
+/// The fields of a `file.write` of `bytes` to `path` of `branch`.
+fn put(branch: &str, path: &str, bytes: &[u8]) -> Vec<(&'static str, SdkValue)> {
+    vec![
+        ("branch", SdkValue::text(branch)),
+        ("path", SdkValue::text(path)),
+        ("bytes", SdkValue::Bytes(bytes.to_vec())),
+    ]
+}
+
+/// A project of one file `/a` with Branches `left` and `held`.
+fn two_branches(label: &str) -> Fixture {
+    let fixture = Fixture::new(label, |source| {
+        std::fs::write(source.join("a"), "a\n").unwrap();
+        1
+    });
+    fixture.fork("left");
+    fixture.fork("held");
+    fixture
+}
+
+/// A child of [`a_broken_overlay_ends_with_its_own_write`].
+#[test]
+fn broken_overlay_child() {
+    if std::env::var_os(LIMITED).is_none() {
+        return;
+    }
+    let fixture = two_branches("refused-broken");
+    // Writes whose overlay breaks, then a write that has room.
+    let break_and_write = |times: usize, next: &str| {
+        for _ in 0..times {
+            let refusal = fixture
+                .try_call("file.write", put("left", "/big", &[7; 3 << 20]))
+                .unwrap_err();
+            assert_eq!(refusal.code, "Failed", "{refusal:?}");
+            assert!(refusal.message.contains("Nothing was changed"));
+        }
+        let next = fixture.call("file.write", put("left", next, b"new"));
+        assert_eq!(next.get_text("kind"), Some("Committed"));
+    };
+    // one more than there are call slots
+    break_and_write(OwnerConfig::default().namespaces + 1, "/n");
+    // The same while another write is on its way.
+    let mut source = During {
+        pieces: 0,
+        during: || break_and_write(1, "/m"),
+    };
+    let held = SdkCall {
+        method: "file.write".to_owned(),
+        args: SdkValue::map([
+            ("project", SdkValue::text("installed")),
+            ("branch", SdkValue::text("held")),
+            ("path", SdkValue::text("/held")),
+            ("streamed", SdkValue::Bool(true)),
+        ]),
+    };
+    let held = call_streamed(&fixture.service, &held, &mut source).unwrap();
+    assert_eq!(held.get_text("kind"), Some("Committed"));
+    let big = fixture.try_call("file.stat", put("left", "/big", b"")[..2].to_vec());
+    assert_eq!(big.unwrap_err().code, "NoSuchPath");
+    nothing_left(&fixture);
+    fixture.cleanup();
+    println!("CHILD DONE");
+}
+
+/// A child of [`a_broken_overlay_ends_with_its_own_write`]. Of many small
+/// files the last changes fit, and the overlay breaks when the Commit writes
+/// its own records there. Nothing was published yet.
+#[test]
+fn broken_in_commit_child() {
+    if std::env::var_os(LIMITED).is_none() {
+        return;
+    }
+    let fixture = two_branches("refused-in-commit");
+    let mut in_commit = false;
+    for count in (1_800..3_000).step_by(200) {
+        let changes = (0..count)
+            .map(|n| write(&format!("/f{n}"), format!("{count}")))
+            .collect();
+        let fields = vec![
+            ("branch", SdkValue::text("left")),
+            ("changes", SdkValue::List(changes)),
+        ];
+        if let Err(refusal) = fixture.try_call("file.apply", fields) {
+            assert_eq!(refusal.code, "Failed", "{count}: {refusal:?}");
+            let of_commit = "the call failed in its Commit. Nothing was committed";
+            in_commit = refusal.message.starts_with(of_commit);
+        }
+        if in_commit {
+            break;
+        }
+    }
+    assert!(in_commit, "no overlay broke in a Commit");
+    let next = fixture.call("file.write", put("left", "/last", b"new"));
+    assert_eq!(next.get_text("kind"), Some("Committed"));
+    nothing_left(&fixture);
+    fixture.cleanup();
+    println!("CHILD DONE");
+}
+
+/// A child of [`a_broken_overlay_ends_with_its_own_write`]. The overlay breaks
+/// when the published Commit is installed there. The outcome is known, so the
+/// Workspace is not kept, and while the call still holds its broken overlay a
+/// write that starts commits.
+#[test]
+fn broken_in_install_child() {
+    if std::env::var_os(LIMITED).is_none() {
+        return;
+    }
+    let fixture = Arc::new(two_branches("refused-in-install"));
+    let (other, others) = (fixture.clone(), AtomicUsize::new(0));
+    let recording = Recording::start();
+    mark_phases(Some(Box::new(move |phase, end| {
+        if phase != "install" {
+            return;
+        }
+        let (_, most) = getrlimit(Resource::RLIMIT_FSIZE).unwrap();
+        let bytes = if end { most } else { 4096 };
+        setrlimit(Resource::RLIMIT_FSIZE, bytes, most).unwrap();
+        if end {
+            let broken = other.owner.client().maintenance_failure();
+            assert!(!matches!(broken, Ok(None)), "no overlay is broken");
+            let path = format!("/o{}", others.fetch_add(1, Ordering::SeqCst));
+            let write = || other.call("file.write", put("held", &path, b"new"));
+            let next = std::thread::scope(|scope| scope.spawn(write).join().unwrap());
+            assert_eq!(next.get_text("kind"), Some("Committed"));
+        }
+    })));
+    for n in 0..=OwnerConfig::default().namespaces {
+        let refusal = fixture
+            .try_call("file.write", put("left", &format!("/n{n}"), b"new"))
+            .unwrap_err();
+        let published = refusal.detail.get("published");
+        assert!(
+            refusal.code == "Unknown" && matches!(published, Some(SdkValue::Bool(true))),
+            "{refusal:?}"
+        );
+        let first = "the change is on the Branch; do not call again";
+        assert!(refusal.message.starts_with(first), "{refusal:?}");
+    }
+    mark_phases(None);
+    drop(recording);
+    let next = fixture.call("file.write", put("left", "/last", b"new"));
+    assert_eq!(next.get_text("kind"), Some("Committed"));
+    nothing_left(&fixture);
+    Arc::into_inner(fixture).unwrap().cleanup();
+    println!("CHILD DONE");
+}
+
+/// A disk error breaks the overlay of one write. That write fails with its
+/// own error and leaves nothing behind; the next write, and one that was on
+/// its way, commit.
+#[test]
+fn a_broken_overlay_ends_with_its_own_write() {
+    under_file_limit("broken_overlay_child", "1".as_ref(), 4096);
+    under_file_limit("broken_in_commit_child", "1".as_ref(), 2048);
+    under_file_limit("broken_in_install_child", "1".as_ref(), 1 << 20);
+}
+
+/// More overlays than there are call slots fail to open, because the template
+/// they are copied from reads as no database; once it does, a write commits.
+#[test]
+fn an_overlay_that_fails_to_open_gives_its_slot_back() {
+    let fixture = two_branches("refused-open");
+    let template = fixture.host.directory.join("overlay.sqlite");
+    let whole = std::fs::read(&template).unwrap();
+    std::fs::write(&template, vec![7; whole.len()]).unwrap();
+    for _ in 0..=OwnerConfig::default().namespaces {
+        let refusal = fixture
+            .try_call("file.write", put("left", "/n", b"new"))
+            .unwrap_err();
+        assert_eq!(refusal.code, "Failed", "{refusal:?}");
+    }
+    std::fs::write(&template, whole).unwrap();
+    let next = fixture.call("file.write", put("left", "/n", b"new"));
+    assert_eq!(next.get_text("kind"), Some("Committed"));
+    nothing_left(&fixture);
+    fixture.cleanup();
+}
+
+/// The child of [`a_failed_start_deletes_only_its_own_template`].
+#[test]
+fn failed_start_child() {
+    let Some(template) = std::env::var_os(LIMITED) else {
+        return;
+    };
+    assert!(start(template.as_ref()).is_err());
+    println!("CHILD DONE");
+}
+
+fn start(template: &std::path::Path) -> Result<(), OwnerError> {
+    let profile = layerfs_overlay::ProfileConfig::default();
+    Owner::start(template, profile, OwnerConfig::default())?.stop()
+}
+
+/// A template that cannot be written whole goes with the failed start, so the
+/// next start is not refused for finding it. A file that was there before a
+/// refused start stays.
+#[test]
+fn a_failed_start_deletes_only_its_own_template() {
+    let host = installed::Fixture::new(1, "refused-start");
+    let template = host.directory.join("overlay.sqlite");
+    under_file_limit("failed_start_child", template.as_os_str(), 128);
+    start(&template).unwrap();
+    let there = host.directory.join("there.sqlite");
+    std::fs::write(&there, "there").unwrap();
+    assert!(start(&there).is_err());
+    assert_eq!(std::fs::read_to_string(&there).unwrap(), "there");
+    host.cleanup();
+}
+
+/// A bind reads the project's path markers after its overlay is open.
+#[test]
+fn a_bind_whose_path_markers_fail_gives_its_slot_back() {
+    let (fixture, _, bind) = fixture("refused-bind");
+    let fields = [
+        ("path", SdkValue::text("/n")),
+        ("bytes", SdkValue::Bytes(b"new".to_vec())),
+    ];
+    refused(fixture, &bind, ("file.write", "Failed"), &fields);
+}
+
 /// An edit of a path the overlay does not hold asks the base tree whether the
 /// path is hidden.
 #[test]
 fn an_edit_whose_hidden_path_check_fails_gives_its_slot_back() {
-    let (fixture, fail) = fixture("refused-edit");
+    let (fixture, fail, _) = fixture("refused-edit");
     let fields = [
         ("path", SdkValue::text("/missing")),
         ("oldText", SdkValue::text("a")),
@@ -265,7 +576,7 @@ fn an_edit_whose_hidden_path_check_fails_gives_its_slot_back() {
 /// A copy of a path as another Branch holds it reads that Branch's tree.
 #[test]
 fn a_copy_whose_source_tree_fails_gives_its_slot_back() {
-    let (fixture, fail) = fixture("refused-copy");
+    let (fixture, fail, _) = fixture("refused-copy");
     let fields = [
         ("from", SdkValue::text("/a")),
         ("to", SdkValue::text("/b")),
@@ -278,7 +589,7 @@ fn a_copy_whose_source_tree_fails_gives_its_slot_back() {
 /// first change.
 #[test]
 fn a_write_whose_path_markers_fail_gives_its_slot_back() {
-    let (fixture, fail) = fixture("refused-markers");
+    let (fixture, fail, _) = fixture("refused-markers");
     // 16 names, 4,000 bytes
     let tail = format!("/{}", "y".repeat(249)).repeat(15);
     for n in 0..=KEPT_REMOVAL_BYTES / 4_000 {

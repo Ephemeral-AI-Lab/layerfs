@@ -4,14 +4,16 @@ import argparse
 import contextlib
 import io
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import triage
 
 evidence = triage.evidence
 REPO = "Ephemeral-AI-Lab/layerfs"
-EXISTING = {"P0", "P1", "P2", "P3", "correctness", "feat", "change", "docs", "setting", "api/sdk", "enhancement", "postgresql"}
+EXISTING = {"P0", "P1", "P2", "P3", "fix", "feat", "change", "docs", "setting", "api/sdk", "enhancement", "postgresql"}
 
 
 def issue_block(tag, kind="issue"):
@@ -51,24 +53,24 @@ def item(body, labels=(), pr=False):
 
 class ProposedLabelTests(unittest.TestCase):
     def test_inline_line_and_form_heading_both_read(self):
-        self.assertEqual(evidence.proposed_labels("x\nProposed labels: P2, correctness, `api/sdk`\n"), ["P2", "correctness", "api/sdk"])
+        self.assertEqual(evidence.proposed_labels("x\nProposed labels: P2, fix, `api/sdk`\n"), ["P2", "fix", "api/sdk"])
         self.assertEqual(evidence.proposed_labels("### Proposed labels\n\nP3, docs\n"), ["P3", "docs"])
         self.assertEqual(evidence.proposed_labels("### Proposed labels\n\n_No response_\n"), [])
         self.assertIsNone(evidence.proposed_labels("### Summary\n\nnothing\n"))
 
     def test_the_old_type_names_still_read(self):
         old = "Proposed labels: P2, {}, api/sdk\n"
-        for name, now in (("bug", "correctness"), ("new feature", "feat"), ("optimization", "perf")):
+        for name, now in (("correctness", "fix"), ("bug", "fix"), ("new feature", "feat"), ("optimization", "perf")):
             self.assertEqual(evidence.proposed_labels(old.format(name)), ["P2", now, "api/sdk"])
 
     def test_problems_name_each_wrong_label(self):
-        problems = evidence.label_problems(["correctness", "api", "enhancement", "needs-evidence"], EXISTING)
+        problems = evidence.label_problems(["fix", "api", "enhancement", "needs-evidence"], EXISTING)
         self.assertIn("proposed label `api` is not a label of this repository", problems)
         self.assertIn("proposed label `enhancement` is retired (see the label table)", problems)
         self.assertIn("proposed label `needs-evidence` is set by triage, not proposed", problems)
         self.assertTrue(any("0 priorities" in problem for problem in problems))
-        self.assertEqual(evidence.label_problems(["P2", "correctness", "api/sdk", "postgresql"], EXISTING), [])
-        self.assertTrue(any("2 types" in p for p in evidence.label_problems(["P2", "correctness", "docs"], EXISTING)))
+        self.assertEqual(evidence.label_problems(["P2", "fix", "api/sdk", "postgresql"], EXISTING), [])
+        self.assertTrue(any("2 types" in p for p in evidence.label_problems(["P2", "fix", "docs"], EXISTING)))
         self.assertTrue(evidence.label_problems(None, EXISTING)[0].startswith("no `Proposed labels:` line"))
 
 
@@ -78,28 +80,28 @@ class IssueRouteTests(unittest.TestCase):
         return route, problems
 
     def test_block_with_this_issues_tag_passes(self):
-        body = "### Summary\n\nx\n\n" + issue_block("gh:layerfs:7") + "\nProposed labels: P2, correctness\n"
+        body = "### Summary\n\nx\n\n" + issue_block("gh:layerfs:7") + "\nProposed labels: P2, fix\n"
         self.assertEqual(self.judge(body), ("evidence", []))
 
     def test_block_from_another_issue_fails(self):
-        route, problems = self.judge(issue_block("gh:layerfs:8") + "\nProposed labels: P2, correctness\n")
+        route, problems = self.judge(issue_block("gh:layerfs:8") + "\nProposed labels: P2, fix\n")
         self.assertEqual(route, "evidence")
         self.assertEqual(problems, ["the block's tag is gh:layerfs:8, not gh:layerfs:7, this issue's tag"])
 
     def test_edited_block_fails(self):
-        body = issue_block("gh:layerfs:7").replace("Calls:** 2", "Calls:** 3") + "\nProposed labels: P2, correctness\n"
+        body = issue_block("gh:layerfs:7").replace("Calls:** 2", "Calls:** 3") + "\nProposed labels: P2, fix\n"
         self.assertIn("the readable part was edited: it is not what evidence.json renders", self.judge(body)[1])
 
     def test_cannot_run_must_be_the_first_line_and_show_output(self):
-        good = "Cannot run LayerFS\n\n```\nnpm ERR! EBADPLATFORM\n```\n\nProposed labels: P1, correctness\n"
+        good = "Cannot run LayerFS\n\n```\nnpm ERR! EBADPLATFORM\n```\n\nProposed labels: P1, fix\n"
         self.assertEqual(self.judge(good), ("cannot-run", []))
         self.assertEqual(
-            self.judge("### Cannot run LayerFS\n\n```\nx\n```\nProposed labels: P1, correctness\n")[0], "cannot-run"
+            self.judge("### Cannot run LayerFS\n\n```\nx\n```\nProposed labels: P1, fix\n")[0], "cannot-run"
         )
-        route, problems = self.judge("Cannot run LayerFS\n\nit fails\n\nProposed labels: P1, correctness\n")
+        route, problems = self.judge("Cannot run LayerFS\n\nit fails\n\nProposed labels: P1, fix\n")
         self.assertEqual(route, "cannot-run")
         self.assertEqual(len(problems), 1)
-        route, problems = self.judge("### Summary\n\nCannot run LayerFS — by inspection\n\nProposed labels: P1, correctness\n")
+        route, problems = self.judge("### Summary\n\nCannot run LayerFS — by inspection\n\nProposed labels: P1, fix\n")
         self.assertIsNone(route)
         self.assertTrue(problems[0].startswith("no layerfs-evidence block"))
 
@@ -245,7 +247,7 @@ class ReviewReportTests(unittest.TestCase):
 
     def test_a_pull_request_needs_the_report_but_documentation_only_does_not(self):
         args = argparse.Namespace(repo=REPO, pr=5, issue=None)
-        body = "Closes #4\n\nProposed labels: P2, correctness\n"
+        body = "Closes #4\n\nProposed labels: P2, fix\n"
         gh = mock.patch.object(evidence, "gh", return_value=json.dumps({"body": body}))
         labels = mock.patch.object(evidence, "repo_labels", return_value=EXISTING)
         with gh, labels:
@@ -291,29 +293,29 @@ class PlanTests(unittest.TestCase):
         return triage.plan(REPO, 7, made, EXISTING, list(comments), labeller, set(owners))
 
     def test_p0_added_by_someone_else_is_removed(self):
-        body = "Cannot run LayerFS\n\n```\nx\n```\nProposed labels: P1, correctness\n"
-        steps = self.plan(item(body, ["P0", "correctness"]), labeller="maintainer")
+        body = "Cannot run LayerFS\n\n```\nx\n```\nProposed labels: P1, fix\n"
+        steps = self.plan(item(body, ["P0", "fix"]), labeller="maintainer")
         self.assertIn("P0", steps["remove"])
         self.assertIn("P1", steps["add"])
         self.assertIn("only the owner sets it", steps["comment"])
-        kept = self.plan(item(body, ["P0", "correctness"]), labeller="owner")
+        kept = self.plan(item(body, ["P0", "fix"]), labeller="owner")
         self.assertNotIn("P0", kept["remove"])
         self.assertEqual(kept["add"], ["cannot-run"])
         self.assertIsNone(kept["comment"])
 
     def test_failing_issue_gets_label_type_and_one_comment_edited_in_place(self):
-        body = "### Summary\n\nbroken\n\nProposed labels: P2, correctness\n"
+        body = "### Summary\n\nbroken\n\nProposed labels: P2, fix\n"
         steps = self.plan(item(body))
-        self.assertEqual(steps["add"], ["P2", "correctness", "needs-evidence"])
+        self.assertEqual(steps["add"], ["P2", "fix", "needs-evidence"])
         self.assertTrue(steps["comment"].startswith(triage.MARKER))
         self.assertIsNone(steps["comment_id"])
         again = self.plan(item(body, steps["add"]), comments=[{"id": 9, "body": steps["comment"]}])
         self.assertEqual((again["add"], again["remove"], again["comment"]), ([], [], None))
 
     def test_passing_issue_clears_triage_labels_and_says_so(self):
-        body = issue_block("gh:layerfs:7") + "\nProposed labels: P2, correctness\n"
+        body = issue_block("gh:layerfs:7") + "\nProposed labels: P2, fix\n"
         old = {"id": 9, "body": triage.MARKER + "\n\nold problems"}
-        steps = self.plan(item(body, ["needs-evidence", "P2", "correctness"]), comments=[old])
+        steps = self.plan(item(body, ["needs-evidence", "P2", "fix"]), comments=[old])
         self.assertEqual((steps["add"], steps["remove"]), ([], ["needs-evidence"]))
         self.assertEqual(steps["comment_id"], 9)
         self.assertIn("checks pass", steps["comment"])
@@ -421,21 +423,438 @@ class PlanTests(unittest.TestCase):
             triage.main(["--repo", "o/r"])
 
     def test_proposed_labels_fill_only_empty_kinds(self):
-        body = "Cannot run LayerFS\n\n```\nx\n```\nProposed labels: P2, correctness, api/sdk, postgresql\n"
-        self.assertEqual(self.plan(item(body))["add"], ["P2", "api/sdk", "cannot-run", "correctness"])
+        body = "Cannot run LayerFS\n\n```\nx\n```\nProposed labels: P2, fix, api/sdk, postgresql\n"
+        self.assertEqual(self.plan(item(body))["add"], ["P2", "api/sdk", "cannot-run", "fix"])
         corrected = self.plan(item(body, ["P1", "setting", "engine/commit", "cannot-run"]))
         self.assertEqual((corrected["add"], corrected["remove"]), ([], []))
 
     def test_proposed_p0_is_applied_to_a_pr_but_never_an_issue(self):
-        body = "Cannot run LayerFS\n\n```\nx\n```\nProposed labels: P0, correctness\n"
-        self.assertEqual(self.plan(item(body))["add"], ["cannot-run", "correctness"])
-        self.assertTrue(triage.from_proposal("Proposed labels: P0, correctness\n", EXISTING, set(), True) >= {"P0"})
+        body = "Cannot run LayerFS\n\n```\nx\n```\nProposed labels: P0, fix\n"
+        self.assertEqual(self.plan(item(body))["add"], ["cannot-run", "fix"])
+        self.assertTrue(triage.from_proposal("Proposed labels: P0, fix\n", EXISTING, set(), True) >= {"P0"})
 
     def test_unknown_proposed_names_are_skipped_and_reported(self):
-        body = "Cannot run LayerFS\n\n```\nx\n```\nProposed labels: correctness, api, build\n"
+        body = "Cannot run LayerFS\n\n```\nx\n```\nProposed labels: fix, api, build\n"
         steps = self.plan(item(body))
-        self.assertEqual(steps["add"], ["cannot-run", "correctness", "needs-evidence"])
+        self.assertEqual(steps["add"], ["cannot-run", "fix", "needs-evidence"])
         self.assertIn("proposed label `api` is not a label of this repository", steps["problems"])
+
+
+
+NOW = triage.datetime(2026, 12, 27, 12, 0, tzinfo=triage.timezone.utc)
+
+
+def ago(hours):
+    return (NOW - triage.timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class FakeGitHub:
+    """Just enough of `gh api` for claims: one pull request, its comments and events."""
+
+    def __init__(self, assignees=(), comments=(), events=(), pr=True, state="open", permissions=None, pulls=None):
+        self.item = {"state": state, "assignees": [{"login": name} for name in assignees]}
+        if pr:
+            self.item["pull_request"] = {}
+        self.comments = [dict(c) for c in comments]
+        self.events = list(events)
+        self.permissions = permissions or {}
+        self.pulls = pulls or []
+        self.by_number = {}
+        self.writes = []
+        self.trigger = None
+
+    def __call__(self, *words, data=None):
+        method = words[1] if words[0] == "-X" else "GET"
+        path = words[-1].split("?")[0]
+        if method != "GET":
+            self.writes.append((method, path, data))
+            if method == "PATCH" and path.endswith("/issues/7") or (method == "PATCH" and "/issues/" in path and "comments" not in path):
+                self.item["assignees"] = [{"login": n} for n in data["assignees"]]
+            return {}
+        if path.startswith("repos/o/r/issues/comments/"):
+            return self.trigger
+        if "/collaborators/" in path:
+            login = path.split("/")[-2]
+            if login not in self.permissions:
+                raise evidence.Refused(f"gh api {path}: gh: Not Found (HTTP 404)")
+            return {"permission": self.permissions[login]}
+        if path == "repos/o/r/pulls":
+            return [self.pulls]
+        parts = path.split("/")
+        number = int(parts[4])
+        target = self.by_number.get(number, self)
+        if parts[-1] == "events":
+            return [target.events]
+        if parts[-1] == "comments":
+            return [target.comments]
+        return target.item
+
+
+def comment(cid, login, body, hours=0, association="MEMBER"):
+    return {
+        "id": cid,
+        "user": {"login": login},
+        "author_association": association,
+        "body": body,
+        "created_at": ago(hours),
+        "issue_url": "https://api.github.com/repos/o/r/issues/7",
+    }
+
+
+def assigned(login, hours):
+    return {"event": "assigned", "assignee": {"login": login}, "created_at": ago(hours)}
+
+
+class ClaimTests(unittest.TestCase):
+    def run_claim(self, fake, body="/claim", login="bob", association="MEMBER", dry_run=False, owners=("yifanxuaaa",)):
+        fake.trigger = comment(99, login, body, association=association)
+        out = io.StringIO()
+        with mock.patch.object(triage, "gh", side_effect=fake), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = triage.claim("o/r", 99, set(owners), dry_run, NOW)
+        return code, out.getvalue()
+
+    def test_claim_on_an_unassigned_pull_request_assigns_the_commenter(self):
+        fake = FakeGitHub()
+        code, _ = self.run_claim(fake)
+        self.assertEqual(code, 0)
+        self.assertEqual(fake.writes, [("PATCH", "repos/o/r/issues/7", {"assignees": ["bob"]})])
+
+    def test_claim_by_the_current_holder_is_idempotent(self):
+        fake = FakeGitHub(assignees=["bob"], events=[assigned("bob", 1)])
+        self.assertEqual(self.run_claim(fake, body="  /claim please")[0], 0)
+        self.assertEqual(fake.writes, [])
+
+    def test_claim_is_blocked_by_a_fresh_claim_and_replies_once(self):
+        fake = FakeGitHub(assignees=["alice"], events=[assigned("alice", 3)])
+        code, out = self.run_claim(fake)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(fake.writes), 1)
+        method, path, data = fake.writes[0]
+        self.assertEqual((method, path), ("POST", "repos/o/r/issues/7/comments"))
+        self.assertTrue(data["body"].startswith(triage.CLAIM_MARKER))
+        self.assertIn("@alice", data["body"])
+        self.assertIn(ago(3), data["body"])
+        self.assertIn("refused", out)
+        # the same refusal again edits nothing new
+        fake.comments.append({"id": 5, "body": data["body"], "created_at": ago(0)})
+        fake.writes.clear()
+        self.run_claim(fake)
+        self.assertEqual(fake.writes, [])
+
+    def test_claim_takes_over_a_claim_stale_for_two_days(self):
+        fake = FakeGitHub(assignees=["alice"], events=[assigned("alice", 48)])
+        self.run_claim(fake)
+        self.assertEqual(fake.writes, [("PATCH", "repos/o/r/issues/7", {"assignees": ["bob"]})])
+        fresh = FakeGitHub(assignees=["alice"], events=[assigned("alice", 47.9)])
+        self.run_claim(fresh)
+        self.assertEqual([w[0] for w in fresh.writes], ["POST"])
+
+    def test_an_old_claim_with_progress_is_not_taken_over(self):
+        for progress in (
+            comment(1, "alice", "still running the sandbox", hours=2),
+            comment(2, "carol", "Review record for abc", hours=2),
+        ):
+            with self.subTest(progress=progress["body"]):
+                fake = FakeGitHub(assignees=["alice"], events=[assigned("alice", 60)], comments=[progress])
+                self.run_claim(fake)
+                self.assertEqual([w[0] for w in fake.writes], ["POST"])
+        # progress before the claim began does not count
+        old = FakeGitHub(assignees=["alice"], events=[assigned("alice", 60)], comments=[comment(3, "alice", "earlier", hours=61)])
+        self.run_claim(old)
+        self.assertEqual(old.writes, [("PATCH", "repos/o/r/issues/7", {"assignees": ["bob"]})])
+        # the bot's own refusal names `Review record` but is not progress
+        bot = FakeGitHub(
+            assignees=["alice"],
+            events=[assigned("alice", 60)],
+            comments=[comment(4, "github-actions[bot]", triage.CLAIM_MARKER + "\n\nno `Review record`", hours=1)],
+        )
+        self.run_claim(bot)
+        self.assertEqual([w[1] for w in bot.writes], ["repos/o/r/issues/7"])
+
+    def test_a_claim_held_by_an_owner_is_never_taken_over(self):
+        fake = FakeGitHub(assignees=["yifanxuaaa"], events=[assigned("yifanxuaaa", 200)])
+        self.run_claim(fake)
+        self.assertEqual([w[0] for w in fake.writes], ["POST"])
+        self.assertIn("owner confirmation", fake.writes[0][2]["body"])
+
+    def test_claim_by_a_non_maintainer_is_ignored(self):
+        fake = FakeGitHub()
+        code, out = self.run_claim(fake, login="mallory", association="NONE")
+        self.assertEqual((code, fake.writes), (0, []))
+        self.assertIn("not a maintainer", out)
+        # a contributor with write access counts
+        writer = FakeGitHub(permissions={"dana": "write"})
+        self.run_claim(writer, login="dana", association="CONTRIBUTOR")
+        self.assertEqual(writer.writes, [("PATCH", "repos/o/r/issues/7", {"assignees": ["dana"]})])
+        reader = FakeGitHub(permissions={"erin": "read"})
+        self.run_claim(reader, login="erin", association="CONTRIBUTOR")
+        self.assertEqual(reader.writes, [])
+        # an owner counts by login whatever the association
+        owner = FakeGitHub()
+        self.run_claim(owner, login="yifanxuaaa", association="CONTRIBUTOR")
+        self.assertEqual(owner.writes, [("PATCH", "repos/o/r/issues/7", {"assignees": ["yifanxuaaa"]})])
+
+    def test_unclaim_removes_only_the_commenter(self):
+        fake = FakeGitHub(assignees=["bob", "alice"])
+        self.run_claim(fake, body="/unclaim")
+        self.assertEqual(fake.writes, [("DELETE", "repos/o/r/issues/7/assignees", {"assignees": ["bob"]})])
+        other = FakeGitHub(assignees=["alice"])
+        self.run_claim(other, body="/unclaim")
+        self.assertEqual(other.writes, [])
+        stranger = FakeGitHub(assignees=["mallory"])
+        self.run_claim(stranger, body="/unclaim", login="mallory", association="NONE")
+        self.assertEqual(stranger.writes, [])
+
+    def test_closed_pull_requests_issues_and_other_comments_are_left_alone(self):
+        for fake in (FakeGitHub(state="closed"), FakeGitHub(pr=False)):
+            self.assertEqual(self.run_claim(fake)[0], 0)
+            self.assertEqual(fake.writes, [])
+        fake = FakeGitHub()
+        self.run_claim(fake, body="/claimfoo")
+        self.assertEqual(fake.writes, [])
+        self.assertEqual(triage.claim_command("/unclaim\n"), "unclaim")
+        self.assertIsNone(triage.claim_command("please /claim"))
+
+    def test_dry_run_changes_nothing(self):
+        fake = FakeGitHub()
+        self.run_claim(fake, dry_run=True)
+        blocked = FakeGitHub(assignees=["alice"], events=[assigned("alice", 1)])
+        self.run_claim(blocked, dry_run=True)
+        held = FakeGitHub(assignees=["bob"])
+        self.run_claim(held, body="/unclaim", dry_run=True)
+        self.assertEqual((fake.writes, blocked.writes, held.writes), ([], [], []))
+
+    def test_the_command_line_takes_a_claim_comment(self):
+        fake = FakeGitHub()
+        fake.trigger = comment(99, "bob", "/claim")
+        with mock.patch.object(triage, "gh", side_effect=fake), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(triage.main(["--repo", "o/r", "--claim-comment", "99"]), 0)
+        self.assertEqual(fake.writes[0][2], {"assignees": ["bob"]})
+        with self.assertRaises(SystemExit):
+            triage.main(["--repo", "o/r", "--claim-comment", "99", "--number", "7"])
+
+
+class ReleaseStaleClaimTests(unittest.TestCase):
+    def pull(self, number, assignees):
+        return {"number": number, "assignees": [{"login": n} for n in assignees]}
+
+    def release(self, fake, dry_run=False, owners=("yifanxuaaa",)):
+        out = io.StringIO()
+        with mock.patch.object(triage, "gh", side_effect=fake), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = triage.release_stale_claims("o/r", 2880, set(owners), dry_run, NOW)
+        return code, out.getvalue()
+
+    def repo(self, cases):
+        pulls = [self.pull(n, a) for n, a, _, _ in cases]
+        fake = FakeGitHub(pulls=pulls)
+        for n, a, events, comments in cases:
+            one = FakeGitHub(assignees=a, events=events, comments=comments)
+            fake.by_number[n] = one
+        return fake
+
+    def test_releases_only_stale_claims_without_progress_and_not_owner_handoffs(self):
+        fake = self.repo([
+            (1, ["alice"], [assigned("alice", 49)], []),
+            (2, ["alice"], [assigned("alice", 10)], []),
+            (3, ["alice"], [assigned("alice", 72)], [comment(1, "alice", "progress", hours=1)]),
+            (4, ["alice"], [assigned("alice", 72)], [comment(2, "bob", "Review record", hours=1)]),
+            (5, ["yifanxuaaa"], [assigned("yifanxuaaa", 500)], []),
+            (6, [], [], []),
+            (7, ["alice", "bob"], [assigned("alice", 90), assigned("bob", 80)], []),
+        ])
+        code, out = self.release(fake)
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            fake.writes,
+            [
+                ("DELETE", "repos/o/r/issues/1/assignees", {"assignees": ["alice"]}),
+                ("DELETE", "repos/o/r/issues/7/assignees", {"assignees": ["alice", "bob"]}),
+            ],
+        )
+        self.assertIn("6 of 7 open pull requests have assignees", out)
+        self.assertIn("#5: assigned to an owner", out)
+
+    def test_dry_run_reports_but_releases_nothing(self):
+        fake = self.repo([(1, ["alice"], [assigned("alice", 49)], [])])
+        code, out = self.release(fake, dry_run=True)
+        self.assertEqual((code, fake.writes), (0, []))
+        self.assertIn("would release", out)
+
+    def test_no_assigned_event_keeps_the_claim(self):
+        fake = self.repo([(1, ["alice"], [], [])])
+        self.release(fake)
+        self.assertEqual(fake.writes, [])
+
+    def test_the_command_line_releases_stale_claims(self):
+        fake = self.repo([(1, ["alice"], [assigned("alice", 49)], [])])
+        with (
+            mock.patch.object(triage, "gh", side_effect=fake),
+            mock.patch.object(triage, "datetime", wraps=triage.datetime) as clock,
+            mock.patch.dict("os.environ", {"LAYERFS_P0_OWNERS": "yifanxuaaa"}),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            clock.now.return_value = NOW
+            self.assertEqual(triage.main(["--repo", "o/r", "--release-stale-claims", "2880"]), 0)
+        self.assertEqual(len(fake.writes), 1)
+
+
+def pr_block(runs):
+    """A real pull request block made by evidence.block, and its trailers."""
+    made, _ = evidence.read_block(issue_block("gh:layerfs:7"))
+    del made["failures"]
+    made["summary"]["commits_made"] = 1
+    work = {"project": "s/p", "branch": "task", "head": "c1"}
+    made.update(kind="pr", work=work, last_change_at="t1", final_checks=runs, files={"a.py": "1"})
+    return evidence.block(made), evidence.trailers(made)
+
+
+def raw_block(made):
+    """A block around this evidence.json with its own sha256, as anyone could write one."""
+    return (
+        f"<!-- layerfs-evidence v1 sha256={evidence.digest(made)} -->\n## LayerFS evidence\n\n<details>\n\n"
+        f"```json\n{evidence.canonical(made)}\n```\n</details>\n<!-- layerfs-evidence end -->\n"
+    )
+
+
+# git hash-object of each file's bytes, or of each symlink's target
+BLOBS = {
+    "x\n": "587be6b4c3f93f93c489c0111bba5596147a26cb",
+    "y\n": "975fbec8256d3e8a3797e7a3611380f27c49f4ac",
+    "kept": "1cff52e8f9895f9fc09c3ba990196819913e9c83",
+    "README": "100b93820ade4c16225673b4ca62bb3ade63c313",
+}
+
+
+class ChangedFileTests(unittest.TestCase):
+    """Folders are left out by their `commit diff --detail` type, not by the disk (#1639)."""
+
+    ROWS = (
+        {"path": "/foo", "change": "removed", "type": "dir", "content": False},
+        {"path": "/foo/a.txt", "change": "removed", "type": "file", "content": False},
+        {"path": "/empty", "change": "added", "type": "dir", "content": False},
+        {"path": "/kept", "change": "modified", "type": "dir", "content": False},
+        {"path": "/README", "change": "modified", "type": "dir", "content": True},
+        {"path": "/README/inner.txt", "change": "added", "type": "file", "content": False},
+        # a folder that became a file: the file is hashed, what was under the folder is removed
+        {"path": "/lib", "change": "modified", "type": "file", "content": True},
+        {"path": "/lib/old.txt", "change": "removed", "type": "file", "content": False},
+        # a folder that became a symlink to `kept`, which holds a file and a folder of the removed names
+        {"path": "/alias", "change": "modified", "type": "symlink", "content": True},
+        {"path": "/alias/inner.txt", "change": "removed", "type": "file", "content": False},
+        {"path": "/alias/sub", "change": "removed", "type": "file", "content": False},
+        {"path": "/link", "change": "added", "type": "symlink", "content": False},
+    )
+
+    def files(self, rows):
+        with tempfile.TemporaryDirectory() as folder:
+            tree = Path(folder)
+            for name in ("empty", "kept", "kept/sub", "README"):
+                (tree / name).mkdir()
+            (tree / "README" / "inner.txt").write_text("x\n")
+            (tree / "kept" / "inner.txt").write_text("x\n")
+            (tree / "lib").write_text("y\n")
+            (tree / "alias").symlink_to("kept")
+            (tree / "link").symlink_to("README")
+            with mock.patch.object(evidence, "pages", return_value=(rows, 0)) as pages:
+                files = evidence.changed_files("me", "s/p", "task", "main", tree)
+        return files, pages.call_args.args
+
+    def test_a_removed_folder_is_no_removed_file(self):
+        files, words = self.files(self.ROWS)
+        self.assertIn("--detail", words)
+        # an added or mode-changed folder is left out; a file that became a folder is that file removed;
+        # a removed name is never read through the symlink that took the place of a folder above it
+        want = {
+            "README": None,
+            "README/inner.txt": BLOBS["x\n"],
+            "alias": BLOBS["kept"],
+            "alias/inner.txt": None,
+            "alias/sub": None,
+            "foo/a.txt": None,
+            "lib": BLOBS["y\n"],
+            "lib/old.txt": None,
+            "link": BLOBS["README"],
+        }
+        self.assertEqual(files, want)
+
+    def test_every_page_is_read_with_detail(self):
+        first = {"items": [self.ROWS[1]], "next_cursor": "c2"}
+        second = {"items": [self.ROWS[7]], "next_cursor": None}
+        with mock.patch.object(evidence, "layerfs", side_effect=[first, second]) as call:
+            files = evidence.changed_files("me", "s/p", "task", "main", Path("."))
+        self.assertEqual(files, {"foo/a.txt": None, "lib/old.txt": None})
+        words = [made.args for made in call.call_args_list]
+        self.assertTrue(all("--detail" in said for said in words), words)
+        self.assertEqual(words[1][-2:], ("--cursor", "c2"))
+
+    def test_a_row_without_its_type_is_refused(self):
+        with self.assertRaises(evidence.Refused):
+            self.files([{"path": "/foo", "change": "removed"}])
+
+
+class RefusedFinalCheckTests(unittest.TestCase):
+    """A refused `workspace exec` ran nothing, so it is no final check (#1639)."""
+
+    def problems(self, runs):
+        body, message = pr_block(runs)
+        return evidence.check_evidence("Closes #7\n\n" + body, message, {"a.py": "1"})
+
+    def test_check_needs_a_final_check_that_exited(self):
+        refused = {"workspace": "box:task", "exit_code": None, "outcome": "Busy", "duration_ms": 1, "at": "t2"}
+        exited = dict(refused, exit_code=0, outcome="ok")
+        self.assertEqual(self.problems([refused]), ["no final checks ran after the last change"])
+        self.assertEqual(self.problems([refused, exited]), [])
+
+    def test_a_bool_is_no_exit_code_and_a_failed_check_still_ran(self):
+        ran = {"workspace": "box:task", "outcome": "ok", "duration_ms": 1, "at": "t2"}
+        self.assertEqual(self.problems([dict(ran, exit_code=True)]), ["no final checks ran after the last change"])
+        self.assertEqual(self.problems([dict(ran, exit_code=1)]), [])
+        body, _ = pr_block([dict(ran, exit_code=None, outcome="Busy"), dict(ran, exit_code=1)])
+        notes = evidence.notes_on(evidence.read_block(body)[0])
+        self.assertEqual(notes, ["final check 1 on box:task ended Busy", "final check 2 on box:task ended 1"])
+
+    def test_make_refuses_when_every_exec_was_refused(self):
+        mount = {"call": "workspace.mount", "workspace": "box:task", "argv": ["workspace", "mount", "s/p", "task"]}
+        edit = {"call": "file.edit", "commit": "c1", "argv": ["file", "edit", "s/p", "task", "/a"], "logged_at": "t1"}
+        refused = {"call": "workspace.exec", "workspace": "box:task", "error": "Busy", "logged_at": "t2"}
+        with tempfile.TemporaryDirectory() as out:
+            args = argparse.Namespace(
+                tag="gh:layerfs:7", caller="me", kind="pr", project="s/p", branch="task", tree=".", base="main", out=out
+            )
+            with (
+                mock.patch.object(evidence, "call_log", return_value=([edit, mount, refused], 0)),
+                mock.patch.object(evidence, "environment", return_value={}),
+                mock.patch.object(evidence, "layerfs", return_value={"commit": "c1"}),
+                mock.patch.object(evidence, "changed_files", return_value={"a.py": "1"}) as changed,
+                self.assertRaisesRegex(evidence.Refused, "ran to an exit code"),
+            ):
+                evidence.make(args)
+        changed.assert_not_called()
+
+
+class MisshapenBlockTests(unittest.TestCase):
+    """A block whose evidence.json lacks a field is a problem, never a crash of triage (#1639)."""
+
+    def test_missing_or_misshapen_fields_are_problems(self):
+        made, _ = evidence.read_block(issue_block("gh:layerfs:7"))
+        no_time = json.loads(json.dumps(made))
+        del no_time["summary"]["time"]
+        broken = {
+            "no summary": {key: value for key, value in made.items() if key != "summary"},
+            "a pr without its work": dict(made, kind="pr"),
+            "no summary time": no_time,
+            "not an object": [made],
+            "a kind that is a list": dict(made, kind=[]),
+            "a kind that is an object": dict(made, kind={}),
+        }
+        for name, shape in broken.items():
+            body = raw_block(shape) + "\nProposed labels: P2, fix\n"
+            with self.subTest(name):
+                route, _, problems = evidence.judge_issue(body, REPO, 7, EXISTING)
+                self.assertIsNone(route)
+                self.assertTrue(any(problem.startswith("evidence.json ") for problem in problems), problems)
+                self.assertTrue(evidence.check_evidence("Closes #7\n\n" + body, "", {"a.py": "1"}))
+                self.assertIn("needs-evidence", triage.plan(REPO, 7, item(body), EXISTING, [], None, set())["add"])
 
 
 if __name__ == "__main__":

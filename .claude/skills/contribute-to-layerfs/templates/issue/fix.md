@@ -25,4 +25,4 @@ Actual: <what it did>
 
 <Harness, model and what it did; or: None.>
 
-Proposed labels: <priority>, correctness, <topics>
+Proposed labels: <priority>, fix, <topics>

@@ -5,15 +5,15 @@
 //!
 //! A file-changing call (`file.write`, `file.apply`, ...) binds one private
 //! Workspace, changes it, commits it once and closes it. The binding is this
-//! call's alone: it is never listed, mounted or shared. A Commit whose
-//! outcome is uncertain keeps its Workspace here, with the original failure,
-//! instead of closing it: the call is answered `Unknown` and nothing is
-//! resent or discarded.
+//! call's alone: it is never listed, mounted or shared. A call whose Commit
+//! has an uncertain outcome is answered `Unknown` and nothing is resent. Its
+//! Workspace is kept here with the original failure, unless the Commit is known
+//! to be published, or PostgreSQL lost its reply, the backend is proven gone and
+//! the mount intent was released: then it is closed.
 use crate::store::kernel_guard::{self, Unsupported};
 use crate::store::open::{open_sqlite_for_calls, open_store_observed, OpenedStore};
 use crate::store::{
-    BindRefusal, BindRequest, BindSuccess, BoundWorkspace, CloseError, CommitFailure,
-    NamedBindRequest, Store,
+    BindRefusal, BindRequest, BindSuccess, BoundWorkspace, CommitFailure, NamedBindRequest, Store,
 };
 use crate::{Owner, OwnerClient, OwnerConfig};
 use layerfs_history::{BranchId, WorkspaceId};
@@ -35,8 +35,8 @@ pub struct Retained {
 /// Why [`StoreService::bind_named`] bound no Workspace.
 #[derive(Debug)]
 pub enum NamedBindFailure {
-    /// Refused before any read: the overlay owner's maintenance stopped or
-    /// the call capacity is full.
+    /// Refused before any read: the overlay owner did not start or the call
+    /// capacity is full.
     Admission(String),
     /// The bind itself refused: no such project or Branch, a read or a
     /// later bind step. `looked_up` is false when it refused before it read
@@ -255,7 +255,7 @@ impl StoreService {
 
     /// The overlay owner, started over the template by the first call that
     /// needs it. A start that fails fails that call alone; nothing is retried
-    /// for it.
+    /// for it. It leaves no template behind, so a later call can start again.
     fn owner(&self) -> Result<OwnerClient, String> {
         let mut overlay = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
         let template = match &*overlay {
@@ -343,25 +343,12 @@ impl StoreService {
             })
     }
 
-    /// Whether the overlay owner has stopped: [`Self::admit`] then refuses
-    /// every later file-changing call of this service.
-    pub fn stopped(&self) -> bool {
-        let overlay = self.overlay.lock().unwrap_or_else(|e| e.into_inner());
-        match &*overlay {
-            Overlay::Started { client, .. } => !matches!(client.maintenance_failure(), Ok(None)),
-            Overlay::ReadOnly | Overlay::Later(_) => false,
-        }
-    }
-
     /// Admits one more private Workspace, before any read: starts the
-    /// overlay owner if no call has yet, then refuses while its maintenance
-    /// is stopped or the call capacity is full. A start that fails refuses
-    /// this call alone.
+    /// overlay owner if no call has yet, then refuses while the call capacity
+    /// is full. A start that fails refuses this call alone. Each Workspace has
+    /// an overlay file of its own, so one that broke refuses no other call.
     fn admit(&self) -> Result<OwnerClient, String> {
         let owner = self.owner()?;
-        if let Some(stopped) = owner.maintenance_failure().map_err(|e| e.to_string())? {
-            return Err(format!("overlay maintenance stopped: {stopped}"));
-        }
         let admitted = self
             .bound
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -386,14 +373,13 @@ impl StoreService {
     }
 
     /// Closes a private Workspace, gives its admission back and retires its
-    /// overlay namespace. Only a Workspace its overlay owner did not close
-    /// stays bound: a failed reader close or intent release leaves it closed,
-    /// and is reported after both.
+    /// overlay namespace. Its call is over and nobody else has it, so it ends
+    /// whatever failed: a broken overlay is closed and its file deleted too.
+    /// The first failure is reported after all of it.
     pub fn release(&self, workspace: &BoundWorkspace) -> Result<(), String> {
-        let closed = match workspace.close() {
-            Err(error @ CloseError::Owner(_)) => return Err(format!("{error:?}")),
-            closed => closed.map_err(|error| format!("{error:?}")),
-        };
+        let closed = workspace
+            .close_private()
+            .map_err(|error| format!("{error:?}"));
         self.bound.fetch_sub(1, Ordering::AcqRel);
         let retired = self.owner().and_then(|owner| {
             owner
@@ -404,7 +390,9 @@ impl StoreService {
     }
 
     /// Keeps a private Workspace whose Commit outcome is uncertain, with its
-    /// failure, and answers the call `Unknown`. The answer carries the
+    /// failure, or closes it when the Commit is known to be published or
+    /// nothing depends on it any more ([`Self::gave_up`]), and answers the
+    /// call `Unknown` either way. The answer carries the
     /// evidence that decides the outcome later, outside this process (§8.5):
     /// the Commit's attempt, unique in the Store, with the head it expected
     /// and the root it would publish, so a holder of the answer can keep it
@@ -416,7 +404,7 @@ impl StoreService {
     ) -> SdkRefusal {
         use layerfs_protocol::sdk::hex;
         let intent = failure.intent.as_ref();
-        let refusal = SdkRefusal {
+        let mut refusal = SdkRefusal {
             code: "Unknown".to_owned(),
             message: failure.to_string(),
             detail: SdkValue::map([
@@ -449,11 +437,35 @@ impl StoreService {
                 ),
             ]),
         };
+        if failure.published.is_some() {
+            // The outcome is known: nothing depends on the Workspace.
+            refusal.message = format!(
+                "the change is on the Branch; do not call again ({})",
+                refusal.message
+            );
+            let _ = self.release(&workspace);
+            return refusal;
+        }
+        if self.gave_up(&workspace) {
+            // Nothing depends on the Workspace any more.
+            let _ = self.release(&workspace);
+            return refusal;
+        }
         self.retained
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(Retained { workspace, failure });
         refusal
+    }
+
+    /// Gives up the mount intent of a Commit PostgreSQL did not answer, once
+    /// the backend that ran it is proven gone: nothing reads the Workspace
+    /// again, and the intent would refuse the Branch's removal. One attempt;
+    /// `false` leaves the row live, which a later removal can settle once this
+    /// process has ended (Linux): the close's own release would mark it
+    /// uncertain, which only an operator settles.
+    fn gave_up(&self, workspace: &BoundWorkspace) -> bool {
+        (workspace.gc_op).is_some_and(|op| self.store.history().gc_release_lost(&op).is_ok())
     }
 
     /// How many private Workspaces were kept with an uncertain Commit.

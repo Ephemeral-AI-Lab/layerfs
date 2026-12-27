@@ -14,6 +14,25 @@ Ten minutes, nothing run: [first look](decide.md#first-look). It gives you the
 type, which the next steps need. Many pull requests get their answer here,
 before anyone fills in a form.
 
+**Claim before you run.** Before starting a review, check who holds the pull
+request so two maintainers do not run the same Sandbox checks:
+
+```bash
+gh pr view <pr> --repo Ephemeral-AI-Lab/<repo> --json state,assignees,comments
+```
+
+- If another maintainer is already assigned and their claim is recent, skip
+  this pull request and pick another.
+- Otherwise claim it before starting a Sandbox run:
+  `gh pr edit <pr> --repo Ephemeral-AI-Lab/<repo> --add-assignee @me`.
+- **Timeout:** if an assignee has posted no `Review record` or progress
+  comment within 2 days (48 hours), treat the claim as stale; another maintainer may
+  take over and replace the assignee.
+- **Release or hand off:** after posting a `REPLY` that waits on the author,
+  remove yourself (`--remove-assignee @me`). When waiting on the owner to
+  decide, hand the assignee to the owner (or add the owner and an
+  `awaiting-owner` label).
+
 ## 2. Paperwork
 
 From a checkout of `main` or the installed skill, never of the pull request:
@@ -35,11 +54,11 @@ what you found:
 - the `Agent review report` is for another commit, leaves a finding open that
   [holds the change](classify.md#a-finding), has a finding without a class, or
   misses a [test the change asks for](tests.md);
-- a `{perf}` change has no `perf/` script;
+- a `perf` change has no `perf/` script;
 - something its [type page](../contribute-to-layerfs/SKILL.md#pick-the-type)
   lists under **Bring** is missing;
-- a `{feat}` has no `Implementation approval` on its issue; or one of these
-  has none from the owner, at any type: a `{change}`, a
+- a `feat` has no `Implementation approval` on its issue; or one of these
+  has none from the owner, at any type: a `change`, a
   [public change](../contribute-to-layerfs/guides/public-changes.md) that
   breaks or adds something, a new dependency, a change to a stored format or
   to the concurrency model.
@@ -53,7 +72,7 @@ Documentation only needs none of this:
 
 ## 3. Run it again
 
-Every `{correctness}` and every `{perf}` change, at every tier, is run again
+Every `fix` and every `perf` change, at every tier, is run again
 by the maintainer. The author's result is a claim until then.
 
 **Read first.** Read every changed line you are about to run, the tests and
@@ -67,15 +86,15 @@ where a fix would go.
 
 | Type | Run | It holds up when |
 | --- | --- | --- |
-| `{correctness}` | the author's steps on the newest `main`, then on the change; then its new tests on both | it fails on `main` and works on the change |
-| `{perf}` | a copy of the author's [`perf/` script](../contribute-to-layerfs/guides/mini-bench.md#where-it-runs), once, yourself, on the author's kind of mount; and the tests of the code it makes faster | your run shows the gain too, every answer is still right, and the [costs](#5-costs) are the ones the author named |
+| `fix` | the author's steps on the newest `main`, then on the change; then its new tests on both | it fails on `main` and works on the change |
+| `perf` | a copy of the author's [`perf/` script](../contribute-to-layerfs/guides/mini-bench.md#where-it-runs), once, yourself, on the author's kind of mount; and the tests of the code it makes faster | your run shows the gain too, every answer is still right, and the [costs](#5-costs) are the ones the author named |
 | both | both rows | both hold |
-| `{feat}`, `{change}` | the example from the issue, and one wrong input | it does what was approved, and no more |
-| `{refactor}`, `{setting}` | the tests it reaches | nothing changed for a user |
+| `feat`, `change` | the example from the issue, and one wrong input | it does what was approved, and no more |
+| `refactor`, `setting` | the tests it reaches | nothing changed for a user |
 
 - **It does not fail on `main`?** Try the author's exact steps, version and
   Store. Still nothing: [ask](decide.md#reply).
-- **A `{perf}` change without a script?** It is not run, so it does not merge.
+- **A `perf` change without a script?** It is not run, so it does not merge.
   Do not guess from the code.
 - **Your numbers differ from the author's?** Your run checks theirs and never
   replaces them (root `AGENTS.md`). Show both, and [ask](decide.md#reply) why
@@ -135,3 +154,14 @@ Post [templates/review-record.md](templates/review-record.md), filled in,
 as a comment, also when you fixed something yourself. A reply or a rejection
 uses its own template instead, which also says what was not checked. The record starts with `Review record` and names the head commit. A
 push after it needs a new one, at least for what changed.
+
+**Re-check before posting or merging.** Right before running `gh pr comment`
+or `gh pr merge`, read the pull request one more time:
+
+```bash
+gh pr view <pr> --repo Ephemeral-AI-Lab/<repo> --json state,headRefOid,assignees,comments
+```
+
+Stop without posting if `state` is no longer `OPEN`, if `headRefOid` moved
+since your Sandbox run, or if a `Review record` for that head is already
+present.

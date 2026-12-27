@@ -14,7 +14,7 @@ last release   |   last week's main   |   this week's main
   overwrites.
 - **FUSE and `none` cases** run on Linux with Docker, NFS cases on a Mac.
 - **Over a [limit](../../maintain-layerfs/costs.md#limits):** open a public
-  `{perf}` issue with the case and the numbers. Rerun that one case on the
+  `perf` issue with the case and the numbers. Rerun that one case on the
   commits in between to find the cause.
 - **Priority:** P1 on a common path, fixed before the next release;
   otherwise P2. It does not stop daily merges.

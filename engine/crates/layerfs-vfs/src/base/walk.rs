@@ -333,7 +333,7 @@ impl BaseView {
             }
             let directory = Listed { serial, entries };
             let count = directory.of(InodeKind::Directory).count() as u64;
-            client.remember_directory_count(root.0, count)?;
+            client.remember_directory_count(self.count_key(root.0), count)?;
             listed.push(directory);
         }
         Ok((listed, left))

@@ -94,7 +94,7 @@ unknown call suggests the closest one in its family
 
 | Switch | Calls | Effect |
 | --- | --- | --- |
-| default text | all | numbered reads, grep records, aligned tables or `key  value` lines. `--text` is accepted for compatibility ([`output.rs`](../../../../api/crates/layerfs-cli/src/output.rs)) |
+| default text | all | numbered reads, grep records, aligned tables or `key  value` lines; an answer with `next_cursor`, `next_line` or `next_byte_offset` (a `sandbox files` or `machine files` window) adds, on stderr, `more: <command line>` that reads the next page or window ([`view.rs`](../../../../api/crates/layerfs-cli/src/view.rs) `show`). `--text` is accepted for compatibility ([`output.rs`](../../../../api/crates/layerfs-cli/src/output.rs)) |
 | `--json` | all | explicitly requests one line of JSON regardless of stdout |
 | `--progress` | calls declaring [`on_progress`](../calls/errors-and-events.md#progress-events) | a status line on a terminal stderr (`phase: send  120 MiB/512 MiB  23%  (40 MiB/s, ~10s left)`: the share done and, once the phase has run 1 s, the time left, for a byte phase with a known total; the rate is the phase's own, measured from its first event, so each phase of `store.move` or `backup.create` starts it again), else one JSON line per event on stderr, unchanged; `LAYERFS_PROGRESS_JSON` forces JSON lines |
 | `--scope <folder>`, `--scope-project`, `--scope-branch` | all | a folder scope; `--scope` needs `--scope-project`; a bad scope is a refusal (125), the flags alone are exit 2 |

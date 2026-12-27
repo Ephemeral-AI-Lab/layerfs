@@ -36,13 +36,13 @@ the plan: most bugs that got past a review were ones nobody thought of.
 
 | Type | Look for |
 | --- | --- |
-| `{correctness}` | a place left out of the [list](#how-to-look); a test that passes without the fix; a new failure in the code around it |
-| `{feat}` | more than the approved scope; a failure halfway; refusals that do not say what to do |
-| `{change}` | people who use the old form and get no clear answer; an expected value changed without its reason; a way in (CLI, SDK, Node, MCP) that was forgotten |
-| `{perf}` | a cost not reported; a diagram whose counts differ from `result.json`; the trap its [scenario](../contribute-to-layerfs/guides/perf-scenarios.md) names; a [count](../contribute-to-layerfs/guides/mini-bench.md#counts) that rose, or that does not explain the gain; a case chosen to look good; a script that measures the wrong thing; a warm cache; a buffer without a limit; results that changed |
-| `{refactor}` | behaviour that changed; a deleted test that nothing replaces |
-| `{setting}` | a check that can no longer fail; a new dependency |
-| `{docs}` | text that does not match the source |
+| `fix` | a place left out of the [list](#how-to-look); a test that passes without the fix; a new failure in the code around it |
+| `feat` | more than the approved scope; a failure halfway; refusals that do not say what to do |
+| `change` | people who use the old form and get no clear answer; an expected value changed without its reason; a way in (CLI, SDK, Node, MCP) that was forgotten |
+| `perf` | a cost not reported; a diagram whose counts differ from `result.json`; the trap its [scenario](../contribute-to-layerfs/guides/perf-scenarios.md) names; a [count](../contribute-to-layerfs/guides/mini-bench.md#counts) that rose, or that does not explain the gain; a case chosen to look good; a script that measures the wrong thing; a warm cache; a buffer without a limit; results that changed |
+| `refactor` | behaviour that changed; a deleted test that nothing replaces |
+| `setting` | a check that can no longer fail; a new dependency |
+| `docs` | text that does not match the source |
 
 ## When to stop
 

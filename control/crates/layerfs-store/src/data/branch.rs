@@ -7,7 +7,7 @@ use crate::admin::route::methods::{next_fields, on_project, Names, StoreOp};
 use layerfs_home::reply::cursor;
 use layerfs_home::reply::events::Events;
 use layerfs_home::reply::outcome::failed;
-use layerfs_home::reply::outcome::{refused, with_fix, Outcome};
+use layerfs_home::reply::outcome::{refused, shell_word, with_fix, Outcome};
 use layerfs_home::reply::values::shown;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
@@ -353,6 +353,19 @@ pub fn remove(home: &Path, events: &mut Events<'_>, request: &BranchRemove) -> O
     let op = StoreOp::BranchRemove(request);
     let value = match on_project(home, events, &request.project, op) {
         Ok(value) => value,
+        Err(refusal) if refusal.code == "MountsActive" => {
+            let (project, branch) = (shell_word(&request.project), shell_word(&request.branch));
+            return Err(with_fix(
+                refusal,
+                format!(
+                    "layerfs branch remove {project} {branch} # again once running file writes have \
+                     ended; then unmount its own Workspaces, those with BRANCH {branch} in \
+                     `layerfs workspace list --project {project}`; if it stays and no other \
+                     computer mounts it: layerfs store repair-mount-holders {project} {branch} \
+                     preview"
+                ),
+            ));
+        }
         Err(refusal) => {
             return Err(crate::data::unknown::named_unknown(
                 refusal,

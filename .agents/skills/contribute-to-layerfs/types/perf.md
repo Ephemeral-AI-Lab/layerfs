@@ -1,4 +1,4 @@
-# {perf}
+# perf
 
 The result is right, but it is slow or uses too much CPU, memory or disk.
 
@@ -51,7 +51,7 @@ A faster version can return a wrong answer that no test covers.
    prints no table.
 2. **A new cache or a skipped step gets its own test:** change the data,
    read it again, and see the new data.
-3. **A bug found on the way is a `{correctness}` issue.** It is fixed first,
+3. **A bug found on the way is a `fix` issue.** It is fixed first,
    so the speedup is measured against correct code.
 
 ## The scenario decides the diagram and the counts
