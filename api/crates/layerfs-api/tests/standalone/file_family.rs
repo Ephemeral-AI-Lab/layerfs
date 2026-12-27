@@ -942,6 +942,69 @@ fn reads_answer_size_and_next_line_only_when_they_are_news() {
     std::fs::remove_dir_all(folder).unwrap();
 }
 
+/// A write that changes nothing answers the Branch's head as `commit`, in
+/// the short and the long form: on a fresh fork, which has no Commit of its
+/// own, the Commit it was forked at, as `branch get` names it (#1628).
+#[test]
+fn an_unchanged_write_answers_the_head_also_on_a_fresh_fork() {
+    let home = tempdir("home");
+    home::open(&home).unwrap();
+    let folder = tempdir("folder");
+    std::fs::create_dir(folder.join("src")).unwrap();
+    std::fs::write(folder.join("src/a.txt"), "hello\n").unwrap();
+    std::fs::write(folder.join("src/b.txt"), "hello\n").unwrap();
+    let source = ("folder", t(&folder.display().to_string()));
+    ok(&home, "store.create", &[("name", t("shop"))]);
+    ok(&home, "project.init", &[p(), source]);
+    let fork = [p(), ("name", t("dev")), ("from", t("main"))];
+    ok(&home, "branch.fork", &fork);
+    let same = SdkValue::Bool(true);
+    let unchanged: [(&str, Vec<(&str, SdkValue)>); 5] = [
+        ("file.mkdir", vec![("path", t("/src"))]),
+        (
+            "file.write",
+            vec![("path", t("/src/a.txt")), ("content", t("hello\n"))],
+        ),
+        (
+            "file.edit",
+            vec![
+                ("path", t("/src/a.txt")),
+                ("old_string", t("hello")),
+                ("new_string", t("hello")),
+            ],
+        ),
+        (
+            "file.cp",
+            vec![
+                ("path", t("/src/a.txt")),
+                ("to", t("/src/b.txt")),
+                ("overwrite", same.clone()),
+            ],
+        ),
+        ("file.apply", vec![("changes", SdkValue::List(Vec::new()))]),
+    ];
+    let answers_head = |at: &str| {
+        for (name, extra) in &unchanged {
+            for form in [None, Some(detail())] {
+                let mut args = vec![p(), dev()];
+                args.extend(extra.iter().cloned());
+                args.extend(form);
+                let answer = ok(&home, name, &args);
+                assert_eq!(answer.get("unchanged"), Some(&same), "{name}: {answer:?}");
+                assert_eq!(head(&answer), at, "{name}: {answer:?}");
+            }
+        }
+    };
+    let forked = ok(&home, "branch.get", &[p(), dev()]);
+    answers_head(&head(&forked));
+    // after the Branch's first Commit: that Commit
+    let own = write(&home, "/src/c.txt", t("c\n"));
+    answers_head(&head(&own));
+    assert_eq!(head(&ok(&home, "branch.get", &[p(), dev()])), head(&own));
+    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
 /// `file.cp` with `from` copies a path as another Branch or Commit holds
 /// it, `overwrite` replacing what the destination holds; a change list's
 /// `cp` takes the same fields. An unknown reference or a path it does not

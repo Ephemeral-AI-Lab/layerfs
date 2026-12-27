@@ -256,6 +256,18 @@ pub fn commit(
         ));
     };
     let committed = matches!(&history, CommitOutcome::Committed { .. });
+    // the Layer the Branch stands on, read only when an unchanged Branch has
+    // no head Commit: then it is the head `branch get` names (#1628)
+    let base = match &history {
+        CommitOutcome::UpToDate { head: None, .. } => Some(
+            workspace
+                .snapshot()
+                .map_err(crate::filesystem::change::mutation::read_failure)?
+                .branch
+                .base_layer,
+        ),
+        _ => None,
+    };
     let mut answer = match history {
         CommitOutcome::Committed { record, .. } => SdkValue::map([
             ("kind", SdkValue::text("Committed")),
@@ -270,6 +282,10 @@ pub fn commit(
             (
                 "head",
                 SdkValue::opt_text(head.map(|id| args::hex(id.as_slice()))),
+            ),
+            (
+                "baseLayer",
+                SdkValue::opt_text(base.map(|id| args::hex(id.as_slice()))),
             ),
             ("root", SdkValue::text(args::hex(root.as_bytes()))),
             ("replaced", SdkValue::Int(replaced as i64)),
