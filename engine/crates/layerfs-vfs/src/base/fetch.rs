@@ -1,4 +1,5 @@
 //! Authenticated canonical acquisition and exact immutable cache keys.
+use crate::base::link_counts::CountKey;
 use crate::base::streams::{batch, is_small, Binding, SIBLING_PREFETCH_MIN_CACHE};
 pub(super) use crate::cache::CANONICAL_BYTES;
 use crate::cache::{check_verified, owned, CanonicalCache};
@@ -444,28 +445,28 @@ impl CanonicalClient {
         state.work.portable_metadata_reads = state.work.portable_metadata_reads.saturating_add(1);
         Ok(metadata)
     }
-    /// The remembered child-directory count of one directory content root.
-    pub(crate) fn directory_count(&self, root: ObjectId) -> ContentResult<Option<u64>> {
-        Ok(self.state()?.counts.get(root))
+    /// The remembered child-directory count of one directory.
+    pub(crate) fn directory_count(&self, key: CountKey) -> ContentResult<Option<u64>> {
+        Ok(self.state()?.counts.get(key))
     }
-    /// Whether a lookup of the directory `root` lists nothing: its count is
-    /// remembered, or this client could not list it.
-    pub(crate) fn lists_nothing(&self, root: ObjectId) -> bool {
-        self.resident || matches!(self.directory_count(root), Ok(Some(_)))
+    /// Whether a lookup of the directory `key` names lists nothing: its count
+    /// is remembered, or this client could not list it.
+    pub(crate) fn lists_nothing(&self, key: CountKey) -> bool {
+        self.resident || matches!(self.directory_count(key), Ok(Some(_)))
     }
     /// Remembers one count a Commit constructed, without counting a scan.
     pub(crate) fn remember_constructed_count(
         &self,
-        root: ObjectId,
+        key: CountKey,
         count: u64,
     ) -> ContentResult<()> {
-        self.state()?.counts.insert(root, count);
+        self.state()?.counts.insert(key, count);
         Ok(())
     }
     /// Remembers one derived count; the least recently used one makes room.
-    pub(crate) fn remember_directory_count(&self, root: ObjectId, count: u64) -> ContentResult<()> {
+    pub(crate) fn remember_directory_count(&self, key: CountKey, count: u64) -> ContentResult<()> {
         let mut state = self.state()?;
-        state.counts.insert(root, count);
+        state.counts.insert(key, count);
         state.work.directory_count_scans = state.work.directory_count_scans.saturating_add(1);
         Ok(())
     }

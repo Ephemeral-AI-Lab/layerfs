@@ -25,16 +25,27 @@ pub fn main() -> ExitCode {
 /// started from a terminal (host mode) outlives that terminal and its
 /// process group. Absent, the daemon stays where its launcher put it.
 pub const NEW_SESSION: &str = "--new-session";
+/// `--flush-volume <dir>`: flush the volume mounted there and end. The daemon
+/// runs itself so for the NFS write-back it may have to give up.
+pub const FLUSH_VOLUME: &str = "--flush-volume";
 fn run() -> Result<(), ApplicationError> {
     let usage = || {
         ApplicationError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: layerfs-daemon --config <protected-file> [--new-session]",
+            "usage: layerfs-daemon --config <protected-file> [--new-session] | --flush-volume <dir>",
         ))
     };
     let mut args = std::env::args_os();
     let _program = args.next();
-    if args.next().as_deref() != Some(std::ffi::OsStr::new("--config")) {
+    let first = args.next();
+    if first.as_deref() == Some(std::ffi::OsStr::new(FLUSH_VOLUME)) {
+        let (Some(directory), None) = (args.next(), args.next()) else {
+            return Err(usage());
+        };
+        return crate::workspace::flush_volume(Path::new(&directory))
+            .map_err(|detail| ApplicationError::Io(io::Error::other(detail)));
+    }
+    if first.as_deref() != Some(std::ffi::OsStr::new("--config")) {
         return Err(usage());
     }
     let path = args.next().ok_or_else(|| {

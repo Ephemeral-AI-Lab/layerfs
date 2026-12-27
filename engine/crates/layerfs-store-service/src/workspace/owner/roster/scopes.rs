@@ -24,7 +24,11 @@ impl OwnerClient {
                     input: OriginalInput::new((route, incarnation, base_root)),
                 })?;
             // Template allocation work is already included in roster counters.
-            return client.open(None, incarnation, base_root);
+            return client.open(None, incarnation, base_root).inspect_err(|_| {
+                // No route was given out: nobody can use or close it.
+                let namespace = client.connection().map(|shared| shared.namespace);
+                let _ = namespace.and_then(|namespace| pool.retire(namespace));
+            });
         }
         let shared = self.connection()?.clone();
         let namespace = shared.namespace;

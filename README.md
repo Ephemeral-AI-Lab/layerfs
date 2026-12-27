@@ -95,12 +95,13 @@ the build from source.
 
 ## Agent skills
 
-Two skills teach your coding agent to use LayerFS:
+Three skills teach your coding agent to use LayerFS:
 
 | Skill | What it does |
 | --- | --- |
 | [`develop-in-layerfs`](skills/develop-in-layerfs/SKILL.md) | Works on any project inside LayerFS: imports it once, then gives each task its own Branch, builds and tests in a Sandbox, and delivers to `main` |
 | [`contribute-to-layerfs`](skills/contribute-to-layerfs/SKILL.md) | Files an issue or opens a pull request on a LayerFS repository, with evidence from the call log; builds on `develop-in-layerfs` |
+| [`maintain-layerfs`](skills/maintain-layerfs/SKILL.md) | Reviews a change to a LayerFS repository, for a contributor before the pull request opens or for a maintainer who lands it |
 
 How to add and use them: [install guide, step 6](docs/install/README.md#6-add-the-agent-skills).
 
@@ -139,7 +140,11 @@ layerfs branch publish shop/api agent
 ```
 
 The [quickstart](docs/versioned/2.0.0/quickstart.md) walks through the same steps with their
-answers, then Sandboxes, and the same flow in JavaScript. The same calls are in Node
+answers, then Sandboxes, and the same flow in JavaScript. It is the 2.0.0 manual: since
+then `workspace exec --stream` is gone (#1276). The command's output is in the answer only,
+and the text form still writes its stdout and stderr and exits with its code
+([`workspace.exec` output](docs/architecture/api/calls/errors-and-events.md#workspaceexec-output)).
+The same calls are in Node
 (`@layerfs/node`) and an MCP server: see [api/](api/README.md).
 
 ## Platform support

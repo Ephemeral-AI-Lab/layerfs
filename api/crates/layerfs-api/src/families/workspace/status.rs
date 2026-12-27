@@ -1,7 +1,6 @@
 //! `workspace.status`: a Workspace's uncommitted changes, and whether its
 //! Branch moved.
-use crate::dispatch::guard::scope::Rule;
-use crate::dispatch::guard::scope::IN_PROJECT;
+use crate::dispatch::guard::scope::{bound_workspaces, Rule};
 use crate::dispatch::table::Kind::Text;
 use crate::dispatch::table::{a, call, opt, Call};
 use crate::dispatch::{Context, Form, Part};
@@ -73,7 +72,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         path: args.get_text("path").map(str::to_owned),
         after: None,
         limit: None,
-        scope: args.get_text(IN_PROJECT).map(str::to_owned),
+        scope: bound_workspaces(args),
     };
     let (home, events) = context.parts();
     Ok(answered(&status(home, events, &request)?, &ws))

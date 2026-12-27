@@ -679,11 +679,16 @@ provider, does not call the worker, commit or unmount Workspaces one by
 one, and closes this home's Sandboxes on the machine by their records; it
 answers `closed` and `unknown_workspaces` (Workspaces whose state could not
 be confirmed; these are not saved Commits), the first 20 with its count past
-those. On the host machine it ends only this home's recorded Sandbox
-runtimes and commands, without opening the Store or calling the daemon, and
-the machine stays `ready`. A provider failure or uncertain outcome is
-reported, never replayed or turned into success
-([`force_stop.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/force_stop.rs)).
+those. The host machine, which has no provider, is the exception: it
+closes this home's host Sandboxes by their records in this process,
+records the machine `stopped` (no new host mount until `machine start`)
+and, when the host worker's control endpoint exists, sends it `drain`; a
+forced stop goes on when the drain fails. A Store or host environment still in use is `InUse`
+naming the holders, with the forced answer in `detail.forced_outcome`; the
+machine is `stopped` all the same. A provider failure or uncertain outcome
+is reported, never replayed or turned into success
+([`force_stop.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/force_stop.rs),
+[`host.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/host.rs)).
 A lost reply keeps `op` (`uncertain: true`, unowned) without blocking reads or writes as `Unresolved`, and settles into `last_op` on the next machine write (`fix: layerfs machine stop <machine>`).
 
 ```console

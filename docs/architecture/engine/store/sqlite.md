@@ -497,6 +497,7 @@ set in memory peaked at 1.73 GB.
 | --- | --- | --- |
 | `read_heads(path)` | Sorted lines `stack <name> <head_layer_id>` and `branch <project> <name> <base_layer_id> <head_commit_id or ->`, and for a project with a `path_removed` marker `visibility <name> <digest>`; live rows only, lowercase hex | [`heads.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/heads.rs) |
 | `heads_digest(path)` | sha256 of those lines, each ending in `\n` | same |
+| `lost(store, file)` | What the copy `file` lacks of what `store` holds: live projects, Branches and Commits, removals, hidden paths; the first 5 found (`Losses::NAMED`) and the count of all | [`lost.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/lost.rs) |
 
 `read_heads` opens its own read-write but `query_only` connection, because
 SQLite cannot open a WAL file read-only without a `-shm`. Its close may be
@@ -686,7 +687,7 @@ step drops them, with this sweep, the doctor's check and compaction's checks.
 - [PostgreSQL](postgresql.md): the same rows on the other engine.
 - [Diagnostics](diagnostics.md): auditing a SQLite Store.
 - [Project Init](../project-init/README.md): who creates and seals a Store.
-- [Control: Backups](../../control/backups/README.md): who uses `snapshot` and `heads_digest`.
+- [Control: Backups](../../control/backups/README.md): who uses `snapshot`, `heads_digest` and `lost`.
 
 ## Format upgrade
 

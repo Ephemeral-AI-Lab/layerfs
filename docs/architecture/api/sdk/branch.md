@@ -348,7 +348,7 @@ Commits and objects stay until a later
 | --- | --- | --- |
 | `InvalidInput` | the Branch is `main` (raised `ReservedName`) | [`families/branch/remove.rs`](../../../../engine/crates/layerfs-store-service/src/families/branch/remove.rs) |
 | `NotFound` | the Branch is missing or already removed | same |
-| `InUse` | a Workspace of the Branch is mounted (raised `MountsActive`) | [`history/gc_admission.rs`](../../../../engine/crates/layerfs-store-service/src/history/gc_admission.rs) |
+| `InUse` | a Workspace of the Branch is mounted, a file write runs on it (`workspace list` does not show one), or a mount hold was left behind (raised `MountsActive`); `fix` is the call again once running writes have ended, then the Workspaces to unmount, then `store repair-mount-holders` for a hold that stays while no other computer mounts the Branch | [`history/gc_admission.rs`](../../../../engine/crates/layerfs-store-service/src/history/gc_admission.rs) |
 | `Busy`, `Unresolved` | another operation holds the Branch, or a gone owner left one uncertain | |
 | `Unknown` | worker route: the answer was lost; it names the Branch | [`unknown.rs`](../../../../control/crates/layerfs-store/src/data/unknown.rs) |
 

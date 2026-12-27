@@ -359,7 +359,7 @@ fn phase_of(answer: &Result<SdkValue, SdkRefusal>) -> (String, Option<String>) {
 /// unmount that follow are sent to the daemon.
 #[test]
 fn a_refusal_before_any_effect_leaves_the_workspace_usable() {
-    for phase in ["unmount:drain", "unmount:writeback"] {
+    for phase in ["unmount:drain", "unmount:flush", "unmount:writeback"] {
         let (home, sent) = mounted(ControlCode::Failed, phase);
         let refused = unmount(&home, false);
         assert_eq!(

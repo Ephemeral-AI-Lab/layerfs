@@ -398,7 +398,7 @@ fn pass(
 }
 
 /// A Store `shop` on box, whose worker root is `root`.
-fn shop_on_box(home: &Path, root: &Path) {
+pub(super) fn shop_on_box(home: &Path, root: &Path) {
     let made = call(
         home,
         "store.create",
@@ -411,7 +411,7 @@ fn shop_on_box(home: &Path, root: &Path) {
 }
 
 /// The copies under `root`'s staging folder.
-fn copies(root: &Path) -> Vec<PathBuf> {
+pub(super) fn copies(root: &Path) -> Vec<PathBuf> {
     match std::fs::read_dir(root.join("incoming")) {
         Ok(entries) => entries.map(|e| e.unwrap().path()).collect(),
         Err(_) => Vec::new(),

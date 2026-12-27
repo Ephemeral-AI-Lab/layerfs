@@ -29,6 +29,7 @@ pub fn init_error(error: &InitError) -> String {
 pub fn project_error(error: &ProjectError) -> String {
     match error {
         ProjectError::InvalidInput { reason, path } => format!("{}: {reason}", path.display()),
+        ProjectError::Unreadable { path, error } => format!("{}: {error}", path.display()),
         ProjectError::Unsupported => "this platform cannot import the folder".to_owned(),
         ProjectError::BackingInsideSource => {
             "the import's working files would lie inside the folder it imports".to_owned()

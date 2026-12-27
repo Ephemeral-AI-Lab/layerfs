@@ -287,12 +287,13 @@ or from a unit that runs after Docker starts.
 
 ## 6. Add the agent skills
 
-Two skills teach a coding agent to use LayerFS. Each is a folder in the clone:
+Three skills teach a coding agent to use LayerFS. Each is a folder in the clone:
 
 | Skill | For |
 | --- | --- |
 | [`develop-in-layerfs`](../../skills/develop-in-layerfs/SKILL.md) | working on any project inside LayerFS: import it once, then per task a Branch, edits, builds and tests in a Sandbox, and delivery to `main` |
-| [`contribute-to-layerfs`](../../skills/contribute-to-layerfs/SKILL.md) | filing an issue or opening a pull request on a LayerFS repository, with evidence from the call log; it needs `develop-in-layerfs` |
+| [`contribute-to-layerfs`](../../skills/contribute-to-layerfs/SKILL.md) | filing an issue or opening a pull request on a LayerFS repository, with evidence from the call log; it needs the other two |
+| [`maintain-layerfs`](../../skills/maintain-layerfs/SKILL.md) | reviewing or landing a pull request on a LayerFS repository; it needs the other two |
 
 ### Add them
 
@@ -301,25 +302,26 @@ Copy each folder where your agent looks for skills. From your project's folder:
 ```bash
 # Claude Code, this project only
 mkdir -p .claude/skills
-cp -R ~/layerfs/skills/develop-in-layerfs ~/layerfs/skills/contribute-to-layerfs .claude/skills/
+cp -R ~/layerfs/skills/develop-in-layerfs ~/layerfs/skills/contribute-to-layerfs ~/layerfs/skills/maintain-layerfs .claude/skills/
 ```
 
 ```bash
 # Claude Code, every project
 mkdir -p ~/.claude/skills
-cp -R ~/layerfs/skills/develop-in-layerfs ~/layerfs/skills/contribute-to-layerfs ~/.claude/skills/
+cp -R ~/layerfs/skills/develop-in-layerfs ~/layerfs/skills/contribute-to-layerfs ~/layerfs/skills/maintain-layerfs ~/.claude/skills/
 ```
 
 ```bash
 # Codex and other agents that read .agents/skills
 mkdir -p .agents/skills
-cp -R ~/layerfs/skills/develop-in-layerfs ~/layerfs/skills/contribute-to-layerfs .agents/skills/
+cp -R ~/layerfs/skills/develop-in-layerfs ~/layerfs/skills/contribute-to-layerfs ~/layerfs/skills/maintain-layerfs .agents/skills/
 ```
 
-Add `contribute-to-layerfs` only if you will contribute to LayerFS. After a `git pull`
-in the clone, copy again to update.
+Add `contribute-to-layerfs` and `maintain-layerfs`, together, only if you will contribute to LayerFS. After a `git pull`
+in the clone, copy again to update. `maintain-layerfs` was called
+`review-layerfs` until 2026-12-27: if you copied that one, delete its folder.
 
-With Node 22 or newer, the clone's installer can add both skills instead, to
+With Node 22 or newer, the clone's installer can add all three instead, to
 `.claude/skills/` and `.agents/skills/`, and later tell you when a copy is out of
 date (`list`) or bring it up to date (`update`). It needs nothing from npm:
 
@@ -345,7 +347,10 @@ On macOS their default machine is `docker`, which needs the sealed Linux bundle
 (step 3).
 
 Next: the [quickstart](../versioned/2.0.0/quickstart.md) walks through a Store, a
-project, Branches, a Workspace and a Commit.
+project, Branches, a Workspace and a Commit. It is the 2.0.0 manual: `workspace exec
+--stream`, which it mentions, is gone since (#1276). The command's output is in the
+answer only, and the text form still writes its stdout and stderr and exits with its
+code ([`workspace.exec` output](../architecture/api/calls/errors-and-events.md#workspaceexec-output)).
 
 ## Troubleshooting
 

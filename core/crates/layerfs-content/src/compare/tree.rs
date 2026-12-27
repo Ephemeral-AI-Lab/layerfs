@@ -98,6 +98,18 @@ impl TreeTable {
         }
     }
 
+    /// The serial at `path`, `/` for the root; `None` when it is absent.
+    pub fn at(&self, reader: &dyn AuthenticatedObjects, path: &str) -> ContentResult<Option<u64>> {
+        let mut serial = self.root_serial();
+        for name in path.split('/').filter(|name| !name.is_empty()) {
+            match self.lookup(reader, serial, &PathName::new(name)?)? {
+                Some(child) => serial = child,
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(serial))
+    }
+
     /// The bindings of many names, each in its own directory serial, in
     /// demand order: one inode wave, then one wave per directory level.
     pub fn lookups(

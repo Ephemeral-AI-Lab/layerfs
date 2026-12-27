@@ -155,26 +155,33 @@ pub fn unmount_fix(workspace: &str) -> String {
 }
 
 /// The state of Workspace `workspace` (its handle) from its daemon's
-/// `activity`: `idle` is `ready`; `attaching`, `committing` and `closing`
-/// are `busy` with `op.name` `mount`, `commit` and `unmount` (the daemon
-/// records no start time for them); `uncertain` is `broken` `unresolved`
-/// and a local failure (`failed`, `local_failure`) `broken` `failed`, each
-/// fixed by a discarding, forced unmount. A word this build does not know
-/// is `unknown`.
-pub fn activity(activity: &str, workspace: &str) -> State {
+/// `activity` and whether a failed kernel request stopped its FUSE mount:
+/// `idle` is `ready`; `attaching`, `committing` and `closing` are `busy`
+/// with `op.name` `mount`, `commit` and `unmount` (the daemon records no
+/// start time for them); a stopped mount is `broken` with no `fix`
+/// whatever its `activity` (`uncertain` keeps `unresolved`, every other
+/// activity is `failed`); when still serving, `uncertain` is `broken`
+/// `unresolved` and a local failure (`failed`, `local_failure`) `broken`
+/// `failed`, each fixed by a discarding, forced unmount. A word this build
+/// does not know is `unknown`.
+pub fn activity(activity: &str, stopped: bool, workspace: &str) -> State {
     let busy = |name: &str| State::Busy {
         name: name.to_owned(),
         phase: activity.to_owned(),
         started_ms: None,
     };
-    let broken = |reason| State::broken(reason, Some(&unmount_fix(workspace)));
+    let broken = |reason| {
+        let fix = (!stopped).then(|| unmount_fix(workspace));
+        State::broken(reason, fix.as_deref())
+    };
     match activity {
+        "uncertain" => broken(Reason::Unresolved),
+        "failed" | "local_failure" => broken(Reason::Failed),
+        _ if stopped => State::broken(Reason::Failed, None),
         "idle" => State::Ready,
         "attaching" => busy("mount"),
         "committing" => busy("commit"),
         "closing" => busy("unmount"),
-        "uncertain" => broken(Reason::Unresolved),
-        "failed" | "local_failure" => broken(Reason::Failed),
         _ => State::Unknown { observed_ms: None },
     }
 }
