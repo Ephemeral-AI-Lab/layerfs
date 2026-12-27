@@ -40,7 +40,7 @@ test("the two supported formats are project-level only", () => {
 });
 
 test("the three skills ship, develop-in-layerfs first", () => {
-  assert.deepEqual(SKILL_NAMES, ["develop-in-layerfs", "contribute-to-layerfs", "review-layerfs"]);
+  assert.deepEqual(SKILL_NAMES, ["develop-in-layerfs", "contribute-to-layerfs", "maintain-layerfs"]);
 });
 
 test("the package names itself, its binary and its engine", () => {

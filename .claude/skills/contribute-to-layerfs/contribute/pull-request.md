@@ -105,7 +105,7 @@ Nothing is posted without their yes.
    - a Tests section that names the command of each final check, in the
      table's order, with a reason for each one that exited non-zero.
 3. **Agent review of that commit** in a fresh session, before anything is
-   pushed ([start one](../../review-layerfs/agent-review.md#start-one)); its report goes into
+   pushed ([start one](../../maintain-layerfs/agent-review.md#start-one)); its report goes into
    the body. A finding you fix is a change: back to [deliver](#deliver),
    then a new commit, a new body and a new review. The person approves the
    whole body.
@@ -137,7 +137,9 @@ Nothing is posted without their yes.
 ## After review
 
 A round is a new delivery. Every number and trailer is made again, because the
-check reads only the head commit.
+check reads only the head commit. A small conflict with a newer `main` needs
+no round of yours when maintainers may push to your branch: they solve it when
+landing the change.
 
 1. **Fix it on `<task>`** under the same tag, and run the final checks again.
 2. **Deliver to `<task>-pub-2`** (then `-3`, never the old one), as
@@ -157,7 +159,7 @@ check reads only the head commit.
    git -C <dir> merge -s ours -F <scratch>/commit.txt FETCH_HEAD || exit
    ```
 
-4. **[Agent review](../../review-layerfs/agent-review.md#start-one) of the new head,** at
+4. **[Agent review](../../maintain-layerfs/agent-review.md#start-one) of the new head,** at
    least of what changed. Replace the report and the evidence block in the
    body, and show both to the person.
 5. **On their yes,** push `HEAD` to the same branch, `workspace commit` and
@@ -166,7 +168,7 @@ check reads only the head commit.
 
 ## After it merges
 
-A maintainer merges it ([land](../../review-layerfs/land.md)). Then
+A maintainer merges it ([land](../../maintain-layerfs/land.md)). Then
 [sync `main`](../../develop-in-layerfs/references/deliver.md#sync-main-from-upstream):
 the Store's `main` takes the merge. `<task>` and `<task>-pub` stay as the
 record.
@@ -182,6 +184,6 @@ record.
 | `check`: a file is changed by the pull request but not in the evidence | the GitHub base is not `U`: sync `main` from upstream, then deliver and make the evidence again |
 | `check`: a trailer differs | the head commit is not the one made with this evidence: commit again with `trailers.txt` |
 | `check`: the readable part or evidence.json was edited | paste `evidence.md` again, whole and unchanged |
-| `check`: no `## Agent review report` section | run the [agent review](../../review-layerfs/agent-review.md#start-one) and add its report under that heading |
+| `check`: no `## Agent review report` section | run the [agent review](../../maintain-layerfs/agent-review.md#start-one) and add its report under that heading |
 | `check`: the report is for another commit, or names no full head | a push moved the head: review the new head and replace the report |
 | `check`: no `Findings` line, or the template's placeholders | fill in the report; write `none` when it found nothing |

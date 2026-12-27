@@ -293,7 +293,7 @@ Three skills teach a coding agent to use LayerFS. Each is a folder in the clone:
 | --- | --- |
 | [`develop-in-layerfs`](../../skills/develop-in-layerfs/SKILL.md) | working on any project inside LayerFS: import it once, then per task a Branch, edits, builds and tests in a Sandbox, and delivery to `main` |
 | [`contribute-to-layerfs`](../../skills/contribute-to-layerfs/SKILL.md) | filing an issue or opening a pull request on a LayerFS repository, with evidence from the call log; it needs the other two |
-| [`review-layerfs`](../../skills/review-layerfs/SKILL.md) | reviewing or landing a pull request on a LayerFS repository; it needs the other two |
+| [`maintain-layerfs`](../../skills/maintain-layerfs/SKILL.md) | reviewing or landing a pull request on a LayerFS repository; it needs the other two |
 
 ### Add them
 
@@ -302,23 +302,24 @@ Copy each folder where your agent looks for skills. From your project's folder:
 ```bash
 # Claude Code, this project only
 mkdir -p .claude/skills
-cp -R ~/layerfs/skills/develop-in-layerfs ~/layerfs/skills/contribute-to-layerfs ~/layerfs/skills/review-layerfs .claude/skills/
+cp -R ~/layerfs/skills/develop-in-layerfs ~/layerfs/skills/contribute-to-layerfs ~/layerfs/skills/maintain-layerfs .claude/skills/
 ```
 
 ```bash
 # Claude Code, every project
 mkdir -p ~/.claude/skills
-cp -R ~/layerfs/skills/develop-in-layerfs ~/layerfs/skills/contribute-to-layerfs ~/layerfs/skills/review-layerfs ~/.claude/skills/
+cp -R ~/layerfs/skills/develop-in-layerfs ~/layerfs/skills/contribute-to-layerfs ~/layerfs/skills/maintain-layerfs ~/.claude/skills/
 ```
 
 ```bash
 # Codex and other agents that read .agents/skills
 mkdir -p .agents/skills
-cp -R ~/layerfs/skills/develop-in-layerfs ~/layerfs/skills/contribute-to-layerfs ~/layerfs/skills/review-layerfs .agents/skills/
+cp -R ~/layerfs/skills/develop-in-layerfs ~/layerfs/skills/contribute-to-layerfs ~/layerfs/skills/maintain-layerfs .agents/skills/
 ```
 
-Add `contribute-to-layerfs` and `review-layerfs`, together, only if you will contribute to LayerFS. After a `git pull`
-in the clone, copy again to update.
+Add `contribute-to-layerfs` and `maintain-layerfs`, together, only if you will contribute to LayerFS. After a `git pull`
+in the clone, copy again to update. `maintain-layerfs` was called
+`review-layerfs` until 2026-12-27: if you copied that one, delete its folder.
 
 With Node 22 or newer, the clone's installer can add all three instead, to
 `.claude/skills/` and `.agents/skills/`, and later tell you when a copy is out of

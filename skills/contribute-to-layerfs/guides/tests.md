@@ -39,4 +39,8 @@ request; a maintainer can accept it.
 8. **No time or memory checks in tests.** Those belong in a
    [mini benchmark](mini-bench.md).
 
+A test that is there to guard what already worked passes without your change
+too. Say so in its comment: a reviewer undoes your change and expects every
+other new test to fail.
+
 Write the time you added under **Tests** in the pull request.

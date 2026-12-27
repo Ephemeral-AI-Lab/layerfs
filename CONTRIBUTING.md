@@ -31,7 +31,7 @@ node api/skills/bin/layerfs-skills install
 - [contribute-to-layerfs](skills/contribute-to-layerfs/SKILL.md): the issue,
   the log tag `gh:<repo>:<number>` on every call, the evidence block, the
   commit trailers and the pull request.
-- [review-layerfs](skills/review-layerfs/SKILL.md): the agent review every
+- [maintain-layerfs](skills/maintain-layerfs/SKILL.md): the agent review every
   change gets before its pull request opens, and the maintainer's review.
 
 A person follows the same pages an agent does.
@@ -41,19 +41,22 @@ A person follows the same pages an agent does.
 - Search open and closed issues first.
 - A bug is reproduced inside LayerFS under the issue's tag; its evidence
   block lists the environment and every refused or failed call.
-- A feature (a new capability, public call, CLI option, backend, platform
-  or dependency) waits for a maintainer's `Implementation approval` on the
-  issue before any code.
-- A change to something that works as intended waits for the owner's. So does
-  anything that adds or breaks a command, option, call, answer field, error
-  code or setting ([public changes](skills/contribute-to-layerfs/guides/public-changes.md)).
+- A feature (a new capability, backend or platform) waits for a maintainer's
+  `Implementation approval` on the issue before any code.
+- These wait for the owner's, whatever the issue's type:
+  - a change to something that works as intended;
+  - anything that adds or breaks a command, option, call, answer field, error
+    code or setting ([public changes](skills/contribute-to-layerfs/guides/public-changes.md));
+  - a new dependency;
+  - a change to a stored format or to the concurrency model.
 - Any other confirmed bug needs no approval.
 - Every issue ends with `Proposed labels: <priority>, <type>, <topics>`
   (one priority, one type); the triage workflow applies them.
 - A triage workflow checks every issue and pull request with
   `evidence.py check` and labels what fails `needs-evidence`, with a
   comment saying why. An issue still failing after 7 days is closed as not
-  planned; a pull request that fails is not reviewed. `P0` on an issue is
+  planned; a pull request that fails is not reviewed, unless it was opened on
+  2026-12-27 or earlier. `P0` on an issue is
   set by the owner only.
 - LayerFS will not install or start: say `Cannot run LayerFS` and give the
   version, install output and system instead of evidence.

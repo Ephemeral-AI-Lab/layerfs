@@ -41,12 +41,12 @@ remove waiting and repeated work instead.
 
 **Never part of a trade:** correct results, kept data, the concurrency model,
 and the fixed limit on a buffer
-([costs](../../review-layerfs/costs.md#never-traded-for-speed)).
+([costs](../../maintain-layerfs/costs.md#never-traded-for-speed)).
 
 ## Three examples
 
 Each row has its own scale, and a shorter bar is better. Who can accept it
-comes from the [limits](../../review-layerfs/costs.md#limits).
+comes from the [limits](../../maintain-layerfs/costs.md#limits).
 
 ```text
 RAM for speed: read the next files ahead from a remote Store
@@ -91,7 +91,7 @@ at once it is slower than before.
 ## Is it a fair trade
 
 Go through the reviewer's
-[questions](../../review-layerfs/costs.md#judging-a-trade) before you open the
+[questions](../../maintain-layerfs/costs.md#judging-a-trade) before you open the
 pull request, and change what gets a "no". Two of them surprise people most:
 
 - **Is the price fixed?** 8 MB is a price. "Grows with the files" is not.

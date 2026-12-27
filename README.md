@@ -101,7 +101,7 @@ Three skills teach your coding agent to use LayerFS:
 | --- | --- |
 | [`develop-in-layerfs`](skills/develop-in-layerfs/SKILL.md) | Works on any project inside LayerFS: imports it once, then gives each task its own Branch, builds and tests in a Sandbox, and delivers to `main` |
 | [`contribute-to-layerfs`](skills/contribute-to-layerfs/SKILL.md) | Files an issue or opens a pull request on a LayerFS repository, with evidence from the call log; builds on `develop-in-layerfs` |
-| [`review-layerfs`](skills/review-layerfs/SKILL.md) | Reviews a change to a LayerFS repository, for a contributor before the pull request opens or for a maintainer who lands it |
+| [`maintain-layerfs`](skills/maintain-layerfs/SKILL.md) | Reviews a change to a LayerFS repository, for a contributor before the pull request opens or for a maintainer who lands it |
 
 How to add and use them: [install guide, step 6](docs/install/README.md#6-add-the-agent-skills).
 

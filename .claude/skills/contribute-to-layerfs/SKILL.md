@@ -1,6 +1,6 @@
 ---
 name: contribute-to-layerfs
-description: Use when filing an issue or opening a pull request on a LayerFS repository (layerfs, dsh-layerfs, layerfs-project). Requires develop-in-layerfs; the work is done inside LayerFS with that skill, and this skill adds what a contribution needs around it. Covers choosing the type of a change, what each type must bring, the issue, the log tag gh:<repo>:<number> on every call, the evidence block and commit trailers, and the pull request. Reviewing or landing one is review-layerfs.
+description: Use when filing an issue or opening a pull request on a LayerFS repository (layerfs, dsh-layerfs, layerfs-project). Requires develop-in-layerfs; the work is done inside LayerFS with that skill, and this skill adds what a contribution needs around it. Covers choosing the type of a change, what each type must bring, the issue, the log tag gh:<repo>:<number> on every call, the evidence block and commit trailers, and the pull request. Reviewing or landing one is maintain-layerfs.
 ---
 
 # Contribute to LayerFS
@@ -16,7 +16,7 @@ and carries evidence of it that LayerFS wrote, not the author.
 | --- | --- |
 | contributing a change | [pick the type](#pick-the-type), that type's page, then [the steps](#a-contribution-in-steps) |
 | reporting a problem or an idea | [pick the type](#pick-the-type), then [issue](contribute/issue.md) |
-| reviewing or landing a change | the [review-layerfs](../review-layerfs/SKILL.md) skill, not this one |
+| reviewing or landing a change | the [maintain-layerfs](../maintain-layerfs/SKILL.md) skill, not this one |
 
 Read only the pages your task names.
 
@@ -215,7 +215,7 @@ call, and `layerfs home log --tag gh:layerfs:1234` reads them back.
 8. **No pull request without an agent review of its head.** Before it
    opens, and after every push, a fresh agent session that never saw the
    author's work tries to break the head commit, and every finding is fixed
-   or answered. Merge, Commit and storage changes need two ([start one](../review-layerfs/agent-review.md#start-one)).
+   or answered. Merge, Commit and storage changes need two ([start one](../maintain-layerfs/agent-review.md#start-one)).
 9. **Say what got worse.** Every cost of a change is reported, also when
    nobody asked. A small, honest cost is fine; a hidden one is not
    ([trade-offs](guides/trade-offs.md)).
@@ -233,7 +233,7 @@ call, and `layerfs home log --tag gh:layerfs:1234` reads them back.
 | 7. Deliver: take `main`, run the final checks, merge into `<task>-pub` | develop-in-layerfs [deliver to main](../develop-in-layerfs/references/deliver.md#deliver-to-main), steps 1 to 6 |
 | 8. Make the evidence on the host mount of `<task>-pub`; the person approves it | [pull request](contribute/pull-request.md#make-the-evidence) |
 | 9. One git commit ending in the trailers; write the body | [pull request](contribute/pull-request.md#commit-and-write-the-body) |
-| 10. Agent review of that commit in a fresh session; a fix goes back to step 5 and is reviewed again | review-layerfs [agent review](../review-layerfs/agent-review.md#start-one) |
+| 10. Agent review of that commit in a fresh session; a fix goes back to step 5 and is reviewed again | maintain-layerfs [agent review](../maintain-layerfs/agent-review.md#start-one) |
 | 11. Push; open the pull request with the report (never publish to `main`) | [pull request](contribute/pull-request.md#push-and-open) |
 | 12. After a review change: new final checks, new evidence, one more commit on `<task>-pub-2`, a new agent review | [pull request](contribute/pull-request.md#after-review) |
 | 13. After it merges: sync `main` from upstream | [pull request](contribute/pull-request.md#after-it-merges) |
