@@ -12,9 +12,12 @@ mod history;
 /// Test-only re-exports for unit checks that live outside product source.
 #[doc(hidden)]
 pub mod internals;
+#[cfg(feature = "object-store")]
+pub mod object_store;
 mod storage;
 pub mod upgrade;
 pub use backend::error::{outdated_store, upgradable_store};
+pub use backend::postgresql::blobs::HybridBlobConfig;
 pub use backend::postgresql::compact::PostgresCompactError;
 pub use backend::postgresql::server::access::{
     access as postgresql_access, access_before as postgresql_access_before, PostgresAccess,

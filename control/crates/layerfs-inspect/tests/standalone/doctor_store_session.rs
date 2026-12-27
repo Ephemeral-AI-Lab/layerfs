@@ -440,6 +440,7 @@ fn postgresql_reopens_after_idle_connections_end() {
     drop(storage);
     drop(handles);
     let home_settings = layerfs_store::admin::open::args::PgSelection {
+        blob_config: None,
         url: Some(url.clone()),
         schema: Some(schema.clone()),
         synchronous_commit: Some("local".to_owned()),
@@ -459,6 +460,7 @@ fn postgresql_reopens_after_idle_connections_end() {
     let relay = Relay::start(upstream);
     let (relayed, _) = through(&url, relay.address);
     let store = DaemonStore::Postgres {
+        blob_config: None,
         url: relayed,
         schema,
         synchronous_commit: "local".to_owned(),

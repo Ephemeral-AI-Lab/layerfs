@@ -242,8 +242,12 @@ fn dials(host: &Host, directory: &std::path::Path) -> Result<Dials, SdkRefusal> 
     if let Some(url) = args.postgresql.as_mut().and_then(|p| p.url.take()) {
         wipe::text(url);
     }
+    if let Some(config) = args.postgresql.as_mut().and_then(|p| p.blob_config.take()) {
+        wipe::text(config);
+    }
     let Some(Postgres {
         url,
+        blob_config,
         synchronous_commit,
         ..
     }) = opened?
@@ -263,10 +267,17 @@ fn dials(host: &Host, directory: &std::path::Path) -> Result<Dials, SdkRefusal> 
     let dials = match started.map(|setup| setup.store) {
         Some(Postgres {
             url: theirs,
+            blob_config: theirs_config,
             synchronous_commit: setting,
             ..
         }) => {
-            let same = (theirs == url, setting == synchronous_commit);
+            let same = (
+                theirs == url && blob_config == theirs_config,
+                setting == synchronous_commit,
+            );
+            if let Some(config) = theirs_config {
+                wipe::text(config);
+            }
             wipe::text(theirs);
             match same {
                 (false, _) => Dials::Other,
@@ -277,6 +288,9 @@ fn dials(host: &Host, directory: &std::path::Path) -> Result<Dials, SdkRefusal> 
         _ => Dials::This,
     };
     wipe::text(url);
+    if let Some(config) = blob_config {
+        wipe::text(config);
+    }
     Ok(dials)
 }
 

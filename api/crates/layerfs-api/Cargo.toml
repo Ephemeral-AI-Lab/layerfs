@@ -37,6 +37,8 @@ tls = ["layerfs-inspect/tls"]
 # The machine calls (2.0, #533): host builds only. The guest worker is built
 # without it, so no machine adapter runs inside a machine.
 machine = ["layerfs-inspect/machine", "layerfs-machine/machine", "layerfs-sandbox/machine", "layerfs-store/machine", "layerfs-workspace/machine"]
+# Hybrid PostgreSQL Stores over OpenDAL 0.60.0 (host builds only).
+hybrid = ["layerfs-store/hybrid"]
 
 [dev-dependencies]
 nix = { version = "=0.31.3", features = ["fs", "user", "process"] }

@@ -359,6 +359,7 @@ fn doctor_reach_names_a_table_privilege_when_schema_usage_is_granted() {
     let result = check_before(
         &StoreRecord::from_record("s", SdkValue::map([("binding", SdkValue::Bytes(binding))])),
         &PgSelection {
+            blob_config: None,
             url: Some(role),
             schema: Some(name.clone()),
             synchronous_commit: Some("local".to_owned()),

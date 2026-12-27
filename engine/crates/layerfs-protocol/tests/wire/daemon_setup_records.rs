@@ -21,6 +21,7 @@ fn manifest() -> StoreManifest {
 
 fn postgres() -> DaemonStore {
     DaemonStore::Postgres {
+        blob_config: None,
         url: "postgresql://lfs:secret-pw@host.docker.internal:5432/layerfs".into(),
         schema: "lfc_team".into(),
         synchronous_commit: "local".into(),
@@ -54,6 +55,29 @@ fn setup(store: DaemonStore, route: KernelRoute) -> DaemonSetup {
         store,
         idle_exit: None,
     }
+}
+
+#[test]
+fn hybrid_private_config_is_bounded_and_redacted() {
+    let mut value = setup(postgres(), KernelRoute::Fuse);
+    let DaemonStore::Postgres { blob_config, .. } = &mut value.store else {
+        unreachable!()
+    };
+    *blob_config = Some("private-blob-value".into());
+    assert_eq!(
+        DaemonSetup::decode(&value.encode().unwrap()).unwrap(),
+        value
+    );
+    assert!(!format!("{value:?}").contains("private-blob-value"));
+    let DaemonStore::Postgres {
+        url, blob_config, ..
+    } = &mut value.store
+    else {
+        unreachable!()
+    };
+    *blob_config = Some("b".repeat(4096));
+    *url = format!("postgresql://{}", "a".repeat(4080));
+    assert!(value.encode().is_err());
 }
 
 #[test]

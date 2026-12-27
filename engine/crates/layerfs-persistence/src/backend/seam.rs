@@ -65,6 +65,21 @@ pub(crate) enum Column {
 /// Engine statements under the shared Metadata and Objects bounds; every
 /// call runs inside one caller-owned transaction.
 pub(crate) trait Mechanics {
+    fn indexed_edges(
+        &self,
+        _wave: &[ObjectLocation],
+    ) -> Result<Vec<(ObjectId, layerfs_storage::encoding::delta::read::ChainEdge)>, BackendError>
+    {
+        Ok(Vec::new())
+    }
+    fn indexed_directories(
+        &self,
+        _pack: i64,
+        _groups: &[layerfs_storage::pack::layout::GroupView],
+    ) -> Result<Option<Vec<layerfs_storage::encoding::delta::edge::RecordDirectory>>, BackendError>
+    {
+        Ok(None)
+    }
     /// The stored policy row, checked against the engine's schema version.
     fn policy(&self) -> Result<StoragePolicy, PersistenceError>;
     /// Next unreserved pack id and inode-value ordinal.

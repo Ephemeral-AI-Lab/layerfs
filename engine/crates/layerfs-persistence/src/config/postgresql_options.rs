@@ -56,6 +56,8 @@ pub struct PostgresSelection {
     /// libpq-style connection string or URL. It may hold a password, so it
     /// is never printed by `Debug`.
     pub url: String,
+    /// External payload location, absent for inline PostgreSQL.
+    pub blobs: Option<crate::HybridBlobConfig>,
     /// Schema holding the Store's tables: `[a-z_][a-z0-9_]*`, at most 63 bytes.
     pub schema: String,
     /// `synchronous_commit` of every write transaction.
@@ -99,6 +101,7 @@ impl PostgresSelection {
     pub fn new(url: impl Into<String>, schema: impl Into<String>) -> Self {
         Self {
             url: url.into(),
+            blobs: None,
             schema: schema.into(),
             synchronous_commit: SynchronousCommit::Local,
             lock_timeout_ms: 30_000,
@@ -109,6 +112,11 @@ impl PostgresSelection {
         }
     }
     /// Selects a service that mounts ([`Self::mounts`]).
+    pub fn with_blobs(mut self, blobs: crate::HybridBlobConfig) -> Self {
+        self.blobs = Some(blobs);
+        self
+    }
+    /// Enable mount sessions.
     pub fn with_mounts(mut self) -> Self {
         self.mounts = true;
         self

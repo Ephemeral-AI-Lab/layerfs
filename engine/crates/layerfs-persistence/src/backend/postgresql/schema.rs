@@ -31,6 +31,15 @@ pub(crate) const SCHEMA: &str = concat!(
     include_str!("../../../sql/postgresql/schema/gc.sql")
 );
 /// Init's acquisition tables, created after [`SCHEMA`] in a new schema.
+pub(crate) const HYBRID: &str = include_str!("../../../sql/postgresql/schema/hybrid.sql");
+const HYBRID_TABLES: [&str; 3] = [
+    "object_delta_base",
+    "gc_blob_retirement_batch",
+    "gc_blob_retirement_item",
+];
+pub(crate) fn hybrid_source() -> String {
+    format!("{SCHEMA}{ACQUISITION}{HYBRID}")
+}
 const ACQUISITION: &str = include_str!("../../../sql/postgresql/schema/acquisition.sql");
 /// The acquisition tables, in name order.
 const ACQUISITION_TABLES: [&str; 3] = ["init_entry", "init_host_file", "init_operation"];
@@ -154,19 +163,37 @@ pub(crate) fn create(
             status: "schema exists".to_owned(),
         });
     }
+    let ddl = if tx.blobs.is_some() {
+        hybrid_source()
+    } else {
+        source(true)
+    };
     tx.batch(&format!(
-        "CREATE SCHEMA {name}; SET LOCAL search_path TO {name}; {SCHEMA}{ACQUISITION}"
+        "CREATE SCHEMA {name}; SET LOCAL search_path TO {name}; {ddl}"
     ))?;
+    let mut fields = "";
+    let mut extra = "";
+    if tx.blobs.is_some() {
+        fields = ",blob_namespace,blob_retention_seconds";
+        extra = ",$7,$8";
+    }
+    let mut params = vec![
+        Param::I64(SCHEMA_VERSION),
+        Param::I64(i64::from(policy.format_profile())),
+        Param::I64(policy.small_file_threshold_bytes() as i64),
+        Param::I64(i64::from(policy.whole_file_delta_max_depth())),
+        Param::I64(i64::from(policy.chunk_delta_max_depth())),
+        Param::I64(i64::from(policy.metadata_delta_max_depth())),
+    ];
+    if let Some(blobs) = tx.blobs {
+        params.extend([
+            Param::Text(blobs.config.namespace().into()),
+            Param::I64(blobs.config.retention()),
+        ]);
+    }
     tx.query(
-        "INSERT INTO store_policy(id,schema_version,format_profile,small_file_threshold_bytes,whole_file_delta_max_depth,chunk_delta_max_depth,metadata_delta_max_depth,trace_salt) VALUES(1,$1,$2,$3,$4,$5,$6,decode(md5(random()::text||clock_timestamp()::text)||md5(clock_timestamp()::text||random()::text),'hex'))",
-        vec![
-            Param::I64(SCHEMA_VERSION),
-            Param::I64(i64::from(policy.format_profile())),
-            Param::I64(policy.small_file_threshold_bytes() as i64),
-            Param::I64(i64::from(policy.whole_file_delta_max_depth())),
-            Param::I64(i64::from(policy.chunk_delta_max_depth())),
-            Param::I64(i64::from(policy.metadata_delta_max_depth())),
-        ],
+        &format!("INSERT INTO store_policy(id,schema_version,format_profile,small_file_threshold_bytes,whole_file_delta_max_depth,chunk_delta_max_depth,metadata_delta_max_depth,trace_salt{fields}) VALUES(1,$1,$2,$3,$4,$5,$6,decode(md5(random()::text||clock_timestamp()::text)||md5(clock_timestamp()::text||random()::text),'hex'){extra})"),
+        params,
     )?;
     let definition = definition(tx)?;
     tx.query(
@@ -176,7 +203,7 @@ pub(crate) fn create(
             Param::I64(history.incarnation as i64),
             Param::Bytes(history.binding_key.clone()),
             Param::I64(SCHEMA_VERSION),
-            Param::Text(source(true)),
+            Param::Text(ddl),
             Param::Text(definition),
         ],
     )?;
@@ -231,7 +258,11 @@ fn meta_columns_probed(s: &str, probe: Option<&str>, start: &str) -> String {
          h.identity_format,h.schema_version,p.format_profile,p.small_file_threshold_bytes,\
          p.whole_file_delta_max_depth,p.chunk_delta_max_depth,p.metadata_delta_max_depth,\
          p.schema_version,current_setting('server_version'),\
-         substr(to_jsonb(p)->>'trace_salt',3),pg_backend_pid(),{start}{probe_col} \
+         substr(to_jsonb(p)->>'trace_salt',3),pg_backend_pid(),{start},\
+         coalesce(to_jsonb(p)->>'storage_mode','0'),to_jsonb(p)->>'blob_namespace',\
+         substr(to_jsonb(p)->>'store_instance_id',3),to_jsonb(p)->>'blob_retention_seconds',\
+         (to_jsonb(p)->>'clone_guard'=current_database()||'/'||\
+           (SELECT n.nspname FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.oid=p.tableoid))::int{probe_col} \
          FROM {s}history_meta h, {s}store_policy p WHERE h.id=1 AND p.id=1"
     )
 }
@@ -285,7 +316,15 @@ pub(crate) fn check(
                     definition.push(if index == 3 { '\n' } else { ' ' });
                 }
             }
-            if text(&row, 0)? != source(acquisition) || text(&row, 1)? != definition {
+            let expected = if session.settings.blobs.is_some() {
+                hybrid_source()
+            } else {
+                source(acquisition)
+            };
+            if actual.contains(&"object_delta_base".to_owned()) != session.settings.blobs.is_some()
+                || text(&row, 0)? != expected
+                || text(&row, 1)? != definition
+            {
                 return Err(BackendError::Integrity.into());
             }
             (row, acquisition)
@@ -296,7 +335,13 @@ pub(crate) fn check(
             light_row(single(groups.into_iter().next().unwrap_or_default())?)?
         }
     };
-    checked(row, acquisition, binding, probe)
+    checked(
+        row,
+        acquisition,
+        binding,
+        probe,
+        session.settings.blobs.as_ref(),
+    )
 }
 
 /// The Light check's one statement over schema `s`.
@@ -321,7 +366,12 @@ fn light_row(row: SimpleQueryRow) -> Result<(SimpleQueryRow, bool), PersistenceE
         3 => true,
         _ => return Err(BackendError::Integrity.into()),
     };
-    if int(&row, 0)? != source(acquisition).len() as i64 {
+    let expected = if int(&row, 17)? == 1 {
+        hybrid_source()
+    } else {
+        source(acquisition)
+    };
+    if int(&row, 0)? != expected.len() as i64 {
         return Err(BackendError::Integrity.into());
     }
     Ok((row, acquisition))
@@ -338,6 +388,7 @@ fn light_row(row: SimpleQueryRow) -> Result<(SimpleQueryRow, bool), PersistenceE
 pub(crate) fn serves_within(
     client: &mut super::session::driver::Driver,
     (schema, binding): (&str, &[u8]),
+    blobs: Option<&super::blobs::Blobs>,
     timeout: std::time::Duration,
     first: Option<super::session::first::First>,
     same: impl FnOnce(&Checked) -> bool,
@@ -345,7 +396,7 @@ pub(crate) fn serves_within(
     let sql = light_sql(schema, None, NO_START);
     client.serves(&sql, timeout, first, |row| {
         let checked = light_row(row)
-            .and_then(|(row, acquisition)| checked(row, acquisition, Some(binding), None));
+            .and_then(|(row, acquisition)| checked(row, acquisition, Some(binding), None, blobs));
         checked.is_ok_and(|checked| same(&checked))
     })
 }
@@ -357,7 +408,24 @@ fn checked(
     acquisition: bool,
     binding: Option<&[u8]>,
     probe: Option<String>,
+    blobs: Option<&super::blobs::Blobs>,
 ) -> Result<Checked, PersistenceError> {
+    match (blobs, int(&row, 17)?) {
+        (None, 0) => {}
+        (Some(store), 1)
+            if acquisition
+                && text(&row, 18)? == store.config.namespace()
+                && (store.config.retention() < 0 || int(&row, 20)? == store.config.retention())
+                && int(&row, 21)? == 1 =>
+        {
+            store.bind(text(&row, 19)?)?
+        }
+        _ => {
+            return Err(PersistenceError::Refused {
+                status: "Hybrid Store mode, namespace, retention or clone guard mismatch".into(),
+            })
+        }
+    }
     let at = 2; // the meta columns follow the two check columns
     let recorded = unhex(text(&row, at + 2)?)?;
     let catalog_id = CatalogId::derive(&recorded).map_err(|_| PersistenceError::Malformed)?;
@@ -482,6 +550,9 @@ fn unhex(text: &str) -> Result<Vec<u8>, BackendError> {
 fn tables(tx: &Transaction<'_>) -> Result<bool, BackendError> {
     let tables = tx.query(TABLE_NAMES, vec![])?;
     let actual: Vec<String> = tables.iter().map(|r| r.get(0)).collect::<Result<_, _>>()?;
+    if tx.blobs.is_some() != actual.iter().any(|name| name == "object_delta_base") {
+        return Err(BackendError::Integrity);
+    }
     table_set(&actual)
 }
 
@@ -492,6 +563,9 @@ pub(crate) fn table_set(actual: &[String]) -> Result<bool, BackendError> {
         return Ok(false);
     }
     let mut with = [TABLES.as_slice(), ACQUISITION_TABLES.as_slice()].concat();
+    if actual.iter().any(|n| n == "object_delta_base") {
+        with.extend(HYBRID_TABLES);
+    }
     with.sort_unstable();
     match actual == with {
         true => Ok(true),
@@ -502,6 +576,20 @@ pub(crate) fn table_set(actual: &[String]) -> Result<bool, BackendError> {
 /// The binding key recorded in a LayerFS schema; opening checks the rest.
 pub(crate) fn binding(tx: &Transaction<'_>) -> Result<Vec<u8>, BackendError> {
     tables(tx)?;
+    if let Some(store) = tx.blobs {
+        let ns = tx.query(
+            "SELECT blob_namespace,storage_mode::bigint,blob_retention_seconds FROM store_policy
+             WHERE id=1 AND clone_guard=current_database()||'/'||current_schema()",
+            vec![],
+        )?;
+        let row = ns.first().ok_or(BackendError::Integrity)?;
+        if row.get::<String>(0)? != store.config.namespace()
+            || row.get::<i64>(1)? != 1
+            || (store.config.retention() >= 0 && row.get::<i64>(2)? != store.config.retention())
+        {
+            return Err(BackendError::Integrity);
+        }
+    }
     let rows = tx.query("SELECT binding_key FROM history_meta WHERE id=1", vec![])?;
     match rows.as_slice() {
         [row] => row.get(0),

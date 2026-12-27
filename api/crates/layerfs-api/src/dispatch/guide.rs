@@ -152,6 +152,8 @@ const ARGS: &[(&str, &str, &str)] = &[
         "synchronous_commit",
         "off, local, remote_write, on or remote_apply",
     ),
+    ("store.connect", "blob_store", "immutable Hybrid namespace, e.g. minio://bucket/prefix"),
+    ("store.connect", "blob_config", "private endpoint, region, access key, secret key and optional retention seconds, one per line"),
     // the words of one call
     (
         "project.init",

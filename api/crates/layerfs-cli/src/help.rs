@@ -133,6 +133,7 @@ fn option_word(call: &Call, arg: &Arg) -> Option<String> {
         (Some(flag), _, _) => flag.to_owned(),
         (_, "on_progress", _) => "--progress".to_owned(),
         (_, _, Kind::Function) => return None,
+        (_, "blob_config", Kind::Text) => "--blob-config-from <file>".to_owned(),
         (_, "message", Kind::Text) => "-m msg".to_owned(),
         (_, "after_context", Kind::Int) => "-A N".to_owned(),
         (_, "before_context", Kind::Int) => "-B N".to_owned(),

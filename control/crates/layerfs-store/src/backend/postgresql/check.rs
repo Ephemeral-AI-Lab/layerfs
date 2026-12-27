@@ -153,11 +153,7 @@ pub fn check_before(
     postgresql: &PgSelection,
     deadline: std::time::Instant,
 ) -> Result<SdkValue> {
-    let selection = crate::backend::postgresql::open::selection(
-        postgresql.url()?,
-        &postgresql.schema()?,
-        &postgresql.setting()?,
-    );
+    let selection = postgresql.persistence()?;
     let (access, binding) = layerfs_persistence::postgresql_access_before(
         &selection,
         deadline,

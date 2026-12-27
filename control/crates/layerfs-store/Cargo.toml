@@ -51,6 +51,8 @@ worker-fault = []
 store-fault = ["layerfs-persistence/store-fault"]
 # The host worker's server and the machine reads (host builds only).
 machine = ["layerfs-machine/machine"]
+# Hybrid PostgreSQL Stores over OpenDAL 0.60.0 (host builds only).
+hybrid = ["layerfs-persistence/hybrid"]
 
 # The control-level PostgreSQL `store get --with live` test drives a real server and
 # inserts the rows a compaction leaves; this is the pinned client the

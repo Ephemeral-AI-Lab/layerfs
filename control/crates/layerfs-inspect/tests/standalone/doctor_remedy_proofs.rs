@@ -91,6 +91,7 @@ fn postgresql_mount_holder_preview_uses_local_owner_evidence() {
     connect(
         &home.root,
         &StoreConnect {
+            blob_config: None,
             store: StoreName::parse("s").unwrap(),
             url: format!("{scheme}://{address}"),
             user: Some(role.to_owned()),

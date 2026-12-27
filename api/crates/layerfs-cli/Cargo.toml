@@ -16,10 +16,11 @@ name = "layerfs"
 path = "src/main.rs"
 
 [features]
-default = ["machine"]
+default = ["machine", "hybrid"]
 # The machine calls run on a host. The guest bundle's `layerfs worker` is
-# built with --no-default-features, so no machine adapter runs in a machine.
+# built with --no-default-features, so no machine adapter or OpenDAL client runs in a machine.
 machine = ["layerfs-api/machine"]
+hybrid = ["layerfs-api/hybrid"]
 tls = ["layerfs-api/tls"]
 # The Store's stage boundaries (stopfix E1), for the `stage_stop` tests
 # only: `cargo test -p layerfs-cli --features store-fault --test
