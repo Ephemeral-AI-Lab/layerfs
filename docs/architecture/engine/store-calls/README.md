@@ -201,7 +201,7 @@ files::commit(service, project, branch, changes, message)
   change   Mutation per change, in order; first refusal stops, {index}
   commit   commit_captured_via(message, CommitVia::Files)
            head moved -> merged in the same Save; conflict -> Conflict
-  release  close Workspace, retire overlay namespace
+  release  close Workspace, retire overlay namespace, a broken one too
   answer   Committed { head, commit } | UpToDate { head, root }
 ```
 
@@ -325,8 +325,8 @@ W2). The refusal order stays the lookups': a refused `branch` argument,
 `main` (`ReadOnly`) and an `expected` Commit (which needs the project
 record) take the lookups on the control reader first, as do a missing
 Workspace key and a Store that refuses the bind before reading (SQLite's
-deferred writer refused at its start, overlay maintenance stopped or its
-start failed, call capacity full, a Workspace reader that does not open), so `NoSuchProject` and `NoSuchBranch` still come first and such a
+deferred writer refused at its start, the overlay owner's start failed,
+call capacity full, a Workspace reader that does not open), so `NoSuchProject` and `NoSuchBranch` still come first and such a
 refusal is `Failed` with the bind's text. The bind reports whether it read
 the project and Branch; only then do its `NoSuchProject` /
 `NoSuchBranch` answer with the lookups' texts, and its snapshot read
@@ -467,7 +467,7 @@ not in `methods::call`, and in this repository only tests call it.
 | Reads never take the publication lane. | [`store/open.rs`](../../../../engine/crates/layerfs-store-service/src/store/open.rs) |
 | Merge work runs before the lane; only `merge_branch` publishes. | [`history/branch.rs`](../../../../engine/crates/layerfs-store-service/src/history/branch.rs) |
 | `main` changes only through `branch.publish`. | `ReadOnly` in [`change/run.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/run.rs) |
-| An uncertain file-call Commit keeps its Workspace and answers `Unknown` with Workspace id and namespace, plus the evidence a caller needs to settle it: `phase` (a stable name from `CommitPhase::as_str`, not its `Debug` text), whether it `published`, its `attempt` (hex), `expected_head` and `candidate_root`. | `StoreService::retain` in [`service.rs`](../../../../engine/crates/layerfs-store-service/src/service.rs) |
+| A file-call Commit that is known to have published nothing (`CommitFailure::unpublished`) closes its Workspace, whatever is left in its overlay. So does one that published and failed after it, which answers `Unknown` with `published: true`. One whose publication has an unknown outcome keeps its Workspace. Both answers `Unknown` come with Workspace id and namespace, plus the evidence a caller needs to settle it: `phase` (a stable name from `CommitPhase::as_str`, not its `Debug` text), whether it `published`, its `attempt` (hex), `expected_head` and `candidate_root`. | `StoreService::retain` in [`service.rs`](../../../../engine/crates/layerfs-store-service/src/service.rs) |
 | Saved lookups never cross projects: an id from another LayerStack is `InvalidInput`. | [`history/saved.rs`](../../../../engine/crates/layerfs-store-service/src/history/saved.rs) |
 
 ## Limits and failures
@@ -478,7 +478,7 @@ not in `methods::call`, and in this repository only tests call it.
 | Store file absent | `OpenRefusal::Missing` | [`service.rs`](../../../../engine/crates/layerfs-store-service/src/service.rs) |
 | Store of an older schema version (SQLite 2 to 4, PostgreSQL 2 to 5; #776) | `OpenRefusal::Outdated` with the persistence refusal's exact status (`layerfs_persistence::outdated_store`), nothing opened or changed; control answers it `OldStore` (public `Unsupported`) with a fix | same |
 | Private Workspaces per process | 64; then `Capacity` | same |
-| Overlay maintenance stopped | `bind` refuses | same |
+| The overlay of a call breaks (a disk error, a file size limit) | That call is refused `Failed`, with nothing committed, or, when the overlay broke after the Commit was published, answered `Unknown` with `published: true`. Either way its Workspace is closed and its overlay file deleted. Every call has an overlay file of its own, so no other call is refused, and the next one starts afresh. An overlay or template that fails to open leaves no file and keeps no slot | same, [`workspaces.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/roster/workspaces.rs) |
 | `pageSize` | 1..=1000, default 50 | [`families/args.rs`](../../../../engine/crates/layerfs-store-service/src/families/args.rs), [`paged/query.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/paged/query.rs) |
 | Reply budget | 48 KiB (`window::BYTES`), the whole answer. The keyset listing pages of `file.list` and `file.glob` (`pageSize` with `afterName` or `afterPath`), `file.grep`, `branch.list_commit_storage` and `fs.list_revisions` charge each item its encoded size as answered (`facts::value_bytes`, JSON escapes included), after reserving the answer's other fields (header, paging fields, the saved anchor; for the operator listings the `nextAfter` token at full size), and admit an item only with room for the cursor it would end the page with. A page always takes its first item, so a page that says `hasMore` always carries an item and a cursor to continue from; an item that cannot fit with its cursor even alone is refused `Capacity`, naming it (`detail.item`, `bytes`, `budget`), never answered as an empty page. Only long escaped paths reach that, such as a `file.list` of a 3,810-byte folder of control characters, whose own path already answers in 22 KiB. The numbered `page=` arm of `file.list` and `file.glob` (`results::list`, `results::glob`) does not use this rule: a numbered page whose answer exceeds the budget is refused ("matching page exceeds reply budget; reduce page_size"), and the caller asks for a smaller page. | [`text/window.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/text/window.rs), [`lookup.rs`](../../../../engine/crates/layerfs-store-service/src/lookup.rs) (`admit`), [`positional.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/tree/positional.rs) (`room`) |
 | Saved-history walk per request | `MAXIMUM_QUERY_WORK` / `LOOKUP_WORK` 10,000 nodes; then `Capacity` | [`paged/query.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/paged/query.rs), [`history/saved.rs`](../../../../engine/crates/layerfs-store-service/src/history/saved.rs) |
