@@ -1,6 +1,7 @@
 //! The read habits agents bring to the CLI: several globs to one
 //! `file glob`, `grep -i` and `-n`, a `file read --limit` past 2000 lines,
-//! and the message of a publication of main.
+//! a grep page's next command line, and the message of a publication of
+//! main.
 use crate::common::{bare_layerfs, remove_home, run, run_with_stdin, tempdir, text};
 use layerfs_home::json;
 use layerfs_protocol::sdk::SdkValue;
@@ -128,6 +129,16 @@ fn grep_takes_i_and_n_and_read_takes_a_limit_past_2000() {
     assert_eq!(numbered, folded);
     let plain = ok(file(&home, "grep", &["foo", "/a.txt", "-n"], b""));
     assert_eq!(plain, "/a.txt:2:foo bar\n");
+    // the next page keeps a pattern that reads `--cursor` with `_` as `-`
+    // (#1642): only an option name is read that way
+    ok(file(&home, "write", &["/u.txt"], b"__cursor\n__cursor\n"));
+    let page = file(&home, "grep", &["__cursor", "/u.txt", "--limit", "1"], b"");
+    let more = "more: layerfs file grep s/p dev __cursor /u.txt --limit 1 --cursor ";
+    assert!(
+        text(&page.stderr).starts_with(more),
+        "{}",
+        text(&page.stderr)
+    );
 
     let many = "x\n".repeat(5000);
     ok(file(&home, "write", &["/many"], many.as_bytes()));

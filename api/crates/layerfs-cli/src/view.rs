@@ -4,13 +4,14 @@
 //! page or window as the command line that reads it. Every other answer
 //! takes [`crate::output::readable`].
 use crate::output;
-use layerfs_api::Call;
+use layerfs_api::{Call, Kind};
 use layerfs_protocol::sdk::SdkValue;
 use std::io::{self, Write};
 
 /// Prints `value`, the answer of `call` given as `words`, readably: the
 /// call's own view, else the generic one; then, on stderr, the command
-/// line of the next page (`next_cursor`) or line window (`next_line`).
+/// line of the next page (`next_cursor`), line window (`next_line`) or
+/// byte window (`next_byte_offset`).
 pub fn show(call: &Call, words: &[String], value: &SdkValue, patch: bool) -> io::Result<()> {
     let printed = match call.name().as_str() {
         "file.read" if value.get_text("text").is_some() => numbered(value),
@@ -33,26 +34,27 @@ pub fn show(call: &Call, words: &[String], value: &SdkValue, patch: bool) -> io:
             SdkValue::Int(n) => n.to_string(),
             _ => return None,
         };
-        let mut command = if flag == "--line" && call.name() == "file.read" {
-            let mut command = again(call, words, &[flag, "--at", "--offset", "--offset-proof"]);
+        let (mut drop, mut add) = (vec![flag], Vec::new());
+        if flag == "--line" && call.name() == "file.read" {
+            drop.extend(["--at", "--offset", "--offset-proof"]);
             if let Some(commit) = value.get_text("commit") {
-                command.push_str(&format!(" --at {}", quote(commit)));
+                add.extend(["--at".to_owned(), quote(commit)]);
             }
             if let Some((offset, proof)) = value
                 .get_int("next_offset")
                 .zip(value.get_text("next_offset_proof"))
             {
-                command.push_str(&format!(" --offset {offset}"));
-                command.push_str(&format!(" --offset-proof {}", quote(proof)));
+                add.extend(["--offset".to_owned(), offset.to_string()]);
+                add.extend(["--offset-proof".to_owned(), quote(proof)]);
             }
-            command
-        } else {
-            again(call, words, &[flag])
-        };
-        command.push_str(&format!(" {flag} {}", quote(&at)));
-        Some(format!("more: {command}"))
+        }
+        add.extend([flag.to_owned(), quote(&at)]);
+        Some(format!("more: {}", again(call, words, &drop, &add)))
     };
-    if let Some(line) = next("next_cursor", "--cursor").or_else(|| next("next_line", "--line")) {
+    if let Some(line) = next("next_cursor", "--cursor")
+        .or_else(|| next("next_line", "--line"))
+        .or_else(|| next("next_byte_offset", "--byte-offset"))
+    {
         output::diagnostic(&line);
     }
     Ok(())
@@ -174,40 +176,99 @@ fn items(value: &SdkValue) -> &[SdkValue] {
     }
 }
 
-/// The command line given, without `flag` and its value, quoted for a
-/// shell: what reads the next page with `flag` added.
-fn again(call: &Call, words: &[String], flags: &[&str]) -> String {
+/// The command line given, quoted for a shell, without the options `drop`
+/// and their values (an option name also written with `_`, as the parser
+/// takes it) and with the words `add`: before a `--` that ends the options
+/// (every family but `file`, where `--` marks only the next word), else at
+/// the end. What reads the next page.
+fn again(call: &Call, words: &[String], drop: &[&str], add: &[String]) -> String {
+    let named =
+        |word: &str| word.starts_with("--") && drop.contains(&word.replace('_', "-").as_str());
     let mut line = vec![
         "layerfs".to_owned(),
         call.family.to_owned(),
         call.call.replace('_', "-"),
     ];
-    let mut skip = false;
-    let mut literal = false;
-    for word in words {
+    let (mut skip, mut expect_value, mut literal, mut rest) = (false, false, false, false);
+    for (idx, word) in words.iter().enumerate() {
         if std::mem::take(&mut skip) {
             continue;
         }
-        if std::mem::take(&mut literal) {
+        if std::mem::take(&mut expect_value) || rest || std::mem::take(&mut literal) {
             line.push(quote(word));
         } else if word == "--" {
+            rest = call.family != "file";
+            literal = !rest;
+            if rest {
+                line.extend_from_slice(add);
+            }
             line.push(word.clone());
-            literal = true;
-        } else if flags.iter().any(|flag| word == flag) {
+        } else if named(word) {
             skip = true;
-        } else if !word
-            .split_once('=')
-            .is_some_and(|(word, _)| flags.contains(&word))
-        {
+        } else if !word.split_once('=').is_some_and(|(word, _)| named(word)) {
             line.push(quote(word));
+            if takes_value(call, word, words.get(idx + 1).map(String::as_str)) {
+                expect_value = true;
+            }
         }
+    }
+    if !rest {
+        line.extend_from_slice(add);
     }
     line.join(" ")
 }
 
+/// Whether an option `word` without an inline `=` consumes the next word as
+/// its value, matching [`crate::parse`].
+fn takes_value(call: &Call, word: &str, next: Option<&str>) -> bool {
+    if word.starts_with("--") && word.contains('=') {
+        return false;
+    }
+    if call.family == "file" && call.call == "grep" && matches!(word, "-A" | "-B" | "-C") {
+        return true;
+    }
+    match word {
+        "--caller" | "--with" | "--scope" | "--scope-branch" | "--scope-project" | "-m" => {
+            return true;
+        }
+        "--fail-on" if crate::parse::is_doctor(call) => return true,
+        "--from"
+            if call
+                .args
+                .iter()
+                .any(|a| matches!(a.kind, Kind::Content | Kind::Json)) =>
+        {
+            return true;
+        }
+        "--patch" if call.family == "file" && call.call == "apply" => {
+            return next.is_some_and(|w| w == "-" || !w.starts_with('-'));
+        }
+        "-h" | "--help" | "--text" | "--json" | "--detail" | "--progress" => return false,
+        _ => {}
+    }
+    if call.options.iter().any(|a| a.shell == Some(word)) {
+        return false;
+    }
+    let Some(name) = word.strip_prefix("--") else {
+        return false;
+    };
+    let name = name.replace('-', "_");
+    if let Some(base) = name.strip_suffix("_from") {
+        if matches!(call.arg(base), Some(a) if a.optional && a.kind == Kind::Text) {
+            return true;
+        }
+    }
+    call.options
+        .iter()
+        .find(|a| a.name == name)
+        .is_some_and(|a| {
+            a.shell.is_none() && !matches!(a.kind, Kind::Bool | Kind::Content | Kind::Function)
+        })
+}
+
 /// `word` as one shell word: as it is when it is plain, else in single
 /// quotes.
-pub(crate) fn quote(word: &str) -> String {
+pub fn quote(word: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "-_./:@%+=,".contains(c);
     match !word.is_empty() && word.chars().all(plain) {
         true => word.to_owned(),
