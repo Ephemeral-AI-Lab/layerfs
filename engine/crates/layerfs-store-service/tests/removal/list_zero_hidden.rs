@@ -710,8 +710,8 @@ fn glob_reads_a_hidden_folder_only_when_the_count_needs_it() {
         let store = &fixture.service.store;
         let stack = lookup::project(store, PROJECT).unwrap();
         let (reader, snap) = root::open(store, &stack, "work").unwrap();
-        Cached::new(&reader)
-            .unwrap()
+        let cached = Cached::new(&reader).unwrap();
+        cached
             .entry(snap.root, "/src2")
             .unwrap()
             .unwrap()
