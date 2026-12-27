@@ -41,7 +41,14 @@ record (its file, heads, last transfer and last attempt, as
 with its provider, URL and key id (never the secret), are read with
 [`home get --with tree --detail`](home.md#homeget). An object is
 `<prefix>/<file>/store.sqlite` (whole, or a manifest) plus its pieces.
-LayerFS never deletes a bucket object. A folder scope refuses every
+LayerFS attempts to delete bucket objects in two places only: after an
+upload, a create deletes the pieces an earlier, larger upload of that file
+left past its own, until the first one missing, and a failed delete does
+not fail the create
+([`bucket/pieces.rs`](../../../../control/crates/layerfs-store/src/backup/bucket/pieces.rs));
+[`backup.test_write`](#backuptest_write), on a versioned bucket, deletes
+the version of the probe it wrote, or names it in `retained`. It never
+creates or deletes a bucket, and `disconnect` deletes nothing in it. A folder scope refuses every
 `backup` call.
 
 ### backup.connect
