@@ -305,7 +305,22 @@ pub fn release_or_mark(
     }
 }
 
-/// [`release_or_mark`] for a call whose change is already published: a
+/// Deletes the row of a call that is over. When PostgreSQL did not answer,
+/// one more try deletes it once the lost backend is proven gone; the error is
+/// returned all the same. If that fails too, the row usually stays live. A
+/// row whose delete is refused is marked uncertain, so a later call reports
+/// `Unresolved` instead of a permanent `Busy`.
+fn release_or_give_up(catalog: &dyn HistoryCatalog, op_id: &[u8; 16]) -> HistoryResult<()> {
+    let released = catalog.gc_release(op_id);
+    if let Err(error) = &released {
+        if !error.unknown() || catalog.gc_release_lost(op_id).is_err() {
+            let _ = catalog.gc_mark_uncertain(op_id);
+        }
+    }
+    released
+}
+
+/// [`release_or_give_up`] for a call whose change is already published: a
 /// definite refusal leaves only this call's own row behind, so it is not the
 /// call's answer. On SQLite a row refused `Busy` is deleted by the next write
 /// of the same handle. Any other row stays, marked uncertain if the mark is
@@ -315,7 +330,7 @@ pub fn release_landed(
     catalog: &dyn HistoryCatalog,
     op_id: &[u8; 16],
 ) -> Result<(), layerfs_history::HistoryError> {
-    match release_or_mark(catalog, op_id) {
+    match release_or_give_up(catalog, op_id) {
         Err(error) if error.unknown() => Err(error),
         _ => Ok(()),
     }
@@ -400,46 +415,29 @@ impl<'a> SharedIntent<'a> {
         })
     }
 
-    /// Deletes the row, which refuses every removal in the project. When
-    /// PostgreSQL did not answer, one more try deletes it once the lost
-    /// backend is proven gone; the error is returned all the same. If that
-    /// fails too, the row usually stays live. A row whose delete is refused
-    /// is marked uncertain, so a later call reports `Unresolved` instead of a
-    /// permanent `Busy`.
-    fn end(&self) -> HistoryResult<()> {
-        let ended = self.catalog.gc_release(&self.op_id);
-        if let Err(error) = &ended {
-            if !error.unknown() || self.catalog.gc_release_lost(&self.op_id).is_err() {
-                let _ = self.catalog.gc_mark_uncertain(&self.op_id);
-            }
-        }
-        ended
-    }
-
     /// Releases the intent of a change that is published, reporting only a
-    /// delete whose outcome is unknown, as [`release_landed`] does.
+    /// delete whose outcome is unknown ([`release_landed`]).
     pub fn release(mut self) -> Result<(), SdkRefusal> {
         self.released = true;
         if !self.admitted {
             return Ok(());
         }
-        match self.end() {
-            Err(error) if error.unknown() => Err(lookup::history_in(
+        release_landed(self.catalog, &self.op_id).map_err(|error| {
+            lookup::history_in(
                 error,
                 self.scope_kind,
                 &self.entity,
                 Some(&self.phase),
                 Some(&self.op_id),
-            )),
-            _ => Ok(()),
-        }
+            )
+        })
     }
 }
 
 impl Drop for SharedIntent<'_> {
     fn drop(&mut self) {
         if !self.released && self.admitted {
-            let _ = self.end();
+            let _ = release_or_give_up(self.catalog, &self.op_id);
         }
     }
 }
