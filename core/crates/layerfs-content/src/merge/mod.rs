@@ -23,8 +23,7 @@ pub use outcome::{
     Conflict, ConflictKind, LoadedRules, LwwDecision, MergeInput, MergeOutcome, RuleFile,
     RulesFrom, Side, WalkSide,
 };
-pub use roots::merge_roots;
+pub use roots::{merge_roots, merge_with_units};
 pub use rule::lww::{Rule, Rules};
-pub use rule::revert::{revert_units, RevertInput, Reverted};
 pub use rule::units::{decide_units, unit_changes, MergeUnit, UnitChange, UnitReport, Units};
 pub use workspace_time::{stamp_workspace_merge, WorkspaceMergeTime};

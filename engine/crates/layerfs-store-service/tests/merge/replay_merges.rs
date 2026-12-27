@@ -210,10 +210,10 @@ fn recorded_branch_merges_merge_again() {
                 .sum::<f64>()
         };
         println!(
-            "REPLAY_UNITS {index} units_ms={:.1} classify_ms={:.1} revert_ms={:.1} merge_ms={:.1} stored={stored} decided={decided:?}",
-            root_ms("branch.merge.units"),
+            "REPLAY_UNITS {index} units_ms={:.1} classify_ms={:.1} apply_ms={:.1} merge_ms={:.1} stored={stored} decided={decided:?}",
+            root_ms("branch.merge.units") + step_ms("units.apply"),
             step_ms("units.classify"),
-            step_ms("units.revert"),
+            step_ms("units.apply"),
             root_ms("branch.merge"),
         );
         let after = service.opened.diagnostics().unwrap().writer;

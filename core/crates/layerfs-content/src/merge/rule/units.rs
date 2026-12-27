@@ -7,9 +7,8 @@
 //! changes from the base are classified ([`unit_changes`]): how many paths
 //! the side changed in it and its latest write there. A unit both sides
 //! changed is taken whole from the side with the later write, ours on a tie
-//! ([`decide_units`]); the losing side's changes in it are reverted to the
-//! base before the ordinary merge runs ([`super::revert::revert_units`]),
-//! so inside a decided unit no text merge, conflict or `/.lww` rule applies.
+//! ([`decide_units`]); the result plan reads both original trees
+//! and applies these decisions before publication.
 //! The state is a count and a time per unit and side, never a path list.
 
 use super::lww::Rules;
@@ -246,7 +245,7 @@ pub(super) fn is_directory(entry: Option<EntryFacts>) -> bool {
 
 /// True when the entry was added, deleted or changed in kind, content or
 /// metadata; a directory's content is its children, which count themselves.
-fn changed(
+pub(super) fn changed(
     reader: &dyn AuthenticatedObjects,
     b: Option<EntryFacts>,
     s: Option<EntryFacts>,

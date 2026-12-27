@@ -122,7 +122,7 @@ pub(crate) struct Ctx<'a, 'r> {
 
 /// What a decision gives one name or serial: nothing, an entry, or a file
 /// written now with the entry whose serial it is like.
-pub(super) type Decided = Option<Result<EntryFacts, (EntryFacts, InodeValue)>>;
+pub(crate) type Decided = Option<Result<EntryFacts, (EntryFacts, InodeValue)>>;
 
 /// Emits constructed file objects through the operation's own boundary.
 struct Emit<'x, 'y>(&'x mut FilesystemObjects<'y>);
@@ -161,7 +161,7 @@ impl Ctx<'_, '_> {
     /// Decides between three entries given as `[base, from, into]`; returns
     /// the result entry. A written file is constructed now and carries the
     /// written kind's serial `like` unless `serial` names the carrier.
-    pub(super) fn decide(
+    pub(crate) fn decide(
         &mut self,
         path: &str,
         entries: [Option<EntryFacts>; 3],
@@ -480,7 +480,7 @@ impl Ctx<'_, '_> {
     /// over it changes its inode, and a mode it gave the new one is a change
     /// of the file like any other. Entries of different kinds, folders and a
     /// name one side does not bind keep the decided entry's metadata.
-    pub(super) fn merge_replaced(
+    pub(crate) fn merge_replaced(
         &mut self,
         path: &str,
         entries: [Option<EntryFacts>; 3],

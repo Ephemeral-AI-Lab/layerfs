@@ -279,13 +279,13 @@ impl<'r> Spill<'r> {
     }
 
     /// The records as the update's backing, borrowed per call.
-    pub(super) fn backing(&self) -> Shared<'_, 'r> {
+    pub(crate) fn backing(&self) -> Shared<'_, 'r> {
         Shared(self)
     }
 }
 
 /// [`Spill`]'s records lent to the update for its own kinds.
-pub(super) struct Shared<'s, 'r>(&'s Spill<'r>);
+pub(crate) struct Shared<'s, 'r>(&'s Spill<'r>);
 
 impl IndexedEditBacking for Shared<'_, '_> {
     fn contains(&mut self, key: EditRecordKey) -> ContentResult<bool> {

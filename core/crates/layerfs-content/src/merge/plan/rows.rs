@@ -135,7 +135,7 @@ fn decode_changes(bytes: &[u8]) -> ContentResult<Vec<Change>> {
 }
 
 /// The plan rows of one merge, read from its records.
-pub(super) struct PlanRows<'s, 'r> {
+pub(crate) struct PlanRows<'s, 'r> {
     spill: &'s Spill<'r>,
     base: FilesystemRootId,
     scope: InodeScope,
@@ -169,7 +169,7 @@ impl FreshWindow {
 }
 
 impl<'s, 'r> PlanRows<'s, 'r> {
-    pub(super) fn new(
+    pub(crate) fn new(
         spill: &'s Spill<'r>,
         base: FilesystemRootId,
         scope: InodeScope,

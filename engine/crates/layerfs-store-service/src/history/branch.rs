@@ -15,7 +15,7 @@ use crate::store::{CommitError, Store};
 use layerfs_content::{
     filesystem::FilesystemRootId,
     merge::{
-        merge_roots, stamp_branch_merge, stamp_publication, MergeInput, MergeTimeContext,
+        merge_with_units, stamp_branch_merge, stamp_publication, MergeInput, MergeTimeContext,
         MergeUnit, RulesFrom, Units,
     },
 };
@@ -409,25 +409,17 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
             format!("{left}@{}", short(ln)),
             format!("{right}@{}", short(rn)),
         ];
-        let mut sides = super::merge_units::Sides {
-            base: base_root,
-            ours,
-            theirs,
-            policy,
-            capacities: &capacities,
-        };
         if !admitted.is_empty() {
-            let units = crate::telemetry::timed("branch.merge.units", |timing| {
-                super::merge_units::decide(
-                    store, &save, &hints, &admitted, &sides, &mut fresh, timing,
-                )
+            decided = crate::telemetry::timed("branch.merge.units", |timing| {
+                timing.child("units.classify").run(|_| {
+                    super::merge_units::decide(&save, &hints, &admitted, [base_root, ours, theirs])
+                })
             })?;
-            (sides.ours, sides.theirs, decided) = (units.ours, units.theirs, units.reports);
         }
         let input = MergeInput {
             base: base_root,
-            ours: sides.ours,
-            theirs: sides.theirs,
+            ours,
+            theirs,
             labels: [&labels[0], &labels[1]],
             rules_from: RulesFrom::Ours,
             reuse_rules: None,
@@ -439,10 +431,11 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
         };
         let merged = crate::telemetry::timed("branch.merge", |timing| {
             store.merge_records(|records| {
-                merge_roots(
+                merge_with_units(
                     &save,
                     &mut save.sink(),
                     &input,
+                    (&admitted, &mut decided),
                     &mut fresh,
                     Some(records),
                     timing,

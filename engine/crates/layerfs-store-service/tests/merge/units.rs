@@ -10,6 +10,9 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::fs;
 use support::{operation, write, Change, Fixture};
 
+#[path = "unit_selection.rs"]
+mod selection;
+
 fn text(value: &str) -> SdkValue {
     SdkValue::text(value)
 }

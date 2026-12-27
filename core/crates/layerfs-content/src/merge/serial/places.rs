@@ -26,7 +26,7 @@ const NAMED_PATHS: usize = 4096;
 const CHILDREN: usize = 256;
 
 /// Every key of one record kind, a window at a time.
-pub(super) fn each_key(
+pub(crate) fn each_key(
     spill: &Spill<'_>,
     kind: u32,
     mut each: impl FnMut([u8; 32]) -> ContentResult<()>,
@@ -63,7 +63,7 @@ pub(super) fn each_serial(
 impl Ctx<'_, '_> {
     /// The path of `serial` on one side: a folder's from the base's when it did
     /// not move, else from recorded bindings, else the breadth-first walk.
-    pub(super) fn path(&mut self, side: usize, serial: u64) -> ContentResult<String> {
+    pub(crate) fn path(&mut self, side: usize, serial: u64) -> ContentResult<String> {
         let tree = self.resolver.trees[side];
         if serial == tree.root_serial() {
             return Ok("/".to_owned());

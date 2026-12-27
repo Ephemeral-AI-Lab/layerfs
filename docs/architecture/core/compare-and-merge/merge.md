@@ -484,38 +484,67 @@ either engine. The operations that use them:
 | Call | Records for |
 | --- | --- |
 | `branch.merge` | the merge of the roots, then the time stamps of the merged root (`branch.merge.time`) |
-| `branch.merge` with merge units | reverting each unit to the side it takes (`merge_units`, `units.revert`) |
+| `branch.merge` with merge units | classifying the original sides and composing their decisions (`units.classify`, `units.apply`) |
 | Commit merge before the lane (`merge_candidate`) | the merge of the roots, then the time stamps of the merged root (`merge.time`) |
 | `branch.publish` | the time stamps of the published root (`branch.publish.time`) |
 | any of these, a Commit, and its merge in the lane, over a tree from before a `project.hide_path` | taking the hidden paths out of that tree (`whiteout.rs` `derived`), one set of records per tree: a hidden folder releases everything below it. Under the lane too: the records open nothing of the Store, but the lane is then held for a time that grows with the hidden folder, not bounded by `LANE_MERGE_PATHS`. That needs a Commit whose head before the lane predates the hide and another Commit landing before its lane |
 
-## Revert
+## Merge units
 
-Merge units let `branch.merge` take a group of paths whole from one side
-([`units.rs`](../../../../core/crates/layerfs-content/src/merge/rule/units.rs), [`revert.rs`](../../../../core/crates/layerfs-content/src/merge/rule/revert.rs)).
+A divergent `branch.merge` classifies the original trees against the common
+base. The first matching group owns a path. A group changed on both sides
+takes all its members from the side with the latest change, including
+unchanged entries and deletions. The destination wins a tie. The root
+belongs to no group. The destination's original `/.lww` and includes govern
+this merge even if a different rule file wins.
 
 ```text
- Units::new(patterns)        reject empty names, duplicates, comments,
-        |                    "//", control characters, all-negated units
- unit_changes(base, ours)    per unit: changed paths, latest mtime
- unit_changes(base, theirs)
-        |
- decide_units                unit both sides changed: later side wins,
-        |                    ours on a tie
- revert_units(loser)         loser's paths in the unit bound as in base
-        |
- merge_roots(base, ours', theirs')   no text merge or conflict inside
-                                     a decided unit
+base, destination, source
+    |  unit_changes and decide_units
+    +-- no contested group -> ordinary serial merge
+    |
+    +-- contested groups
+          |  ordinary placements by serial, named decisions by group
+          |  join both original deltas and any names carried by moves
+          |  check parents and shared inode values
+          v
+        one backed update against base
+          |  compare the candidate with the selected entries
+          v
+        existing Branch timestamps and checked publication
 ```
 
-| Rule | Source |
-| --- | --- |
-| A unit covers every path one of its patterns matches and everything below; the first listed unit wins; the root is in none. | [`units.rs`](../../../../core/crates/layerfs-content/src/merge/rule/units.rs) `unit_of` |
-| A path is changed when added, deleted, or its kind, bytes or metadata differ; a new serial with the same kind, bytes and metadata is not a change. | [`units.rs`](../../../../core/crates/layerfs-content/src/merge/rule/units.rs) `changed` |
-| The revert binds, at every path of a lost unit, what the base binds there. A base directory the side moved elsewhere is rebuilt under a fresh serial; a restored file the side also binds elsewhere keeps one serial and counts as a cross link. | [`revert.rs`](../../../../core/crates/layerfs-content/src/merge/rule/revert.rs) |
-| State per unit and side is a count and a time, never a path list. | [`units.rs`](../../../../core/crates/layerfs-content/src/merge/rule/units.rs) |
+- [Classification](../../../../core/crates/layerfs-content/src/merge/rule/units.rs)
+  counts additions, deletions and changes in kind, content or metadata. A new
+  serial alone does not vote. The destination is classified first. If no
+  group changed there, the other side needs no classification.
+- [Original inputs](../../../../core/crates/layerfs-content/src/merge/rule/inputs.rs)
+  join two comparisons in path-component order. A path omitted by a planned
+  comparison equals its base entry. Insufficient hints require a full walk.
+- [Selection](../../../../core/crates/layerfs-content/src/merge/rule/selection.rs)
+  records the selected values by identity in the merge's backed records.
+  Two names for the same file must agree on its bytes and attributes.
+  Selecting a name's deletion alone leaves other links free to change.
+  `crossLinks` counts restored bindings using the losing side's reference
+  counts and the change in bindings at lost paths.
+- [Placement](../../../../core/crates/layerfs-content/src/merge/rule/placement.rs)
+  reads provisional serial decisions for ordinary names. It also checks
+  names produced by combining moves, even when none of the input trees
+  contains that complete path. Children are settled before a directory is
+  bound. If the parent group chose absence, only directories required by
+  surviving children are restored. An unambiguous move keeps its identity.
+  Two competing destinations for the same free directory, a file blocking
+  a required child or incompatible selections for a shared inode cause
+  `Conflict`. The unfinished Save is dropped.
+- Before the existing destination-relative time pass, the result is checked
+  against each winning side. A failed read or an inconsistent result is an
+  error. All this work precedes publication. A contested merge walks ours
+  and can require additional comparison passes and temporary records.
+  Workspace Commit and merges with no decided units keep their existing plans.
 
-The engine wires units in [`history/merge_units.rs`](../../../../engine/crates/layerfs-store-service/src/history/merge_units.rs).
+The engine wires units in [history/merge_units.rs](../../../../engine/crates/layerfs-store-service/src/history/merge_units.rs).
+The [selection tests](../../../../engine/crates/layerfs-store-service/tests/merge/unit_selection.rs)
+check the published files and that conflicts leave the result name free.
 
 ## Related
 

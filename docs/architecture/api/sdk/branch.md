@@ -221,8 +221,13 @@ The `/.lww` rules of `branch` decide paths both sides changed:
 `overwritten` lists the paths a newer-write-wins rule took (the first 20,
 then `overwritten_count`). `--units` groups paths into units; a unit both
 sides changed comes whole from the side with the later write, and
-overlapping units belong to the first listed, and a `workspace commit` that
-took in the other Commits counts as a write of what it took in
+overlapping paths belong to the first matching unit. A child selected by
+an earlier unit keeps its own winner even if the parent unit deletes the
+directory. Only required ancestor directories are restored. Incompatible
+choices, such as a file blocking that child or conflicting values for one
+hard-linked file, return `Conflict` without publishing. This merge uses the
+destination's original rules even if a unit replaces them.
+A `workspace commit` that took in other Commits counts as a write of what it took in
 ([merge times](../../core/compare-and-merge/merge.md#workspace-commit-merge-times))
 ([`history/merge_units.rs`](../../../../engine/crates/layerfs-store-service/src/history/merge_units.rs)).
 The long form's `units` reports each unit's decision (the first 20, then

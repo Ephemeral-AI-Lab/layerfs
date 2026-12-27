@@ -140,6 +140,7 @@ pub(crate) struct Decider<'a> {
     /// line by line only within [`MAXIMUM_TEXT_BYTES`] there
     /// ([`Self::merge_texts`]).
     pub(crate) lane: bool,
+    pub(crate) unit_winners: Option<(&'a crate::merge::Units, &'a [Option<usize>])>,
 }
 
 fn is_file(entry: Option<EntryFacts>) -> bool {
@@ -319,7 +320,12 @@ impl<'a> Decider<'a> {
                 )?;
                 return Ok((metadata.mtime_seconds, metadata.mtime_nanoseconds));
             }
-            held = resolver.entry(side, &path)?.map(|entry| entry.value);
+            held = resolver
+                .entry(side, &path)?
+                .map(|entry| entry.value)
+                .filter(|v| {
+                    entry.is_some() || self.unit_winners.is_none() || v.kind == InodeKind::Directory
+                });
             path = split(&path).0.to_owned();
         }
     }
@@ -353,6 +359,11 @@ impl<'a> Decider<'a> {
         path: &str,
         [b, o, t]: [Option<EntryFacts>; 3],
     ) -> ContentResult<Option<(usize, Option<&'a Rule>)>> {
+        if let Some((units, winners)) = self.unit_winners {
+            if let Some(side) = units.unit_of(path).and_then(|i| winners[i]) {
+                return Ok(Some((side, None)));
+            }
+        }
         let reader = resolver.reader;
         if self.same(reader, o, t)? || self.same(reader, b, o)? {
             return Ok(Some((THEIRS, None)));

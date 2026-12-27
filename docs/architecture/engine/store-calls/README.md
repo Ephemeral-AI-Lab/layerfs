@@ -375,15 +375,16 @@ marker read still refuses every change (SPEC D16).
 | Call | What happens | Source |
 | --- | --- | --- |
 | `branch.fork` | One Branch row through the catalog; no tree copied, no object read. Source is `main`'s head Layer, a Branch, or a Commit/Layer id. `ReservedName`, `NameTaken`. | [`history/branch.rs`](../../../../engine/crates/layerfs-store-service/src/history/branch.rs) |
-| `branch.merge` | Reuses a descendant node when no new or changed file contents need timestamps. Divergent sides use the merge base (`NoMergeBase`), optional merge units and `merge_roots` with the destination's `/.lww` rules. A new merge Commit stamps changes against the destination's visible root and records the same clock. Save finish and binding records precede the checked history write. A conflict drops the Save and answers `Conflict`. | same, [`history/merge_units.rs`](../../../../engine/crates/layerfs-store-service/src/history/merge_units.rs) |
+| `branch.merge` | Reuses a descendant node when no new or changed file contents need timestamps. Divergent sides use the merge base (`NoMergeBase`), optional merge units and `merge_with_units` with the destination's `/.lww` rules. A new merge Commit stamps changes against the destination's visible root and records the same clock. Save finish and binding records precede the checked history write. A conflict drops the Save and answers `Conflict`. | same, [`history/merge_units.rs`](../../../../engine/crates/layerfs-store-service/src/history/merge_units.rs) |
 | `branch.publish` | Checks the fork and expected head, then prepares a destination-relative root with the merge timestamp pass under a shared GC intent (a merge intent naming the published Branch, phase `publish`), before entering the publication lane. The intent keeps removals, compactions and Inits of the project out; it never refuses a mount or a file write on any Branch, since a mount also only holds GC away and a merge already admits beside live mounts. `add_layer_with_root` checks the same stack head, the Branch base and source ancestry, and installs one Layer with the prepared root and original source provenance. An already published Commit reuses its Layer. `Added` (first 50 overwritten Layers reported), `UpToDate`, `NoChanges`. | [`history/branch.rs`](../../../../engine/crates/layerfs-store-service/src/history/branch.rs) |
 | `branch.list_commits`, `project.list_branches` | Newest first / byte-name order; catalog pages of `MAXIMUM_PAGE_RECORDS` (128). | same |
 | `branch.commits`, `branch.get_commit` | Saved history from a Branch-qualified pin (`resolve_context`): `main` follows publication Layers, a Branch its Commit parents; a Commit outside the Branch history is `NoSuchCommit`. | [`history/saved.rs`](../../../../engine/crates/layerfs-store-service/src/history/saved.rs), [`src/families/commit/`](../../../../engine/crates/layerfs-store-service/src/families/commit/) |
 
 A merge unit (a glob list) that both sides changed comes whole from the side
-with the later write (ours on a tie); the losing side is reverted in the same
-Save before the ordinary merge. The decision algorithm is in
-[Core: Compare and merge](../../core/compare-and-merge/README.md).
+with the later write (ours on a tie). Both original roots remain available
+while the plan combines unit decisions and ordinary changes. The caller
+drops the Save on a conflict or error before publication. See
+[Merge units](../../core/compare-and-merge/merge.md#merge-units).
 
 ### Read sessions
 

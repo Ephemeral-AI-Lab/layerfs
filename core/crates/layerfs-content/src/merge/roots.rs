@@ -46,6 +46,40 @@ pub fn merge_roots(
     records: Option<&mut dyn IndexedConstructionBacking>,
     timing: &TimingScope<'_, Active>,
 ) -> ContentResult<MergeOutcome> {
+    merge(reader, consumer, input, None, fresh, records, timing)
+}
+
+/// A divergent Branch merge. Both input roots and the destination's rules stay intact.
+/// Only groups changed on both sides have a report and constrain the result.
+pub fn merge_with_units(
+    reader: &dyn AuthenticatedObjects,
+    consumer: &mut dyn FinalizedConsumer,
+    input: &MergeInput<'_>,
+    (units, reports): (&super::Units, &mut [super::UnitReport]),
+    fresh: &mut dyn FnMut() -> ContentResult<u64>,
+    records: Option<&mut dyn IndexedConstructionBacking>,
+    timing: &TimingScope<'_, Active>,
+) -> ContentResult<MergeOutcome> {
+    let selection = (!reports.is_empty())
+        .then(|| super::rule::selection::Selection::new(units, reports))
+        .transpose()?;
+    if selection.is_some() && (input.bound.is_some() || input.rules_from != RulesFrom::Ours) {
+        return Err(ContentError::InvalidRecord(
+            "merge units require a branch merge",
+        ));
+    }
+    merge(reader, consumer, input, selection, fresh, records, timing)
+}
+
+fn merge(
+    reader: &dyn AuthenticatedObjects,
+    consumer: &mut dyn FinalizedConsumer,
+    input: &MergeInput<'_>,
+    mut selection: Option<super::rule::selection::Selection<'_>>,
+    fresh: &mut dyn FnMut() -> ContentResult<u64>,
+    records: Option<&mut dyn IndexedConstructionBacking>,
+    timing: &TimingScope<'_, Active>,
+) -> ContentResult<MergeOutcome> {
     if input.decide_from == WalkSide::Smaller && input.bound.is_some() {
         return Err(ContentError::InvalidRecord(
             "merge bound with a probed side",
@@ -63,7 +97,7 @@ pub fn merge_roots(
         naming: Default::default(),
         walked: Side::Ours,
     };
-    if input.ours == input.base || input.ours == input.theirs {
+    if selection.is_none() && (input.ours == input.base || input.ours == input.theirs) {
         // The caller goes on with the rules it holds: they must be theirs'.
         if let Some(reuse) = input.reuse_rules.filter(|_| input.ours != input.theirs) {
             let mut resolver = entries::Resolver::new(reader, [input.theirs; 3])?;
@@ -73,7 +107,7 @@ pub fn merge_roots(
         }
         return Ok(outcome);
     }
-    if input.theirs == input.base {
+    if selection.is_none() && input.theirs == input.base {
         outcome.root = input.ours;
         return Ok(outcome);
     }
@@ -120,6 +154,7 @@ pub fn merge_roots(
     };
     let mut probe = DifferenceWork::default();
     let side = match input.decide_from {
+        _ if selection.is_some() => Side::Ours,
         WalkSide::Ours => Side::Ours,
         WalkSide::Theirs => Side::Theirs,
         WalkSide::Smaller => {
@@ -129,9 +164,9 @@ pub fn merge_roots(
         }
     };
     outcome.walked = side;
-    if !walk.side(resolver, side, 0, &mut outcome)? {
+    if !walk.side(resolver, side, 0, &mut outcome, selection.as_mut())? {
         let resolver = entries::Resolver::new(reader, [input.base, input.ours, input.theirs])?;
-        if !walk.side(resolver, Side::Ours, 1, &mut outcome)? {
+        if !walk.side(resolver, Side::Ours, 1, &mut outcome, None)? {
             return Err(ContentError::InvalidRecord("merge walk of ours"));
         }
         outcome.walked = Side::Ours;
@@ -188,6 +223,7 @@ fn decider<'a>(
             None => u64::MAX,
         },
         lane: input.bound.is_some(),
+        unit_winners: None,
     }
 }
 
@@ -211,6 +247,7 @@ impl Walk<'_, '_> {
         side: Side,
         attempt: u32,
         outcome: &mut MergeOutcome,
+        selection: Option<&mut super::rule::selection::Selection<'_>>,
     ) -> ContentResult<bool> {
         let (from, into) = match side {
             Side::Ours => (entries::OURS, entries::THEIRS),
@@ -245,6 +282,8 @@ impl Walk<'_, '_> {
             rerun: false,
             settling: settle::Settling::new(&spill),
         };
+        let winners = selection.as_ref().map(|s| (s.units, s.winners.clone()));
+        ctx.decider.unit_winners = winners.as_ref().map(|(u, w)| (*u, w.as_slice()));
         if !ctx.run(timing)? {
             // The stopped walk's work is part of the merge's.
             outcome.decided += ctx.decided;
@@ -252,25 +291,27 @@ impl Walk<'_, '_> {
             outcome.naming.add(&ctx.naming);
             return Ok(false);
         }
+        if let Some(selection) = selection {
+            outcome.root = timing
+                .child("units.apply")
+                .run(|_| selection.apply(&mut ctx))?;
+        } else {
+            outcome.root = build::finish(
+                ctx.objects,
+                ctx.resolver.roots[into],
+                ctx.resolver.trees[into],
+                ctx.plan,
+                ctx.writer.timing,
+            )?;
+        }
         let walk::Ctx {
-            resolver,
             mut decider,
-            plan,
-            writer,
-            objects,
             naming,
             hinted,
             work,
             decided,
             ..
         } = ctx;
-        outcome.root = build::finish(
-            objects,
-            resolver.roots[into],
-            resolver.trees[into],
-            plan,
-            writer.timing,
-        )?;
         // Path, then kind with the metadata conflicts last, then hunks:
         // several conflicts at one path keep one order whichever side the
         // merge walks, and today's (the content decision, then the metadata
@@ -343,6 +384,7 @@ impl LoadedRules {
             verdicts: Vec::new(),
             compared: 0,
             lane: false,
+            unit_winners: None,
         };
         Self::load(&mut resolver, entries::THEIRS, &decider, reader)
     }
