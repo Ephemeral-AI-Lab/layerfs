@@ -1644,6 +1644,42 @@ fn an_include_path_is_normalized_and_an_unnamable_one_is_ignored() {
     );
 }
 
+/// An `%include` path of 100,000 names, past what a call per name has stack
+/// for, reads no file when no such path exists: at the root, below a real
+/// folder, or below a file (#1684). A real file some folders down still
+/// contributes its rules.
+#[test]
+fn an_include_of_any_depth_loads() {
+    let pool = Pool::default();
+    let deep = vec!["d"; 100_000].join("/");
+    let mut base = Model::new();
+    seed(&mut base);
+    base.mkdir("/r")
+        .mkdir("/r/s")
+        .mkdir("/r/s/t")
+        .write("/r/s/t/rules", "*.gen\n")
+        .write(
+            "/.lww",
+            &format!(
+                "%include {deep}\n%include r/s/{deep}\n%include top.txt/{deep}\n\
+                 %include r/s/t/rules\n"
+            ),
+        );
+    let mut ours = base.fork(10_000, 2_000_000);
+    ours.write("/a/g.gen", "g ours\n");
+    let mut theirs = base.fork(20_000, 3_000_000);
+    theirs.write("/a/g.gen", "g theirs\n");
+    let roots = roots(&pool, &base, &ours, &theirs);
+    let merged = merge(&pool, roots, WalkSide::Ours, RulesFrom::Ours).expect("merge");
+    assert!(conflict_kinds(&merged).is_empty());
+    let lww = &merged.outcome.lww;
+    assert_eq!(lww.len(), 1);
+    assert_eq!(
+        (lww[0].path.as_str(), lww[0].rule.as_str()),
+        ("/a/g.gen", "*.gen")
+    );
+}
+
 // The left side of `a_trigger_mid_folder_stops_the_walk_there`.
 fn mid_folder_left(model: &mut Model) {
     model
