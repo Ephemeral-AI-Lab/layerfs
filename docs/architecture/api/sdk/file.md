@@ -283,6 +283,8 @@ remaining `-A` `following` lines for mid-file splits, plus `skipped`), so later
 pages do not re-scan earlier files or earlier bytes of a large file.
 `--include` and `--exclude` use the same globs as `file glob`. The long
 answer adds `skipped_binary`.
+If a scan reaches a binary window, `--count` keeps matches from earlier
+windows and `skipped_binary` includes that file.
 
 ```console
 $ layerfs file grep shop/api agent 'two|three' /docs/a.txt /src
