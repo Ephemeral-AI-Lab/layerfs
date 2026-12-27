@@ -26,7 +26,7 @@ gh pr view <pr> --repo Ephemeral-AI-Lab/<repo> --json state,assignees,comments
 - Otherwise claim it before starting a Sandbox run:
   `gh pr edit <pr> --repo Ephemeral-AI-Lab/<repo> --add-assignee @me`.
 - **Timeout:** if an assignee has posted no `Review record` or progress
-  comment within 2 hours, treat the claim as stale; another maintainer may
+  comment within 2 days (48 hours), treat the claim as stale; another maintainer may
   take over and replace the assignee.
 - **Release or hand off:** after posting a `REPLY` that waits on the author,
   remove yourself (`--remove-assignee @me`). When waiting on the owner to
