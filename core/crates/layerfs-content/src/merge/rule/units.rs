@@ -168,13 +168,15 @@ pub fn unit_changes(
     classify_units(reader, hints, base, side, units).map(|(counts, _)| counts)
 }
 
-/// Facts about the side's directories collected by the same change walk.
+/// Directory changes and possible file moves collected by the same change walk.
 /// A directory created outside every unit can still contain a unit member.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DirectoryChanges {
     pub(super) created: bool,
     pub(super) removed: bool,
     pub(super) replaced_file: bool,
+    pub(super) unbound_file: bool,
+    pub(super) unit_binding: bool,
 }
 
 /// Like [`unit_changes`], also recording whether any new directory could
@@ -214,12 +216,19 @@ pub fn classify_units(
         while frames.len() > 1 && !below(path, &frames[frames.len() - 1].0) {
             frames.pop();
         }
+        let member = units.unit_of(path);
         if b.map(|e| e.serial) != s.map(|e| e.serial) {
+            // A move can replace a base binding. Only the revert needs
+            // to look up whether this single-link serial came from the base.
+            directories.unbound_file |= b.is_some() && !is_directory(*b);
+            directories.unit_binding |= member.is_some()
+                && !is_directory(*s)
+                && s.is_some_and(|e| e.value.namespace_ref_count == 1);
             directories.removed |= is_directory(*b);
             directories.created |= is_directory(*s);
             directories.replaced_file |= is_directory(*s) && b.is_some() && !is_directory(*b);
         }
-        if let Some(unit) = units.unit_of(path) {
+        if let Some(unit) = member {
             if changed(reader, *b, *s, &mut work)? {
                 let entry = match s {
                     Some(entry) => Some(*entry),

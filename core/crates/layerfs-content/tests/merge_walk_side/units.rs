@@ -13,6 +13,58 @@ fn unit(path: &str) -> MergeUnit {
     }
 }
 
+#[test]
+fn malformed_unit_decisions_are_refused_before_any_shortcut_or_walk() {
+    let base = Model::new();
+    let mut left = base.fork(10_000, 2_000_000);
+    let mut right = base.fork(20_000, 2_000_000);
+    left.write("/a", "left");
+    right.write("/a", "right");
+    let pool = Pool::default();
+    let [base, side, peer] = roots(&pool, &base, &left, &right);
+    let units = Units::new(&[unit("/a")]).unwrap();
+    for (lost, peer_lost) in [
+        (&[true][..], &[][..]),
+        (&[], &[false]),
+        (&[false, false], &[false]),
+        (&[false], &[true, true]),
+    ] {
+        let input = RevertInput {
+            base,
+            side,
+            units: &units,
+            lost,
+            hints: None,
+            policy: POLICY,
+            capacities: &POLICY.capacities(),
+        };
+        let mut shared = Records::default();
+        let mut checks = UnitChecks::new(&mut shared, 0);
+        let opposite = RevertPeer {
+            side: Side::Ours,
+            checks: &mut checks,
+            root: peer,
+            directories: Default::default(),
+            local: Default::default(),
+            lost: peer_lost,
+        };
+        let mut sink = pool.clone();
+        let result = Timing::disabled("masks", |timing| {
+            revert_units_with_peer(
+                &pool,
+                &mut sink,
+                &input,
+                opposite,
+                &mut || panic!("unexpected allocation"),
+                None,
+                timing,
+            )
+        })
+        .0;
+        assert!(matches!(result, Err(super::ContentError::InvalidRecord(_))));
+    }
+}
+
 // Count only reversion, excluding setup, classification and reading the result.
 fn run(
     base: &Model,

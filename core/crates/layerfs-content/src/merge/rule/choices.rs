@@ -41,15 +41,55 @@ impl<'a> UnitChecks<'a> {
         different: impl FnOnce() -> ContentResult<bool>,
     ) -> ContentResult<()> {
         let key = single(serial);
-        let ours = (side == Side::Ours) == won;
-        let choice = [u8::from(ours)];
-        match self.spill.get(UNIT_LINK, key)? {
-            None => self.spill.insert(UNIT_LINK, key, choice.to_vec()),
-            Some(first) if first != choice && different()? => {
-                self.conflict(path, ConflictKind::Content)
-            }
-            _ => Ok(()),
+        // Both roots are immutable. Opposing choices for this serial
+        // compare the same two values at every alias. Count it once,
+        // naming the least selected path even if it appears last.
+        const OURS: u8 = 1;
+        const THEIRS: u8 = 2;
+        const BOTH: u8 = OURS | THEIRS;
+        let choice = if (side == Side::Ours) == won {
+            OURS
+        } else {
+            THEIRS
+        };
+        let record = |mask, name: &str| {
+            let mut bytes = Vec::with_capacity(1 + name.len());
+            bytes.push(mask);
+            bytes.extend_from_slice(name.as_bytes());
+            bytes
+        };
+        let Some(old) = self.spill.get(UNIT_LINK, key)? else {
+            return self.spill.insert(UNIT_LINK, key, record(choice, path));
+        };
+        let invalid = || ContentError::InvalidRecord("merge unit link choice");
+        let (&mask, bytes) = old.split_first().ok_or_else(invalid)?;
+        match mask {
+            0 => return Ok(()), // Equal values in both roots.
+            OURS | THEIRS | BOTH => {}
+            _ => return Err(invalid()),
         }
+        let previous = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+        let selected = mask | choice;
+        if selected == mask && previous <= path {
+            return Ok(());
+        }
+        let least = previous.min(path);
+        if selected == BOTH {
+            if mask != BOTH {
+                if !different()? {
+                    return self.spill.replace(UNIT_LINK, key, old, vec![0]);
+                }
+                self.count()?;
+            } else {
+                // The representative only moves earlier, so an evicted
+                // entry never needs to be recovered from the backing.
+                self.prefix
+                    .retain(|item| item.kind != ConflictKind::Content || item.path != previous);
+            }
+            self.retain(least, ConflictKind::Content);
+        }
+        let next = record(selected, least);
+        self.spill.replace(UNIT_LINK, key, old, next)
     }
 
     pub(super) fn conflict(&mut self, path: &str, kind: ConflictKind) -> ContentResult<()> {
@@ -63,11 +103,23 @@ impl<'a> UnitChecks<'a> {
             return Ok(());
         }
         self.spill.insert(UNIT_CONFLICT, key, Vec::new())?;
+        self.count()?;
+        self.retain(path, kind);
+        Ok(())
+    }
+
+    fn count(&mut self) -> ContentResult<()> {
         self.total = self
             .total
             .checked_add(1)
             .ok_or(ContentError::InvalidRecord("unit conflict count"))?;
-        let index = self.prefix.partition_point(|c| c.path.as_str() <= path);
+        Ok(())
+    }
+
+    fn retain(&mut self, path: &str, kind: ConflictKind) {
+        let index = self
+            .prefix
+            .partition_point(|c| (c.path.as_str(), c.kind.as_str()) <= (path, kind.as_str()));
         if index < self.limit {
             if self.prefix.len() == self.limit {
                 self.prefix.pop();
@@ -81,6 +133,5 @@ impl<'a> UnitChecks<'a> {
                 },
             );
         }
-        Ok(())
     }
 }

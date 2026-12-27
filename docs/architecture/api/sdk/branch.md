@@ -242,8 +242,11 @@ An excluded addition cannot replace a file selected by a unit. If
 different units require different values for two names of the same
 hard-linked file, the merge also returns `Conflict`. This holds even if
 each branch introduced a different name. Equal bytes and metadata agree
-across storage representations. For unit conflicts, `total` counts all
-distinct conflicts, `paths` lists the first 20 paths and
+across storage representations. For unit conflicts, `total` counts each
+blocking path once and each file with incompatible selections once,
+regardless of its number of links. The latter is reported at the
+lexicographically first selected name seen across both walks.
+`paths` lists the first 20 paths and
 `conflictsTruncated` signals omitted details.
 The long form's `units` reports each unit's decision (the first 20, then
 `units_count`). All merge work happens before the publication lane; only

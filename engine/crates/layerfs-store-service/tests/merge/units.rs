@@ -997,6 +997,63 @@ fn a_surviving_lost_directory_keeps_the_time_of_an_excluded_deletion() {
 }
 
 #[test]
+fn a_replacement_file_cannot_date_a_deletion_below_it() {
+    let fixture = Fixture::new("f057-ancestor-file", |source| {
+        fs::create_dir_all(source.join("p/d")).unwrap();
+        fs::write(source.join("p/d/t"), "base").unwrap();
+        fs::write(source.join("p/d/s"), "base").unwrap();
+        fs::write(source.join(".lww"), "/p/d/t\n").unwrap();
+        5
+    });
+    sides(
+        &fixture,
+        ("l", vec![rm("/p"), write("/p", "plain")]),
+        ("r", vec![write("/p/d/t", "edit"), write("/p/d/s", "late")]),
+    );
+    // The nearest surviving directory predates the excluded edit. The
+    // replacement file is newer, but cannot date any child's deletion.
+    let at = 2_000_000_000;
+    fixture.workspace_commit(
+        "l",
+        &[Change::Mtime("/", at + 10), Change::Mtime("/p", at + 30)],
+        81,
+        || {},
+    );
+    fixture.workspace_commit(
+        "r",
+        &[
+            Change::Mtime("/p/d/t", at + 20),
+            Change::Mtime("/p/d/s", at + 40),
+        ],
+        82,
+        || {},
+    );
+    let rules = SdkValue::List(vec![group("outer", &["/p", "!/p/d/t"])]);
+    for (name, branch, with, winner) in [("lr", "l", "r", "theirs"), ("rl", "r", "l", "ours")] {
+        let reply = fixture.call(
+            "branch.merge",
+            vec![
+                ("branch", text(branch)),
+                ("with", text(with)),
+                ("name", text(name)),
+                ("units", rules.clone()),
+            ],
+        );
+        assert_eq!(units_of(&reply)[0].get_text("kept"), Some(winner));
+        assert_eq!(read(&fixture, name, "/p/d/t").as_deref(), Some("edit"));
+        assert_eq!(read(&fixture, name, "/p/d/s").as_deref(), Some("late"));
+        let Some(SdkValue::List(lww)) = reply.get("lww") else {
+            panic!("{reply:?}")
+        };
+        assert_eq!(lww.len(), 1);
+        assert_eq!(lww[0].get_text("path"), Some("/p/d/t"));
+        assert_eq!(lww[0].get_text("kept"), Some(winner));
+        assert_eq!(lww[0].get("deleted"), Some(&SdkValue::Bool(false)));
+    }
+    fixture.cleanup();
+}
+
+#[test]
 fn a_recreated_directory_keeps_the_time_of_an_excluded_deletion() {
     let fixture = seeded("f057-recreated-excluded-time");
     // Each orientation loads /.lww from its own destination.
@@ -1232,6 +1289,63 @@ fn two_new_aliases_of_one_inode_cannot_take_opposite_edits() {
 }
 
 #[test]
+fn three_winning_aliases_report_the_same_inode_conflict_both_ways() {
+    let fixture = Fixture::new("f057-three-aliases", |source| {
+        fs::write(source.join("old"), "base").unwrap();
+        for name in ["second", "common"] {
+            fs::hard_link(source.join("old"), source.join(name)).unwrap();
+        }
+        fs::write(source.join(".lww"), "*\n").unwrap();
+        4
+    });
+    sides(
+        &fixture,
+        (
+            "l",
+            vec![
+                mv("/old", "/a"),
+                mv("/second", "/b"),
+                write("/a", "left"),
+                write("/mr", "early"),
+            ],
+        ),
+        (
+            "r",
+            vec![
+                mv("/old", "/c"),
+                write("/c", "right"),
+                write("/ml", "early"),
+            ],
+        ),
+    );
+    fixture.apply("l", vec![write("/ml", "late")]);
+    fixture.apply("r", vec![write("/mr", "late")]);
+    let rules = SdkValue::List(vec![
+        group("ab", &["/a", "/b", "/ml"]),
+        group("c", &["/c", "/mr"]),
+    ]);
+    for (name, branch, with) in [("lr", "l", "r"), ("rl", "r", "l")] {
+        let refusal = fixture
+            .try_call(
+                "branch.merge",
+                vec![
+                    ("branch", text(branch)),
+                    ("with", text(with)),
+                    ("name", text(name)),
+                    ("units", rules.clone()),
+                ],
+            )
+            .expect_err("opposing choices for one inode");
+        assert_eq!(refusal.code, "Conflict");
+        assert_eq!(int(&refusal.detail, "total"), 1);
+        assert_eq!(refusal.detail.get("paths"), Some(&bare(&["/a"])));
+        assert_eq!(refusal.detail.get("lww"), Some(&bare(&[])));
+        fixture.fork(name);
+    }
+    fixture.cleanup();
+}
+
+#[test]
 fn competing_units_cannot_assign_two_values_to_the_same_hard_link() {
     let fixture = seeded("f057-link-disagree");
     sides(
@@ -1390,6 +1504,54 @@ fn removing_one_name_does_not_hide_competing_hard_link_decisions() {
     assert_eq!(units_of(&refused.detail)[1].get_text("kept"), Some("ours"));
     fixture.fork("m");
     fixture.cleanup();
+}
+
+#[test]
+fn a_move_winning_the_only_unit_keeps_its_destination() {
+    for occupied in [true, false] {
+        let fixture = Fixture::new(
+            if occupied {
+                "f057-overwrite"
+            } else {
+                "f057-new-destination"
+            },
+            |source| {
+                fs::write(source.join("c"), "2").unwrap();
+                if occupied {
+                    fs::write(source.join("d"), "0").unwrap();
+                    2
+                } else {
+                    1
+                }
+            },
+        );
+        let mut changes = Vec::new();
+        if occupied {
+            changes.push(rm("/d"));
+        }
+        changes.extend([mv("/c", "/d"), write("/d", "0")]);
+        sides(
+            &fixture,
+            ("l", vec![rm("/c"), write("/d", "1")]),
+            ("r", changes),
+        );
+        for (name, branch, with, winner) in [("lr", "l", "r", "theirs"), ("rl", "r", "l", "ours")] {
+            let reply = fixture.call(
+                "branch.merge",
+                vec![
+                    ("branch", text(branch)),
+                    ("with", text(with)),
+                    ("name", text(name)),
+                    ("units", bare(&["/d"])),
+                ],
+            );
+            assert_eq!(units_of(&reply)[0].get_text("kept"), Some(winner));
+            assert_eq!(read(&fixture, name, "/d").as_deref(), Some("0"));
+            let tree = view(&fixture, reply.get_text("root").unwrap());
+            assert!(under(&tree, "/c").is_empty(), "{tree:?}");
+        }
+        fixture.cleanup();
+    }
 }
 
 #[test]

@@ -385,7 +385,11 @@ with the later write (ours on a tie); the losing side is reverted in the same
 Save before the ordinary merge. Both sides read the original opposite root
 to check the directories needed by independently retained children. Even a
 side with no lost unit may need an empty directory where it deleted a file
-and the opposite side replaced that file with a directory. If a file or
+and the opposite side replaced that file with a directory. Classification
+also flags a possible move when a file loses a binding and a single-link
+file gains one inside a unit. If the peer also lost a binding, a winning
+side can need a fresh serial at the destination, including when the base
+already had a file there. If a file or
 symlink blocks a required child, `branch.merge` returns `Conflict` and drops
 the Save before loading `/.lww`. The same applies when units assign
 incompatible values to one hard-linked file. The two reverts have separate

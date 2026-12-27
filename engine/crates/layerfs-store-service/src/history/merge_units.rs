@@ -88,7 +88,7 @@ pub(crate) fn decide(
                     directories,
                     lost: &peer_lost,
                 };
-                if !lost.contains(&true) && !peer.may_need_directory(units) {
+                if !lost.contains(&true) && !peer.may_need_revert(units) {
                     continue;
                 }
                 let input = RevertInput {

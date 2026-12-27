@@ -73,8 +73,15 @@ pub struct RevertPeer<'a, 'records> {
 impl RevertPeer<'_, '_> {
     /// Even a side that only won can have deleted a base file whose
     /// replacement must carry a separate child, or moved a directory
-    /// whose old path is still required by a separate unit.
-    pub fn may_need_directory(&self, units: &Units) -> bool {
+    /// whose old path is still required by a separate unit. A moved file
+    /// can also need a fresh binding if the peer dropped its old name.
+    pub fn may_need_revert(&self, units: &Units) -> bool {
+        if self.lost.len() != units.len() {
+            return true; // Let the checked entry point report malformed decisions.
+        }
+        if self.local.unbound_file && self.local.unit_binding && self.directories.unbound_file {
+            return self.lost.contains(&true);
+        }
         (self.directories.replaced_file || self.local.removed)
             && self
                 .lost
@@ -207,6 +214,9 @@ pub fn revert_units_with_peer(
     records: Option<&mut dyn IndexedConstructionBacking>,
     timing: &TimingScope<'_, Active>,
 ) -> ContentResult<Reverted> {
+    if input.lost.len() != input.units.len() || peer.lost.len() != input.units.len() {
+        return Err(ContentError::InvalidRecord("merge unit decision count"));
+    }
     let cross_links = vec![0; input.units.len()];
     let has_losses = input.lost.contains(&true);
     if input.base == input.side || (!has_losses && !peer.lost.contains(&true)) {
@@ -360,7 +370,7 @@ pub fn revert_units_with_peer(
                 let moved = member.is_some()
                     && (won || parent.kept != Kept::Outside)
                     && file.value.namespace_ref_count == 1
-                    && b.is_none()
+                    && relinked
                     && revert.resolver.value(BASE, file.serial)?.is_some()
                     && revert.resolver.value(PEER, file.serial)?.is_none();
                 let wanted = if moved {
@@ -779,7 +789,11 @@ impl Revert<'_, '_> {
         let reader = objects.reader();
         let mut parent = split(path).0;
         loop {
-            if let Some(entry) = self.resolver.entry(SIDE, parent)? {
+            if let Some(entry) = self
+                .resolver
+                .entry(SIDE, parent)?
+                .filter(|e| is_directory(Some(*e)))
+            {
                 let time = super::units::mtime(reader, entry, &mut AttributeReadWork::default())?;
                 return with_time(reader, objects, value, time);
             }

@@ -72,7 +72,7 @@ pub(crate) const LEFT: u32 = 0x4D47_0019;
 pub(crate) const PATH: u32 = 0x4D47_001A;
 /// A moved directory whose original path still needs a separate child.
 pub(crate) const UNIT_MOVE: u32 = 0x4D47_001B;
-/// The selected side for a hard-linked inode encountered in a decided unit.
+/// Inode serial to the selected sides and their least path in decided units.
 pub(crate) const UNIT_LINK: u32 = 0x4D47_001C;
 /// Distinct unit conflict by kind and path, across both walks.
 pub(crate) const UNIT_CONFLICT: u32 = 0x4D47_001D;
@@ -219,13 +219,23 @@ impl<'r> Spill<'r> {
         let kind = kind + self.offset;
         let key = EditRecordKey { kind, key };
         let mut held = self.held.borrow_mut();
+        let before = held.bytes;
         if let Some(current) = held.rows.get_mut(&key) {
             if *current != old {
                 return Err(malformed());
             }
-            let grown = value.len() as isize - current.len() as isize;
+            // A lexically earlier alias can be longer than the one it
+            // replaces. A held key has no copy on the backing yet.
+            let bytes = before - old.len() + value.len();
+            if bytes > HELD_BYTES {
+                held.rows.remove(&key);
+                held.bytes -= HELD_ENTRY + old.len();
+                held.spilled.insert(kind);
+                drop(held);
+                return self.change(key, EditRecordExpected::Missing, Some(value));
+            }
             *current = value;
-            held.bytes = (held.bytes as isize + grown) as usize;
+            held.bytes = bytes;
             return Ok(());
         }
         drop(held);
