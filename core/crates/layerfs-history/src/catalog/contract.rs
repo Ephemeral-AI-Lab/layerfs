@@ -568,9 +568,9 @@ pub trait HistoryCatalog: Send + Sync {
     }
 
     /// [`Self::gc_release`] of a call that is over, after the provider lost a
-    /// reply (the publication's, or this intent's own registration): `Ok` only
-    /// once nothing it lost can still commit and the row is gone; it does not
-    /// say whether one did. It takes no lane and asks the server once, within
+    /// reply (the publication's, or this intent's own registration or
+    /// release): `Ok` only once nothing it lost can still commit and the row
+    /// is gone; it does not say whether one did. It takes no lane and asks the server once, within
     /// the connect limit; before that it may wait for the statement another
     /// thread runs on the same session. The default, a SQLite Store's too,
     /// refuses: nothing is proven.

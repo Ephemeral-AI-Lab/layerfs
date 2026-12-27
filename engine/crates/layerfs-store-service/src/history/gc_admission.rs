@@ -375,13 +375,18 @@ impl<'a> SharedIntent<'a> {
             // real provider's `Unsupported` (a pooled connection) refuses.
             Err(error) if error.no_admission() => false,
             Err(error) => {
+                // A lost reply may have left the row; the refusal stays the
+                // answer.
+                if error.unknown() {
+                    let _ = catalog.gc_release_lost(&op);
+                }
                 return Err(lookup::history_in(
                     error,
                     scope_kind,
                     &entity,
                     Some(&phase),
                     Some(&op),
-                ))
+                ));
             }
         };
         Ok(Self {
@@ -395,31 +400,46 @@ impl<'a> SharedIntent<'a> {
         })
     }
 
+    /// Deletes the row, which refuses every removal in the project. When
+    /// PostgreSQL did not answer, one more try deletes it once the lost
+    /// backend is proven gone; the error is returned all the same. If that
+    /// fails too, the row usually stays live. A row whose delete is refused
+    /// is marked uncertain, so a later call reports `Unresolved` instead of a
+    /// permanent `Busy`.
+    fn end(&self) -> HistoryResult<()> {
+        let ended = self.catalog.gc_release(&self.op_id);
+        if let Err(error) = &ended {
+            if !error.unknown() || self.catalog.gc_release_lost(&self.op_id).is_err() {
+                let _ = self.catalog.gc_mark_uncertain(&self.op_id);
+            }
+        }
+        ended
+    }
+
     /// Releases the intent of a change that is published, reporting only a
-    /// delete whose outcome is unknown ([`release_landed`]).
+    /// delete whose outcome is unknown, as [`release_landed`] does.
     pub fn release(mut self) -> Result<(), SdkRefusal> {
         self.released = true;
         if !self.admitted {
             return Ok(());
         }
-        release_landed(self.catalog, &self.op_id).map_err(|error| {
-            lookup::history_in(
+        match self.end() {
+            Err(error) if error.unknown() => Err(lookup::history_in(
                 error,
                 self.scope_kind,
                 &self.entity,
                 Some(&self.phase),
                 Some(&self.op_id),
-            )
-        })
+            )),
+            _ => Ok(()),
+        }
     }
 }
 
 impl Drop for SharedIntent<'_> {
     fn drop(&mut self) {
         if !self.released && self.admitted {
-            // A release that is refused leaves the row uncertain, so a later
-            // call reports `Unresolved` instead of a permanent `Busy`.
-            let _ = release_or_mark(self.catalog, &self.op_id);
+            let _ = self.end();
         }
     }
 }
