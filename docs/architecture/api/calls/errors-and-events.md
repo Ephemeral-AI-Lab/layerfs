@@ -162,7 +162,8 @@ private Workspace, never replaces that answer (#1415). A merge,
 `branch.publish`, `branch.remove` or `project.init` whose release has an
 unknown outcome is `Unknown`, naming its operation
 ([`gc_admission.rs`](../../../../engine/crates/layerfs-store-service/src/history/gc_admission.rs)
-`release_landed`). On SQLite a row refused `Busy` is deleted by the next write
+`release_landed`, `SharedIntent::end`); on PostgreSQL a merge's or a publish's row is still deleted
+if the lost backend is proven gone. On SQLite a row refused `Busy` is deleted by the next write
 of the same Store handle. Any other refused row stays, marked uncertain if the
 mark is accepted, and refuses the removals it covers. `project.delete` still answers the refusal of its
 release after the project is deleted.

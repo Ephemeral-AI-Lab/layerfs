@@ -443,12 +443,15 @@ login and both steps share the connect limit (5 s, or the URL's
 `connect_timeout`), of which the server waits at most half for the backends to
 exit, and the rest of the call reopens neither session. Then the call closes the
 Workspace, without reading the outcome; the answer stays `Unknown`. A file call
-whose bind loses the reply gives up that intent the same way. A Commit known to be published closes
-its Workspace without this step.
+whose bind loses the reply gives up that intent the same way, and so does a
+merge or a `branch.publish` that loses the reply to its own row's registration
+or release (`SharedIntent`): that row refuses every removal in the project. A
+Commit known to be published closes its Workspace without this step.
 
 **A server that cannot be reached at that moment, falls silent, or refuses or
 loses the one release, leaves the hold.** Nothing is tried again, and the Branch
-counts as mounted (`MountsActive`). What ends the hold depends on where the
+counts as mounted (`MountsActive`); a merge's or publish's row keeps refusing
+the project's removals (`Busy`). What ends the hold depends on where the
 owning process ran (for the CLI the host worker, which ends 60 s after its last
 call; an SDK program itself); a lost bind's hold goes earlier, at the same
 session's next file write or mount:
@@ -463,8 +466,7 @@ Where it stays, an operator who knows that the process has ended runs `store
 repair-mount-holders`: `preview`, `settle --op OP --force` (the holder still
 looks `live`), then `release --op OP`. The cleanup above does not cover the
 last release of a finished write (#1651), the release of a write that failed
-before it published, or a lost reply in `branch.merge` (#1650) or in
-`branch.remove` itself.
+before it published, or a lost reply in `branch.remove` itself (#1669).
 
 A mounted
 Workspace's Commit is resolved by its next Commit (`resolve_retained`, [Fused Commit](#fused-commit)): the
