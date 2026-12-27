@@ -460,6 +460,13 @@ impl HistoryCatalog for HistoryProvider {
         }
     }
 
+    fn gc_release_lost(&self, op_id: &[u8; 16]) -> HistoryResult<()> {
+        match &self.engine {
+            crate::backend::Engine::Sqlite(_) => Err(HistoryError::Unsupported("lost replies")),
+            crate::backend::Engine::Postgres(session) => Ok(session.release_lost(op_id)?),
+        }
+    }
+
     fn commit_branch(&self, request: &CommitRequest) -> HistoryResult<CommitOutcome> {
         self.write(|tx| commit::commit_branch(tx, request))
     }
