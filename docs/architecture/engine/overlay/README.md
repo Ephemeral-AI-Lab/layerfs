@@ -75,6 +75,18 @@ Workspaces share no connection, file, pager or lock.
 
 ### Database
 
+For the Windows build of the [shared NFS library](../kernel-routes/nfs.md#windows-library-checks),
+[the Overlay manifest](../../../../engine/crates/layerfs-overlay/Cargo.toml)
+selects the existing bundled SQLite through `rusqlite`, as on Linux and macOS.
+On x64 MSVC [the Cargo configuration](../../../../.cargo/config.toml)
+sets `CFLAGS_x86_64_pc_windows_msvc` to `-USQLITE_API` so the compiler uses
+SQLite's default declaration in place of the Unix visibility attribute.
+A caller overriding that variable must include the flag. The remaining
+SQLite options still apply. Windows Overlay creation and allocation still
+return `UnsupportedPlatform` in
+[`startup.rs`](../../../../engine/crates/layerfs-overlay/src/backing/startup.rs)
+and [`physical.rs`](../../../../engine/crates/layerfs-overlay/src/backing/physical.rs).
+
 | Table | Holds | Source |
 | --- | --- | --- |
 | `fs_inode` | One row per changed inode per generation: kind, mode, mtime, nlink, size, `inherited_cutoff`, `born`, `entries`, `subdirs`, shrink `epoch`/`height`, `referenced`, content `sequence` | [`schema.sql`](../../../../engine/crates/layerfs-overlay/sql/schema.sql) |

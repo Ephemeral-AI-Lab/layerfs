@@ -15,19 +15,26 @@
 use crate::protocol::attributes::Status;
 use layerfs_content::filesystem::tree::attribute::PortableMetadata;
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io,
-    os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
+};
+
+#[cfg(unix)]
+use std::{
+    fs::OpenOptions,
+    os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 /// Mode of a companion created without one.
 pub(crate) const MODE: u32 = 0o644;
 /// Temporary names tried for one spilled body before the spill gives up.
+#[cfg(unix)]
 const SPILL_TEMP_TRIES: u32 = 64;
 /// Counter behind the distinct temporary name of each spilled body.
+#[cfg(unix)]
 static SPILL_TEMP: AtomicU64 = AtomicU64::new(0);
 
 /// A failed file operation as the client sees it.
@@ -48,6 +55,7 @@ pub(crate) fn spill_path(dir: &Path, serial: u64) -> PathBuf {
 /// Creates `dir` and a temporary file in it holding `bytes` extended to `len`
 /// bytes, then closes it: the caller adopts it by renaming it to the
 /// companion's own name.
+#[cfg(unix)]
 pub(crate) fn create_spilled(
     dir: &Path,
     serial: u64,
@@ -85,6 +93,12 @@ pub(crate) fn create_spilled(
     }
     Err(Status::Io)
 }
+// A directory created without Unix modes has no equivalent privacy contract.
+#[cfg(not(unix))]
+pub(crate) fn create_spilled(_: &Path, _: u64, _: &[u8], _: u64) -> Result<PathBuf, Status> {
+    Err(Status::NotSupp)
+}
+
 /// Unlinks the spilled files a companion operation retired, outside the lock.
 pub(crate) fn unlink_paths(paths: impl IntoIterator<Item = PathBuf>) {
     for path in paths {
@@ -134,6 +148,7 @@ impl Edit<'_> {
         }
     }
     /// Applies the edit to a spilled file, outside the companion lock.
+    #[cfg(unix)]
     pub(crate) fn disk(&self, file: &File) -> Result<(), Status> {
         match self {
             Edit::Write { offset, data } => {
@@ -141,6 +156,10 @@ impl Edit<'_> {
             }
             Edit::Size(size) => (file.set_len(*size as u64)).map_err(|e| io_status(&e)),
         }
+    }
+    #[cfg(not(unix))]
+    pub(crate) fn disk(&self, _: &File) -> Result<(), Status> {
+        Err(Status::NotSupp)
     }
 }
 /// Where [`crate::apple_double`] found a companion's body.

@@ -10,9 +10,30 @@ The loopback NFSv3 route of [Kernel routes](README.md), used by the macOS `host`
 
 `layerfs-nfs` serves one mounted Workspace as an NFSv3 export on a loopback
 TCP port, over the same mount ports FUSE uses. XDR, RPC record marking, NFS
-and MOUNT are written over `std::net` with no third-party dependency and no
-platform `cfg` ([`lib.rs`](../../../../engine/crates/layerfs-nfs/src/lib.rs)).
-The daemon starts it and has the host's own NFS client mount it.
+and MOUNT share one implementation over `std::net`
+([`lib.rs`](../../../../engine/crates/layerfs-nfs/src/lib.rs)).
+On macOS the daemon starts it and has the host's own NFS client mount it.
+
+## Windows library checks
+
+The same library builds for `x86_64-pc-windows-msvc` with the
+[Overlay build settings](../overlay/README.md#database). Unix keeps its
+mode-preserving refresh and AppleDouble spill operations. On Windows,
+`Server::refresh` is absent and `ExportConfig::writable` leaves names such
+as `._notes` to the Workspace. `Server::start` calls
+[`ExportConfig::check_host`](../../../../engine/crates/layerfs-nfs/src/server.rs)
+before creating the kernel. On a non-Unix host, selecting AppleDouble
+companions or supplying a spill directory returns `Unsupported`, even for a
+read-only export. The server never takes custody of that directory.
+
+From the root, first build the test targets with
+`cargo +1.85.1 test --locked --workspace --test nfs_host --test export --test apple_double --no-run`.
+Run the same selection without `--no-run` within the repository test
+timeout. On Windows these targets check the export policy, wire format,
+handles and AppleDouble codec without a Store. The Unix integration
+fixtures stay in their original targets. The two Store examples exit with
+an explanation on other hosts. Windows Store, Overlay, daemon and client
+mount support still need separate validation.
 
 ## Server (`server.rs`, `kernel.rs`, `read.rs`, `block.rs`)
 

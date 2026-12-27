@@ -80,21 +80,33 @@ pub struct ExportConfig {
     pub companions_held: usize,
 }
 impl ExportConfig {
-    /// A writable export mounted as `path` and shown as `uid`:`gid`, refusing
-    /// AppleDouble names, with the default reference bound.
+    /// A writable export with the default reference bound. Unix keeps its
+    /// AppleDouble policy. Windows uses ordinary Workspace names for ._* files.
     pub fn writable(path: String, uid: u32, gid: u32) -> Self {
         Self {
             path,
             uid,
             gid,
             read_only: false,
-            refuse_apple_double: true,
+            refuse_apple_double: cfg!(unix),
             lookups_held: crate::kernel::LOOKUPS_HELD,
             cookies_held: crate::kernel::COOKIES_HELD,
             companion_spill_dir: None,
             companion_resident_bytes: crate::apple_double::companions::RESIDENT_BYTES,
             companions_held: crate::apple_double::companions::HELD,
         }
+    }
+
+    /// Check before acquiring a mount or handing a scratch path to the kernel.
+    /// Companion setup and release can remove the configured spill directory.
+    pub fn check_host(&self) -> io::Result<()> {
+        if !cfg!(unix) && (self.refuse_apple_double || self.companion_spill_dir.is_some()) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "AppleDouble companions and spill directories require Unix",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -236,6 +248,7 @@ impl Server {
         mount: KernelMount,
         config: ExportConfig,
     ) -> io::Result<Self> {
+        config.check_host()?;
         let address = listener.local_addr()?;
         let spare = listener.try_clone()?;
         let kernel = Kernel::new(services, mount, config.uid, config.gid)
@@ -304,6 +317,7 @@ impl Server {
     /// `serials` the client may cache, each with its serial, for the
     /// mode-preserving SETATTR that makes the client drop its cache (see
     /// [`crate::kernel::refresh`]). Marks nothing: [`Refresher::arm`] does, per path.
+    #[cfg(unix)]
     pub fn refresh(
         &self,
         serials: impl IntoIterator<Item = u64>,
