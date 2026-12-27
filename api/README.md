@@ -33,6 +33,8 @@ answer and errors are in the [SDK reference](../docs/architecture/api/sdk/README
 ```js
 import layerfs from "@layerfs/node";
 
+// every call needs a caller, who makes it: run with LAYERFS_CALLER set
+// (LAYERFS_CALLER=agent node app.mjs), or pass { caller: "agent" } to a call
 await layerfs.store.create("shop");
 await layerfs.project.init("shop/api", "/src/api", { on_progress: console.log });
 await layerfs.branch.fork("shop/api", "agent", "main");

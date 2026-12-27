@@ -48,7 +48,8 @@ node src/server.js --help
       "command": "node",
       "args": ["/opt/layerfs/api/mcp/src/server.js",
                "--root", "/data/layerfs", "--profile", "work"],
-      "env": { "LAYERFS_CLI": "/opt/layerfs/target/debug/layerfs" }
+      "env": { "LAYERFS_CALLER": "<agent name>",
+               "LAYERFS_CLI": "/opt/layerfs/target/debug/layerfs" }
     }
   }
 }
@@ -64,6 +65,7 @@ node src/server.js --help
 | `--scope-branch <name>` | the scope's Branch namespace; needs both scope flags |
 | `--export-root <dir>` | a directory `project_export` may write beneath, never the destination itself; repeatable. An absolute path to an existing directory, not `/`; anything else is a usage error (exit 2) |
 | `--help`, `--version` | the usage line, or the package version, on stdout, then exit 0 |
+| `LAYERFS_CALLER` (environment) | required: who makes every call, recorded with its Commits. No tool takes a caller, so without it every call is refused `InvalidInput` |
 
 The scope flags are the command's [`--scope-project` and `--scope`](README.md#the-layerfs-command)
 under this server's names. The scope is fixed for the process; a scoped call
