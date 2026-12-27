@@ -320,14 +320,65 @@ fn a_commit_answers_before_its_reclamation_and_the_idle_thread_drains_it_once() 
     fixture.cleanup();
 }
 
+/// The release of the captured reader is what frees a Commit's retired rows,
+/// and it often changes memory only. The thread, handed the Workspace by the
+/// install before it, still leaves them for later. The order is fixed: the
+/// thread is held elsewhere until the release is done, then takes its turn
+/// here before the one `other` asks for last.
+#[test]
+fn releasing_the_captured_reader_leaves_the_rows_it_frees_for_later() {
+    std::env::set_var("TMPDIR", env!("CARGO_TARGET_TMPDIR"));
+    let fixture = fixture("commit-release-reader");
+    let other = bound(&fixture, 90);
+    let workspace = bound(&fixture, 91);
+    mutate(&workspace, 9700, |root, apply| {
+        let serial = create(apply, root, "retired.bin");
+        for index in 0..SMALL {
+            apply(Operation::Write {
+                serial,
+                position: Position::At((index * WRITE) as u64),
+                data: vec![5; WRITE].into(),
+            });
+        }
+    });
+    let (client, route) = (fixture.owner.client(), workspace.route());
+    let capture = client.capture(route).unwrap();
+    let reader = client
+        .acquire_captured_reader(route, capture, 9701)
+        .unwrap();
+    let pin = Pin::hold(&fixture, &other);
+    client
+        .call(route, ServiceClass::General, None, move |db| {
+            db.install(capture, capture.base_root)
+        })
+        .unwrap();
+    client.release_captured_reader(route, reader).unwrap();
+    let released = own(&fixture, &workspace).maintenance_rows;
+    pin.release();
+    churn(&other, 9702, "last.bin");
+    drained(&other);
+    assert_eq!(own(&fixture, &workspace).maintenance_rows, released);
+    // As the daemon does after the answer. Observing the Workspace before the
+    // thread gets there does not take that back.
+    let pin = Pin::hold(&fixture, &other);
+    workspace.reclaim().unwrap();
+    client.observe_state(route).unwrap();
+    pin.release();
+    until("the rows go", || {
+        own(&fixture, &workspace).maintenance_rows - released >= SMALL as u64 * ROWS
+    });
+    drained(&workspace);
+    workspace.close().unwrap();
+    other.close().unwrap();
+    fixture.cleanup();
+}
+
 #[test]
 fn the_next_job_hands_over_what_a_commit_left_queued_and_close_deletes_the_rest() {
     std::env::set_var("TMPDIR", env!("CARGO_TARGET_TMPDIR"));
     let fixture = fixture("commit-next-job");
-    // From before the Commit: some of its rows may go while it still releases
-    // what it held.
-    let before = maintenance(&fixture);
     let (workspace, _) = committed(&fixture, 72);
+    let answered = maintenance(&fixture);
     // Any later job of the Workspace hands the queue over at its end.
     let operation = workspace.operation().unwrap();
     operation
@@ -336,7 +387,7 @@ fn the_next_job_hands_over_what_a_commit_left_queued_and_close_deletes_the_rest(
         .unwrap();
     drop(operation);
     until("the handed-over drain", || {
-        maintenance(&fixture).1 - before.1 >= 32
+        maintenance(&fixture).1 - answered.1 >= 32
     });
     drained(&workspace);
     workspace.close().unwrap();
@@ -379,10 +430,8 @@ fn the_first_create_after_a_large_commit_runs_none_of_its_backlog() {
             "(steps, rows) by the create's return, backlog of {backlog} rows"
         );
         pin.release();
-        // Counted from the start of this new Workspace: some of the rows may
-        // go while the Commit still releases what it held.
         until("the backlog was that large", || {
-            own(&fixture, &workspace).maintenance_rows >= backlog
+            own(&fixture, &workspace).maintenance_rows - before.maintenance_rows >= backlog
         });
         drained(&workspace);
         workspace.close().unwrap();

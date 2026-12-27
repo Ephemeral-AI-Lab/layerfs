@@ -50,7 +50,7 @@ pub struct Shared {
     pub retired: AtomicBool,
     /// A deferred job readied maintenance (a Commit's release, a terminal
     /// close): no step runs until a later job, reply attempt, `reclaim` or
-    /// an ending hold hands the queue over.
+    /// an ending hold hands the queue over. An observation does not.
     pub deferred: AtomicBool,
     pub reclaimer: Arc<Reclaimer>,
 }
