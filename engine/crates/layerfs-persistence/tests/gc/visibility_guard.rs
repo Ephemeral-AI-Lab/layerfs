@@ -317,7 +317,7 @@ struct InlineAllow {
 }
 
 /// The inline read sites that may read `branch`/`layer_stack` unfiltered.
-/// Every entry is a compaction-internal decision, not a convenience.
+/// Every entry is a decision, not a convenience.
 const INLINE_ALLOWED: &[InlineAllow] = &[
     InlineAllow {
         file: "src/backend/postgresql/upgrade/run.rs",
@@ -360,6 +360,20 @@ const INLINE_ALLOWED: &[InlineAllow] = &[
         reason: "4/8 additive migration: a one-time seed of one `project_epoch` row per \
                  existing LayerStack, live or retired; not a client read (its PostgreSQL \
                  half was deleted with the PostgreSQL migrations, #776)",
+    },
+    InlineAllow {
+        file: "src/backend/sqlite/lifecycle/lost.rs",
+        needle: "SELECT s.layer_stack_id, s.name, s.head_layer_id,",
+        markers: &["layer_stack_retired"],
+        reason: "#1604 backup.restore: comparing a backup file with the Store must see a \
+                 retired LayerStack, because one that only the Store retired is a removal the \
+                 file would undo; the read returns that state beside each row",
+    },
+    InlineAllow {
+        file: "src/backend/sqlite/lifecycle/lost.rs",
+        needle: "SELECT b.branch_id, b.name, COALESCE(b.head_commit_id, b.base_layer_id),",
+        markers: &["branch_retired"],
+        reason: "#1604 backup.restore: as the LayerStack read above, for a retired Branch",
     },
 ];
 
