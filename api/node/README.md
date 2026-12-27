@@ -10,33 +10,43 @@ are generated from the call table.
 
 ## Install
 
+Use Node 22 or later. This SDK is an ES module. TypeScript users need
+`@types/node` 22 or later. For a release that provides the platform
+packages, install with optional dependencies enabled.
+
 ```bash
-npm install @layerfs/node@rc
+npm install @layerfs/node --include=optional
 ```
 
-`2.0.0-rc.1` is a prerelease under the `rc` tag. npm also creates `latest`
-on a package's first publish, even with `--tag rc`, so both tags point at
-this version until a stable version is published; `npm install @layerfs/node` then
-also installs the prerelease.
+## Platforms and addon loading
 
-Node 22 or later. The package is an ES module. TypeScript users need
-`@types/node` 22 or later: `src/index.d.ts` references Node's types.
+The SDK pins four optional packages to its own version. npm selects the
+one matching the OS and architecture of the Node process.
 
-## Platform
+| Node platform | x64 | arm64 |
+| --- | --- | --- |
+| macOS | `@layerfs/node-darwin-x64` | `@layerfs/node-darwin-arm64` |
+| Linux with glibc | `@layerfs/node-linux-x64-gnu` | `@layerfs/node-linux-arm64-gnu` |
 
-The tarball contains one native addon, built on Linux x64; its highest
-required glibc symbol is `GLIBC_2.39`.
+On Windows, install and run Node and the SDK inside WSL2. There is no
+native Windows package. Linux requires glibc, including in WSL2. musl
+distributions such as Alpine are unsupported. npm cannot check the minimum
+glibc version required by a particular binary.
 
-- **linux / x64 / glibc >= 2.39 only.** `os`, `cpu` and `libc` make npm
-  refuse another OS, CPU or C library family with `EBADPLATFORM` instead of
-  installing a package that cannot load. npm cannot check the glibc
-  *version*: a glibc older than 2.39 still installs, then fails to load the
-  addon.
-- macOS, Windows, Linux arm64 and musl (Alpine) need a per-platform prebuild
-  scheme, which does not exist yet. This version does not support them.
-- The addon is `layerfs.node` beside `src/`, or the file `LAYERFS_NATIVE`
-  names; nothing else is tried. A missing addon is an error that says how to
-  build it from the repository.
+At import, the SDK selects one addon in this order.
+
+1. If set, `LAYERFS_NATIVE` names the file to load. Relative paths start
+   at the process working directory. An empty, missing or broken override
+   stops the import.
+2. A local `layerfs.node` beside `src/` takes precedence over npm packages.
+   In a source checkout, run `npm --prefix api run build:native` from the
+   repository root to create it.
+3. Otherwise the SDK loads the matching package above. If it is missing,
+   install it at the exact SDK version or reinstall with optional
+   dependencies enabled.
+
+A load failure names the selected file and reports the underlying error.
+The loader never tries another binary after a failure.
 
 ## Example
 
@@ -70,8 +80,9 @@ Save it as `demo.mjs` and run `LAYERFS_CALLER=demo node demo.mjs`; it prints
 `# notes`. Every call needs a caller, who makes it: `LAYERFS_CALLER`, or a
 `caller` option on the call (`{ caller: "demo" }`); a call with neither is
 refused `InvalidInput`. It uses a throwaway home and no machine or Sandbox.
-The temporary directory must be on ext4, xfs or btrfs (a Store needs SQLite
-locks); on Linux set `TMPDIR` to such a directory if `/tmp` is not one.
+The temporary directory must be on ext4, xfs or btrfs on Linux, or APFS or
+HFS on macOS. Set `TMPDIR` to a directory on one of those filesystems if
+necessary.
 
 ## Errors and uncertain outcomes
 
@@ -101,4 +112,4 @@ locks); on Linux set `TMPDIR` to such a directory if `/tmp` is not one.
 - [Source and issues](https://github.com/Ephemeral-AI-Lab/layerfs)
 
 MIT licensed. The tarball ships `LICENSE`, `README.md`, `package.json`,
-`src/*.js`, `src/index.d.ts` and the addon.
+`src/*.js` and `src/index.d.ts`. The native package ships the addon separately.

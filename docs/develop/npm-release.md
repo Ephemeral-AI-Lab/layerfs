@@ -1,7 +1,10 @@
 # Publishing the LayerFS packages to npm
 
-> **Status:** Current general guide. Nothing here was published while it was
-> written; publishing, logging in and rollback are the owner's steps.
+> **Status:** Archived. The single-addon instructions below apply only
+> to the LayerFS 2.0.0-rc.1 release candidate. For the current
+> `@layerfs/node` layout, use [staging and packing](../../api/README.md#package-and-install)
+> and [the platform package list](../../api/node/README.md#platforms-and-addon-loading).
+> Publishing, logging in and rollback are the owner's steps.
 
 The package is `api/node` (`name: "@layerfs/node"`). It ships one native addon and
 is restricted to **linux / x64 / glibc >= 2.39** by `os`, `cpu` and `libc` in

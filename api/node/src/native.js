@@ -1,28 +1,55 @@
-// The native addon: the `layerfs.node` beside the package's `src`, or the
-// file `LAYERFS_NATIVE` names. Nothing else is tried: a missing addon is an
-// error, never a different build found elsewhere. `node api/scripts/native-addon.mjs`
-// builds the package's own.
+// Choose one addon before loading it. A broken override or local build is final.
 import { AsyncResource } from "node:async_hooks";
-import { existsSync } from "node:fs";
+import { statSync } from "node:fs";
 import { createRequire } from "node:module";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
-const explicit = process.env.LAYERFS_NATIVE;
-const path = explicit ? explicit : fileURLToPath(new URL("../layerfs.node", import.meta.url));
 const where = `${process.platform}/${process.arch}, Node ${process.version}`;
 const build = "build it with `node api/scripts/native-addon.mjs` (or `npm --prefix api run build:native`) in the LayerFS repository, or point LAYERFS_NATIVE at a built addon";
 
-if (!existsSync(path)) {
-  throw new Error(`the LayerFS native addon is missing: ${path} (${explicit ? "named by LAYERFS_NATIVE" : "the package's own"}; this is ${where}); ${build}`);
+function platformPackage() {
+  const { platform, arch } = process;
+  if (platform === "win32") throw new Error("On Windows, LayerFS runs inside WSL2. Install and run Node there.");
+  if (!["darwin", "linux"].includes(platform) || !["x64", "arm64"].includes(arch)) {
+    throw new Error(`No LayerFS native addon is available for ${where}`);
+  }
+  if (platform === "linux" && !process.report.getReport().header.glibcVersionRuntime) {
+    throw new Error(`The LayerFS Linux addon requires glibc. musl is unsupported (${where}).`);
+  }
+  return `@layerfs/node-${platform}-${arch}${platform === "linux" ? "-gnu" : ""}`;
 }
 
-export let native;
-try {
-  native = require(path);
-} catch (cause) {
-  throw new Error(`the LayerFS native addon at ${path} could not be loaded on ${where}: ${cause.message}; ${build}`, { cause });
+function addonPath() {
+  const explicit = process.env.LAYERFS_NATIVE;
+  if (explicit !== undefined) {
+    if (!explicit || !statSync(explicit, { throwIfNoEntry: false })?.isFile()) {
+      throw new Error(`the LayerFS native addon is missing: ${explicit} (named by LAYERFS_NATIVE on ${where}). ${build}`);
+    }
+    return resolve(explicit);
+  }
+  const local = fileURLToPath(new URL("../layerfs.node", import.meta.url));
+  if (statSync(local, { throwIfNoEntry: false })) return local;
+
+  const name = platformPackage();
+  try {
+    return require.resolve(name);
+  } catch (cause) {
+    if (cause.code !== "MODULE_NOT_FOUND") throw cause;
+    throw new Error(`the LayerFS native addon is missing: ${local} (${where}). Install ${name} at the same version as @layerfs/node, or ${build}`, { cause });
+  }
 }
+
+function loadAddon(path) {
+  try {
+    return require(path);
+  } catch (cause) {
+    throw new Error(`the LayerFS native addon at ${path} could not be loaded on ${where}: ${cause.message}. ${build}`, { cause });
+  }
+}
+
+export const native = loadAddon(addonPath());
 
 const pending = new Map();
 let nextId = 0n;
