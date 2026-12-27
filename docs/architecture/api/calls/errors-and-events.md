@@ -137,9 +137,9 @@ The CLI refuses a wrong command line itself, with exit 2, before any call
      |                                                     |  merge, ...)
      v                                                     v
  record keeps op {uncertain: true}               engine keeps the private
- + line in log/uncertain.jsonl                   Workspace; detail names it
-     |
-     v  its process gone, later calls on the entity:     (published: true: closed)
+ + line in log/uncertain.jsonl                   Workspace, or closes it (below);
+     |                                           detail names it
+     v  its process gone, later calls on the entity:
  "Unresolved"  --> show: sandbox get | project get
                    clear: sandbox remove | project delete
  (dead store, sandbox & machine ops settle to last_op on next write)
@@ -182,9 +182,11 @@ A file write whose serial reservation, Save or merge meets a busy Store is
 `Busy`: nothing was changed, and its private Workspace is closed. A file call
 known to have published nothing closes it and is not `Unknown`: a failure whose own
 outcome is unknown (a lost connection) is `Failed`, and a full overlay disk is
-`Capacity`. `Unknown` is left to a Commit whose publication is uncertain, which
-keeps its Workspace, one that failed after it published, a lost answer and a
-panic.
+`Capacity`. `Unknown` is left to a Commit whose publication is uncertain, one
+that failed after it published (`published: true`), a lost answer and a panic.
+The first keeps its private Workspace, unless PostgreSQL lost the reply, the
+backend is proven gone and the mount intent was released; that one and the
+second close it.
 After an `Unknown` from `project.init` on a worker, a staged copy left by
 `send` `Unknown` (or `install` `Unavailable`) is recorded as an `init_staged`
 leftover and cleaned by `project.delete` or `store.remove` (the first failure

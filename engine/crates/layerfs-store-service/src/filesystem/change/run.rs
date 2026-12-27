@@ -1,7 +1,7 @@
 //! Atomic filesystem calls over a private, indexed Workspace. One capture and
 //! canonical construction publishes the whole change list; validation failures
-//! close only that private overlay. An uncertain Commit keeps its Workspace in
-//! the StoreService with its failure.
+//! close only that private overlay. An uncertain Commit is answered `Unknown`
+//! and leaves its Workspace to `StoreService::retain`.
 use super::copy_at::Sources;
 use super::mutation::{unpublished, Mutation};
 use super::preview::Preview;

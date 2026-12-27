@@ -227,7 +227,15 @@ impl Store {
                 // such as a transaction-pooled PostgreSQL connection that
                 // cannot keep a session key, refuses the mount (#776 C1).
                 Err(error) if error.no_admission() => {}
-                Err(error) => return Err(BindError::History(error)),
+                Err(error) => {
+                    // A lost reply may have left the row, which a file call
+                    // gives up here (PostgreSQL); its refusal stays the
+                    // answer. A mount's goes at the session's next reopen.
+                    if pooled && error.unknown() {
+                        let _ = self.history().gc_release_lost(&intent.op_id);
+                    }
+                    return Err(BindError::History(error));
+                }
             }
             phase = BindPhase::Root;
             let ports = self.ports_for(captured.scope, workspace);

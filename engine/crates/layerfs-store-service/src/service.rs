@@ -5,10 +5,11 @@
 //!
 //! A file-changing call (`file.write`, `file.apply`, ...) binds one private
 //! Workspace, changes it, commits it once and closes it. The binding is this
-//! call's alone: it is never listed, mounted or shared. A Commit whose
-//! outcome is uncertain keeps its Workspace here, with the original failure,
-//! instead of closing it: the call is answered `Unknown` and nothing is
-//! resent or discarded.
+//! call's alone: it is never listed, mounted or shared. A call whose Commit
+//! has an uncertain outcome is answered `Unknown` and nothing is resent. Its
+//! Workspace is kept here with the original failure, unless the Commit is known
+//! to be published, or PostgreSQL lost its reply, the backend is proven gone and
+//! the mount intent was released: then it is closed.
 use crate::store::kernel_guard::{self, Unsupported};
 use crate::store::open::{open_sqlite_for_calls, open_store_observed, OpenedStore};
 use crate::store::{
@@ -389,8 +390,9 @@ impl StoreService {
     }
 
     /// Keeps a private Workspace whose Commit outcome is uncertain, with its
-    /// failure, or closes it when the Commit is known to be published, and
-    /// answers the call `Unknown` either way. The answer carries the
+    /// failure, or closes it when the Commit is known to be published or
+    /// nothing depends on it any more ([`Self::gave_up`]), and answers the
+    /// call `Unknown` either way. The answer carries the
     /// evidence that decides the outcome later, outside this process (§8.5):
     /// the Commit's attempt, unique in the Store, with the head it expected
     /// and the root it would publish, so a holder of the answer can keep it
@@ -444,11 +446,26 @@ impl StoreService {
             let _ = self.release(&workspace);
             return refusal;
         }
+        if self.gave_up(&workspace) {
+            // Nothing depends on the Workspace any more.
+            let _ = self.release(&workspace);
+            return refusal;
+        }
         self.retained
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(Retained { workspace, failure });
         refusal
+    }
+
+    /// Gives up the mount intent of a Commit PostgreSQL did not answer, once
+    /// the backend that ran it is proven gone: nothing reads the Workspace
+    /// again, and the intent would refuse the Branch's removal. One attempt;
+    /// `false` leaves the row live, which a later removal can settle once this
+    /// process has ended (Linux): the close's own release would mark it
+    /// uncertain, which only an operator settles.
+    fn gave_up(&self, workspace: &BoundWorkspace) -> bool {
+        (workspace.gc_op).is_some_and(|op| self.store.history().gc_release_lost(&op).is_ok())
     }
 
     /// How many private Workspaces were kept with an uncertain Commit.
