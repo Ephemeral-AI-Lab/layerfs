@@ -497,6 +497,11 @@ fn a_deferred_apply_input_is_read_as_the_cli_reads_it_itself() {
         child.stdin.take().unwrap().write_all(stdin).unwrap();
         finish(child)
     };
+    ok(
+        path,
+        &["file", "apply", "shop/api", "work"],
+        br#"[{"op":"write","path":"/d/keep","content":"keep\n"}]"#,
+    );
     let before = commits(path, "shop/api", "work");
     // JSON that is not JSON: a wrong command line, exit 2
     let deep = format!("[{}{}]", "[".repeat(200), "]".repeat(200));
@@ -537,6 +542,30 @@ fn a_deferred_apply_input_is_read_as_the_cli_reads_it_itself() {
         refusal.get("detail").and_then(|d| d.get_int("index")),
         Some(0)
     );
+    // a change takes its op's fields only, and a null field is one not
+    // given, so `recursive: null` keeps a full folder (#1631); both reach the
+    // worker
+    let routed_before = routed(path);
+    let out = run(br#"[{"op":"write","path":"/hello","content":"new\n","overwrite":false}]"#);
+    assert_eq!(out.status.code(), Some(125));
+    let refusal = json::parse(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(
+        refusal.get_text("message"),
+        Some(
+            "changes[0]: `overwrite` is not a field of op `write`, which takes path, content, mode"
+        )
+    );
+    let out = run(br#"[{"op":"rm","path":"/d","recursive":null}]"#);
+    assert_eq!(out.status.code(), Some(125));
+    let refusal = json::parse(String::from_utf8_lossy(&out.stderr).trim()).unwrap();
+    assert_eq!(
+        refusal.get_text("error"),
+        Some("InvalidInput"),
+        "{refusal:?}"
+    );
+    assert_eq!(routed(path), routed_before + 2, "not routed");
+    assert_eq!(read(path, "work", "/hello"), "hello\n");
+    assert_eq!(read(path, "work", "/d/keep"), "keep\n");
     assert_eq!(commits(path, "shop/api", "work"), before);
     // a JSON string is a unified diff, as it is for the packages
     let out = run(br#""--- /dev/null\n+++ b/deferred-patch.txt\n@@ -0,0 +1 @@\n+p\n""#);
@@ -548,5 +577,19 @@ fn a_deferred_apply_input_is_read_as_the_cli_reads_it_itself() {
     assert_eq!(commits(path, "shop/api", "work"), before + 1);
     // the refused lists went through the host worker route
     assert!(routed(path) > 0);
+    // a null field is one not given (#1631): `recursive: true` is what
+    // removes a full folder
+    let words = ["file", "apply", "shop/api", "work"];
+    ok(
+        path,
+        &words,
+        br#"[{"op":"rm","path":"/d","recursive":true}]"#,
+    );
+    refused(
+        path,
+        &["file", "stat", "shop/api", "work", "/d"],
+        b"",
+        "NotFound",
+    );
     drain(&home);
 }

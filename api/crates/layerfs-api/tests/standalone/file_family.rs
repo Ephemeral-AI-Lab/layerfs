@@ -876,6 +876,226 @@ fn a_patch_keeps_blank_lines_and_covers_added_files() {
     std::fs::remove_dir_all(folder).unwrap();
 }
 
+/// A change of `file.apply` takes its op's fields only, and a null field is
+/// one not given (#1631): an `rm` with `recursive: null` is not recursive, a
+/// field of another op is refused by name, a field given twice is refused
+/// (no JSON reader passes one, a Rust caller can), and a refused list
+/// commits nothing.
+#[test]
+fn an_apply_change_takes_its_ops_fields_and_a_null_one_is_not_given() {
+    let (home, folder) = project();
+    let null = SdkValue::Null;
+    let apply = |changes: &[&[(&str, SdkValue)]]| {
+        let changes = changes.iter().map(|change| map(change)).collect();
+        let args = [p(), dev(), ("changes", SdkValue::List(changes))];
+        call(&home, "file.apply", &args)
+    };
+    let at = head(
+        &apply(&[
+            &[
+                ("op", t("write")),
+                ("path", t("/build/keep.txt")),
+                ("content", t("keep\n")),
+            ],
+            &[
+                ("op", t("write")),
+                ("path", t("/a")),
+                ("content", t("old\n")),
+            ],
+        ])
+        .unwrap(),
+    );
+    let invalid = |changes: &[&[(&str, SdkValue)]], says: &str| {
+        let refusal = apply(changes).expect_err(says);
+        let code = layerfs_home::reply::outcome::public_code(&refusal.code);
+        assert_eq!(code, "InvalidInput", "{refusal:?}");
+        assert!(refusal.message.contains(says), "{says}: {refusal:?}");
+    };
+    // `recursive: null` is `recursive` not given: a full folder stays
+    let rm = |recursive: SdkValue| -> [(&str, SdkValue); 3] {
+        [
+            ("op", t("rm")),
+            ("path", t("/build")),
+            ("recursive", recursive),
+        ]
+    };
+    invalid(&[&rm(null.clone())], "changes[0]");
+    // a field of another op is refused by name, never ignored
+    for overwrite in [SdkValue::Bool(false), t("bogus")] {
+        let change = [
+            ("op", t("write")),
+            ("path", t("/a")),
+            ("content", t("new\n")),
+            ("overwrite", overwrite),
+        ];
+        invalid(
+            &[&change],
+            "changes[0]: `overwrite` is not a field of op `write`, which takes path, content, mode",
+        );
+    }
+    let path = ("path", t("/a"));
+    let foreign: [(&[(&str, SdkValue)], &str); 7] = [
+        (
+            &[
+                ("op", t("mkdir")),
+                ("path", t("/m")),
+                ("recursive", SdkValue::Bool(true)),
+            ],
+            "`recursive` is not a field of op `mkdir`",
+        ),
+        (
+            &[
+                ("op", t("chmod")),
+                path.clone(),
+                ("mode", t("0600")),
+                ("content", t("x")),
+            ],
+            "`content` is not a field of op `chmod`",
+        ),
+        (
+            &[
+                ("op", t("edit")),
+                path.clone(),
+                ("old_string", t("old")),
+                ("new_string", t("new")),
+                ("mode", t("0600")),
+            ],
+            "`mode` is not a field of op `edit`",
+        ),
+        (
+            &[
+                ("op", t("rm")),
+                path.clone(),
+                ("overwrite", SdkValue::Bool(true)),
+            ],
+            "`overwrite` is not a field of op `rm`",
+        ),
+        (
+            &[
+                ("op", t("cp")),
+                path.clone(),
+                ("to", t("/c")),
+                ("recursive", SdkValue::Bool(true)),
+            ],
+            "`recursive` is not a field of op `cp`",
+        ),
+        (
+            &[
+                ("op", t("mv")),
+                ("from", t("/a")),
+                ("to", t("/b")),
+                path.clone(),
+            ],
+            "`path` is not a field of op `mv`",
+        ),
+        (
+            &[
+                ("op", t("patch")),
+                path.clone(),
+                ("action", t("modify")),
+                ("patch", t("@@ -1 +1 @@\n-old\n+new\n")),
+                ("content", t("x")),
+            ],
+            "`content` is not a field of op `patch`",
+        ),
+    ];
+    for (change, says) in foreign {
+        invalid(
+            &[&[("op", t("mkdir")), ("path", t("/first"))], change],
+            &format!("changes[1]: {says}"),
+        );
+    }
+    // a field given twice: an `op: null` first does not hide the op that follows
+    let twice = [
+        ("op", null.clone()),
+        ("op", t("write")),
+        ("path", t("/a")),
+        ("content", t("new\n")),
+        ("overwrite", SdkValue::Bool(false)),
+    ];
+    invalid(&[&twice], "changes[0]: `op` is given twice in one change");
+    let now = ok(&home, "branch.get", &[p(), dev()]);
+    assert_eq!(head(&now), at, "a refused list committed");
+    let a = ok(&home, "file.read", &[p(), dev(), ("path", t("/a"))]);
+    assert_eq!(a.get_text("text"), Some("old\n"));
+    let kept = ok(
+        &home,
+        "file.read",
+        &[p(), dev(), ("path", t("/build/keep.txt"))],
+    );
+    assert_eq!(kept.get_text("text"), Some("keep\n"));
+    // each op's own fields pass, a null one (of any op) as not given
+    let changes: [&[(&str, SdkValue)]; 8] = [
+        &[
+            ("op", t("write")),
+            ("path", t("/n")),
+            ("content", t("n\n")),
+            ("mode", null.clone()),
+            ("overwrite", null.clone()),
+        ],
+        &[
+            ("op", t("edit")),
+            path.clone(),
+            ("old_string", t("old")),
+            ("new_string", t("new")),
+            ("replace_all", null.clone()),
+        ],
+        &[
+            ("op", t("patch")),
+            path.clone(),
+            ("action", t("modify")),
+            ("patch", t("@@ -1 +1 @@\n-new\n+newer\n")),
+            ("mode", null.clone()),
+        ],
+        &[
+            ("op", t("mkdir")),
+            ("path", t("/m")),
+            ("mode", null.clone()),
+        ],
+        &[("op", t("chmod")), ("path", t("/n")), ("mode", t("0600"))],
+        &[
+            ("op", t("cp")),
+            ("path", t("/n")),
+            ("to", t("/c")),
+            ("from", null.clone()),
+            ("overwrite", null.clone()),
+        ],
+        &[
+            ("op", t("mv")),
+            ("from", t("/c")),
+            ("to", t("/m/c")),
+            ("recursive", null.clone()),
+        ],
+        &[
+            ("op", t("rm")),
+            ("path", t("/n")),
+            ("recursive", null.clone()),
+        ],
+    ];
+    head(&apply(&changes).unwrap());
+    let read = |path: &str| ok(&home, "file.read", &[p(), dev(), ("path", t(path))]);
+    assert_eq!(read("/a").get_text("text"), Some("newer\n"));
+    assert_eq!(read("/m/c").get_text("text"), Some("n\n"));
+    let gone = refused(&home, "file.stat", &[p(), dev(), ("path", t("/n"))]);
+    assert_eq!(
+        layerfs_home::reply::outcome::public_code(&gone.code),
+        "NotFound"
+    );
+    // `recursive: true` still removes a full folder
+    head(&apply(&[&rm(SdkValue::Bool(true))]).unwrap());
+    let gone = refused(
+        &home,
+        "file.stat",
+        &[p(), dev(), ("path", t("/build/keep.txt"))],
+    );
+    assert_eq!(
+        layerfs_home::reply::outcome::public_code(&gone.code),
+        "NotFound"
+    );
+    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
 /// `file.read`'s short form (conformance R2 F4, F6): `size`, the whole
 /// file's bytes, always, so a window that is not the whole text shows it
 /// (F3 showed it only for a file that is not text); `next_line` only while

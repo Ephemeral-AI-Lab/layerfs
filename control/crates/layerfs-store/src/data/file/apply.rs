@@ -26,6 +26,19 @@ const CHANGE_FIELDS: [&str; 13] = [
     "recursive",
 ];
 
+/// Each op a change of `file.apply` may name, with the fields it takes
+/// besides `op`; an op not here is the Store's to name as unknown.
+const OPS: [(&str, &[&str]); 8] = [
+    ("write", &["path", "content", "mode"]),
+    ("edit", &["path", "old_string", "new_string", "replace_all"]),
+    ("patch", &["path", "action", "patch", "mode"]),
+    ("mkdir", &["path", "mode"]),
+    ("chmod", &["path", "mode"]),
+    ("rm", &["path", "recursive"]),
+    ("cp", &["path", "to", "from", "overwrite"]),
+    ("mv", &["from", "to"]),
+];
+
 /// A `mode` that is not text, named by what it was given as, never as
 /// Rust `Debug` text.
 fn not_text_mode(value: &SdkValue) -> SdkRefusal {
@@ -43,9 +56,10 @@ fn not_text_mode(value: &SdkValue) -> SdkRefusal {
     )
 }
 
-/// One change of `file.apply` as the Store takes it: its fields under the
-/// Store's names, its mode a number, and a removal that is not recursive
-/// unless it says so.
+/// One change of `file.apply` as the Store takes it: each field named
+/// once, under the Store's names, only those of its op, a null one left
+/// out as if not given, its mode a number, and a removal that is not
+/// recursive unless it says so.
 pub(crate) fn change(change: &Change) -> Result<SdkValue, SdkRefusal> {
     owned_change(change.fields.clone())
 }
@@ -53,14 +67,46 @@ pub(crate) fn change(change: &Change) -> Result<SdkValue, SdkRefusal> {
 /// [`change`] of fields the caller gives up: each value is moved, never
 /// copied (a streamed `file apply` holds one change at a time).
 pub(crate) fn owned_change(input: Vec<(String, SdkValue)>) -> Result<SdkValue, SdkRefusal> {
-    let mut fields = Vec::with_capacity(input.len() + 1);
-    for (name, value) in input {
+    // each name a known one, given once: a name given twice could hide the
+    // op from the check below (`op: null`, then `op: "write"`); JSON readers
+    // refuse it, a Rust caller may not. Known names first, so the scan for a
+    // repeat stays within CHANGE_FIELDS however wide the record
+    for (index, (name, _)) in input.iter().enumerate() {
         if !CHANGE_FIELDS.contains(&name.as_str()) {
             return Err(refused(
                 "InvalidInput",
                 format!(
                     "`{name}` is not a change field; a change uses {}",
                     CHANGE_FIELDS.join(", ")
+                ),
+            ));
+        }
+        if input[..index].iter().any(|(held, _)| held == name) {
+            return Err(refused(
+                "InvalidInput",
+                format!("`{name}` is given twice in one change"),
+            ));
+        }
+    }
+    let own = (input.iter().find(|(name, _)| name == "op"))
+        .and_then(|(_, op)| {
+            OPS.iter()
+                .find(|(known, _)| matches!(op, SdkValue::Text(op) if op == *known))
+        })
+        .copied();
+    let mut fields = Vec::with_capacity(input.len() + 1);
+    for (name, value) in input {
+        // a null field is one not given: `rm` with `recursive: null` is not recursive
+        if value == SdkValue::Null {
+            continue;
+        }
+        let foreign = |(_, own): &(&str, &[&str])| name != "op" && !own.contains(&name.as_str());
+        if let Some((op, own)) = own.filter(foreign) {
+            return Err(refused(
+                "InvalidInput",
+                format!(
+                    "`{name}` is not a field of op `{op}`, which takes {}",
+                    own.join(", ")
                 ),
             ));
         }
@@ -73,7 +119,6 @@ pub(crate) fn owned_change(input: Vec<(String, SdkValue)>) -> Result<SdkValue, S
                 Some(bits) => ("mode", SdkValue::Int(bits)),
                 None => ("mode", SdkValue::Null),
             },
-            ("mode", SdkValue::Null) => ("mode", SdkValue::Null),
             ("mode", other) => return Err(not_text_mode(&other)),
             (other, value) => (other, value),
         };

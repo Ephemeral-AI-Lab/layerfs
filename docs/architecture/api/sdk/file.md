@@ -717,12 +717,18 @@ same bounded numbered preview as `file.edit` for text edits and patches.
 | `edit` | `path`, `old_string`, `new_string`, `replace_all` | replace a text |
 | `mkdir` | `path`, `mode` | make it and missing parents |
 | `chmod` | `path`, `mode` | set permission bits |
-| `rm` | `path`, `recursive` | remove a path |
+| `rm` | `path`, `recursive` | remove a path; a folder that is not empty only with `recursive: true` |
 | `cp` | `path`, `to`, `from`, `overwrite` | copy, keeping hard links: `file.cp`'s fields, `from` the Branch or Commit copied from; one without `path` is refused `InvalidInput` |
 | `mv` | `from`, `to` | move |
+| `patch` | `path`, `action` (`modify`, `add` or `delete`), `patch` (its hunks), `mode` (permission bits: an `add` or a `modify` sets them, a `delete` ignores them; the diff form gives them only for an added file) | one file of a unified diff, as the diff form gives it |
 
-Any other field is refused `InvalidInput`, so a folder scope sees every path
-([`file/apply.rs`](../../../../api/crates/layerfs-api/src/families/file/apply.rs)).
+A change takes `op` and its own row's fields only, each once. A field of
+another row (`overwrite` on a `write`) is refused `InvalidInput` naming the
+field and the fields its op takes, and so is a field given twice, so a
+folder scope sees every path and no field is ignored. A field of the table
+given as `null` counts as not given: an `rm` with `"recursive": null` is not
+recursive. A field the table does not name is refused whatever its value
+([`data/file/apply.rs`](../../../../control/crates/layerfs-store/src/data/file/apply.rs)).
 
 Run (content shown as in the [2.0.0 manual](../../../versioned/2.0.0/calls.md#file-14); not run for this page):
 
