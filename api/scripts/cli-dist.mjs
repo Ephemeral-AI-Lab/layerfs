@@ -50,7 +50,7 @@ const rustflags = existingRustflags.join(" ");
 
 console.log(`Building release layerfs binary (v${version})...`);
 const buildResult = spawnSync("cargo", [
-  "+1.85.1", "build", "--release", "--locked", "-p", "layerfs-cli",
+  "+1.95.0", "build", "--release", "--locked", "-p", "layerfs-cli",
 ], { cwd: root, stdio: "inherit", env: { ...process.env, CARGO_TARGET_DIR: target, RUSTFLAGS: rustflags } });
 
 if (buildResult.error) throw buildResult.error;

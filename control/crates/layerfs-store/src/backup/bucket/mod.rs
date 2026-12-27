@@ -5,8 +5,7 @@
 //! request that was sent and whose outcome is unknown is reported
 //! [`RemoteError::Uncertain`] and never resent. A file larger than a
 //! provider holds as one object goes up as fixed-size pieces plus a sha256
-//! manifest ([`pieces`]), reassembled and verified on download. Each
-//! provider is behind its own Cargo feature; R2 needs `tls` to connect.
+//! manifest ([`pieces`]), reassembled and verified on download. Host builds use OpenDAL for remote buckets.
 #![forbid(unsafe_code)]
 
 pub mod auth;

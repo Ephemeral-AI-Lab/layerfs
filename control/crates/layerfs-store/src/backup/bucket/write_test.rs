@@ -1,19 +1,11 @@
-//! `backup test-write <bucket>` (layerfs-project#227 §5; from
-//! `layerfs-inspect` `home/bucket.rs`, the `--full` write test that left
-//! the doctor): writes, reads and deletes one small object, and so changes
-//! the bucket.
-//!
-//! Nothing is written unless the bucket reports enabled object versioning.
-//! The object is a version-owned probe under the reserved
-//! `_layerfs_doctor/` prefix, created with `If-None-Match: *`, read back by
-//! its version and deleted by its version only. Every request is sent
-//! once: a lost create is reconciled by reading that exact key, never
-//! resent; a delete that is refused, lost or out of time leaves the
-//! object, which [`WriteTest::retained`] names (key and version) so a
-//! person can remove exactly it.
-use super::probe::{client, evidence};
+//! Conditional creation, verification and cleanup of a random diagnostic object.
+#[cfg(feature = "s3")]
+use super::probe::client;
+use super::probe::evidence;
 use super::RemoteError;
-use crate::backup::s3_api::S3Client;
+#[cfg(feature = "s3")]
+use crate::backup::opendal::OpenDalDriver;
+#[cfg(feature = "s3")]
 use layerfs_home::reply::outcome::refused;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
@@ -24,7 +16,7 @@ pub const PUT_WINDOW: Duration = Duration::from_secs(30);
 /// The longest any other step may take.
 pub const STEP_WINDOW: Duration = Duration::from_secs(10);
 
-/// One step: `versioning`, `put`, `reconcile`, `get` or `delete`.
+/// One step: `put`, `reconcile`, `get` or `delete`.
 #[derive(Clone, Debug)]
 pub struct Step {
     /// Its word.
@@ -121,98 +113,88 @@ pub fn write_test(
 }
 
 /// Runs the write test with cooperative cancellation. Once a PUT is
-/// attempted, reconciliation and version-specific cleanup keep their budgets.
+/// attempted, reconciliation and cleanup keep their budgets.
 pub fn write_test_cancellable(
     home: &Path,
     name: &str,
     until: Option<Instant>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<WriteTest, SdkRefusal> {
-    let client = client(home, name).map_err(|unsent| unsent.refusal())?;
-    run_cancellable(&client, until, cancelled)
+    #[cfg(not(feature = "s3"))]
+    {
+        let _ = (home, name, until, cancelled);
+        Err(super::probe::unsupported().refusal())
+    }
+    #[cfg(feature = "s3")]
+    {
+        let client = client(home, name).map_err(|unsent| unsent.refusal())?;
+        run_cancellable(&client, until, cancelled)
+    }
 }
 
-/// [`write_test`] with `client`.
-pub fn run(client: &S3Client, until: Option<Instant>) -> Result<WriteTest, SdkRefusal> {
-    run_cancellable(client, until, &|| false)
-}
-
+#[cfg(feature = "s3")]
 fn run_cancellable(
-    client: &S3Client,
+    client: &OpenDalDriver,
     until: Option<Instant>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<WriteTest, SdkRefusal> {
-    // the token first: a test that cannot name its object sends nothing
     let token = layerfs_home::record::token::random()
         .map(|bytes| layerfs_protocol::sdk::hex(&bytes))
         .map_err(|_| refused("Failed", "no random token could be made; nothing was sent"))?;
-    let key = client
-        .diagnostic_key(&token)
-        .map_err(|error| refused("Failed", error.to_string()))?;
-    let mut steps = Vec::new();
-    let mut record = |step, outcome: &Result<(), RemoteError>| {
-        steps.push(Step {
-            step,
-            outcome: outcome.clone(),
-        })
+    let name = format!("_layerfs_doctor/{token}");
+    let key = client.full_key(&name);
+    let mut report = WriteTest {
+        steps: Vec::new(),
+        retained: None,
     };
-    let versioning = if cancelled() {
-        Err(RemoteError::Cancelled)
-    } else {
-        client.diagnostic_versioning(window(until, STEP_WINDOW))
-    };
-    record("versioning", &versioning);
-    if versioning.is_err() {
-        return Ok(WriteTest {
-            steps,
-            retained: None,
-        });
-    }
     let put = if cancelled() {
         Err(RemoteError::Cancelled)
     } else {
-        client.diagnostic_create(&token, window(until, PUT_WINDOW))
+        client.create_probe(&name, &token, window(until, PUT_WINDOW))
     };
-    let object = match put {
-        Ok(object) => {
-            record("put", &Ok(()));
-            object
-        }
-        Err(error @ RemoteError::Uncertain(_)) => {
-            record("put", &Err(error));
-            match client.diagnostic_reconcile(&token, window(until, STEP_WINDOW)) {
-                Ok(object) => {
-                    record("reconcile", &Ok(()));
-                    object
-                }
-                Err(error) => {
-                    record("reconcile", &Err(error));
-                    let retained = Some(Retained { key, version: None });
-                    return Ok(WriteTest { steps, retained });
-                }
-            }
-        }
-        Err(error) => {
-            record("put", &Err(error));
-            return Ok(WriteTest {
-                steps,
-                retained: None,
-            });
-        }
+    report.steps.push(Step {
+        step: "put",
+        outcome: put.as_ref().map(|_| ()).map_err(Clone::clone),
+    });
+    let (mut version, reconcile) = match put {
+        Ok(version) => (version, false),
+        Err(RemoteError::Uncertain(_)) => (None, true),
+        Err(_) => return Ok(report),
     };
-    let read = if cancelled() {
+    let read = if !reconcile && cancelled() {
         Err(RemoteError::Cancelled)
     } else {
-        client.diagnostic_read(&object, window(until, STEP_WINDOW))
+        client.verify_probe(
+            &name,
+            &token,
+            version.as_deref(),
+            window(until, STEP_WINDOW),
+        )
     };
-    record("get", &read);
-    let delete = client.diagnostic_delete(&object, window(until, STEP_WINDOW));
-    record("delete", &delete);
-    let retained = delete.is_err().then(|| Retained {
-        key,
-        version: Some(object.version().to_owned()),
+    let verified = read.is_ok();
+    if let Ok(found) = &read {
+        version = version.or_else(|| found.clone());
+    }
+    report.steps.push(Step {
+        step: if reconcile { "reconcile" } else { "get" },
+        outcome: read.map(|_| ()),
     });
-    Ok(WriteTest { steps, retained })
+
+    // A known version belongs to this PUT even after a failed read. With
+    // only a key, require the token and bytes before removing anything.
+    if verified || version.is_some() {
+        let outcome = client.delete_probe(&name, version.as_deref(), window(until, STEP_WINDOW));
+        let deleted = outcome.is_ok();
+        report.steps.push(Step {
+            step: "delete",
+            outcome,
+        });
+        if deleted {
+            return Ok(report);
+        }
+    }
+    report.retained = Some(Retained { key, version });
+    Ok(report)
 }
 
 /// The deadline of one step: a fresh window of `maximum`, never past

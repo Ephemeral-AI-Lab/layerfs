@@ -165,7 +165,12 @@ fn a_missing_or_refused_key_gives_the_connect_fix() {
         };
         let mut seen: Vec<_> = (skipped.iter())
             .map(|entry| {
-                assert_eq!(entry.get_text("reason"), Some("refused"), "{entry:?}");
+                let reason = if entry.get_text("bucket") == Some("busy") {
+                    "lost"
+                } else {
+                    "refused"
+                };
+                assert_eq!(entry.get_text("reason"), Some(reason), "{entry:?}");
                 if entry.get_text("fix").is_none() {
                     let absent = entry.get("fix");
                     match detail {

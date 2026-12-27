@@ -67,6 +67,31 @@ fn bucket_write_test_exits_one_and_reports_the_retained_version() {
         .starts_with("saved/prefix/_layerfs_doctor/"));
 }
 
+#[test]
+fn an_unversioned_bucket_reports_its_retained_key_without_a_version() {
+    let root = home("unversioned");
+    let bucket = peer::Server::new(peer::Mode {
+        unversioned: true,
+        denied_delete: true,
+        ..peer::Mode::default()
+    });
+    setup_bucket(&root, &bucket.endpoint);
+    let out = layerfs(&root, &["backup", "test-write", "mock", "--json"]);
+    remove(&root);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let report = layerfs_home::json::parse(String::from_utf8_lossy(&out.stdout).trim()).unwrap();
+    let retained = report.get("retained").unwrap();
+    assert_eq!(
+        retained.get("version"),
+        Some(&layerfs_protocol::sdk::SdkValue::Null)
+    );
+    let token = bucket.state.lock().unwrap().token.clone();
+    assert_eq!(
+        retained.get_text("key").unwrap(),
+        format!("saved/prefix/_layerfs_doctor/{token}")
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn a_second_signal_before_the_answer_exits_unknown() {

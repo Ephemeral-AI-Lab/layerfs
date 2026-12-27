@@ -15,11 +15,11 @@
     {
       "call": "backup.connect",
       "badge": "reshaped",
-      "note": "the URL names the provider, the bucket and the prefix, as today: <code>r2://&lt;account&gt;/&lt;bucket&gt;/&lt;prefix&gt;</code> (with <code>?jurisdiction=</code>) or <code>http(s)://&lt;host&gt;/&lt;bucket&gt;/&lt;prefix&gt;</code>. <code>name</code> is the bucket's name in this home: what a call creates is named <code>name</code>, and every other call takes it as <code>&lt;bucket&gt;</code>. The key's id is <code>--access-key</code>. Its secret is the option <code>secret_key</code>: the shell reads it from stdin with <code>--key-stdin</code> and takes it no other way; Node and Python pass it as the option. It is kept in the home's secret folder (0600), never answered, and the call log records its byte count only, as it does for the URL. It makes one listing before it records anything: <code>Unavailable</code> when the bucket cannot be reached or refuses the key. Its outcome is <code>connected</code>. Connected again under a taken name at the same URL (provider, bucket and prefix equal after parsing, with r2's account and <code>?jurisdiction=</code> and an endpoint's scheme and host; the host and r2's account are compared in lower case, an endpoint's default port (<code>:443</code>, <code>:80</code>) is left out, and slashes around the bucket and prefix do not count), it replaces the key: the same one listing proves the new key first, and on <code>Unavailable</code> nothing changes; then the secret is saved by one rename and the record's <code>access_key</code> in one record write, and every Store's link to the bucket stays (outcome <code>rotated</code>; the short form is a first connect's). A taken name at another URL is <code>Exists</code>, with the fix <code>layerfs backup disconnect &lt;name&gt;</code>; a new name works too",
+      "note": "the URL selects MinIO (<code>http(s)://</code>), R2 (<code>r2://</code>), S3 (<code>s3://</code>), GCS (<code>gs://</code>) or Azure Blob (<code>azblob://</code>) and names a bucket or container with an optional prefix. <code>name</code> is the bucket's name in this home: what a call creates is named <code>name</code>, and every other call takes it as <code>&lt;bucket&gt;</code>. The key's id is <code>--access-key</code>. Its secret is the option <code>secret_key</code>: the shell reads it from stdin with <code>--key-stdin</code> and takes it no other way; Node and Python pass it as the option. It is kept in the home's secret folder (0600), never answered, and the call log records its byte count only, as it does for the URL. It makes one listing before it records anything: <code>Unavailable</code> when the bucket cannot be reached or refuses the key. Its outcome is <code>connected</code>. Connected again under a taken name at the same URL (provider, bucket and prefix equal after parsing, with r2's account and <code>?jurisdiction=</code> and an endpoint's scheme and host; the host and r2's account are compared in lower case, an endpoint's default port (<code>:443</code>, <code>:80</code>) is left out, and slashes around the bucket and prefix do not count), it replaces the key: the same one listing proves the new key first, and on <code>Unavailable</code> nothing changes; then the secret is saved by one rename and the record's <code>access_key</code> in one record write, and every Store's link to the bucket stays (outcome <code>rotated</code>; the short form is a first connect's). A taken name at another URL is <code>Exists</code>, with the fix <code>layerfs backup disconnect &lt;name&gt;</code>; a new name works too",
       "today": [
         "backup.connect"
       ],
-      "help": "connect a bucket (r2, or an S3 endpoint) for Store backups",
+      "help": "connect a MinIO, R2, S3, GCS or Azure Blob bucket for Store backups",
       "cli": "layerfs backup connect <name> <url> --access-key K --key-stdin",
       "positionals": [
         {
@@ -84,7 +84,7 @@
         {
           "today": "--region",
           "now": "(dropped)",
-          "why": "r2 is always auto and an S3 endpoint keeps us-east-1, today's defaults; no other region in 2.0"
+          "why": "R2 uses auto and MinIO defaults to us-east-1. The s3:// URL accepts a region parameter."
         },
         {
           "today": "--part-size",

@@ -1,11 +1,11 @@
 //! The `backup` family (#533 step 11, H §7.3; call surface 2.0): buckets
-//! connected by name in `backup/<bucket>/record.json` (an r2 or S3-endpoint
+//! connected by name in `backup/<bucket>/record.json` (provider,
 //! bucket and prefix with its key's id; the secret in the home's secret
 //! folder), and one link per Store per bucket in the Store's record (O23).
 //! A backup is a snapshot on the Store's machine whose bytes go through the
 //! caller's process: machines never hold bucket keys. Objects are
 //! `<prefix>/<file>/store.sqlite` (whole or a manifest) plus its pieces.
-//! LayerFS never deletes a bucket object.
+//! Disconnecting leaves every remote object intact.
 //! This file connects and disconnects buckets and keeps the links; `list`,
 //! `create` and `restore` are in their own files.
 use super::record::{BucketConnect, BucketRecord};

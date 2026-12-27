@@ -10,7 +10,7 @@ license.workspace = true
 layerfs-protocol = { path = "../../../engine/crates/layerfs-protocol" }
 layerfs-home = { path = "../layerfs-home" }
 layerfs-machine = { path = "../layerfs-machine" }
-layerfs-store = { path = "../layerfs-store" }
+layerfs-store = { path = "../layerfs-store", default-features = false }
 layerfs-sandbox = { path = "../layerfs-sandbox" }
 layerfs-project = { path = "../../../engine/crates/layerfs-project" }
 layerfs-store-service = { path = "../../../engine/crates/layerfs-store-service" }
@@ -23,9 +23,7 @@ layerfs-history = { path = "../../../core/crates/layerfs-history" }
 layerfs-os = { path = "../../../engine/crates/layerfs-os" }
 
 [features]
-# https:// remotes: Cloudflare R2, MinIO behind TLS. Off by default; the
-# host's `layerfs` is built with it. A machine's worker needs none: see
-# layerfs-store's `tls`.
+default = ["tls"]
 tls = ["layerfs-store/tls"]
 # The machine calls (2.0, #533): host builds only. The guest worker is built
 # without it, so no machine adapter runs inside a machine.

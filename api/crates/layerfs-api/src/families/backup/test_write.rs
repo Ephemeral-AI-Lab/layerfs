@@ -1,6 +1,6 @@
 //! `backup.test_write <bucket>` (layerfs-project#227 §5): writes one small
 //! object to the bucket, reads it back and deletes it, so it changes the
-//! bucket (a versioned bucket keeps the object's versions). It is what
+//! bucket. It is what
 //! `backup doctor --full` did; the doctor itself writes nothing. One
 //! attempt: a write whose outcome is not known is reported, never resent.
 use crate::dispatch::table::Kind::Name;

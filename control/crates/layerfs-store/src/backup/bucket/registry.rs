@@ -34,17 +34,128 @@ pub fn store_object(store: &str) -> Result<String, String> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Provider {
     Minio(MinioSettings),
-    /// Cloudflare R2, over HTTPS (a build with the `tls` feature).
     R2(R2Settings),
+    S3(MinioSettings),
+    Gcs {
+        bucket: String,
+        prefix: String,
+        credentials: Credentials,
+    },
+    Azblob {
+        account: String,
+        container: String,
+        prefix: String,
+        credentials: Credentials,
+    },
 }
 
 impl Provider {
-    /// The provider's driver. Resolves credentials; sends nothing.
     pub fn driver(&self) -> Result<Box<dyn Driver>, RemoteError> {
-        Ok(match self {
-            Self::Minio(settings) => Box::new(s3::connect(settings)?),
-            Self::R2(settings) => Box::new(r2::connect(settings)?),
-        })
+        #[cfg(feature = "s3")]
+        {
+            Ok(Box::new(self.open()?))
+        }
+        #[cfg(not(feature = "s3"))]
+        {
+            Err(RemoteError::Unsupported(
+                "bucket access requires a host build".into(),
+            ))
+        }
+    }
+
+    #[cfg(feature = "s3")]
+    pub(crate) fn open(&self) -> Result<crate::backup::opendal::OpenDalDriver, RemoteError> {
+        use crate::backup::bucket::Limits;
+        #[cfg(any(feature = "gcs", feature = "azblob"))]
+        use crate::backup::providers::cloud;
+        #[cfg(any(feature = "gcs", feature = "azblob"))]
+        use std::time::Duration;
+        match self {
+            Self::Minio(settings) => s3::connect(settings),
+            Self::R2(settings) => r2::connect(settings),
+            Self::S3(settings) => {
+                let mut config = settings.config();
+                if config.endpoint.is_empty() {
+                    config.endpoint = format!("https://s3.{}.amazonaws.com", config.region);
+                }
+                config.limits = Limits {
+                    max_file: 5 << 40,
+                    max_request: 5 << 30,
+                    piece_size: 5 << 40,
+                };
+                config.connect()
+            }
+            #[cfg(feature = "gcs")]
+            Self::Gcs {
+                bucket,
+                prefix,
+                credentials,
+            } => {
+                cloud::validate_bucket(bucket, "gcs")?;
+                let builder = opendal_service_gcs::Gcs::default()
+                    .bucket(bucket)
+                    .root(prefix)
+                    .disable_config_load()
+                    .disable_vm_metadata()
+                    .token(credentials.checked()?.secret_key);
+                crate::backup::opendal::OpenDalDriver::new(
+                    builder,
+                    prefix,
+                    Limits {
+                        max_file: 5 << 40,
+                        max_request: 5 << 30,
+                        piece_size: 5 << 40,
+                    },
+                    DEFAULT_PART_SIZE,
+                    Duration::from_secs(10),
+                    Duration::from_secs(60),
+                )
+            }
+            #[cfg(not(feature = "gcs"))]
+            Self::Gcs { .. } => Err(RemoteError::Unsupported("GCS feature disabled".into())),
+            #[cfg(feature = "azblob")]
+            Self::Azblob {
+                account,
+                container,
+                prefix,
+                credentials,
+            } => {
+                use opendal_service_azblob::reqsign_azure_storage::StaticCredentialProvider;
+                cloud::validate_account(account)?;
+                cloud::validate_bucket(container, "azblob")?;
+                let key = credentials.checked()?;
+                if key.access_key != *account {
+                    return Err(RemoteError::Invalid(
+                        "Azure access key ID must be the account name".into(),
+                    ));
+                }
+                let builder = opendal_service_azblob::Azblob::default()
+                    .endpoint(&format!("https://{account}.blob.core.windows.net"))
+                    .container(container)
+                    .root(prefix)
+                    .account_name(account)
+                    .credential_provider(StaticCredentialProvider::new_shared_key(
+                        account,
+                        &key.secret_key,
+                    ));
+                crate::backup::opendal::OpenDalDriver::new(
+                    builder,
+                    prefix,
+                    Limits {
+                        max_file: 5 << 40,
+                        max_request: 4000 << 20,
+                        piece_size: 5 << 40,
+                    },
+                    DEFAULT_PART_SIZE,
+                    Duration::from_secs(10),
+                    Duration::from_secs(60),
+                )
+            }
+            #[cfg(not(feature = "azblob"))]
+            Self::Azblob { .. } => Err(RemoteError::Unsupported(
+                "Azure Blob feature disabled".into(),
+            )),
+        }
     }
 }
 
@@ -54,14 +165,32 @@ impl Provider {
         let text = |name: &str| record.get_text(name).unwrap_or("").to_owned();
         let part_size = DEFAULT_PART_SIZE;
         let provider = match record.get_text("provider") {
-            Some("minio") => Self::Minio(MinioSettings {
-                endpoint: text("endpoint"),
+            Some(provider @ ("minio" | "s3")) => {
+                let settings = MinioSettings {
+                    endpoint: text("endpoint"),
+                    bucket: text("bucket"),
+                    prefix: text("prefix"),
+                    region: record.get_text("region").unwrap_or("us-east-1").to_owned(),
+                    credentials,
+                    part_size,
+                };
+                if provider == "s3" {
+                    Self::S3(settings)
+                } else {
+                    Self::Minio(settings)
+                }
+            }
+            Some("gcs") => Self::Gcs {
                 bucket: text("bucket"),
                 prefix: text("prefix"),
-                region: record.get_text("region").unwrap_or("us-east-1").to_owned(),
                 credentials,
-                part_size,
-            }),
+            },
+            Some("azblob") => Self::Azblob {
+                account: text("account"),
+                container: text("bucket"),
+                prefix: text("prefix"),
+                credentials,
+            },
             Some("r2") => Self::R2(R2Settings {
                 account: text("account"),
                 jurisdiction: text("jurisdiction"),
@@ -76,21 +205,27 @@ impl Provider {
     }
 }
 
-/// The fields of a bucket record from `request`'s URL, by its scheme: r2 is
-/// always region `auto` and an S3 endpoint `us-east-1`; the piece size is
-/// the default.
+/// Parse provider-specific record fields from the requested bucket URL.
 pub fn record_of_url(request: &BucketConnect) -> Result<SdkValue, SdkRefusal> {
     let (name, url) = (request.name.as_str(), request.url.as_str());
     let key = SdkValue::text(&request.access_key);
     if let Some(rest) = url.strip_prefix("r2://") {
         return r2::url::record(name, rest, key);
     }
+    for (scheme, provider) in [("s3://", "s3"), ("gs://", "gcs"), ("azblob://", "azblob")] {
+        if let Some(rest) = url.strip_prefix(scheme) {
+            return crate::backup::providers::cloud::record(request, provider, rest);
+        }
+    }
     let scheme = if url.starts_with("http://") {
         "http://"
     } else if url.starts_with("https://") {
         "https://"
     } else {
-        return Err(refused("InvalidInput", "a bucket URL is r2://<account>/<bucket>/<prefix> or http(s)://<host>/<bucket>/<prefix>"));
+        return Err(refused(
+            "InvalidInput",
+            "expected a bucket URL with http, https, r2, s3, gs or azblob scheme",
+        ));
     };
     s3::url::record(name, scheme, &url[scheme.len()..], key)
 }

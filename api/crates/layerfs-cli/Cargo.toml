@@ -16,7 +16,7 @@ name = "layerfs"
 path = "src/main.rs"
 
 [features]
-default = ["machine"]
+default = ["machine", "tls"]
 # The machine calls run on a host. The guest bundle's `layerfs worker` is
 # built with --no-default-features, so no machine adapter runs in a machine.
 machine = ["layerfs-api/machine"]
@@ -27,11 +27,11 @@ tls = ["layerfs-api/tls"]
 store-fault = ["layerfs-store/store-fault"]
 
 [dependencies]
-layerfs-api = { path = "../layerfs-api" }
+layerfs-api = { path = "../layerfs-api", default-features = false }
 layerfs-protocol = { path = "../../../engine/crates/layerfs-protocol" }
 layerfs-home = { path = "../../../control/crates/layerfs-home" }
 layerfs-sandbox = { path = "../../../control/crates/layerfs-sandbox" }
-layerfs-store = { path = "../../../control/crates/layerfs-store" }
+layerfs-store = { path = "../../../control/crates/layerfs-store", default-features = false }
 layerfs-os = { path = "../../../engine/crates/layerfs-os" }
 
 [target.'cfg(unix)'.dependencies]

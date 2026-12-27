@@ -12,6 +12,8 @@ mod history;
 /// Test-only re-exports for unit checks that live outside product source.
 #[doc(hidden)]
 pub mod internals;
+#[cfg(feature = "object-store")]
+pub mod object_store;
 mod storage;
 pub mod upgrade;
 pub use backend::error::{outdated_store, upgradable_store};

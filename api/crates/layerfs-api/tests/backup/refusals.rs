@@ -361,7 +361,7 @@ fn a_second_create_of_a_store_is_busy() {
         b"the running create's snapshot"
     );
 
-    // once it ends, the next create goes on to the bucket
+    // Once the lock is released, the next create reaches the dead endpoint.
     drop(held);
     let next = call(
         &home,
@@ -369,9 +369,8 @@ fn a_second_create_of_a_store_is_busy() {
         &[("store", t("shop")), ("bucket", t("dead"))],
     )
     .unwrap_err();
-    assert_ne!(next.0, "Busy", "{next:?}");
-    // the backup was the Store's `op`; its failure dropped it and wrote
-    // what was tried to the link's `attempt`, which store.get reads
+    assert_eq!(next.0, "Failed", "{next:?}");
+    assert!(next.1.contains("remote unavailable"), "{next:?}");
     let record = read_record(&paths::store_record(&home, "shop"))
         .unwrap()
         .unwrap();

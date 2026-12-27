@@ -1,8 +1,9 @@
 //! Fault peer for diagnostic S3 requests; no real service or bucket is changed.
 #![allow(dead_code)]
 use layerfs_store::backup::bucket::Credentials;
+use layerfs_store::backup::opendal::OpenDalDriver;
 use layerfs_store::backup::providers::s3;
-use layerfs_store::backup::s3_api::{S3Client, S3Config, MIN_PART};
+use layerfs_store::backup::providers::s3::{S3Config, MIN_PART};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -12,7 +13,6 @@ use std::sync::{
 };
 use std::time::Duration;
 
-pub const TOKEN: &str = "0000000000000000000000000000000000000000000000000000000000000001";
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Mode {
     pub list_denied: bool,
@@ -20,7 +20,6 @@ pub struct Mode {
     pub region_failure: bool,
     pub stall_get: bool,
     pub get_stall: Option<Duration>,
-    pub versioning_denied: bool,
     pub unversioned: bool,
     pub put_denied: bool,
     pub unsupported_put: bool,
@@ -93,8 +92,8 @@ impl Server {
             thread: Some(thread),
         }
     }
-    pub fn client(&self) -> S3Client {
-        S3Client::new(self.config()).unwrap()
+    pub fn client(&self) -> OpenDalDriver {
+        self.config().connect().unwrap()
     }
     pub fn config(&self) -> S3Config {
         S3Config {
@@ -117,7 +116,10 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
-            thread.join().unwrap();
+            let finished = thread.join();
+            if !std::thread::panicking() {
+                finished.unwrap();
+            }
         }
     }
 }
@@ -145,9 +147,7 @@ fn serve(stream: &mut TcpStream, mode: Mode, state: &Mutex<State>) {
     }
     let length = headers
         .get("content-length")
-        .unwrap()
-        .parse::<usize>()
-        .unwrap();
+        .map_or(0, |s| s.parse::<usize>().unwrap());
     assert!(length < 4096);
     let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
@@ -162,7 +162,10 @@ fn serve(stream: &mut TcpStream, mode: Mode, state: &Mutex<State>) {
         headers: headers.clone(),
     });
     if target.contains("list-type=2") {
-        assert!(target.contains("prefix=saved%2Fprefix%2F"));
+        assert!(
+            target.replace("%2F", "/").contains("prefix=saved/prefix/"),
+            "{target}"
+        );
         assert!(target.contains("max-keys=1"));
         if mode.signature_failure {
             reply(stream,403,&[],b"<Error><Code>SignatureDoesNotMatch</Code><Message>mock-secret-key</Message></Error>");
@@ -181,26 +184,6 @@ fn serve(stream: &mut TcpStream, mode: Mode, state: &Mutex<State>) {
             );
         } else {
             reply(stream,200,&[],b"<ListBucketResult><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>");
-        }
-        return;
-    }
-    if target.contains("versioning=") {
-        if mode.versioning_denied {
-            reply(
-                stream,
-                403,
-                &[],
-                b"<Error><Code>AccessDenied</Code></Error>",
-            );
-        } else if mode.unversioned {
-            reply(stream, 200, &[], b"<VersioningConfiguration/>");
-        } else {
-            reply(
-                stream,
-                200,
-                &[],
-                b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>",
-            );
         }
         return;
     }
@@ -250,7 +233,11 @@ fn serve(stream: &mut TcpStream, mode: Mode, state: &Mutex<State>) {
             return;
         }
         if !mode.lost_put {
-            reply(stream, 200, &[("x-amz-version-id", "owned-v1")], b"");
+            if mode.unversioned {
+                reply(stream, 200, &[], b"");
+            } else {
+                reply(stream, 200, &[("x-amz-version-id", "owned-v1")], b"");
+            }
         }
         return;
     }
@@ -269,19 +256,19 @@ fn serve(stream: &mut TcpStream, mode: Mode, state: &Mutex<State>) {
             std::thread::sleep(mode.get_stall.unwrap_or(Duration::from_millis(600)));
             return;
         }
-        reply(
-            stream,
-            200,
-            &[
-                ("x-amz-version-id", "owned-v1"),
-                ("x-amz-meta-layerfs-doctor", &state.token),
-            ],
-            &body,
-        );
+        let mut headers = vec![("x-amz-meta-layerfs-doctor", state.token.as_str())];
+        if !mode.unversioned {
+            headers.push(("x-amz-version-id", "owned-v1"));
+        }
+        reply(stream, 200, &headers, &body);
         return;
     }
     assert_eq!(method, "DELETE");
-    assert!(target.ends_with("versionId=owned-v1"));
+    if mode.unversioned {
+        assert!(!target.contains('?'));
+    } else {
+        assert!(target.ends_with("versionId=owned-v1"), "{target}");
+    }
     if mode.replace_before_delete {
         state.versions.insert(
             "replacement-v2".into(),
@@ -308,7 +295,7 @@ fn serve(stream: &mut TcpStream, mode: Mode, state: &Mutex<State>) {
         return;
     }
     if !mode.lost_delete {
-        reply(stream, 204, &[("x-amz-version-id", "owned-v1")], b"");
+        reply(stream, 204, &[], b"");
     }
 }
 fn reply(stream: &mut TcpStream, status: u16, headers: &[(&str, &str)], body: &[u8]) {

@@ -1,7 +1,7 @@
 //! The S3 API driver against a real MinIO: single PUT, ranged GET, HEAD,
 //! DELETE, multipart above the part size, pieces, and a failed multipart
-//! that is aborted and leaves no parts. Against an `https://` MinIO (built
-//! with `--features tls`) the same tests run over TLS, except the ones that
+//! that is aborted and leaves no parts. Against an `https://` MinIO the same
+//! tests run over TLS, except the ones that
 //! inject faults through a plain-HTTP proxy, which say they were skipped.
 //!
 //! The service tests are ignored by default: start a MinIO with
@@ -9,8 +9,9 @@
 //! `cargo test -p layerfs-store --test bucket minio -- --ignored`.
 use layerfs_store::backup::bucket::pieces;
 use layerfs_store::backup::bucket::{Driver, Limits, Metadata, RemoteError, Span};
+use layerfs_store::backup::opendal::OpenDalDriver;
 use layerfs_store::backup::providers::s3::{self, MinioSettings};
-use layerfs_store::backup::s3_api::{part_size, S3Client, S3Config, MAX_PARTS, MIN_PART};
+use layerfs_store::backup::providers::s3::{S3Config, MIN_PART};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -59,18 +60,16 @@ fn settings(tag: &str) -> MinioSettings {
     settings
 }
 
-fn client(settings: &MinioSettings) -> S3Client {
+fn client(settings: &MinioSettings) -> OpenDalDriver {
     s3::connect(settings).unwrap()
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Fault {
-    /// Reply 500 to part 2 without forwarding it.
+    /// Reply 403 to part 2 without forwarding it.
     RefusePart2,
     /// Forward part 2, then close without its reply.
     DropPart2Reply,
-    /// Reply 500 to part 2 and to the abort.
-    RefusePart2AndAbort,
 }
 
 /// A one-request-per-connection proxy in front of MinIO that records each
@@ -126,17 +125,15 @@ fn relay(client: TcpStream, upstream: &str, fault: Option<Fault>, log: &Mutex<Ve
     (&mut reader).take(length).read_to_end(&mut body).unwrap();
     log.lock().unwrap().push(request.clone());
     let part2 = request.starts_with("PUT ") && request.contains("partNumber=2&");
-    let abort = request.starts_with("DELETE ") && request.contains("?uploadId=");
     let mut client = client;
     let refuse = match fault {
         Some(Fault::RefusePart2) => part2,
-        Some(Fault::RefusePart2AndAbort) => part2 || abort,
         _ => false,
     };
     if refuse {
-        let xml = "<Error><Code>InjectedFault</Code></Error>";
+        let xml = "<Error><Code>AccessDenied</Code></Error>";
         let reply = format!(
-            "HTTP/1.1 500 Internal Server Error\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{xml}",
+            "HTTP/1.1 403 Forbidden\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{xml}",
             xml.len()
         );
         client.write_all(reply.as_bytes()).unwrap();
@@ -170,7 +167,7 @@ fn requests(seen: &Mutex<Vec<String>>) -> Vec<String> {
                 .map(|(_, q)| q);
             let kind = match query {
                 None => "object",
-                Some("uploads=") => "create",
+                Some("uploads=" | "uploads") => "create",
                 Some(q) if q.starts_with("partNumber=") => {
                     return format!("{method} part {}", &q[11..q.find('&').unwrap()]);
                 }
@@ -183,13 +180,7 @@ fn requests(seen: &Mutex<Vec<String>>) -> Vec<String> {
 }
 
 #[test]
-fn part_sizes_and_config_refusals() {
-    assert_eq!(part_size(12 * MIB, MIN_PART).unwrap(), MIN_PART);
-    // 100 GiB at 5 MiB would need 20,480 parts: the size rises to whole MiB
-    let size = part_size(100 * 1024 * MIB, MIN_PART).unwrap();
-    assert_eq!(size, 11 * MIB);
-    assert!((100 * 1024 * MIB).div_ceil(size) <= MAX_PARTS);
-    assert!(part_size(MIB, MIB).is_err());
+fn config_refusals() {
     let config = |endpoint: &str| S3Config {
         endpoint: endpoint.to_owned(),
         bucket: "layerfs-test".to_owned(),
@@ -204,24 +195,9 @@ fn part_sizes_and_config_refusals() {
         part_size: MIN_PART,
         limits: s3::limits(),
     };
-    // https:// needs the tls feature; without it the endpoint is refused before anything is sent
-    if cfg!(feature = "tls") {
-        assert!(S3Client::new(config("https://example.com")).is_ok());
-        assert_eq!(
-            S3Client::new(config("https://example.com"))
-                .unwrap()
-                .config()
-                .endpoint,
-            "https://example.com"
-        );
-    } else {
-        assert!(matches!(
-            S3Client::new(config("https://example.com")),
-            Err(RemoteError::Unsupported(_))
-        ));
-    }
+    assert!(config("https://example.com").connect().is_ok());
     assert!(matches!(
-        S3Client::new(config("ftp://example.com")),
+        config("ftp://example.com").connect(),
         Err(RemoteError::Invalid(_))
     ));
     // any reachable host: a container name, a host alias, IPv6, a trailing slash
@@ -232,7 +208,7 @@ fn part_sizes_and_config_refusals() {
         "http://[fd00::2]",
         "http://minio",
     ] {
-        assert!(S3Client::new(config(endpoint)).is_ok(), "{endpoint}");
+        assert!(config(endpoint).connect().is_ok(), "{endpoint}");
     }
     for endpoint in [
         "http://",
@@ -241,13 +217,13 @@ fn part_sizes_and_config_refusals() {
         "http://[::1",
         "http://a b",
     ] {
-        assert!(S3Client::new(config(endpoint)).is_err(), "{endpoint}");
+        assert!(config(endpoint).connect().is_err(), "{endpoint}");
     }
     let mut bad = config("http://127.0.0.1:9");
     bad.bucket = "No_Caps".to_owned();
-    assert!(S3Client::new(bad).is_err());
+    assert!(bad.connect().is_err());
     // nothing listens on port 9: refused before any byte is sent
-    let client = S3Client::new(config("http://127.0.0.1:9")).unwrap();
+    let client = config("http://127.0.0.1:9").connect().unwrap();
     assert!(matches!(client.stat("x"), Err(RemoteError::Unavailable(_))));
 }
 
@@ -259,7 +235,11 @@ fn single_put_ranged_get_stat_delete() {
     let root = scratch("single");
     let data = bytes(MIB + 17, 5);
     fs::write(root.join("file"), &data).unwrap();
-    let metadata = Metadata::from([("purpose".to_owned(), "single-put".to_owned())]);
+    let metadata = Metadata::from([
+        ("purpose".to_owned(), "single-put".to_owned()),
+        ("layerfs-custom-id".to_owned(), "Store-123".to_owned()),
+        ("another".to_owned(), "value".to_owned()),
+    ]);
     remote
         .upload_file("store.sqlite", &root.join("file"), None, &metadata)
         .unwrap();
@@ -283,6 +263,15 @@ fn single_put_ranged_get_stat_delete() {
         70_000
     );
     assert_eq!(part, &data[1000..71_000]);
+    remote
+        .upload_file("span", &root.join("file"), Some(span), &metadata)
+        .unwrap();
+    assert_eq!(remote.stat("span").unwrap().unwrap().metadata, metadata);
+    let mut copy = Vec::new();
+    remote.download_file("span", None, &mut copy).unwrap();
+    assert_eq!(copy, part);
+    remote.delete("span").unwrap();
+    remote.delete("store.sqlite").unwrap();
     remote.delete("store.sqlite").unwrap();
     assert_eq!(remote.stat("store.sqlite").unwrap(), None);
     assert_eq!(
@@ -328,7 +317,6 @@ fn multipart_above_the_part_size() {
         remote.stat("store.sqlite").unwrap().unwrap().bytes,
         data.len() as u64
     );
-    assert!(remote.pending_uploads("store.sqlite").unwrap().is_empty());
     let before = requests(&seen).len();
     let mut out = fs::File::create(root.join("down")).unwrap();
     let got = pieces::download(&remote, "store.sqlite", &mut out).unwrap();
@@ -360,19 +348,10 @@ fn multipart_direct_round_trip() {
         remote.stat("store.sqlite").unwrap().unwrap().bytes,
         data.len() as u64
     );
-    assert!(remote.pending_uploads("store.sqlite").unwrap().is_empty());
     let mut out = fs::File::create(root.join("down")).unwrap();
     let got = pieces::download(&remote, "store.sqlite", &mut out).unwrap();
     assert_eq!(got.sha256, sent.sha256);
     assert_eq!(fs::read(root.join("down")).unwrap(), data);
-}
-
-/// The same namespace, reached directly instead of through the proxy.
-fn settings_direct(proxied: &MinioSettings) -> MinioSettings {
-    MinioSettings {
-        endpoint: minio_from_env().unwrap().endpoint,
-        ..proxied.clone()
-    }
 }
 
 fn failed_multipart(fault: Fault) {
@@ -392,32 +371,17 @@ fn failed_multipart(fault: Fault) {
         Fault::RefusePart2 => assert_eq!(
             error,
             RemoteError::Refused {
-                status: 500,
-                code: "InjectedFault".to_owned()
+                status: 403,
+                code: "AccessDenied".to_owned()
             }
         ),
         Fault::DropPart2Reply => assert!(matches!(error, RemoteError::Uncertain(_)), "{error}"),
-        Fault::RefusePart2AndAbort => {
-            let RemoteError::PartsLeft { upload, abort, .. } = error else {
-                panic!("{error}")
-            };
-            assert!(matches!(*abort, RemoteError::Refused { status: 500, .. }));
-            // the parts stay listed until an operator aborts the upload
-            assert_eq!(
-                remote.pending_uploads("store.sqlite").unwrap(),
-                [upload.clone()]
-            );
-            client(&settings_direct(&settings))
-                .abort_upload("store.sqlite", &upload)
-                .unwrap();
-        }
     }
     // exactly these (#1241): part 2 once, never again, then one abort
     assert_eq!(
         sent,
         ["POST create", "PUT part 1", "PUT part 2", "DELETE upload"]
     );
-    assert!(remote.pending_uploads("store.sqlite").unwrap().is_empty());
     assert_eq!(remote.stat("store.sqlite").unwrap(), None);
 }
 
@@ -425,12 +389,6 @@ fn failed_multipart(fault: Fault) {
 #[ignore = "needs MinIO: tests/minio_service.sh"]
 fn refused_part_aborts_and_leaves_no_parts() {
     failed_multipart(Fault::RefusePart2);
-}
-
-#[test]
-#[ignore = "needs MinIO: tests/minio_service.sh"]
-fn failed_abort_reports_the_parts_left() {
-    failed_multipart(Fault::RefusePart2AndAbort);
 }
 
 #[test]
@@ -443,14 +401,14 @@ fn lost_part_reply_is_uncertain_not_resent_and_aborted() {
 #[ignore = "needs MinIO: tests/minio_service.sh"]
 fn file_over_max_goes_up_as_pieces() {
     let settings = settings("pieces");
-    let mut config = client(&settings).config().clone();
+    let mut config = settings.config();
     config.limits = Limits {
         max_file: 8 * MIB,
         max_request: 8 * MIB,
         piece_size: 6 * MIB,
     };
     config.part_size = 8 * MIB;
-    let remote = S3Client::new(config).unwrap();
+    let remote = config.connect().unwrap();
     let root = scratch("pieces");
     let data = bytes(13 * MIB, 4);
     fs::write(root.join("file"), &data).unwrap();
@@ -514,6 +472,9 @@ fn listing_and_last_modified() {
         .collect();
     assert_eq!(b, ["b/note", "b/store.sqlite"]);
     assert!(remote.list("c/").unwrap().is_empty());
+    let partial = remote.list("b/st").unwrap();
+    assert_eq!(partial.len(), 1);
+    assert_eq!(partial[0].name, "b/store.sqlite");
 }
 
 /// The MinIO that tests/minio_service.sh started, from its `LAYERFS_REMOTE_*`

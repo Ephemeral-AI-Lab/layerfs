@@ -9,10 +9,10 @@ license.workspace = true
 [dependencies]
 layerfs-protocol = { path = "../../../engine/crates/layerfs-protocol" }
 # The management library every call runs in (#536).
-layerfs-inspect = { path = "../../../control/crates/layerfs-inspect" }
+layerfs-inspect = { path = "../../../control/crates/layerfs-inspect", default-features = false }
 layerfs-home = { path = "../../../control/crates/layerfs-home" }
 layerfs-machine = { path = "../../../control/crates/layerfs-machine" }
-layerfs-store = { path = "../../../control/crates/layerfs-store" }
+layerfs-store = { path = "../../../control/crates/layerfs-store", default-features = false }
 # Also the permanent platform restrictions the call machinery checks before
 # any effect (`calls/platform_policy.rs`), in every build (layerfs-project#107).
 layerfs-sandbox = { path = "../../../control/crates/layerfs-sandbox" }
@@ -30,9 +30,7 @@ libc = "=0.2.189"
 # (layerfs-project#177, #179 E): `worker::fault` and the host worker's write
 # faults in layerfs-store. Never a default feature; the boundary guard checks.
 worker-fault = ["layerfs-store/worker-fault"]
-# https:// remotes: Cloudflare R2, MinIO behind TLS. Off by default; the
-# host's `layerfs` is built with it. A machine's worker needs none: see
-# layerfs-store's `tls`.
+default = ["tls"]
 tls = ["layerfs-inspect/tls"]
 # The machine calls (2.0, #533): host builds only. The guest worker is built
 # without it, so no machine adapter runs inside a machine.

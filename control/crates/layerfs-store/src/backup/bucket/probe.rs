@@ -1,14 +1,9 @@
-//! One signed request to a bucket (layerfs-project#227 §2.3; from
-//! `layerfs-inspect` `home/bucket.rs`, its record, key and listing
-//! checks): the facts the doctor's bucket probe maps to `bucket.reach` and
-//! `bucket.credentials`. [`probe`] reads the bucket's record and its key
-//! from the home and sends one authenticated ListObjectsV2 page
-//! (`max-keys=1`) under the saved prefix, once, within the caller's
-//! deadline. Nothing is written, in the home or the bucket; the write test
-//! is [`super::write_test`].
+//! One authenticated listing under the saved prefix within an absolute deadline.
+#[cfg(feature = "s3")]
 use super::record::BucketRecord;
 use super::RemoteError;
-use crate::backup::s3_api::S3Client;
+#[cfg(feature = "s3")]
+use crate::backup::opendal::OpenDalDriver;
 use layerfs_home::reply::outcome::refused;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
@@ -19,7 +14,7 @@ use std::time::Instant;
 pub enum Unsent {
     /// The bucket's record cannot make a request: `cause` is a word
     /// (`record_missing`, `record_unreadable`, `version`, `identity`,
-    /// `unsupported_provider`, `tls_unavailable`, `client_not_validated`).
+    /// `unsupported_provider`, `client_not_validated`).
     Record {
         /// The cause word.
         cause: &'static str,
@@ -78,7 +73,8 @@ fn record_fault(cause: &'static str, message: &str) -> Unsent {
 
 /// Bucket `name`'s diagnostic client, from its saved record and the key
 /// the home keeps; sends nothing.
-pub fn client(home: &Path, name: &str) -> Result<S3Client, Unsent> {
+#[cfg(feature = "s3")]
+pub(super) fn client(home: &Path, name: &str) -> Result<OpenDalDriver, Unsent> {
     let record = match BucketRecord::of(home, name) {
         Ok(record) => record,
         Err(refusal) if refusal.code == "NotFound" => {
@@ -107,41 +103,50 @@ pub fn client(home: &Path, name: &str) -> Result<S3Client, Unsent> {
             "the bucket's record names another bucket",
         ));
     }
-    if !matches!(fields.get_text("provider"), Some("r2" | "minio")) {
-        return Err(record_fault(
-            "unsupported_provider",
-            "the bucket's record names no supported S3-compatible provider (r2, minio)",
-        ));
-    }
-    let https = fields.get_text("provider") == Some("r2")
-        || (fields.get_text("endpoint")).is_some_and(|endpoint| endpoint.starts_with("https://"));
-    if !cfg!(feature = "tls") && https {
-        return Err(record_fault(
-            "tls_unavailable",
-            "the bucket needs TLS, which this build lacks; no request was sent",
-        ));
+    if !matches!(
+        fields.get_text("provider"),
+        Some("r2" | "minio" | "s3" | "azblob" | "gcs")
+    ) {
+        return Err(unsupported());
     }
     let credentials = record.credentials(home).map_err(Unsent::Key)?;
-    match record.diagnostic_client(credentials) {
-        Ok(client) => Ok(client.with_diagnostic_resolver(layerfs_os::network::resolve_all_within)),
-        Err(_) => Err(record_fault(
+    let provider =
+        super::registry::Provider::from_record(fields, credentials).map_err(|_| unsupported())?;
+    provider.open().map_err(|err| match err {
+        RemoteError::Unsupported(_) => unsupported(),
+        _ => record_fault(
             "client_not_validated",
-            "the bucket's saved endpoint, bucket, prefix, region or key could not be validated",
-        )),
-    }
+            "the bucket's saved settings or key could not be validated",
+        ),
+    })
+}
+
+pub(super) fn unsupported() -> Unsent {
+    record_fault(
+        "unsupported_provider",
+        "this build does not support the saved bucket provider",
+    )
 }
 
 /// One probe of bucket `name`: its client, then one signed listing page
 /// within `until`. Sent once; a lost answer is [`RemoteError::Uncertain`],
 /// never resent.
 pub fn probe(home: &Path, name: &str, until: Instant) -> Reach {
-    let client = match client(home, name) {
-        Ok(client) => client,
-        Err(unsent) => return Reach::Unsent(unsent),
-    };
-    match client.diagnostic_list(until) {
-        Ok(()) => Reach::Answered,
-        Err(error) => Reach::Failed(error),
+    #[cfg(not(feature = "s3"))]
+    {
+        let _ = (home, name, until);
+        Reach::Unsent(unsupported())
+    }
+    #[cfg(feature = "s3")]
+    {
+        let client = match client(home, name) {
+            Ok(client) => client,
+            Err(unsent) => return Reach::Unsent(unsent),
+        };
+        match client.diagnostic_list(until) {
+            Ok(()) => Reach::Answered,
+            Err(error) => Reach::Failed(error),
+        }
     }
 }
 
@@ -158,7 +163,7 @@ pub fn credentials_refused(error: &RemoteError) -> bool {
 
 /// The S3 error codes shown as evidence; any other is left out, so a
 /// provider's error body is never echoed.
-const KNOWN: [&str; 14] = [
+pub(crate) const KNOWN: [&str; 14] = [
     "AccessDenied",
     "SignatureDoesNotMatch",
     "InvalidAccessKeyId",
@@ -179,6 +184,7 @@ const KNOWN: [&str; 14] = [
 /// s3_code }`, words and numbers only (no message, body or secret).
 pub fn evidence(error: &RemoteError) -> SdkValue {
     let (cause, status) = match error {
+        RemoteError::Missing => ("missing", SdkValue::Int(404)),
         RemoteError::Refused { status, .. } => ("refused", SdkValue::Int(i64::from(*status))),
         RemoteError::Unavailable(_) => ("unavailable_before_send", SdkValue::Null),
         RemoteError::Cancelled => ("cancelled", SdkValue::Null),
@@ -188,9 +194,7 @@ pub fn evidence(error: &RemoteError) -> SdkValue {
         _ => ("invalid_or_local", SdkValue::Null),
     };
     let phase = match error {
-        RemoteError::Unavailable(why) if why.starts_with("DNS:") => "dns",
-        RemoteError::Unavailable(why) if why.starts_with("TCP:") => "tcp",
-        RemoteError::Unavailable(why) if why.starts_with("TLS") => "tls",
+        RemoteError::Missing => "http_response",
         RemoteError::Unavailable(_) => "connection_before_send",
         RemoteError::Uncertain(_) => "exchange_after_send",
         RemoteError::Cancelled => "before_send",
