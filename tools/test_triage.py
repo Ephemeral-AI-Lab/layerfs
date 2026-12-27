@@ -438,5 +438,262 @@ class PlanTests(unittest.TestCase):
         self.assertIn("proposed label `api` is not a label of this repository", steps["problems"])
 
 
+
+NOW = triage.datetime(2026, 12, 27, 12, 0, tzinfo=triage.timezone.utc)
+
+
+def ago(hours):
+    return (NOW - triage.timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class FakeGitHub:
+    """Just enough of `gh api` for claims: one pull request, its comments and events."""
+
+    def __init__(self, assignees=(), comments=(), events=(), pr=True, state="open", permissions=None, pulls=None):
+        self.item = {"state": state, "assignees": [{"login": name} for name in assignees]}
+        if pr:
+            self.item["pull_request"] = {}
+        self.comments = [dict(c) for c in comments]
+        self.events = list(events)
+        self.permissions = permissions or {}
+        self.pulls = pulls or []
+        self.by_number = {}
+        self.writes = []
+        self.trigger = None
+
+    def __call__(self, *words, data=None):
+        method = words[1] if words[0] == "-X" else "GET"
+        path = words[-1].split("?")[0]
+        if method != "GET":
+            self.writes.append((method, path, data))
+            if method == "PATCH" and path.endswith("/issues/7") or (method == "PATCH" and "/issues/" in path and "comments" not in path):
+                self.item["assignees"] = [{"login": n} for n in data["assignees"]]
+            return {}
+        if path.startswith("repos/o/r/issues/comments/"):
+            return self.trigger
+        if "/collaborators/" in path:
+            login = path.split("/")[-2]
+            if login not in self.permissions:
+                raise evidence.Refused(f"gh api {path}: gh: Not Found (HTTP 404)")
+            return {"permission": self.permissions[login]}
+        if path == "repos/o/r/pulls":
+            return [self.pulls]
+        parts = path.split("/")
+        number = int(parts[4])
+        target = self.by_number.get(number, self)
+        if parts[-1] == "events":
+            return [target.events]
+        if parts[-1] == "comments":
+            return [target.comments]
+        return target.item
+
+
+def comment(cid, login, body, hours=0, association="MEMBER"):
+    return {
+        "id": cid,
+        "user": {"login": login},
+        "author_association": association,
+        "body": body,
+        "created_at": ago(hours),
+        "issue_url": "https://api.github.com/repos/o/r/issues/7",
+    }
+
+
+def assigned(login, hours):
+    return {"event": "assigned", "assignee": {"login": login}, "created_at": ago(hours)}
+
+
+class ClaimTests(unittest.TestCase):
+    def run_claim(self, fake, body="/claim", login="bob", association="MEMBER", dry_run=False, owners=("yifanxuaaa",)):
+        fake.trigger = comment(99, login, body, association=association)
+        out = io.StringIO()
+        with mock.patch.object(triage, "gh", side_effect=fake), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = triage.claim("o/r", 99, set(owners), dry_run, NOW)
+        return code, out.getvalue()
+
+    def test_claim_on_an_unassigned_pull_request_assigns_the_commenter(self):
+        fake = FakeGitHub()
+        code, _ = self.run_claim(fake)
+        self.assertEqual(code, 0)
+        self.assertEqual(fake.writes, [("PATCH", "repos/o/r/issues/7", {"assignees": ["bob"]})])
+
+    def test_claim_by_the_current_holder_is_idempotent(self):
+        fake = FakeGitHub(assignees=["bob"], events=[assigned("bob", 1)])
+        self.assertEqual(self.run_claim(fake, body="  /claim please")[0], 0)
+        self.assertEqual(fake.writes, [])
+
+    def test_claim_is_blocked_by_a_fresh_claim_and_replies_once(self):
+        fake = FakeGitHub(assignees=["alice"], events=[assigned("alice", 3)])
+        code, out = self.run_claim(fake)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(fake.writes), 1)
+        method, path, data = fake.writes[0]
+        self.assertEqual((method, path), ("POST", "repos/o/r/issues/7/comments"))
+        self.assertTrue(data["body"].startswith(triage.CLAIM_MARKER))
+        self.assertIn("@alice", data["body"])
+        self.assertIn(ago(3), data["body"])
+        self.assertIn("refused", out)
+        # the same refusal again edits nothing new
+        fake.comments.append({"id": 5, "body": data["body"], "created_at": ago(0)})
+        fake.writes.clear()
+        self.run_claim(fake)
+        self.assertEqual(fake.writes, [])
+
+    def test_claim_takes_over_a_claim_stale_for_two_days(self):
+        fake = FakeGitHub(assignees=["alice"], events=[assigned("alice", 48)])
+        self.run_claim(fake)
+        self.assertEqual(fake.writes, [("PATCH", "repos/o/r/issues/7", {"assignees": ["bob"]})])
+        fresh = FakeGitHub(assignees=["alice"], events=[assigned("alice", 47.9)])
+        self.run_claim(fresh)
+        self.assertEqual([w[0] for w in fresh.writes], ["POST"])
+
+    def test_an_old_claim_with_progress_is_not_taken_over(self):
+        for progress in (
+            comment(1, "alice", "still running the sandbox", hours=2),
+            comment(2, "carol", "Review record for abc", hours=2),
+        ):
+            with self.subTest(progress=progress["body"]):
+                fake = FakeGitHub(assignees=["alice"], events=[assigned("alice", 60)], comments=[progress])
+                self.run_claim(fake)
+                self.assertEqual([w[0] for w in fake.writes], ["POST"])
+        # progress before the claim began does not count
+        old = FakeGitHub(assignees=["alice"], events=[assigned("alice", 60)], comments=[comment(3, "alice", "earlier", hours=61)])
+        self.run_claim(old)
+        self.assertEqual(old.writes, [("PATCH", "repos/o/r/issues/7", {"assignees": ["bob"]})])
+        # the bot's own refusal names `Review record` but is not progress
+        bot = FakeGitHub(
+            assignees=["alice"],
+            events=[assigned("alice", 60)],
+            comments=[comment(4, "github-actions[bot]", triage.CLAIM_MARKER + "\n\nno `Review record`", hours=1)],
+        )
+        self.run_claim(bot)
+        self.assertEqual([w[1] for w in bot.writes], ["repos/o/r/issues/7"])
+
+    def test_a_claim_held_by_an_owner_is_never_taken_over(self):
+        fake = FakeGitHub(assignees=["yifanxuaaa"], events=[assigned("yifanxuaaa", 200)])
+        self.run_claim(fake)
+        self.assertEqual([w[0] for w in fake.writes], ["POST"])
+        self.assertIn("owner confirmation", fake.writes[0][2]["body"])
+
+    def test_claim_by_a_non_maintainer_is_ignored(self):
+        fake = FakeGitHub()
+        code, out = self.run_claim(fake, login="mallory", association="NONE")
+        self.assertEqual((code, fake.writes), (0, []))
+        self.assertIn("not a maintainer", out)
+        # a contributor with write access counts
+        writer = FakeGitHub(permissions={"dana": "write"})
+        self.run_claim(writer, login="dana", association="CONTRIBUTOR")
+        self.assertEqual(writer.writes, [("PATCH", "repos/o/r/issues/7", {"assignees": ["dana"]})])
+        reader = FakeGitHub(permissions={"erin": "read"})
+        self.run_claim(reader, login="erin", association="CONTRIBUTOR")
+        self.assertEqual(reader.writes, [])
+        # an owner counts by login whatever the association
+        owner = FakeGitHub()
+        self.run_claim(owner, login="yifanxuaaa", association="CONTRIBUTOR")
+        self.assertEqual(owner.writes, [("PATCH", "repos/o/r/issues/7", {"assignees": ["yifanxuaaa"]})])
+
+    def test_unclaim_removes_only_the_commenter(self):
+        fake = FakeGitHub(assignees=["bob", "alice"])
+        self.run_claim(fake, body="/unclaim")
+        self.assertEqual(fake.writes, [("DELETE", "repos/o/r/issues/7/assignees", {"assignees": ["bob"]})])
+        other = FakeGitHub(assignees=["alice"])
+        self.run_claim(other, body="/unclaim")
+        self.assertEqual(other.writes, [])
+        stranger = FakeGitHub(assignees=["mallory"])
+        self.run_claim(stranger, body="/unclaim", login="mallory", association="NONE")
+        self.assertEqual(stranger.writes, [])
+
+    def test_closed_pull_requests_issues_and_other_comments_are_left_alone(self):
+        for fake in (FakeGitHub(state="closed"), FakeGitHub(pr=False)):
+            self.assertEqual(self.run_claim(fake)[0], 0)
+            self.assertEqual(fake.writes, [])
+        fake = FakeGitHub()
+        self.run_claim(fake, body="/claimfoo")
+        self.assertEqual(fake.writes, [])
+        self.assertEqual(triage.claim_command("/unclaim\n"), "unclaim")
+        self.assertIsNone(triage.claim_command("please /claim"))
+
+    def test_dry_run_changes_nothing(self):
+        fake = FakeGitHub()
+        self.run_claim(fake, dry_run=True)
+        blocked = FakeGitHub(assignees=["alice"], events=[assigned("alice", 1)])
+        self.run_claim(blocked, dry_run=True)
+        held = FakeGitHub(assignees=["bob"])
+        self.run_claim(held, body="/unclaim", dry_run=True)
+        self.assertEqual((fake.writes, blocked.writes, held.writes), ([], [], []))
+
+    def test_the_command_line_takes_a_claim_comment(self):
+        fake = FakeGitHub()
+        fake.trigger = comment(99, "bob", "/claim")
+        with mock.patch.object(triage, "gh", side_effect=fake), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(triage.main(["--repo", "o/r", "--claim-comment", "99"]), 0)
+        self.assertEqual(fake.writes[0][2], {"assignees": ["bob"]})
+        with self.assertRaises(SystemExit):
+            triage.main(["--repo", "o/r", "--claim-comment", "99", "--number", "7"])
+
+
+class ReleaseStaleClaimTests(unittest.TestCase):
+    def pull(self, number, assignees):
+        return {"number": number, "assignees": [{"login": n} for n in assignees]}
+
+    def release(self, fake, dry_run=False, owners=("yifanxuaaa",)):
+        out = io.StringIO()
+        with mock.patch.object(triage, "gh", side_effect=fake), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = triage.release_stale_claims("o/r", 2880, set(owners), dry_run, NOW)
+        return code, out.getvalue()
+
+    def repo(self, cases):
+        pulls = [self.pull(n, a) for n, a, _, _ in cases]
+        fake = FakeGitHub(pulls=pulls)
+        for n, a, events, comments in cases:
+            one = FakeGitHub(assignees=a, events=events, comments=comments)
+            fake.by_number[n] = one
+        return fake
+
+    def test_releases_only_stale_claims_without_progress_and_not_owner_handoffs(self):
+        fake = self.repo([
+            (1, ["alice"], [assigned("alice", 49)], []),
+            (2, ["alice"], [assigned("alice", 10)], []),
+            (3, ["alice"], [assigned("alice", 72)], [comment(1, "alice", "progress", hours=1)]),
+            (4, ["alice"], [assigned("alice", 72)], [comment(2, "bob", "Review record", hours=1)]),
+            (5, ["yifanxuaaa"], [assigned("yifanxuaaa", 500)], []),
+            (6, [], [], []),
+            (7, ["alice", "bob"], [assigned("alice", 90), assigned("bob", 80)], []),
+        ])
+        code, out = self.release(fake)
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            fake.writes,
+            [
+                ("DELETE", "repos/o/r/issues/1/assignees", {"assignees": ["alice"]}),
+                ("DELETE", "repos/o/r/issues/7/assignees", {"assignees": ["alice", "bob"]}),
+            ],
+        )
+        self.assertIn("6 of 7 open pull requests have assignees", out)
+        self.assertIn("#5: assigned to an owner", out)
+
+    def test_dry_run_reports_but_releases_nothing(self):
+        fake = self.repo([(1, ["alice"], [assigned("alice", 49)], [])])
+        code, out = self.release(fake, dry_run=True)
+        self.assertEqual((code, fake.writes), (0, []))
+        self.assertIn("would release", out)
+
+    def test_no_assigned_event_keeps_the_claim(self):
+        fake = self.repo([(1, ["alice"], [], [])])
+        self.release(fake)
+        self.assertEqual(fake.writes, [])
+
+    def test_the_command_line_releases_stale_claims(self):
+        fake = self.repo([(1, ["alice"], [assigned("alice", 49)], [])])
+        with (
+            mock.patch.object(triage, "gh", side_effect=fake),
+            mock.patch.object(triage, "datetime", wraps=triage.datetime) as clock,
+            mock.patch.dict("os.environ", {"LAYERFS_P0_OWNERS": "yifanxuaaa"}),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            clock.now.return_value = NOW
+            self.assertEqual(triage.main(["--repo", "o/r", "--release-stale-claims", "2880"]), 0)
+        self.assertEqual(len(fake.writes), 1)
+
 if __name__ == "__main__":
     unittest.main()
