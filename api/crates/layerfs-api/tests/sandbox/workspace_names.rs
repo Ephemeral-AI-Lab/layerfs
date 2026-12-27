@@ -187,6 +187,62 @@ fn a_mount_without_a_name_takes_its_branch_s_made_valid() {
     std::fs::remove_dir_all(&home).unwrap();
 }
 
+/// A taken Workspace name of 63 bytes, the longest (#1653): the `fix`
+/// offers one of at most 63 bytes, which gets past the name check.
+#[test]
+fn a_taken_name_of_63_bytes_is_offered_a_valid_one() {
+    let _daemon = crate::stand_in_daemon();
+    let home = home_with_a_named_workspace("longest");
+    let long = "w".repeat(63);
+    write_record(
+        &paths::workspace_dir(&home, "one").join(format!("{}.json", "cd".repeat(32))),
+        &SdkValue::map([
+            ("v", SdkValue::Int(1)),
+            ("id", t(&"cd".repeat(32))),
+            ("name", t(&long)),
+            ("project", t("app")),
+            ("store", t("shop")),
+            ("branch", t("lane")),
+            ("path", t("/w/2")),
+            ("namespace", SdkValue::Int(2)),
+            ("created", SdkValue::Int(1)),
+        ]),
+    )
+    .unwrap();
+    let args = |name: &str| {
+        [
+            ("project", t("shop/app")),
+            ("sandbox", t("one")),
+            ("branch", t("lane")),
+            ("name", t(name)),
+        ]
+    };
+    let (code, fix) = fix_of(&home, "workspace.mount", &args(&long));
+    assert_eq!(code, "Exists", "{fix}");
+    let offered = format!("{}-2", "w".repeat(61));
+    assert_eq!(
+        fix,
+        format!("layerfs workspace mount shop/app lane --sandbox one --name {offered}")
+    );
+    // the name offered gets past the check, to the Sandbox itself
+    let (code, message) = call(&home, "workspace.mount", &args(&offered)).unwrap_err();
+    assert_eq!(code, "InvalidInput", "{message}");
+    assert!(message.contains("`container`"), "{message}");
+    // a mount of main in a Sandbox: the fork and mount keep a valid name
+    // the call gave, and leave out one no Workspace can have
+    let main = |name: &str| {
+        let mut args = args(name);
+        args[2] = ("branch", t("main"));
+        fix_of(&home, "workspace.mount", &args)
+    };
+    let mounted = "layerfs branch fork shop/app work && layerfs workspace mount shop/app work";
+    let (code, fix) = main("w1");
+    assert_eq!(code, "InvalidInput", "{fix}");
+    assert_eq!(fix, format!("{mounted} --sandbox one --name w1"));
+    assert_eq!(main("con").1, format!("{mounted} --sandbox one"));
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
 #[test]
 fn every_workspace_call_takes_the_name_and_refuses_the_path() {
     let _daemon = crate::stand_in_daemon();

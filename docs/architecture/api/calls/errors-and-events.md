@@ -43,7 +43,20 @@ call log keeps the raised code.
 Control code attaches the two extras with `outcome::with_fix(refusal, "one
 shell line")` and `outcome::with_next(refusal, "commit", head)`; they travel
 in `detail` under the keys `fix` and `next`, so a refusal that crosses a
-worker frame keeps them, and `refusal::value` lifts them out.
+worker frame keeps them, and `refusal::value` lifts them out. A `fix` that
+runs the refused call again changes only what the refusal asks for and keeps
+the options the call gave that shape its result: its guards (`--expected`,
+`--unchanged-since`), `-m`, `--units`, `--at`, `--sandbox` or a host mount's
+`--path`, `--writeback` and `--allow-other`, each value one shell word
+(`outcome::shell_word`, #1653). It never adds `--force` and carries no
+`--caller` (the caller's own setting supplies it). Where the next step
+needs a value only the caller can choose, the line names it as a
+placeholder, such as `--name <name>` for a Branch with no valid default
+Workspace name, and is filled in before it is run. A name it offers for a
+taken one is `<name>-2`, cut to the 63 bytes a name may have (`-3` when the
+cut gives the taken name itself; `outcome::second_name`): it is a valid
+name other than the taken one, and nothing checks that it is free. Each
+line is made only when its refusal is answered.
 
 | Public code | Raised codes it holds (`FOLDS`) |
 | --- | --- |

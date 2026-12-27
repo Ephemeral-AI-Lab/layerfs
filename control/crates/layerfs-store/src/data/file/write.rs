@@ -11,7 +11,7 @@ use super::requests::{FileWrite, Guard};
 use super::Content;
 use crate::admin::route::methods::Args;
 use layerfs_home::reply::events::Events;
-use layerfs_home::reply::outcome::{refused, with_fix, Outcome};
+use layerfs_home::reply::outcome::{refused, shell_option, with_fix, Outcome};
 use layerfs_home::reply::values::{map_of, shown};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
@@ -127,6 +127,18 @@ pub(super) fn base(branch: &str, guard: &Guard) -> Args {
         .opt("unchangedSince", guard.unchanged_since.as_deref())
         .opt("parentFloor", guard.parent_floor.as_deref());
     args
+}
+
+/// The options of `guard` a write's `fix` keeps: its head and path
+/// guards and its message, so the call the fix makes is guarded as the
+/// refused one was (#1653).
+pub(super) fn kept(guard: &Guard) -> String {
+    [
+        shell_option("--expected", guard.expected.as_deref()),
+        shell_option("--unchanged-since", guard.unchanged_since.as_deref()),
+        shell_option("-m", guard.message.as_deref()),
+    ]
+    .concat()
 }
 
 /// A write refused for its Branch being main, with the fork that makes a

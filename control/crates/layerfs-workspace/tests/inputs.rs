@@ -101,3 +101,65 @@ fn a_stream_past_the_window_spills_to_its_file_and_keeps_its_tail() {
     output::remove(tmp.to_str().unwrap(), "ws1").unwrap();
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+/// A host mount's `fix` mounts at the folder the refused mount named, as
+/// one shell word, under the name it gave when that is valid (#1653): each
+/// is refused before any effect, so no daemon or Store is needed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_host_mount_s_fix_keeps_its_path_and_name() {
+    use layerfs_home::reply::events::Events;
+    use layerfs_workspace::route::send::{mount, MountRequest};
+    if layerfs_home::lock::flock::euid() == 0 {
+        eprintln!("NOT_RUN: a host mount runs as an ordinary user, never as root");
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("layerfs-host-fix-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (home, folder) = (root.join("home"), root.join("it's here"));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.to_str().unwrap();
+    let path = format!("'{}'", path.replace('\'', "'\\''"));
+    let fix = |branch: &str, name: Option<&str>| {
+        let request = MountRequest {
+            project: "shop/api".to_owned(),
+            host: true,
+            path: Some(folder.to_str().unwrap().to_owned()),
+            branch: Some(branch.to_owned()),
+            name: name.map(str::to_owned),
+            ..MountRequest::default()
+        };
+        let mut quiet = |_| {};
+        let refusal = match mount(&home, &mut Events::new(&mut quiet), &request) {
+            Ok(_) => panic!("a mount of {branch}"),
+            Err(refusal) => refusal,
+        };
+        assert_eq!(refusal.code, "InvalidInput", "{refusal:?}");
+        refusal
+            .detail
+            .get_text("fix")
+            .unwrap_or_default()
+            .to_owned()
+    };
+    assert_eq!(
+        fix("main", Some("w1")),
+        format!(
+            "layerfs branch fork shop/api work && layerfs workspace mount shop/api work --host --path {path} --name w1"
+        )
+    );
+    // a name no Workspace can have is left out: the mount takes `work`
+    assert_eq!(
+        fix("main", Some("con")),
+        format!(
+            "layerfs branch fork shop/api work && layerfs workspace mount shop/api work --host --path {path}"
+        )
+    );
+    // a Branch whose default Workspace name is reserved
+    assert_eq!(
+        fix("con", None),
+        format!("layerfs workspace mount shop/api con --host --path {path} --name <name>")
+    );
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+    std::fs::remove_dir_all(&root).unwrap();
+}
