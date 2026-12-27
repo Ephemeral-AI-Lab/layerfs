@@ -302,6 +302,32 @@ fn stopped_by(harness: &Harness, token: WorkspaceToken) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Whether `sandbox.list_workspaces`, which `sandbox get` reads, says
+/// `token`'s mount stopped (#1426); a serving one has no such field.
+fn listed_stopped(harness: &Harness, token: WorkspaceToken) -> Option<bool> {
+    use layerfs_protocol::sdk::{SdkCall, SdkValue};
+    let call = Request::Sdk(SdkCall {
+        method: "sandbox.list_workspaces".into(),
+        args: SdkValue::map([
+            ("project", SdkValue::text("installed")),
+            ("history", SdkValue::Bool(false)),
+        ]),
+    });
+    let Reply::Sdk(answer) = harness.service.execute_control(&call).unwrap().reply else {
+        panic!("the Workspaces")
+    };
+    let id = layerfs_store_service::lookup::hex(&token.workspace.to_bytes());
+    let Some(SdkValue::List(rows)) = answer.get("workspaces") else {
+        panic!("{answer:?}")
+    };
+    let row = (rows.iter()).find(|row| row.get_text("workspace") == Some(&id));
+    match row.expect("the Workspace's row").get("mountStopped") {
+        None => None,
+        Some(SdkValue::Bool(stopped)) => Some(*stopped),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// The control-Service scope: custody of the refused unit by counts, and
 /// the later Unmount.
 fn refused_at_the_service(reduced: Reduced) {
@@ -336,6 +362,7 @@ fn refused_at_the_service(reduced: Reduced) {
     let baseline = seen(observed.overlay());
     assert_eq!(work(h, token).forget_units, 0);
     assert_eq!(stopped_by(h, token), None);
+    assert_eq!(listed_stopped(h, token), None);
 
     // One LOOKUP per name: the kernel's count of the inode.
     let inode = fs::symlink_metadata(root(&ready).join("single"))
@@ -463,6 +490,7 @@ fn refused_at_the_service(reduced: Reduced) {
         let refused = fs::symlink_metadata(root(&ready).join(name)).unwrap_err();
         assert_eq!(refused.raw_os_error(), Some(nix::libc::EIO));
     }
+    assert_eq!(listed_stopped(h, token), Some(true));
     let status = h.status(token);
     println!(
         "{name}: before the Unmount: activity={:?} phase={:?}",
@@ -510,6 +538,7 @@ fn refused_at_the_service(reduced: Reduced) {
     let kernel = status.kernel.unwrap();
     assert_eq!(kernel.phase, MountPhase::Retained);
     assert_eq!(stopped_by(h, token), cause, "still said after the Unmount");
+    assert_eq!(listed_stopped(h, token), Some(true));
     assert!(kernel.detached);
     assert_eq!(kernel.ready.as_ref(), Some(&ready));
     let kept = h

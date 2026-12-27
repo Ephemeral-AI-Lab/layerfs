@@ -103,7 +103,32 @@ impl Harness {
         branch: BranchId,
         profile: layerfs_overlay::ProfileConfig,
     ) -> Self {
-        Self::with_profile_command(store, directory, branch, profile, (COMMAND, COMMAND))
+        Self::with_profile_command_mounting(
+            store,
+            directory,
+            branch,
+            profile,
+            (COMMAND, COMMAND),
+            layerfs_fuse::mount::Mounting::Direct,
+        )
+    }
+    /// [`Self::with_command`] using an explicit kernel mount route (`Direct` or
+    /// `User` via `fusermount3`).
+    pub fn with_mounting(
+        store: Arc<Store>,
+        directory: &Path,
+        branch: BranchId,
+        command: (u32, u32),
+        mounting: layerfs_fuse::mount::Mounting,
+    ) -> Self {
+        Self::with_profile_command_mounting(
+            store,
+            directory,
+            branch,
+            layerfs_overlay::ProfileConfig::default(),
+            command,
+            mounting,
+        )
     }
     /// [`Self::new`] whose drain and Join waits end after `drain_wait`, for a
     /// test that stages a teardown which cannot drain.
@@ -120,6 +145,7 @@ impl Harness {
             layerfs_overlay::ProfileConfig::default(),
             (COMMAND, COMMAND),
             drain_wait,
+            layerfs_fuse::mount::Mounting::Direct,
         )
     }
     fn with_profile_command(
@@ -129,7 +155,26 @@ impl Harness {
         profile: layerfs_overlay::ProfileConfig,
         command: (u32, u32),
     ) -> Self {
-        Self::built(store, directory, branch, profile, command, DRAIN_WAIT)
+        Self::with_profile_command_mounting(
+            store,
+            directory,
+            branch,
+            profile,
+            command,
+            layerfs_fuse::mount::Mounting::Direct,
+        )
+    }
+    fn with_profile_command_mounting(
+        store: Arc<Store>,
+        directory: &Path,
+        branch: BranchId,
+        profile: layerfs_overlay::ProfileConfig,
+        command: (u32, u32),
+        mounting: layerfs_fuse::mount::Mounting,
+    ) -> Self {
+        Self::built(
+            store, directory, branch, profile, command, DRAIN_WAIT, mounting,
+        )
     }
     fn built(
         store: Arc<Store>,
@@ -138,6 +183,7 @@ impl Harness {
         profile: layerfs_overlay::ProfileConfig,
         (command_uid, command_gid): (u32, u32),
         drain_wait: Duration,
+        mounting: layerfs_fuse::mount::Mounting,
     ) -> Self {
         let serial = Serial::take();
         let owner = Owner::start(
@@ -159,7 +205,7 @@ impl Harness {
                 ready_wait: Duration::from_secs(3),
                 drain_wait,
                 control: layerfs_fuse::mount::CONTROL.into(),
-                mounting: layerfs_fuse::mount::Mounting::Direct,
+                mounting,
             })
             .unwrap(),
         );
