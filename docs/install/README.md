@@ -347,7 +347,10 @@ On macOS their default machine is `docker`, which needs the sealed Linux bundle
 (step 3).
 
 Next: the [quickstart](../versioned/2.0.0/quickstart.md) walks through a Store, a
-project, Branches, a Workspace and a Commit.
+project, Branches, a Workspace and a Commit. It is the 2.0.0 manual: `workspace exec
+--stream`, which it mentions, is gone since (#1276). The command's output is in the
+answer only, and the text form still writes its stdout and stderr and exits with its
+code ([`workspace.exec` output](../architecture/api/calls/errors-and-events.md#workspaceexec-output)).
 
 ## Troubleshooting
 

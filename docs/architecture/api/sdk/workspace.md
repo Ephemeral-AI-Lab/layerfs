@@ -52,9 +52,11 @@ Sandbox holds at most 16 Workspaces
 Under a folder scope, `mount` takes only `main`, mounted as the Branch
 `<namespace>.main`, and no `force` (`out of scope: force`): it would close
 Workspaces outside the scope; `exec` starts the command in the scope's folder (a
-prefix, not confinement); and every call but `mount` needs a Workspace of the
-scope's project, mounted on a Branch `<namespace>.<name>` when the scope has a
-Branch namespace, else it is refused `out of scope: workspace`
+prefix, not confinement); `list` and `doctor` are outside every scope and are
+refused `out of scope: workspace.list` or `out of scope: workspace.doctor`; and
+every other call needs a Workspace of the scope's project, mounted on a Branch
+`<namespace>.<name>` when the scope has a Branch namespace, else it is refused
+`out of scope: workspace`
 ([`guard/scope.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/scope.rs)).
 
 On `lima`, `mount`, `commit`, `unmount` and `status` go from the caller

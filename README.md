@@ -140,7 +140,11 @@ layerfs branch publish shop/api agent
 ```
 
 The [quickstart](docs/versioned/2.0.0/quickstart.md) walks through the same steps with their
-answers, then Sandboxes, and the same flow in JavaScript. The same calls are in Node
+answers, then Sandboxes, and the same flow in JavaScript. It is the 2.0.0 manual: since
+then `workspace exec --stream` is gone (#1276). The command's output is in the answer only,
+and the text form still writes its stdout and stderr and exits with its code
+([`workspace.exec` output](docs/architecture/api/calls/errors-and-events.md#workspaceexec-output)).
+The same calls are in Node
 (`@layerfs/node`) and an MCP server: see [api/](api/README.md).
 
 ## Platform support
