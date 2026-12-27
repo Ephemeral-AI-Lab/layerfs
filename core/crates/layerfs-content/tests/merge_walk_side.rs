@@ -23,7 +23,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use layerfs_content::compare::BindingHints;
+use layerfs_content::compare::{locate, name_from_hints, BindingHints, NamingWork, TreeTable};
 use layerfs_content::filesystem::tree::attribute::patch::visit_keys;
 use layerfs_content::filesystem::tree::attribute::{
     build_attribute_tree, decode_attribute_page, emit_value, read_portable, read_value,
@@ -2605,6 +2605,37 @@ fn the_lane_names_on_the_side_it_walks() {
         "recorded bindings named every path: {:?}",
         outcome.naming
     );
+}
+
+/// A file below thousands of folders is named: from recorded bindings up to
+/// their bound of 4,096 names, past it by the breadth-first walk a merge then
+/// takes. A call per folder had no stack for either (#1691).
+#[test]
+fn a_file_below_thousands_of_folders_is_named() {
+    let pool = Pool::default();
+    let mut model = Model::new();
+    let mut folder = String::new();
+    for depth in 1..=4_096 {
+        folder.push_str("/d");
+        model.mkdir(&folder);
+        if depth >= 4_095 {
+            model.write(&format!("{folder}/f"), "f\n");
+        }
+    }
+    let (past, within) = (format!("{folder}/f"), format!("{}/f", &folder[2..]));
+    let read = TreeTable::open(&pool, tree(&pool, &model, None)).expect("tree");
+    let hints = Hints::of(&[&model]);
+    for (path, hinted) in [(within, true), (past, false)] {
+        let serial = model.get(&path);
+        let wanted = BTreeSet::from([serial]);
+        let named = name_from_hints(&pool, &hints, &read, &wanted, &mut NamingWork::default());
+        let walked = locate(&pool, &read, &wanted, usize::MAX).expect("walk");
+        assert!(walked == BTreeMap::from([(serial, path)]), "walked");
+        assert!(
+            named.expect("hints") == hinted.then_some(walked),
+            "{hinted}"
+        );
+    }
 }
 
 /// A file whose content only one side changed is decided without its path,
