@@ -118,9 +118,12 @@ requests before the final dirty check. Include unpublished changes,
 captures, fold-back and pending conflict state, not just active row counts.
 The [current dirty observation](../../../engine/crates/layerfs-daemon/src/workspace/status/dirty.rs#L1-L13)
 precedes terminal admission and alone does not rule out a racing write.
-Without proof, refuse clean completion and keep exact custody; do not
-Commit or discard. Fencing writes without blocking needed client write-out
-is a Windows review decision. Read-only wire policy is not a clean-state
+A conclusive Dirty/Busy refusal has no terminal effect: the same mount
+remains usable once reversible preparation ends. If detach or rollback is
+uncertain, retain custody and report the uncertain stage without assuming
+service or cleanup succeeded. Neither case implies Commit or discard.
+Fencing writes without blocking needed client write-out is a Windows review
+decision. Read-only wire policy is not a clean-state
 test: bind itself can write a [derived whiteout projection](../../../engine/crates/layerfs-store-service/src/history/whiteout.rs#L479-L523)
 into the overlay, and the owner still controls the Workspace.
 
@@ -134,8 +137,9 @@ discard and do not end daemon ownership. An admitted control job can outlive
 its caller. There is no daemon-wide graceful drain in this proposal.
 
 **Terminal sequence.** Once this Workspace is admitted to unmount, stop
-its discovery and NFS acceptance, drain and join request work, return
-descriptors and lookup references, then revoke its engine mount. Use the
+admission for this export, drain and join its request work, return descriptors
+and lookup references, then revoke its engine mount. Keep any shared listener
+available to other Workspaces. Use the
 [existing server shutdown](../../../engine/crates/layerfs-nfs/src/server.rs#L335-L377),
 [Workspace Close](../../../engine/crates/layerfs-store-service/src/workspace/bind/operation.rs#L74-L109)
 and [checked overlay disposal](../../architecture/engine/overlay/lifetimes.md#terminal-disposal):
@@ -167,10 +171,10 @@ and leftover backing is not a resumable Workspace.
   stop, explicit discard and interrupted cleanup. The current [owner token](../../../engine/crates/layerfs-store-service/src/history/gc_admission.rs#L214-L238)
   fallback is PID plus unknown boot. Until Windows can prove a holder gone
   without PID-reuse ambiguity, retain it and report reclamation may be blocked.
-- Prove two client-visible Workspaces remain independent in registration,
-  handle routing, file view and request draining. Commit or close one while
-  the other remains mounted and usable. Check behavior with the declared
-  client discovery path; shared endpoints are not shared Workspace custody.
+- Prove two writable views of one Branch through the same Store daemon. A
+  Workspace-local prepare or drain must not stop the other view from doing
+  I/O. Publish and close one view without changing the bound view of the
+  other. See [W9](validation.md#review-gates) for the client evidence.
 
 See the [acceptance plan](validation.md) for these gates and the separate
 public artifact, upgrade and regression checks.

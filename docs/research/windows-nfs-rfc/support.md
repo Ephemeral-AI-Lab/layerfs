@@ -49,7 +49,12 @@ does not identify or authenticate the local user.
   ordinary read/write and namespace changes, list/status/changes/doctor, Commit
   and remount, `Busy`/`Dirty`, explicit discard/force, stale-daemon cleanup and
   uncertain outcomes without replay. Recovery preserves published history; it
-  does not promise to recover an ephemeral overlay after daemon loss.
+  does not promise to recover an ephemeral overlay after daemon loss. The
+  [host execution tests](../../../api/crates/layerfs-api/tests/sandbox/host_mode.rs#L232-L285)
+  and [host cancellation tests](../../../api/crates/layerfs-api/tests/sandbox/exec_background.rs#L154-L240)
+  show the public `workspace.exec` and `workspace.cancel` paths separately from
+  external application access. Compare their host behavior, not the host shell
+  or OS process-control mechanism.
 - **Scope differences.** Linux FUSE `--writeback` and host `--allow-other`,
   [macOS AppleDouble](../../architecture/engine/kernel-routes/nfs.md#appledouble-files-apple_doublers-apple_doubleeditrs-apple_doubleindexrs-apple_doublereclaimrs-apple_double_codecrs-apple_double_spillrs)
   and OS-specific mount/locking behavior are not common backend mechanisms.
@@ -57,9 +62,9 @@ does not identify or authenticate the local user.
   differences (for example names, links, permissions and cache behavior)
   without treating common writes, Commit or recovery as optional. A host
   Workspace does not establish broader parity: native Machine and worker
-  lifecycle, Sandbox and `exec`/`cancel` support, other Store kinds such as
-  PostgreSQL, transfer and backup/restore, bindings and provider-specific
-  backends are separate cells. The [platform table](../../architecture/control/machines/platforms.md#support-table-supportrs)
+  lifecycle, separate Sandbox execution, other Store kinds such as PostgreSQL,
+  transfer and backup/restore, bindings and provider-specific backends are
+  separate cells. The [platform table](../../architecture/control/machines/platforms.md#support-table-supportrs)
   already limits Docker routes, Apple Container and Lima by host.
 
 ## Release and regression comparison

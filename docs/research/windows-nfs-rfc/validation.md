@@ -65,20 +65,20 @@ to free a port, or delete unknown locks, sidecars or backing files.
    an export name in a `\\127.0.0.1\<export-name>` UNC path and an unused drive
    letter, not a TCP port. Anonymous/nolock alone supplies neither access
    control nor a lock service; it does not prove W7 admission.
-6. With two independent client mounts on the same eligible Store, edit in both
-   without cross-Workspace leakage. Commit one and verify the Branch result
-   without moving the other binding. Unmount or explicitly discard one; keep
-   the other mounted, writing and able to Commit. Verify independent routing,
-   handles and registration, including the advertised discovery mode.
-7. Test safe completion choices on separate runs. A dirty normal Workspace
-   unmount is refused. Cancellation/EOF of the caller or client disconnect
-   must not send Commit/discard or end the daemon-owned Workspace. After a
-   successful Commit, request product unmount and confirm client detach. Use
-   the documented [Windows unmount procedure][umount] if required by the
-   supported flow. Separately exercise explicit discard, force and their
-   refusal cases. Abandoned changes must not enter the Branch. Prove client
-   quiescence, admission fencing, draining and final dirty state before clean
-   cleanup; a pre-admission dirty probe is not completion evidence.
+6. Attach the same Branch twice under the same Store daemon. Write different
+   files in both views and prove the second can do I/O while the first is
+   blocked in its own prepare or drain. Commit and unmount the first. A fresh
+   reader sees the result, the second keeps its binding, and the second can
+   still Commit. Verify independent routing, handles and registration with the
+   advertised discovery mode.
+7. Exercise normal unmount with dirty writes and a busy client. After a
+   conclusive Dirty/Busy refusal, read and write through the same client mount,
+   then Commit normally. Exercise uncertain detach separately and check custody.
+   On clean close, request product unmount and confirm actual detach. Follow
+   the documented [Windows unmount procedure][umount] where the public flow
+   calls for it. Prove client quiescence, request fencing, draining and final
+   dirty state; a pre-admission dirty probe is not enough. Test explicit discard,
+   force and their refusals; discarded edits must not enter the Branch.
 8. Run loss, conflict and failure cases with independent fixtures. Do not infer
    crash recovery from normal stop, or absence of uncommitted data from a
    failed client read. Record what can be lost, what stays protected and which
@@ -92,12 +92,30 @@ to free a port, or delete unknown locks, sidecars or backing files.
 | W2. Workspace mutation and isolation | Exact results for create/write/append/truncate/rename/remove and supported attribute/link operations, short writes and errors. Independent Branch view unchanged before Commit; separate Workspaces share no mutable state. Read-only mode refuses every changing procedure without mutation. Retain explicit unsupported-operation results. |
 | W3. Commit and installed view | Protocol NFS COMMIT does not publish history. Qualify Windows client preparation and reply-frontier ordering before engine capture; preserve later mutations. Verify Branch contents independently, post-install read/list/attribute visibility and a second successful Commit without rebuilding the Workspace. A detached-client-only preview is not same-mount qualification. |
 | W4. Existing Commit outcomes | Unchanged, moved-head merge, merge conflict, live overlap and known publication followed by installation failure keep the shared engine meanings. Exercise lost reply and uncertain custody without automatic replay. Do not turn an unknown publication into a refusal, success or guessed cleanup. |
-| W5. Unmount, discard and abrupt loss | Prove client quiescence/flush/detach, request admission/drain and final dirty state, including a write racing the dirty probe. Dirty/Busy refusal retains custody and a usable control path. Exercise normal unmount, explicit discard and supported force/refusal with busy handles and unknown custody. Only the targeted Workspace is affected. After proven daemon death, clear stale mounts/records and rebind committed history without claiming recovery of the disposable overlay. Cancellation/EOF and client disconnect are not Commit or discard. |
+| W5. Unmount, discard and abrupt loss | Prove client preparation, flush, detach, fencing and final dirty state, including a write racing the dirty probe. A conclusive Dirty/Busy refusal has no terminal effect: prove I/O on the same attached mount and a subsequent Commit. Report uncertain or partial detach separately and retain custody. Exercise normal close, discard and force/refusal. After proven daemon death, clear stale mounts/records and rebind published history without claiming overlay recovery. Cancellation, EOF and client disconnect are not Commit or discard. |
 | W6. NTFS and GC custody | Check owner/private permissions, path/sidecar identity, redirection/link refusal, writer locks and contention, writable-open fallback rejection and Normal settings. Active bases/captured state stay protected through Commit and failures; known release permits normal reclamation. Unsupported filesystem or cross-kernel access still fails closed. |
 | W7. Discovery and trust | Prove loopback-only operation, no export enumeration, external registration or forwarding, and shutdown under incomplete requests. For advertised Portmapper discovery prove default off, both transports, mappings and either-port conflict. Qualify private control and data admission separately, including keeping mount admission private and refusing ungranted access. A trusted-host demo alone is not a pass; prove isolation for any account-level claim. |
-| W8. Shared-route regression | Compare the common host workflow and outcomes on the candidate's native Windows NFS, macOS NFS and Linux FUSE paths. Run the affected platform suites on their own hosts, and preserve existing WSL2 behavior where reached. Use identical portable expectations for edits, capture/install/continued use and custody, with named platform-specific checks rather than skipped assertions. |
-| W9. Independent Workspaces | With at least two simultaneously attached Windows Workspaces on the same eligible Store, prove independent handle routing, file views and overlays. Commit and then unmount one while the other remains usable and can publish. Qualify Store writer coordination and verify a still-bound reader separately from a fresh reader. An independent Branch reader alone does not prove parallel client use. |
-| W10. Release and upgrade | Qualify the actual version-matched artifacts on clean installs and each supported upgrade path. Keep compatible Store/Branch data, after clean close and reopen, and refuse incompatible inputs without a guessed migration. For the first native release, state that no prior native upgrade exists and verify installation and supported existing-Store adoption. The versioned manual, public API/CLI, release record and support inventory must agree on supported rows, limitations, evidence and the owner of ongoing coverage. |
+| W8. Shared-route regression | Compare the common workflow on native Windows NFS, macOS NFS and Linux FUSE and keep affected WSL2 behavior. Prove the public host `workspace.exec` result and `workspace.cancel` targeting, isolation and continued mount use, separately from external application access. Use the same portable assertions for files, capture/install, custody and [resource behavior](#resource-qualification), with named platform-specific checks rather than skipped assertions. |
+| W9. Independent Workspaces | Attach two writable Windows Workspaces to the same Branch of one Store under the same daemon. Write distinguishable changes. While one waits in its own non-publication client preparation or drain, prove the other still does file I/O. Commit and close the first; the still-bound second keeps its own view while a fresh reader sees publication, and the second can still Commit. Test the existing Store writer coordination separately; overlapping clients do not imply concurrent Store writers. |
+| W10. Release and upgrade | Qualify version-matched artifacts on clean installs and supported upgrades. With an older daemon holding an active Workspace, unsupported mixed-build use must refuse safely: no silent takeover, force detach or state change, and the old mount remains usable. Online upgrade is not required. After clean close, qualify upgrade and reopen of compatible history; refuse incompatible inputs without guessed migration. For the first native release, verify installation and supported existing-Store adoption and record that there is no prior native upgrade. Align the manual, public API/CLI, release record and support inventory with qualified rows and an upkeep owner. |
+
+## Resource qualification
+
+Pin the public workflow, timer boundaries, builds, hosts, cache state and
+sample plan under the [measurement policy](../../policy/agent-measurement-policy.md)
+before running. Check fresh mounts and sustained same-mount edits and Commits.
+Keep the edit fixed and grow the untouched tree: use two sizes at least 10×
+apart above relevant thresholds and report growth per doubling. Vary changed
+bytes and active Workspaces separately. Check exact results and count the work
+performed, not just latency. No full-tree materialization, hidden total cap
+or route-wide wait for one Workspace outside the existing Store writer boundary.
+
+Record raw and relative wall time, peak/retained RAM, stored/written bytes,
+cache size/lifetime, CPU time and threads. State limits and behavior beyond
+them. Agree applicable budgets before running; missing metrics are unknown,
+not zero, and unrun required cases do not pass. Compare equivalent work and
+scaling, not equal milliseconds on different OSes. A resource trade-off
+requires quantified owner review; this RFC makes no speedup claim.
 
 ## Continuing qualification
 
