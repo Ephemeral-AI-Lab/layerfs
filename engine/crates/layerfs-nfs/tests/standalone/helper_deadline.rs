@@ -1,4 +1,7 @@
 //! Real control Service with process helpers, no kernel NFS mount required.
+// The Store fixture uses the Unix daemon and its mount helpers.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 #[path = "../support/rig.rs"]
 mod rig;

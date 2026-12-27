@@ -62,6 +62,10 @@ rustflags = [
 #   them open to a replacement at load time, which a library inside this program
 #   does not need.
 [env]
+# cl.exe cannot parse the Unix visibility attribute on SQLite declarations.
+# cc appends these target flags after LIBSQLITE3_FLAGS. Keep the default
+# SQLite API declaration and every other repository compile option.
+CFLAGS_x86_64_pc_windows_msvc = "-USQLITE_API"
 LIBSQLITE3_FLAGS = """
 -USQLITE_ENABLE_MEMORY_MANAGEMENT \
 -DSQLITE_DEFAULT_MEMSTATUS=0 \
