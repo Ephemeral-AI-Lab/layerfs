@@ -4,6 +4,7 @@ param([ValidatePattern('^[A-Z]:$')][string]$Drive='R:',[switch]$NetworkVolume)
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$false
 $exe=(Resolve-Path "$PSScriptRoot\..\..\..\target\release\layerfs.exe").Path
+$daemon=(Resolve-Path -LiteralPath (Join-Path (Split-Path -Parent $exe) "layerfs-daemon.exe")).Path
 $root=[IO.Directory]::CreateTempSubdirectory('layerfs-ready-error-').FullName
 $env:LAYERFS_ROOT=$root
 $env:LAYERFS_CALLER='verify-ready-error'
@@ -61,7 +62,7 @@ try {
     $active='host:failed'
     Require ($answer -match 'pid=(\d+)') 'Missing host PID'
     $owner=[Diagnostics.Process]::GetProcessById([int]$Matches[1])
-    Require ($owner.MainModule.FileName -eq $exe) 'Wrong host executable'
+    Require ($owner.MainModule.FileName -eq $daemon) 'Wrong host executable'
     [IO.File]::WriteAllText("$Drive\base",'changed')
     [IO.File]::WriteAllText("$Drive\pending",'retained')
     $null=Run-Layer workspace hardlink $active pending alias
@@ -115,16 +116,37 @@ try {
 
     # Break the launcher's readiness pipe. The replacement host has already
     # imported dirty rows and attached the drive when its readiness write fails.
-    $start=[Diagnostics.ProcessStartInfo]::new($exe)
+    # Encode just this test's private SQLite setup. Close stdout first
+    # so readiness fails deterministically, even with a fast machine.
+    $auth=[IO.File]::ReadAllBytes("$homeDir\store-lab\authority")
+    Require ($auth.Length -eq 64) 'Unexpected SQLite authority'
+    $locator=[Text.Encoding]::UTF8.GetBytes("$homeDir\store-lab\store.sqlite")
+    $wire=[IO.MemoryStream]::new()
+    $wire.Write([Text.Encoding]::ASCII.GetBytes('LFSWIN01'))
+    $wire.WriteByte(0)
+    $wire.WriteByte($locator.Length -shr 8)
+    $wire.WriteByte($locator.Length -band 255)
+    $wire.Write($locator)
+    $wire.Write([byte[]]@(0,0,32))
+    $wire.Write($auth)
+    $start=[Diagnostics.ProcessStartInfo]::new($daemon)
+    $start.RedirectStandardInput=$true
+    $start.StandardInputEncoding=[Text.UTF8Encoding]::new($false)
     $start.UseShellExecute=$false
     $start.CreateNoWindow=$true
     $start.RedirectStandardOutput=$true
     $start.RedirectStandardError=$true
-    foreach ($word in @('__winfsp-host',$prior[2],'lab/tasks','work','failed',$Drive,$prior[3])) {
+    foreach ($word in @('--winfsp-v1',$homeDir,$prior[2],'lab/tasks','work','failed',$Drive,'--pending',$prior[3])) {
         $start.ArgumentList.Add($word)
     }
     $child=[Diagnostics.Process]::Start($start)
+    $hello=$child.StandardOutput.ReadLineAsync()
+    if (!$hello.Wait(6000)) { $child.Kill($true); throw 'No daemon greeting within 6 seconds' }
+    Require ($hello.Result -cmatch '^LFS-WINFSP/1 ') 'No native daemon greeting'
     $child.StandardOutput.Dispose()
+    $child.StandardInput.BaseStream.Write($wire.ToArray())
+    $child.StandardInput.Close()
+    $wire.Dispose()
     if (!$child.WaitForExit(15000)) {
         $child.Kill($true)
         throw 'Broken readiness pipe did not stop the host'

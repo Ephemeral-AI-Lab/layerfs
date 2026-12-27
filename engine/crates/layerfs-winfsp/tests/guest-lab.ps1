@@ -14,6 +14,7 @@ if ($env:COMPUTERNAME -cne 'LFS1217LAB' -or (Get-CimInstance Win32_DiskDrive -Fi
 $lab='C:\LFS1217'
 $media=$PSScriptRoot
 $exe="$lab\tool\layerfs.exe"
+$daemon="$lab\tool\layerfs-daemon.exe"
 $env:LAYERFS_ROOT="$lab\$Fixture"
 $env:LAYERFS_CALLER='isolation-lab'
 function Report([string]$s) { & $Log $s }

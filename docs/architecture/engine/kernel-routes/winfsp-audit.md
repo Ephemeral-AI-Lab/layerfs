@@ -31,9 +31,9 @@ caller and callee. Check error paths and unwinding as well as success.
 | Source under engine/crates | Invariant to check on every change |
 | --- | --- |
 | [layerfs-win32/src/ntfs.rs](../../../../engine/crates/layerfs-win32/src/ntfs.rs) | Check the local fixed volume, borrowed handle lifetime, initialized SDK output sizes, reparse handling, single link and equality of the held and named file IDs. Only Project Init admits supported source links. |
-| [layerfs-win32/src/private.rs](../../../../engine/crates/layerfs-win32/src/private.rs) | Keep the token and aligned token storage alive while using the SID. Keep the descriptor alive while walking ACEs. Verify protected ownership and grants and match each allocation with its correct destructor. |
+| [layerfs-win32/src/private.rs](../../../../engine/crates/layerfs-win32/src/private.rs) | Keep the token and aligned token storage alive while using the SID. Keep the descriptor alive while walking ACEs. Check protected ownership and grants. For DPAPI check input lifetimes, Store-specific entropy, user scope, UI suppression, length checks and exactly one LocalFree per successful output. |
 | [layerfs-win32/src/writer.rs](../../../../engine/crates/layerfs-win32/src/writer.rs) | Acquire and release the identical one-byte range on the same synchronous handle. Preserve the handle on failed unlock. Check writer admission before SQLite writes. |
-| [layerfs-win32/src/child.rs](../../../../engine/crates/layerfs-win32/src/child.rs) | Use the current executable and validated quoted arguments. Inherit only the selected pipe handle. Check handle ownership on every return, including failed attribute-list setup and process creation. |
+| [layerfs-win32/src/child.rs](../../../../engine/crates/layerfs-win32/src/child.rs) | Use only the sibling daemon for WinFsp and the current executable for SMB. Check quoted arguments and the explicit list of inherited child handles. Parent pipe ends must be non-inheritable. Check handle ownership on every return, including failed attribute-list setup and process creation. |
 | [layerfs-winfsp/src/native.rs](../../../../engine/crates/layerfs-winfsp/src/native.rs) | Check all raw accesses under `deny(unsafe_op_in_unsafe_fn)`, the boxed kernel lifetime, aligned buffers, returned counts, panic fence and drop order. |
 | [layerfs-winfsp/src/native.c](../../../../engine/crates/layerfs-winfsp/src/native.c) | Check DLL resolution, each callback and operation number, context linkage, name termination, size arithmetic, lock release and the dispatcher join on teardown. |
 | [layerfs-winfsp/src/security.h](../../../../engine/crates/layerfs-winfsp/src/security.h) | Trace descriptor origin and length, access checks on the actual caller, inheritance, protected children, refused ACEs, ACL round trips and all frees. |
@@ -70,7 +70,7 @@ caller and callee. Check error paths and unwinding as well as success.
    access, authority binding and stale-base refusal. A caller-provided
    checkpoint ID can never select a filesystem path. Recovered contents
    must stay unpublished until an explicit Commit. Review the
-   [timer](../../../../control/crates/layerfs-windows/src/automatic.rs)
+   [timer](../../../../engine/crates/layerfs-daemon/src/windows/automatic.rs)
    against the manual guard. Require an exact version across process
    handoff, a distinct staging file, one slot per mount, no resubmission
    after failure and no timer on recovery. Check a concurrent importer
@@ -91,6 +91,30 @@ caller and callee. Check error paths and unwinding as well as success.
    Run [CLI and mounted checks](../../../../engine/crates/layerfs-winfsp/cli.md)
    on both devices, including refusal, identity, permissions and recovery.
    Report any untested SDK, driver, architecture and physical failure modes.
+
+## Native bootstrap and login checks
+
+Review both delay-load link directives and the registered DLL probe. Trace
+the launcher through [the handle list](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute)
+to the daemon's [version check and single setup](../../../../engine/crates/layerfs-daemon/src/windows/entry.rs).
+Require an administrator or the signed-in user to control the installation
+directory. A matching version is a compatibility check only. Try a missing
+or mismatched sibling, a closed reply pipe, incomplete setup and a failed
+Store open before a recovery. Confirm the old registration survives.
+
+Trace [PostgreSQL login resolution](../../../../control/crates/layerfs-windows/src/postgres/login.rs)
+through address validation, [protection](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata),
+[unprotection](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptunprotectdata)
+and private setup. Verify that the driver reads the same server, database,
+role and password after encoding. Refuse credential reuse on endpoint or
+role change. Test two different Store contexts, rejected credentials,
+duplicate bindings, mixed records and altered login blobs. Check process
+arguments, registration files, JSON and errors for clear or URL-encoded
+passwords. DPAPI does not protect against other code running as the
+same Windows user. No claim is made about erasing all copies in memory.
+Run [the native daemon tests](../../../../engine/crates/layerfs-winfsp/verify-daemon.ps1)
+on both providers. No secret belongs in a command line, fixture transcript
+or test report.
 
 ## Security descriptor regression checks
 

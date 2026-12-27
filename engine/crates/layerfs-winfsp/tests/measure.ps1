@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)][string]$Exe,
     [ValidatePattern('^spike1217_[a-z0-9_]+$')][string]$Schema,
     [ValidatePattern('^[A-Z]$')][string]$Letter='R',
+    [switch]$LegacyCliOwner,
     [switch]$Extents
 )
 $ErrorActionPreference='Stop'
@@ -176,7 +177,9 @@ function Start-LabView([string]$token) {
             $publishNs=Get-LabNanos ($t3-$t2)
         }
         if (!$pg) { $proc=[Diagnostics.Process]::GetProcessById($ownerId) }
-        if ($proc.MainModule.FileName -ine $Exe) {throw 'wrong binary'}
+        $expectedOwner=Join-Path (Split-Path -Parent $Exe) 'layerfs-daemon.exe'
+        if ($pg -or $LegacyCliOwner) { $expectedOwner=$Exe }
+        if ($proc.MainModule.FileName -ine $expectedOwner) {throw 'wrong binary'}
         $null=$proc.Handle
         $proc.Refresh()
         $ws=$proc.WorkingSet64

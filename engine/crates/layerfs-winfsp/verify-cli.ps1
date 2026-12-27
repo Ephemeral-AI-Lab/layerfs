@@ -21,6 +21,7 @@ if (!$Child) {
 
 $profileName = if ($DebugBuild) { "debug" } else { "release" }
 $exe = (Resolve-Path "$PSScriptRoot\..\..\..\target\$profileName\layerfs.exe").Path
+$daemon=(Resolve-Path -LiteralPath (Join-Path (Split-Path -Parent $exe) "layerfs-daemon.exe")).Path
 $root = [IO.Directory]::CreateTempSubdirectory('layerfs-native-').FullName
 $env:LAYERFS_ROOT = $root
 $env:LAYERFS_CALLER = 'verify-native'
@@ -51,7 +52,7 @@ function Assert-Native([bool]$Ok, [string]$What) {
 function Stop-TestHost($response) {
     if ($response -notmatch 'pid=(\d+)') { throw 'no owner' }
     $hostProcess=[Diagnostics.Process]::GetProcessById([int]$Matches[1])
-    Assert-Native ($hostProcess.MainModule.FileName -eq $exe) 'wrong owner'
+    Assert-Native ($hostProcess.MainModule.FileName -eq $daemon) 'wrong owner'
     $hostProcess.Kill()
     if (!$hostProcess.WaitForExit(8000)) { throw 'test host did not exit' }
 }

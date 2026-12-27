@@ -5,6 +5,12 @@
 //! as the lab's, sets them itself), else `unknown`. It never asks Git, so
 //! editing a file does not rebuild the daemon.
 fn main() {
+    // The Windows entry probes the registered machine installation first.
+    // Do not ask the loader to find WinFsp on PATH or in the working directory.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rustc-link-arg-bin=layerfs-daemon=/DELAYLOAD:winfsp-x64.dll");
+        println!("cargo:rustc-link-arg-bin=layerfs-daemon=delayimp.lib");
+    }
     for name in ["LAYERFS_BUILD_COMMIT", "LAYERFS_BUILD_DIRTY"] {
         println!("cargo:rerun-if-env-changed={name}");
     }

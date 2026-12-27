@@ -66,8 +66,7 @@ fn diagnostic(bytes: &[u8]) -> String {
 impl Route {
     pub fn load(home: &Home, name: &str) -> Result<Self> {
         let path = home.store(name)?;
-        private::check(&path)?;
-        if !path.join("smb-route").try_exists()? {
+        if !has_route(home, name)? {
             return Err("expected an SMB Store owned by WSL".into());
         }
         let bytes = read(&path.join("smb-route"))?;
@@ -153,7 +152,15 @@ pub fn has_route(home: &Home, name: &str) -> Result<bool> {
     if path.join("smb-pending").try_exists()? {
         return Err("incomplete SMB Store creation, inspect the private Store record".into());
     }
-    Ok(path.join("smb-route").try_exists()?)
+    let smb = path.join("smb-route").try_exists()?;
+    if smb {
+        for file in ["authority", "pg-authority", "store.sqlite", "login.dpapi"] {
+            if path.join(file).try_exists()? {
+                return Err("ambiguous SMB and native Store records".into());
+            }
+        }
+    }
+    Ok(smb)
 }
 
 pub fn initialize(

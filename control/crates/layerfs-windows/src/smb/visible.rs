@@ -8,7 +8,7 @@ use std::{
     fs::{self, File},
     io,
     os::windows::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 fn open(path: &Path) -> io::Result<File> {
@@ -33,7 +33,7 @@ pub fn visible_links(drive: &str, path: &str) -> Result<String> {
         $m=Get-SmbMapping -LocalPath '{drive}'
         if ($m.Status -ne 'OK' -or $m.RemotePath -notmatch '^\\\\127\.0\.0\.1\\lfs-[a-f0-9]{{32}}-(owner|reader|writer)$') {{ throw 'expected a LayerFS SMB drive' }}"#
     )]))?;
-    let root = Path::new(drive).join(r"\");
+    let root = PathBuf::from(format!(r"{drive}\"));
     let target = open(&root.join(name))?;
     let (volume, index, changed) = source_info(&target)?;
     if index == 0 {

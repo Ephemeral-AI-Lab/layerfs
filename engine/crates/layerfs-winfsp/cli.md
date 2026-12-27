@@ -1,8 +1,10 @@
 # Experimental Windows CLI (#1217)
 
-The native Windows x64 CLI uses its own local SQLite Store. The PostgreSQL
-example in this directory uses a separate fixture. The released platform
-table is unchanged.
+The experimental Windows x64 CLI mounts a native SQLite Store on NTFS
+or connects to a PostgreSQL Store. Use the same project, Branch, mount,
+Commit and recovery commands for both. Each WinFsp mount has its own
+`layerfs-daemon.exe`. The [original PostgreSQL example](README.md)
+uses a separate fixture. The released platform table is unchanged.
 
 WinFsp is the default. For a separate WSL Store, native Windows hard
 link creation over SMB and explicit reader or writer accounts, see the
@@ -25,8 +27,14 @@ Visual C++ and the Windows SDK. From a Git checkout run
 ~~~powershell
 .\engine\crates\layerfs-winfsp\build.ps1 -Cli
 .\engine\crates\layerfs-winfsp\verify-cli.ps1 -Drive R:
+.\engine\crates\layerfs-winfsp\verify-daemon.ps1 -Drive R:
 .\engine\crates\layerfs-winfsp\verify-msbuild.ps1 -Drive R:
 ~~~
+
+Keep the resulting `layerfs.exe` and `layerfs-daemon.exe` together in
+a trusted directory. Both use the WinFsp machine installation. You do
+not need a WinFsp entry on PATH to run them. `machine doctor native`
+checks the pair, the driver and the private home.
 
 To test short writes, use the same x64 Windows toolchain, WinFsp DLL
 search path and SQLite flags as [the build script](build.ps1). Compile
@@ -98,6 +106,72 @@ must survive Commit, unmount and remount. Logs stay under the printed
 fixture path. The test stops at 115 seconds. Add `-NetworkVolume` to
 exercise the WinFsp network device on both mounts. The script checks
 the Windows drive type each time.
+
+## Connect PostgreSQL
+
+Choose one setup per Store name. For SQLite, use `store create` as in
+[the local walkthrough](#work-on-a-private-copy). For PostgreSQL, replace
+that command with `store connect`. Use an existing database and a role
+allowed to create the `layerfs` schema, or a role with the required
+privileges on an existing LayerFS Store. No driver or daemon runs on
+the database server.
+
+~~~powershell
+$env:LAYERFS_CALLER = 'windows-dev'
+$layer = (Resolve-Path .\target\release\layerfs.exe).Path
+$url = 'postgresql://127.0.0.1:5432/lab?sslmode=disable'
+$login = Get-Credential -UserName 'layerfs' -Message 'PostgreSQL test role'
+$login.GetNetworkCredential().Password | & $layer store connect lab $url --user $login.UserName --password-stdin --dry-run
+if ($LASTEXITCODE) { throw 'PostgreSQL preflight failed' }
+$login.GetNetworkCredential().Password | & $layer store connect lab $url --user $login.UserName --password-stdin
+if ($LASTEXITCODE) { throw 'Store registration failed' }
+& $layer store doctor lab
+~~~
+
+Use a single `postgresql://HOST[:PORT]/DATABASE` or `postgres://` address.
+Outside loopback TLS is required. Loopback also accepts `?sslmode=disable`.
+The only other query setting accepted is `?sslmode=require`. Provide a
+single UTF-8 password line on stdin. Never put credentials in the URL,
+arguments or environment. The resolved URL is limited to 4096 bytes.
+The private home holds a login protected with [Windows DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata)
+under this user and bound to this registration. Keep the same Windows
+account and home to reuse it. A changed address or role requires a new
+piped password. A reconnect cannot switch the Store binding or register
+the same binding twice in one home.
+
+`--dry-run` reports `schema=absent` or `schema=existing`. It does not
+create a schema or save the login. A real connect creates a missing
+schema once for a new Store. A failed local publication can leave that
+remote schema in place. Inspect the result before a new attempt.
+`--synchronous-commit` accepts `off`, `local`, `remote_write`, `on` and
+`remote_apply`. New connections default to `local` and reconnects keep
+the recorded choice unless changed. Existing daemon processes keep
+their original selection until unmount. SQLite keeps its Normal profile.
+
+Continue with `project init` for a new project, or mount an existing
+project and Branch directly. `workspace status` reports the selected
+`store` and `daemon_pid`. The CLI returns after the daemon attaches
+the volume. Terminal unmount drains the Workspace and exits that daemon.
+
+### Verify both providers
+
+Use `verify-daemon.ps1` without database options for SQLite. To exercise
+PostgreSQL, provide a **dedicated empty test database** and a test
+password of at least 12 characters. Require password authentication.
+The test creates a schema, commits and retains its Branches. It refuses
+an existing Store. It kills only its own verified test daemon to check
+pending recovery, restores manual and automatic checkpoints and uses a second
+private home to read the PostgreSQL Commit.
+
+~~~powershell
+$test = 'postgresql://127.0.0.1:5432/mount_test?sslmode=disable'
+$login.GetNetworkCredential().Password | pwsh -NoProfile -File .\engine\crates\layerfs-winfsp\verify-daemon.ps1 -Drive R: -PgUrl $test -PgUser $login.UserName
+~~~
+
+For the [JsonCpp build](#build-a-real-visual-studio-project) pass
+`-PgUrl` and `-PgUser` the same way, with another empty test database.
+For staged builds keep both arguments on every stage and pipe the
+password only on `Setup`. The remaining stages reuse the protected login.
 
 ## Work on a private copy
 
@@ -270,8 +344,8 @@ the same version and an older build without checkpoint support.
 
 On a **fresh local WinFsp mount**, choose a positive whole number of
 seconds. The default has no timer. This also works with
-`--network-volume`, which still uses the local WinFsp owner. SMB and
-the PostgreSQL example have no private Windows overlay export.
+`--network-volume` and with either native Store. SMB and the standalone
+PostgreSQL example have no private Windows overlay export.
 
 ~~~powershell
 $mount = & $layer workspace mount lab/demo task --host --path R: --name task --auto-checkpoint 60

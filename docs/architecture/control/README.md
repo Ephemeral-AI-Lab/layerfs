@@ -2,7 +2,34 @@
 
 > **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
 
-The [experimental Windows control crate](../engine/kernel-routes/winfsp.md#route-and-ownership) owns a separate native home and one process per host mount. Recovery requires a released owner lease and reuses the registered WinFsp device and case settings. The pending-data route checks the base before publishing a fresh registration. A fresh WinFsp mount can request an [idle checkpoint timer](../engine/kernel-routes/winfsp.md#automatic-exports). A restore always starts with that timer off.
+The [experimental Windows control crate](../../../control/crates/layerfs-windows/src)
+selects a private native home and launches the [WinFsp daemon](../engine/kernel-routes/winfsp.md#route-and-ownership)
+once per Workspace. Init, fork, doctor and mount resolve either native
+provider from the Store name. The owner daemon serves status, Commit,
+checkpoint and terminal unmount for both. Recovery requires a released
+owner lease and reuses the registered device and case settings. Pending
+recovery checks the base before replacing the endpoint. A fresh mount
+can request an [idle checkpoint timer](../engine/kernel-routes/winfsp.md#automatic-exports).
+A restore always starts with that timer off.
+
+[Windows PostgreSQL connect](../../../control/crates/layerfs-windows/src/postgres.rs)
+verifies a single endpoint and the supplied role. The driver parses both
+the login-free address and the caller's resolved URL. A new Store gets
+`synchronous_commit=local` by default. A reconnect retains the setting
+unless explicitly changed. A role or address change requires a new
+password from stdin. Existing schemas require full validation of the
+catalog and binding. A missing schema may be created once for a new
+Store. A dry run creates neither schema nor Store record. Home creation
+by the CLI is independent of that check.
+
+A protected NTFS directory holds `pg-authority` and a separate
+`login.dpapi` protected with the current Windows user's key and the Store
+identity as entropy. Only the caller unlocks it. A short home writer
+lock covers the final duplicate binding and revision checks and publication,
+never PostgreSQL I/O. First registration renames a staged private directory.
+A credential update replaces just the encrypted login. A failed local
+registration after schema creation reports the remote effect. Nothing
+automatically drops or re-creates that schema.
 
 For the opt-in [SMB route](../../../control/crates/layerfs-windows/src/smb), the private Windows registration selects an independent WSL home. The Windows owner forwards management calls to the Linux CLI, which uses the Linux host Workspace and local SQLite Store. A mount-scoped Samba process exports only that Workspace. Guests receive data access through a SID-restricted invitation. Store access, Commit and unmount stay with the owner. With `--file-acls` the NT token carries the local account SID, and share access limits and file DACLs both apply. An SMB owner holds a non-shareable writer lease. Explicit pending recovery after a Windows owner or Samba failure requires the live Linux Workspace ID, project, Branch, path, FUSE device, kernel boot identity and an unmoved base. The replacement owner starts with no guests. See [operation and limits](../../../tools/windows-smb/cli.md).
 

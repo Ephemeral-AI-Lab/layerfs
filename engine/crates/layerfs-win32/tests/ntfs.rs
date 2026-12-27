@@ -124,3 +124,16 @@ fn links_remain_relative_after_rename_and_windows_name_normalization() {
     assert_eq!(relative(r".\sub\中文.txt", false).unwrap(), "sub/中文.txt");
     assert_eq!(relative("folder", true).unwrap(), "folder/");
 }
+
+#[test]
+fn protected_login_needs_the_original_context() {
+    let password = b"dummy login for DPAPI test";
+    let encoded = private::protect(password, b"store one").unwrap();
+    assert!(!encoded.windows(password.len()).any(|w| w == password));
+    assert_eq!(
+        private::unprotect(&encoded, b"store one").unwrap(),
+        password
+    );
+    assert!(private::unprotect(&encoded, b"store two").is_err());
+    assert!(private::unprotect(&[], b"store one").is_err());
+}

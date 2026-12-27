@@ -381,7 +381,7 @@ guard or a driver's signature grants no approval.
 
 | Windows x64 crate | Proposed Rust modules under `src/` | Review scope |
 | --- | --- | --- |
-| `layerfs-win32` | `ntfs.rs`, `private.rs`, `writer.rs`, `child.rs` | NTFS identity and write-through checkpoint publication, descriptor ownership and DACL checks, writer exclusion, child handle inheritance |
+| `layerfs-win32` | `ntfs.rs`, `private.rs`, `writer.rs`, `child.rs` | NTFS identity and write-through checkpoint publication, descriptor ownership and DACL checks, writer exclusion, DPAPI login protection and explicit child pipe inheritance |
 | `layerfs-winfsp` | `native.rs` | Dispatcher, C ABI, buffers, callbacks, stop and join |
 
 The C bridge in `layerfs-winfsp/src/native.c` and `src/security.h` is

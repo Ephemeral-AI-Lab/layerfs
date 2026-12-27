@@ -107,7 +107,7 @@ This table covers the [experimental Windows x64 front end](../../../api/crates/l
 and its [Rust entry points](../../../api/crates/layerfs-api/src/lib.rs).
 On Windows `layerfs_api::windows` re-exports
 [`layerfs-windows`](../../../control/crates/layerfs-windows/src/lib.rs).
-See [mount options](../../../control/crates/layerfs-windows/src/options.rs)
+See [mount options](../../../engine/crates/layerfs-daemon/src/windows/options.rs)
 and [SMB](../../../control/crates/layerfs-windows/src/smb/mod.rs).
 Upstream has no equivalent native Windows CLI. It keeps its Unix call
 table. Node and MCP continue using that table. They cannot request a
@@ -126,8 +126,9 @@ operation failure. No option selects a different SQLite profile.
 
 | New on Windows | Default and answer | Important refusals |
 | --- | --- | --- |
-| `home doctor`, `machine doctor native` | Local home and WinFsp version | Invalid home or unavailable driver |
+| `home doctor`, `machine doctor native` | Local home, WinFsp version, sibling daemon and native Store kinds | Invalid home, unavailable driver or mismatched daemon |
 | `store create STORE [--machine native] [--backend winfsp]`, `store list`, `store doctor STORE` | Native SQLite, names, or a local or WSL check | Unknown machine, duplicate name, unsuitable storage |
+| `store connect STORE URL [--user ROLE] [--password-stdin] [--synchronous-commit SETTING] [--dry-run]` | [Single PostgreSQL server](../../../engine/crates/layerfs-winfsp/cli.md#connect-postgresql), default `local`. Reports created or existing schema and setting. Dry run probes only | New login without role or piped password, embedded login, missing privileges, different or duplicate binding |
 | `store create STORE --backend smb [--file-acls] [--distro DISTRO] [--linux-user USER] [--cli-dir DIR] [--image IMAGE]` | Ubuntu, layerfs-dev, share ACL. [Image and binary defaults](../../../tools/windows-smb/cli.md#setup) depend on the ACL mode | Missing WSL tools or Linux bundle, invalid route |
 | `project init STORE/PROJECT SOURCE [--branch BRANCH]` and `branch fork STORE/PROJECT NEW [FROM]` | Init creates `work` by default and reports its root (SMB reports the Commit). Fork starts at `main` and identifies the forked Commit | Invalid input, missing base or duplicate name |
 | `workspace mount STORE/PROJECT BRANCH --host --path PATH [--name NAME] [--ignore-case] [--backend winfsp]` | Exact lookup and local disk by default. Returns Workspace, path and owner. Without a name use the project and Branch for status, checkpoint, Commit and unmount | Reserved names, occupied drive or wrong backend |
@@ -140,8 +141,9 @@ operation failure. No option selects a different SQLite profile.
 | `workspace recover host:NAME [--pending] [--path PATH]` | Explicit [local recovery](../../../engine/crates/layerfs-winfsp/cli.md#recover-after-a-host-process-exits) or [SMB reconnect](../../../tools/windows-smb/cli.md#recover-a-stopped-export) | Live owner, untrusted backing, missing pending option on SMB, lost Linux state |
 | `workspace status host:NAME`, `commit host:NAME [-m MESSAGE]`, `unmount host:NAME [--discard [--force]]` | Read the current state, explicitly publish, or detach. No implicit Commit | Busy state, unconfirmed result, pending edits on normal unmount or unauthorized caller |
 
-The Windows owner runs native callbacks in its own process. It does
-not pair with an older worker. For SMB install the Linux CLI and daemon
+The native CLI and sibling Windows daemon must be installed together.
+Both Store kinds use one mount grammar. WinFsp status includes
+`store=sqlite` or `store=postgresql` and `daemon_pid` before any timer fields. For SMB install the Linux CLI and daemon
 together. The Windows owner probes the private FUSE capability before
 serving file ACLs. Keep the ACL mode off with a daemon that lacks it.
 Do not pass an invitation to anyone except its intended account. Treat

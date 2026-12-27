@@ -12,7 +12,7 @@ try {
         Where-Object { $_ -match '^-[UD]SQLITE_' -and $_ -notmatch 'SQLITE_API' }) -replace ' \\$', '') -join ' '
     $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
     if ($Cli) {
-        cargo build --release --locked -p layerfs-cli --bin layerfs
+        cargo build --release --locked -p layerfs-cli --bin layerfs -p layerfs-daemon --bin layerfs-daemon
     } else {
         cargo build --release --locked -p layerfs-daemon --example winfsp_spike
     }

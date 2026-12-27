@@ -18,6 +18,7 @@ if (!$Child) {
 }
 
 $exe=(Resolve-Path "$PSScriptRoot\..\..\..\target\release\layerfs.exe").Path
+$daemon=(Resolve-Path -LiteralPath (Join-Path (Split-Path -Parent $exe) "layerfs-daemon.exe")).Path
 $env:LAYERFS_CALLER='verify-checkpoint'
 $env:LAYERFS_ROOT=[IO.Directory]::CreateTempSubdirectory('layerfs-checkpoint-').FullName
 $source=[IO.Directory]::CreateDirectory("$env:LAYERFS_ROOT\source").FullName
@@ -87,7 +88,7 @@ try {
         $owner=[Diagnostics.Process]::GetProcessById([int]$Matches[1])
         $slot=$Matches[2]
         $null=$owner.Handle
-        Must ($owner.MainModule.FileName -ieq $exe) 'unexpected filesystem owner'
+        Must ($owner.MainModule.FileName -ieq $daemon) 'unexpected filesystem owner'
         $artifact="$homeDir\checkpoint-$slot.lfc"
         Start-Sleep -Milliseconds 1220
         Must (!(Test-Path -LiteralPath $artifact)) 'clean mount exported'

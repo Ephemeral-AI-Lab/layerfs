@@ -19,7 +19,8 @@ pub enum SynchronousCommit {
     RemoteApply,
 }
 impl SynchronousCommit {
-    pub(crate) const fn setting(self) -> &'static str {
+    /// Exact PostgreSQL spelling used by openers and Store diagnostics.
+    pub const fn setting(self) -> &'static str {
         match self {
             Self::Off => "off",
             Self::Local => "local",

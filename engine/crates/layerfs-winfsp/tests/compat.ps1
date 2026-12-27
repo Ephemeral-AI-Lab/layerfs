@@ -18,7 +18,7 @@ try {
     $active = 'host:links'
     if ($owner -notmatch '^host:links [A-Z]: local/links work pid=(\d+)$') { throw 'Unexpected host' }
     $process = [Diagnostics.Process]::GetProcessById([int]$Matches[1])
-    Assert-Native ($process.MainModule.FileName -eq $exe) 'wrong process'
+    Assert-Native ($process.MainModule.FileName -eq $daemon) 'wrong process'
     Confirm-Refusal 'lease unavailable' @('workspace','recover',$active)
     $null = Invoke-LayerCommand workspace hardlink $active original second
     $null = Invoke-LayerCommand workspace symlink $active original third

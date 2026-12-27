@@ -6,6 +6,9 @@ const HELP: &str = "LayerFS experimental Windows x64 / WinFsp and SMB
 Use --caller NAME or LAYERFS_CALLER. LAYERFS_ROOT selects an existing local NTFS folder.
   home doctor | machine doctor native
   store create STORE [--machine native]
+  store connect STORE postgresql://HOST[:PORT]/DATABASE [--user ROLE] [--password-stdin] [--synchronous-commit local|on|off|remote_write|remote_apply] [--dry-run]
+    New connections require --user and --password-stdin. Provide one UTF-8 line via a pipe.
+    Native SQLite and PostgreSQL mounts use the sibling layerfs-daemon.exe.
   store create STORE --backend smb [--file-acls] [--distro Ubuntu] [--linux-user layerfs-dev] [--cli-dir WSL_DIR] [--image LOCAL_IMAGE]
   store list
   store doctor STORE
@@ -81,6 +84,25 @@ fn implicit_name(project: &str, branch: &str) -> String {
     }
     name
 }
+fn read_password(mut source: impl std::io::Read) -> std::result::Result<String, String> {
+    use std::io::Read;
+    let mut line = String::new();
+    (&mut source)
+        .take(4099)
+        .read_to_string(&mut line)
+        .map_err(|_| "unable to read password as UTF-8")?;
+    if line.ends_with('\n') {
+        line.pop();
+        if line.ends_with('\r') {
+            line.pop();
+        }
+    }
+    if line.is_empty() || line.len() > 4096 || line.contains(['\0', '\r', '\n']) {
+        return Err("expected a single nonempty password line".into());
+    }
+    Ok(line)
+}
+
 fn run(mut words: Vec<String>) -> std::result::Result<Result<String>, String> {
     let caller = option(&mut words, "--caller")?
         .or_else(|| env::var("LAYERFS_CALLER").ok())
@@ -107,6 +129,35 @@ fn run(mut words: Vec<String>) -> std::result::Result<Result<String>, String> {
     };
     let pending = command == ("workspace", "recover") && flag(&mut args, "--pending");
     match command {
+        ("store", "connect") => {
+            let user = option(&mut args, "--user")?;
+            let sync = option(&mut args, "--synchronous-commit")?;
+            let dry = flag(&mut args, "--dry-run");
+            let input = flag(&mut args, "--password-stdin");
+            let [name, url] = args.as_slice() else {
+                return Err("expected store connect STORE URL [--user ROLE] [--password-stdin] [--synchronous-commit SETTING] [--dry-run]".into());
+            };
+            let password = if input {
+                use std::io::IsTerminal;
+                if std::io::stdin().is_terminal() {
+                    return Err("pipe the password into --password-stdin".into());
+                }
+                Some(read_password(std::io::stdin().lock())?)
+            } else {
+                None
+            };
+            return Ok(home().and_then(|h| {
+                windows::connect(
+                    &h,
+                    name,
+                    url,
+                    user.as_deref(),
+                    password.as_deref(),
+                    sync.as_deref(),
+                    dry,
+                )
+            }));
+        }
         ("store", "create") => {
             if backend {
                 let acl = flag(&mut args, "--file-acls");
@@ -221,9 +272,10 @@ fn run(mut words: Vec<String>) -> std::result::Result<Result<String>, String> {
     Ok(match (command, args.as_slice()) {
         (("home", "doctor"), []) | (("machine", "doctor"), ["native"]) => home().and_then(|h| {
             Ok(format!(
-                "experimental native {} WinFsp {}",
+                "experimental native {} WinFsp {} daemon={} stores=sqlite,postgresql",
                 h.directory().display(),
-                windows::Drive::version()?
+                windows::daemon_doctor()?,
+                windows::daemon_path()?.display()
             ))
         }),
         (("workspace", "links"), ["--visible", drive, path]) => smb::visible_links(drive, path),
@@ -313,35 +365,6 @@ pub fn main(words: Vec<String>) -> ExitCode {
                 Home::open().and_then(|h| smb::serve(&h, id, branch, name, path, opts, None))
             {
                 println!("ERR {}", e.to_string().replace(['\n', '\r'], " "));
-                return ExitCode::from(125);
-            }
-            return ExitCode::SUCCESS;
-        }
-    }
-    if let [cmd, tag, id, branch, name, path, resume @ ..] = words.as_slice() {
-        if cmd == "__winfsp-host" {
-            let Some(mut options) = windows::MountOptions::from_tag(tag) else {
-                return wrong("unknown mount mode".into());
-            };
-            let resume = match resume {
-                [] => None,
-                [id] => Some(id.as_str()),
-                [flag, seconds] if flag == "--auto-checkpoint" => {
-                    let Ok(seconds) = seconds.parse() else {
-                        return wrong("invalid checkpoint interval".into());
-                    };
-                    options.auto_checkpoint = Some(seconds);
-                    None
-                }
-                _ => return wrong("invalid WinFsp host arguments".into()),
-            };
-            if let Err(e) = Home::open()
-                .and_then(|h| windows::serve(&h, id, branch, name, path, resume, options))
-            {
-                // The launcher may have closed the readiness pipe. Keep the
-                // original error exit even when there is no reader for it.
-                use std::io::Write;
-                let _ = writeln!(std::io::stdout(), "ERR {e}");
                 return ExitCode::from(125);
             }
             return ExitCode::SUCCESS;

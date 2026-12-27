@@ -1,11 +1,11 @@
 //! Native Store creation, Project Init and Branch fork through the existing engine.
-use super::local::{component, hex, project, random, read, write_new, Home, Result};
+use super::local::{component, hex, project, random, write_new, Home, Result};
 use layerfs_history::{
     BranchId, ForkRequest, ForkSource, HistoryCatalog, HistoryCatalogConfig, HistoryName,
     LayerStackId,
 };
 use layerfs_persistence::{
-    PersistenceConfig, SqliteHandles, SqlitePersistenceProfile, StoreSelection,
+    PersistenceConfig, PostgresHandles, SqliteHandles, SqlitePersistenceProfile, StoreSelection,
 };
 use layerfs_project::{
     store::{AddRequest, CreateRequest, ProjectApi},
@@ -20,12 +20,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) struct Store {
-    pub selection: StoreSelection,
-    pub binding: Vec<u8>,
-    pub cursor: [u8; 32],
-}
-
+use layerfs_daemon::windows::Store;
+use layerfs_protocol::{provision::windows::WindowsSetup, DaemonStore};
 fn sqlite(path: &Path) -> StoreSelection {
     StoreSelection::Sqlite(
         PersistenceConfig::sqlite(path.join("store.sqlite"))
@@ -34,20 +30,26 @@ fn sqlite(path: &Path) -> StoreSelection {
 }
 
 pub(crate) fn open(home: &Home, name: &str) -> Result<Store> {
+    Store::from_setup(setup(home, name)?)
+}
+pub(crate) fn setup(home: &Home, name: &str) -> Result<WindowsSetup> {
     let path = home.store(name)?;
-    private::check(&path)?;
-    let bytes = read(&path.join("authority"))?;
-    if bytes.len() != 64 {
-        return Err("invalid native Store authority".into());
+    let (kind, authority) = layerfs_daemon::windows::identity(&path)?;
+    if kind == layerfs_protocol::StoreKind::Postgresql {
+        return super::postgres::setup(&path, name, authority);
     }
-    let selection = sqlite(&path);
-    Ok(Store {
-        selection,
-        binding: bytes[..32].to_vec(),
-        cursor: bytes[32..].try_into()?,
+    Ok(WindowsSetup {
+        store: DaemonStore::Sqlite {
+            locator: path
+                .join("store.sqlite")
+                .into_os_string()
+                .into_string()
+                .map_err(|_| "non-Unicode native Store path")?,
+            install: None,
+        },
+        local: Some(authority),
     })
 }
-
 pub fn create(home: &Home, name: &str) -> Result<String> {
     let path = home.store(name)?;
     let authority = random::<64>()?;
@@ -118,7 +120,10 @@ fn with_history<T>(store: Store, op: impl FnOnce(&dyn HistoryCatalog) -> Result<
             let h = SqliteHandles::open_writable(config, &store.binding, store.cursor)?;
             op(&h.history)
         }
-        StoreSelection::Postgres(_) => return Err("expected SQLite".into()),
+        StoreSelection::Postgres(config) => {
+            let h = PostgresHandles::open_writable(&config, &store.binding, store.cursor)?;
+            op(&h.history)
+        }
     }
 }
 
@@ -169,7 +174,14 @@ pub fn doctor(home: &Home, name: &str) -> Result<String> {
             }
             "sqlite normal WAL NTFS synchronous=1 busy_timeout=0 wal_autocheckpoint=0"
         }
-        StoreSelection::Postgres(_) => return Err("expected SQLite".into()),
+        StoreSelection::Postgres(config) => {
+            let h = PostgresHandles::open_read_only(config, &store.binding, store.cursor)?;
+            let _ = layerfs_project::store::projects(&h.history)?;
+            let sync = config.synchronous_commit.setting();
+            return Ok(format!(
+                "ok {name} postgresql schema=layerfs synchronous_commit={sync}"
+            ));
+        }
     };
     Ok(format!("ok {name} {engine}"))
 }

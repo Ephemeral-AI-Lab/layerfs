@@ -1,10 +1,10 @@
-//! A native CLI host owns exactly one mounted Workspace until terminal unmount.
+//! A native daemon owns exactly one mounted Workspace until terminal unmount.
 use super::{
     channel::{receive, reply},
-    local::{hex, project, random, Home, Result},
-    store,
+    local::{hex, project, random, Directory, Result},
+    Store,
 };
-use layerfs_daemon::{Mounted, Owner, OwnerConfig};
+use crate::{Mounted, Owner, OwnerConfig};
 use layerfs_history::{CommitOutcome, WorkspaceId};
 use layerfs_storage::ReservationBlocks;
 use layerfs_store_service::store::{open::open_store_observed, CommitOptions, NamedBindRequest};
@@ -17,7 +17,7 @@ use std::{
     sync::Arc,
 };
 
-pub(crate) fn validate_point(path: &str) -> Result<()> {
+pub fn validate_point(path: &str) -> Result<()> {
     let point = std::path::Path::new(path);
     if path.len() == 2 && path.as_bytes()[0].is_ascii_alphabetic() && path.ends_with(':') {
         if std::path::Path::new(&format!("{path}\\")).try_exists()? {
@@ -36,26 +36,39 @@ pub(crate) fn validate_point(path: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn serve(
-    home: &Home,
-    id: &str,
-    branch: &str,
-    name: &str,
-    path: &str,
-    resume: Option<&str>,
-    options: super::MountOptions,
-) -> Result<()> {
-    options.validate(path)?;
-    let checkpoint = resume.and_then(|token| token.strip_prefix("checkpoint-"));
-    let previous = resume
-        .filter(|_| checkpoint.is_none())
-        .map(|nonce| super::recovery::claim(home, name, id, branch, nonce, options))
-        .transpose()?;
+pub(super) fn serve(home: &Directory, store: Store, request: super::Mount<'_>) -> Result<()> {
+    let super::Mount {
+        id,
+        branch,
+        name,
+        path,
+        options,
+        origin,
+    } = request;
+    use super::Origin;
+    let mut checkpoint = None;
+    let previous = match origin {
+        Origin::Fresh => None,
+        Origin::Pending(nonce) => Some(super::recovery::claim(
+            home,
+            name,
+            id,
+            branch,
+            nonce,
+            options.tag(),
+        )?),
+        Origin::Committed { tag, nonce } => {
+            Some(super::recovery::claim(home, name, id, branch, nonce, tag)?)
+        }
+        Origin::Checkpoint(token) => {
+            checkpoint = Some(token);
+            None
+        }
+    };
     validate_point(path)?;
-    Drive::version()?;
     let endpoint = home.endpoint(name)?;
-    let (store, project) = project(id)?;
-    let store = store::open(home, store)?;
+    let (_, project) = project(id)?;
+    let kind = store.kind().as_str();
     let source = super::checkpoint::Source {
         home,
         id,
@@ -128,7 +141,7 @@ pub fn serve(
     let mut lease = None;
     let mut forced = false;
     let mut terminal = None;
-    let pending = previous.is_some();
+    let replacing = previous.is_some();
     let mut registered = false;
     let mut attached = false;
     let run = (|| -> Result<()> {
@@ -143,7 +156,10 @@ pub fn serve(
         let boundary = lease
             .insert(super::recovery::lease(&dir, true)?)
             .try_clone()?;
-        let old_dir = previous.as_ref().map(|prior| prior.dir.clone());
+        let old_dir = previous
+            .as_ref()
+            .filter(|_| matches!(origin, Origin::Pending(_)))
+            .map(|prior| prior.dir.clone());
         if let Some(data) = saved {
             super::checkpoint::import(&owner, &workspace, data, boundary)?;
         } else {
@@ -223,9 +239,9 @@ pub fn serve(
                     "status" => {
                         let state = owner.client().state(route)?;
                         Ok(format!(
-                            "host:{name} {path} {id} {branch} opens={} revision={} dirty_inodes={} dirty_entries={} base={}{}",
+                            "host:{name} {path} {id} {branch} opens={} revision={} dirty_inodes={} dirty_entries={} base={} store={kind} daemon_pid={}{}",
                             drive.outstanding(), state.revision, state.dirty_inodes,
-                            state.dirty_directory_entries, hex(&state.base_root),listener.status()
+                            state.dirty_directory_entries, hex(&state.base_root),std::process::id(),listener.status()
                         ))
                     }
                     "checkpoint" => source.export(&owner,&workspace),
@@ -254,7 +270,7 @@ pub fn serve(
     // not permission to unlink the namespace or forget its registration.
     // A published recovery already owns pending edits, even if Windows
     // subsequently refuses the mount point before the drive attaches.
-    let preserve = run.is_err() && (attached || (pending && registered));
+    let preserve = run.is_err() && (attached || (replacing && registered));
     let cleanup = (|| -> Result<()> {
         if let Some(mount) = mounted {
             owner.client().kernel_revoke(route, mount)?;

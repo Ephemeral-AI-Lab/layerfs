@@ -27,7 +27,10 @@ layerfs-fuse = { path = "../layerfs-fuse" }
 layerfs-nfs = { path = "../layerfs-nfs" }
 nix = { version = "=0.31.3", features = ["fs", "user", "process", "resource", "sched"] }
 
-[target.'cfg(windows)'.dev-dependencies]
+[target.'cfg(windows)'.dependencies]
+layerfs-win32 = { path = "../layerfs-win32" }
+getrandom = "=0.4.3"
+mio = { version = "=1.2.4", default-features = false, features = ["net", "os-poll"] }
 layerfs-winfsp = { path = "../layerfs-winfsp" }
 
 [target.'cfg(unix)'.dev-dependencies]

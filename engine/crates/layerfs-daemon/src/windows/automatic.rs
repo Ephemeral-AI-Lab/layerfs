@@ -5,7 +5,7 @@ use super::{
     local::{hex, random},
     Result,
 };
-use layerfs_daemon::Owner;
+use crate::Owner;
 use layerfs_store_service::store::BoundWorkspace;
 use layerfs_winfsp::Drive;
 use mio::{Events, Interest, Poll, Token};
@@ -18,7 +18,7 @@ use std::{
 
 pub(super) enum Listener {
     Plain(TcpListener),
-    Timed(Schedule),
+    Timed(Box<Schedule>),
 }
 
 pub(super) struct Schedule {
@@ -50,7 +50,7 @@ impl Listener {
         let poll = Poll::new()?;
         poll.registry()
             .register(&mut listener, Token(0), Interest::READABLE)?;
-        Ok(Self::Timed(Schedule {
+        Ok(Self::Timed(Box::new(Schedule {
             listener,
             poll,
             events: Events::with_capacity(1),
@@ -59,7 +59,7 @@ impl Listener {
             slot: format!("auto-{}", hex(&random::<16>()?)),
             saved: None,
             failure: None,
-        }))
+        })))
     }
 
     /// Default mounts use the original blocking accept. An enabled mount

@@ -32,6 +32,10 @@ class WindowsBoundaryTests(unittest.TestCase):
     def test_checkpoint_and_cli_do_not_expand_the_boundary(self):
         for name in (
             "control/crates/layerfs-windows/src/checkpoint.rs",
+            "control/crates/layerfs-windows/src/postgres/login.rs",
+            "engine/crates/layerfs-daemon/src/windows/checkpoint.rs",
+            "engine/crates/layerfs-daemon/src/windows/session.rs",
+            "engine/crates/layerfs-protocol/src/provision/windows.rs",
             "engine/crates/layerfs-overlay/src/backing/windows/checkpoint.rs",
             "api/crates/layerfs-cli/src/windows.rs",
         ):

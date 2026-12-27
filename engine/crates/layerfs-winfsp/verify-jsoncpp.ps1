@@ -3,16 +3,27 @@
 # the selected Windows backend, then invalidate only one compiler input by changing its mtime.
 param([Parameter(Mandatory)][string]$Source,
     [ValidatePattern('^[A-Z]:$')][string]$Drive='R:', [switch]$NetworkVolume, [switch]$Smb,
+    [string]$PgUrl, [string]$PgUser,
     [string]$CliDirectory='', [switch]$FileAcls, [switch]$Child,
     [ValidateSet('All','Setup','Configure','Full','TestFull','CheckFull','Incremental','TestIncremental','CheckIncremental','Publish')]
     [string]$Stage='All', [string]$Fixture='')
 $ErrorActionPreference = 'Stop'
+$pg=[bool]$PgUrl
+if ($pg -ne [bool]$PgUser -or ($pg -and $Smb)) {throw 'Use -PgUrl and -PgUser together with WinFsp only'}
+$connect=$pg -and $Stage -in 'All','Setup'
+if ($connect) {
+    if (![Console]::IsInputRedirected) {throw 'Pipe one test password line on stdin'}
+    [Console]::InputEncoding=[Text.UTF8Encoding]::new($false)
+    $password=[Console]::ReadLine()
+    if (!$password) {throw 'Missing PostgreSQL password'}
+    $OutputEncoding=[Text.UTF8Encoding]::new($false)
+}
 if ($Smb -and $NetworkVolume) {throw 'Choose SMB or WinFsp network mode'}
 $all=$Stage -eq 'All'
 if ($Smb -and $all) {throw 'Run SMB in bounded stages from Setup through Publish'}
 if (!$all -and !$Fixture) { throw 'Staged runs require -Fixture' }
 $Source=(Get-Item -LiteralPath $Source).FullName
-$runMode=ConvertTo-Json -Compress -InputObject @($Drive,[bool]$Smb,[bool]$FileAcls,[bool]$NetworkVolume,$Source,$CliDirectory)
+$runMode=ConvertTo-Json -Compress -InputObject @($Drive,[bool]$Smb,[bool]$FileAcls,[bool]$NetworkVolume,$Source,$CliDirectory,$pg)
 if (!$Child) {
     $start = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path)
     $start.UseShellExecute = $false
@@ -32,7 +43,15 @@ if (!$Child) {
         $start.ArgumentList.Add('-CliDirectory')
         $start.ArgumentList.Add($CliDirectory)
     }
+    if ($pg) {
+        foreach ($arg in @('-PgUrl',$PgUrl,'-PgUser',$PgUser)) { $start.ArgumentList.Add($arg) }
+    }
+    if ($connect) {
+        $start.RedirectStandardInput=$true
+        $start.StandardInputEncoding=[Text.UTF8Encoding]::new($false)
+    }
     $process = [Diagnostics.Process]::Start($start)
+    if ($connect) { $process.StandardInput.WriteLine($password); $process.StandardInput.Close(); $password=$null }
     if (!$process.WaitForExit(115000)) {
         $process.Kill($true)
         throw 'JsonCpp test hung'
@@ -105,7 +124,20 @@ if ($all -or $Stage -eq 'Setup') {
     $null=[IO.Directory]::CreateDirectory("$root\input\jsoncpp")
     Invoke-Checked git -C $Source archive --format=tar --output="$root\src.tar" $rev
     Invoke-Checked tar -xf "$root\src.tar" -C "$root\input\jsoncpp"
-    Invoke-Checked $exe store create local @store
+    if ($pg) {
+        $answer=$password | & $exe store connect local $PgUrl --user $PgUser --password-stdin --dry-run
+        if ($LASTEXITCODE -or ($answer | ConvertFrom-Json).result -notmatch 'schema=absent') {
+            throw 'Use a dedicated empty test database'
+        }
+        $answer=$password | & $exe store connect local $PgUrl --user $PgUser --password-stdin
+        $password=$null
+        if ($LASTEXITCODE -or ($answer | ConvertFrom-Json).result -notmatch 'schema=created') {
+            throw 'PostgreSQL fixture connection failed'
+        }
+        Invoke-Checked $exe store doctor local
+    } else {
+        Invoke-Checked $exe store create local @store
+    }
     Invoke-Checked $exe project init local/jsoncpp "$root\input"
     Invoke-Checked $exe workspace mount local/jsoncpp work --host --name cpp --path $Drive --ignore-case @volume
 }

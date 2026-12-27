@@ -2,7 +2,14 @@
 
 > **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
 
-The Workspace daemon process: it opens the global Store, owns every mounted Workspace's overlay and kernel serving, and answers control calls over the bridge.
+The Workspace daemon opens the global Store, owns the overlay and serves kernel requests for each mount.
+
+The [experimental Windows x64 entry](../../../../engine/crates/layerfs-daemon/src/windows/entry.rs)
+runs one WinFsp Workspace per `layerfs-daemon.exe`. Its caller supplies a
+checked SQLite or PostgreSQL selection over a single-use pipe. The
+[Windows bootstrap and local channel](../kernel-routes/winfsp.md#route-and-ownership)
+have their own version and use no Unix Sandbox installation, FUSE handshake
+or worker. The rest of this guide describes the Unix daemon.
 
 | | |
 | --- | --- |

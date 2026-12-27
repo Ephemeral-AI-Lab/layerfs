@@ -231,6 +231,8 @@ ALLOWED_DEPENDENCIES = {
     # Concrete Store open/install belongs to application composition. The
     # provider-independent daemon store/ subtree has a narrower source boundary.
     "layerfs-daemon": {
+        "layerfs-win32",
+        "layerfs-winfsp",
         "layerfs-overlay",
         "layerfs-vfs",
         "layerfs-store-service",
@@ -253,10 +255,9 @@ ALLOWED_DEPENDENCIES = {
     # Store operations take the caller's place view.
     "layerfs-windows": {
         "layerfs-daemon",
-        "layerfs-store-service",
+        "layerfs-protocol",
         "layerfs-win32",
         "layerfs-winfsp",
-        "layerfs-overlay",
         "layerfs-persistence",
         "layerfs-project",
         "layerfs-history",

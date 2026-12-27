@@ -22,13 +22,37 @@ boundary and the checks needed before owner approval.
 
 The Windows [CLI entry](../../../../api/crates/layerfs-cli/src/windows.rs)
 calls the `layerfs_api::windows` re-export of [native control](../../../../control/crates/layerfs-windows/src).
-Each host process owns one Workspace and its private overlay. The launcher
-passes only a readiness pipe to the child. The child opens the Store,
-binds a Branch through `bind_named` and attaches
-[the adapter](../../../../engine/crates/layerfs-winfsp/src) to `Mounted`.
-Commit and teardown use the same Store service as the Unix routes.
-The driver DLL loads from the machine installation. A missing or old DLL
-refuses mounting. No worker or WSL process handles filesystem data.
+The CLI starts its sibling `layerfs-daemon.exe`. One [native daemon](../../../../engine/crates/layerfs-daemon/src/windows/entry.rs)
+owns one WinFsp Workspace. The pair uses a trusted installation directory.
+The launcher refuses a missing or reparse-point binary and never searches
+the current directory or PATH. The daemon loads the registered WinFsp
+installation on demand. A missing or old DLL refuses the request.
+`machine doctor native` checks the same pair with a probe that opens no Store.
+
+The child inherits just the read end of a private setup pipe and the
+write end of a readiness pipe. It sends a protocol, package and build
+greeting. Only after an exact match does the caller send one
+[WindowsSetup](../../../../engine/crates/layerfs-protocol/src/provision/windows.rs)
+and close the writer. The greeting detects incompatible builds. It cannot
+authenticate software in a directory an attacker can replace. Each
+unlabelled build reports `unknown`. A mismatched, mixed, oversized or
+trailing setup fails before any Store open. Sending setup and receiving
+readiness share a 60-second deadline. Loss after dispatch can leave the
+outcome unknown. Inspect the mount before another operation.
+
+The [caller](../../../../control/crates/layerfs-windows/src/store.rs)
+selects the Store once. SQLite uses the original private 64-byte
+authority, absolute NTFS file and Normal WAL profile. PostgreSQL uses
+the resolved URL, `layerfs` schema, binding, local cursor key and
+recorded `synchronous_commit`. The daemon checks the provider and
+authority against the directory again before opening. The PostgreSQL
+login never enters arguments, environment, endpoints or checkpoints.
+Both use the same [opening decision](../../../../engine/crates/layerfs-daemon/src/windows/store.rs),
+[bind and teardown](../../../../engine/crates/layerfs-daemon/src/windows/session.rs).
+The daemon runs `open_store_observed`, `prepare_mounts` and `bind_named`
+and attaches [WinFsp](../../../../engine/crates/layerfs-winfsp/src) to
+`Mounted`. Commit uses the shared Store service. No Windows worker,
+WSL process or example binary serves this mount.
 
 A mount uses the WinFsp disk device by default. With `--network-volume`
 it uses the WinFsp network redirector device and requires a drive letter.
@@ -59,9 +83,17 @@ check the owner and DACL, refuse reparse paths, compare the volume and file
 IDs of open and named files, and reject multiple links to a backing file.
 A byte-range lock in `.layerfs-writer` serializes cooperating writers before
 SQLite admission. No busy handler or operation replay is added.
-The Store uses Normal, WAL, synchronous NORMAL and automatic checkpointing
-off. Power-loss durability has not been qualified. Keep WSL and native Stores
-separate. The guard cannot detect every other kernel opening a volume.
+Local SQLite uses Normal, WAL, synchronous NORMAL and automatic WAL
+checkpointing off. Power-loss durability has not been qualified. Keep
+native and WSL SQLite databases separate. The guard cannot detect every
+other kernel opening a volume.
+
+A [PostgreSQL registration](../../control/README.md) has no SQLite profile.
+It opens the shared database directly. Each Windows mount still needs its
+own private local NTFS overlay. Another home can attach to that database,
+including Linux, with its own login and cursor key. Checkpoints and
+abandoned overlay recovery belong to the original Windows home. A remote
+Commit does not make subsequent uncommitted Windows edits durable.
 
 Project Init reads UTF-8 names, file identities and NTFS change times.
 Regular files project to 0644 or 0444 and directories to 0755. Source
@@ -220,7 +252,11 @@ mount point, device type and lookup mode. A handle denies other writers and dele
 [Explicit recovery](../../../../control/crates/layerfs-windows/src/recovery.rs)
 requires the lease, the same registration and a free mount point. A PID or
 a lost reply alone proves nothing. Plain recovery mounts the committed head.
-It also accepts v2 registrations.
+It also accepts v2 registrations. The caller keeps the original endpoint
+in place while opening credentials and starting the daemon. For either
+recovery the daemon holds the old lease until it can publish a replacement.
+Only `--pending` imports the previous overlay. A failed login, missing daemon
+or failed Branch bind leaves the old registration in place.
 
 The v3 family records the device and case mode. Disk registrations use
 `v3` or `v3i` and network registrations use `v3n` or `v3ni`. The `i`
@@ -282,7 +318,7 @@ need manual inspection.
 
 ## Private checkpoints of unpublished edits
 
-[Native control](../../../../control/crates/layerfs-windows/src/checkpoint.rs)
+[Native daemon](../../../../engine/crates/layerfs-daemon/src/windows/checkpoint.rs)
 runs an explicit `workspace checkpoint` under the same quiescence guard
 as Commit. The guard excludes active requests, open files and lingering
 writable sections. It pauses this drive for the export. The normal write
@@ -339,7 +375,7 @@ and [guest results](../../../../engine/crates/layerfs-winfsp/checkpoint-results.
 ### Automatic exports
 
 On fresh local WinFsp mounts only, `--auto-checkpoint SECONDS` selects an
-[optional timer](../../../../control/crates/layerfs-windows/src/automatic.rs).
+[optional timer](../../../../engine/crates/layerfs-daemon/src/windows/automatic.rs).
 The default owner still uses blocking accept. The timed owner waits on
 the same loopback listener with the already pinned mio poller. It checks a
 monotonic deadline before each accept, including during sustained control

@@ -749,6 +749,7 @@ name = "layerfs-daemon"
 version = "2.0.1"
 dependencies = [
  "blake3",
+ "getrandom 0.4.3",
  "layerfs-content",
  "layerfs-fuse",
  "layerfs-history",
@@ -762,7 +763,9 @@ dependencies = [
  "layerfs-store-service",
  "layerfs-telemetry",
  "layerfs-vfs",
+ "layerfs-win32",
  "layerfs-winfsp",
+ "mio",
  "nix",
  "sha2 0.11.0",
 ]
@@ -1042,13 +1045,13 @@ dependencies = [
  "layerfs-overlay",
  "layerfs-persistence",
  "layerfs-project",
+ "layerfs-protocol",
  "layerfs-storage",
  "layerfs-store-service",
  "layerfs-telemetry",
  "layerfs-vfs",
  "layerfs-win32",
  "layerfs-winfsp",
- "mio",
 ]
 
 [[package]]

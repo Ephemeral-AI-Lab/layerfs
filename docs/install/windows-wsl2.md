@@ -2,7 +2,7 @@
 
 > **Status:** Current general guide.
 
-For the separate experimental native x64 build, see the [WinFsp development guide](../../engine/crates/layerfs-winfsp/cli.md). The default backend uses its own Windows Store. The [optional SMB backend](../../tools/windows-smb/cli.md) exports an independent WSL Workspace to Windows.
+For the separate experimental native x64 build, see the [WinFsp development guide](../../engine/crates/layerfs-winfsp/cli.md). Its Windows CLI and daemon use WinFsp to mount a Workspace from a local SQLite Store on NTFS or a PostgreSQL Store. The [optional SMB backend](../../tools/windows-smb/cli.md) exports an independent WSL Workspace to Windows.
 
 The released CLI requires a Unix host (see
 [2.0.0 limitations](../versioned/2.0.0/limitations.md#not-verified)). On

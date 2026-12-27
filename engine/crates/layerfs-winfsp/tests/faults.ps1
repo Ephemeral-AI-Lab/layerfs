@@ -133,11 +133,11 @@ public static class ExportObserver {
         if ($automatic) {
             $state=Layer workspace status host:sample
             Require ($state -cmatch ' auto_state=enabled') 'missing timer'
-            $owners=@(Get-Process -Name layerfs | Where-Object { $_.Path -ieq $exe })
+            $owners=@(Get-Process -Name layerfs-daemon | Where-Object { $_.Path -ieq $daemon })
             Require ($owners.Count -eq 1) 'expected only the mounted owner'
             $proc=$owners[0]
             try {
-                Require ($proc.MainModule.FileName -ieq $exe) 'unexpected owner'
+                Require ($proc.MainModule.FileName -ieq $daemon) 'unexpected owner'
                 [IO.File]::WriteAllBytes('R:\later',$suffix)
                 $notice=[ExportObserver]::Wait($proc,$base,$priorName,$size,'checkpoint-auto-*.tmp')
                 Require ([bool]$notice) 'missed automatic export'

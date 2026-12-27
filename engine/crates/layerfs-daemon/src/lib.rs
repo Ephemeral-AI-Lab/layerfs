@@ -29,5 +29,9 @@ pub mod workspace;
 
 #[cfg(unix)]
 pub mod application;
+#[cfg(windows)]
+pub mod windows;
+#[cfg(windows)]
+pub use windows as application;
 #[cfg(unix)]
 pub mod install;

@@ -150,3 +150,72 @@ pub fn check(path: &Path) -> io::Result<()> {
         }
     })
 }
+
+/// Protect a login with the current user's DPAPI key, without machine scope or UI.
+pub fn protect(login: &[u8], context: &[u8]) -> io::Result<Vec<u8>> {
+    dpapi(login, context, true)
+}
+
+/// Open only in the same user context with the same Store-specific entropy.
+pub fn unprotect(ciphertext: &[u8], context: &[u8]) -> io::Result<Vec<u8>> {
+    dpapi(ciphertext, context, false)
+}
+
+fn dpapi(input: &[u8], entropy: &[u8], protect: bool) -> io::Result<Vec<u8>> {
+    use std::ptr::null;
+    use windows_sys::Win32::Security::Cryptography::*;
+    fn blob(bytes: &[u8]) -> io::Result<CRYPT_INTEGER_BLOB> {
+        if bytes.is_empty() || bytes.len() > 65536 {
+            return Err(io::Error::other("invalid private login size"));
+        }
+        Ok(CRYPT_INTEGER_BLOB {
+            cbData: bytes.len() as u32,
+            pbData: bytes.as_ptr().cast_mut(),
+        })
+    }
+    let data = blob(input)?;
+    let context = blob(entropy)?;
+    let mut out = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: both input blobs are read-only despite Win32's mutable byte
+    // pointer type. Their slices live through this synchronous call. No UI
+    // pointers or description outputs are requested. On success DPAPI
+    // transfers exactly cbData output bytes for one LocalFree.
+    unsafe {
+        let ok = if protect {
+            CryptProtectData(
+                &data,
+                null(),
+                &context,
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        } else {
+            CryptUnprotectData(
+                &data,
+                null_mut(),
+                &context,
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let _output = Allocation(out.pbData.cast());
+        if out.pbData.is_null() || out.cbData == 0 || out.cbData > 65536 {
+            return Err(io::Error::other("invalid private login result"));
+        }
+        let bytes = std::slice::from_raw_parts_mut(out.pbData, out.cbData as usize);
+        let result = bytes.to_vec();
+        if !protect {
+            for byte in bytes {
+                std::ptr::write_volatile(byte, 0);
+            }
+        }
+        Ok(result)
+    }
+}

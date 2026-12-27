@@ -8,7 +8,7 @@ use std::{
     fs,
     io::Write,
     net::{Ipv4Addr, TcpListener},
-    path::Path,
+    path::PathBuf,
 };
 
 /// Validate a control-plane path before joining it to the drive root.
@@ -96,7 +96,7 @@ pub fn serve(
             return Err("SMB registration changed".into());
         }
     }
-    if let Err(e) = crate::session::validate_point(path) {
+    if let Err(e) = layerfs_daemon::windows::validate_point(path) {
         if resume.is_none() {
             lease.release()?;
         }
@@ -213,7 +213,7 @@ pub fn serve(
                         return Err("SMB disconnected".into());
                     }
                     let (src, dst) = msg.split_once('\t').ok_or("expected two paths")?;
-                    let root = Path::new(path).join(r"\");
+                    let root = PathBuf::from(format!(r"{path}\"));
                     fs::hard_link(root.join(relative(src)?), root.join(relative(dst)?))?;
                     Ok("linked".into())
                 }

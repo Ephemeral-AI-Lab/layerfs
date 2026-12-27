@@ -1,7 +1,7 @@
 # Independent NTFS storage case. This does not repeat a v1 timing case.
 [CmdletBinding()]
 param([Parameter(Mandatory)][ValidateSet('PerfD','VerifyD')][string]$Action,
-      [Parameter(Mandatory)][string]$Exe)
+      [Parameter(Mandatory)][string]$Exe,[switch]$LegacyCliOwner)
 $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$false
 if ($env:LAYERFS_ROOT -cne 'S:\trial' -or $env:COMPUTERNAME -cne 'LFS1217LAB') {
@@ -63,7 +63,9 @@ if ($Action -ceq 'PerfD') {
         [IO.File]::WriteAllBytes($file,$bytes)
         $second=Get-Receipt
         $t.Stop()
-        if ($first -ceq $second -or $process.MainModule.FileName -ine $Exe) { throw 'identity' }
+        $expectedOwner=Join-Path (Split-Path -Parent $Exe) 'layerfs-daemon.exe'
+        if ($LegacyCliOwner) { $expectedOwner=$Exe }
+        if ($first -ceq $second -or $process.MainModule.FileName -ine $expectedOwner) { throw 'identity' }
         $ws=$process.WorkingSet64
         $peak=$process.PeakWorkingSet64
     } finally { Stop-View host:retained }
