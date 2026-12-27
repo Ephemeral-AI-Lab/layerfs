@@ -14,6 +14,25 @@ Ten minutes, nothing run: [first look](decide.md#first-look). It gives you the
 type, which the next steps need. Many pull requests get their answer here,
 before anyone fills in a form.
 
+**Claim before you run.** Before starting a review, check who holds the pull
+request so two maintainers do not run the same Sandbox checks:
+
+```bash
+gh pr view <pr> --repo Ephemeral-AI-Lab/<repo> --json state,assignees,comments
+```
+
+- If another maintainer is already assigned and their claim is recent, skip
+  this pull request and pick another.
+- Otherwise claim it before starting a Sandbox run:
+  `gh pr edit <pr> --repo Ephemeral-AI-Lab/<repo> --add-assignee @me`.
+- **Timeout:** if an assignee has posted no `Review record` or progress
+  comment within 2 days (48 hours), treat the claim as stale; another maintainer may
+  take over and replace the assignee.
+- **Release or hand off:** after posting a `REPLY` that waits on the author,
+  remove yourself (`--remove-assignee @me`). When waiting on the owner to
+  decide, hand the assignee to the owner (or add the owner and an
+  `awaiting-owner` label).
+
 ## 2. Paperwork
 
 From a checkout of `main` or the installed skill, never of the pull request:
@@ -135,3 +154,14 @@ Post [templates/review-record.md](templates/review-record.md), filled in,
 as a comment, also when you fixed something yourself. A reply or a rejection
 uses its own template instead, which also says what was not checked. The record starts with `Review record` and names the head commit. A
 push after it needs a new one, at least for what changed.
+
+**Re-check before posting or merging.** Right before running `gh pr comment`
+or `gh pr merge`, read the pull request one more time:
+
+```bash
+gh pr view <pr> --repo Ephemeral-AI-Lab/<repo> --json state,headRefOid,assignees,comments
+```
+
+Stop without posting if `state` is no longer `OPEN`, if `headRefOid` moved
+since your Sandbox run, or if a `Review record` for that head is already
+present.
