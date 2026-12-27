@@ -45,8 +45,8 @@ review it. Start a fresh session.
    v
  Run it again yourself, in a Sandbox
    |
-   +-- {correctness} --> fails on main, works on the change?
-   +-- {perf} ---------> your own run shows the gain, answers still right?
+   +-- fix ------------> fails on main, works on the change?
+   +-- perf -----------> your own run shows the gain, answers still right?
    v
  Look for problems, classify each one, weigh the costs
    |
@@ -119,6 +119,11 @@ review it. Start a fresh session.
    public issue or comment.
 8. **When in doubt, hold it.** Take the worse class. An hour more in review
    costs less than lost work.
+9. **Claim before you run, re-check before you post.** Assign the pull
+   request to yourself before starting a Sandbox run, release or hand off
+   the assignee when waiting on the author or the owner, and re-read the
+   pull request's state, head commit and comments right before posting or
+   merging so two maintainers do not collide.
 
 ## Done when
 

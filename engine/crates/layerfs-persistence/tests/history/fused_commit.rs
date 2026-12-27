@@ -432,6 +432,18 @@ impl Pg {
         );
         Some(pg)
     }
+    /// Creates `role` with every right on the Store's schema.
+    fn grant(&self, role: &str) {
+        let s = &self.schema;
+        self.admin()
+            .batch_execute(&format!(
+                "DROP ROLE IF EXISTS {role}; CREATE ROLE {role}; \
+                 GRANT USAGE ON SCHEMA {s} TO {role}; \
+                 GRANT ALL ON ALL TABLES IN SCHEMA {s} TO {role}; \
+                 GRANT ALL ON ALL SEQUENCES IN SCHEMA {s} TO {role}"
+            ))
+            .unwrap();
+    }
     fn selection(&self, lock_timeout_ms: u32) -> PostgresSelection {
         let mut selection = PostgresSelection::new(&self.url, &self.schema);
         selection.lock_timeout_ms = lock_timeout_ms;
@@ -914,6 +926,9 @@ impl BarrierPause {
                         let _ = client.shutdown(std::net::Shutdown::Both);
                         return;
                     };
+                    // Small writes go at once: held back, each trip took 40 ms.
+                    client.set_nodelay(true).unwrap();
+                    server.set_nodelay(true).unwrap();
                     let (mut back_from, mut back_to) =
                         (server.try_clone().unwrap(), client.try_clone().unwrap());
                     std::thread::spawn(move || {
@@ -1106,53 +1121,31 @@ fn postgresql_cancelled_barrier_is_released() {
     tail.acknowledged().unwrap();
 }
 
-/// A lost reply's resolution never terminates a backend it cannot name
-/// exactly. The writer runs under a role that may not see its own login's
-/// activity row (`-c role=`), so the open's check reads no backend start.
-/// The fused message is held in its barrier's sleep and the connection's
-/// client side is cut: an unknown outcome, the session quarantined, its
-/// backend still running. The lane pass (`pass_publication_lane`) must
-/// answer unknown and send no `pg_terminate_backend`: the backend is still
-/// listed, with the same start, until the test ends it.
-#[test]
-fn postgresql_lost_backend_without_start_is_not_terminated() {
-    let Some(pg) = Pg::new("nostart") else { return };
-    let role = format!("lfs768_nostart_{}", std::process::id());
-    let s = &pg.schema;
-    let mut admin = pg.admin();
-    admin
-        .batch_execute(&format!(
-            "DROP ROLE IF EXISTS {role}; CREATE ROLE {role}; \
-             GRANT USAGE ON SCHEMA {s} TO {role}; \
-             GRANT ALL ON ALL TABLES IN SCHEMA {s} TO {role}; \
-             GRANT ALL ON ALL SEQUENCES IN SCHEMA {s} TO {role}"
-        ))
-        .unwrap();
-    let proxy = BarrierPause::start(&pg.url);
-    let url = format!("{} options='-c role={role}'", proxy.url);
-    let mut selection = PostgresSelection::new(&url, s);
-    selection.lock_timeout_ms = 30_000;
-    let handles = PostgresHandles::open_writable(&selection, BINDING, CURSOR).unwrap();
-    let fixture = Fixture::new(
-        handles.storage.clone(),
-        &handles.history,
-        Box::new(|| handles.diagnostics().unwrap()),
-    );
+/// One fused message sent through `proxy`, held in its barrier's sleep, and
+/// its connection's client side cut: an unknown outcome, the session
+/// quarantined, its backend (pid and start) still running.
+fn lose_in_barrier<'a>(
+    pg: &Pg,
+    proxy: &BarrierPause,
+    fixture: &'a Fixture,
+) -> (PreparedTail<'a>, i32, String) {
     let over = fixture.snapshot();
     let (tail, candidate) = held(&fixture.storage, 91);
     proxy.armed.store(true, std::sync::atomic::Ordering::SeqCst);
     let mut observer = pg.admin();
     let (attempt, (writer, start)) = std::thread::scope(|scope| {
-        let proxy = &proxy;
         let cutter = scope.spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
+                // Of this Store: other tests' backends may sleep there too.
                 let row = observer
                     .query_opt(
-                        "SELECT pid, backend_start::text FROM pg_stat_activity \
+                        "SELECT pid, backend_start::text FROM pg_stat_activity a \
                           WHERE wait_event = 'PgSleep' AND query LIKE '%pg_advisory_xact_lock(%' \
-                          LIMIT 1",
-                        &[],
+                            AND EXISTS (SELECT 1 FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+                              JOIN pg_namespace n ON n.oid = c.relnamespace \
+                              WHERE l.pid = a.pid AND n.nspname = $1) LIMIT 1",
+                        &[&pg.schema],
                     )
                     .unwrap();
                 if let Some(row) = row {
@@ -1170,6 +1163,34 @@ fn postgresql_lost_backend_without_start_is_not_terminated() {
         matches!(attempt, Err(Fused::History(HistoryError::UnknownOutcome))),
         "a lost reply: {attempt:?}"
     );
+    (tail, writer, start)
+}
+
+/// A lost reply's resolution never terminates a backend it cannot name
+/// exactly. The writer runs under a role that may not see its own login's
+/// activity row (`-c role=`), so the open's check reads no backend start.
+/// The fused message is held in its barrier's sleep and the connection's
+/// client side is cut: an unknown outcome, the session quarantined, its
+/// backend still running. The lane pass (`pass_publication_lane`) must
+/// answer unknown and send no `pg_terminate_backend`: the backend is still
+/// listed, with the same start, until the test ends it.
+#[test]
+fn postgresql_lost_backend_without_start_is_not_terminated() {
+    let Some(pg) = Pg::new("nostart") else { return };
+    let role = format!("lfs768_nostart_{}", std::process::id());
+    pg.grant(&role);
+    let mut admin = pg.admin();
+    let proxy = BarrierPause::start(&pg.url);
+    let url = format!("{} options='-c role={role}'", proxy.url);
+    let mut selection = PostgresSelection::new(&url, &pg.schema);
+    selection.lock_timeout_ms = 30_000;
+    let handles = PostgresHandles::open_writable(&selection, BINDING, CURSOR).unwrap();
+    let fixture = Fixture::new(
+        handles.storage.clone(),
+        &handles.history,
+        Box::new(|| handles.diagnostics().unwrap()),
+    );
+    let (tail, writer, start) = lose_in_barrier(&pg, &proxy, &fixture);
     let passed = fixture.history.pass_publication_lane();
     assert!(
         matches!(passed, Err(HistoryError::UnknownOutcome)),
@@ -1227,4 +1248,80 @@ fn barrier_pause_keeps_accepting_while_an_upstream_connect_hangs() {
     let (proxy, port) = barrier_pause(server.local_addr().unwrap());
     accept::a_hung_connect_stops_no_accept(port, || proxy.clients.lock().unwrap().len());
     drop((server, queued));
+}
+
+/// A lost backend that exits by itself between the listing and the signal
+/// is proven gone, though `pg_terminate_backend` answers `false` for it; one
+/// still listed after a `false` is not, nor one whose start its role may no
+/// longer see: the intent given up stays until it is. A function of the test's schema stands in for
+/// `pg_terminate_backend` on the client's connections: it first answers
+/// `false` alone, then ends the backend before the signal.
+#[test]
+fn postgresql_lost_backend_that_exits_before_the_signal_is_gone() {
+    let Some(pg) = Pg::new("exits") else { return };
+    let s = &pg.schema;
+    let stand_in = |body: &str| {
+        pg.admin()
+            .batch_execute(&format!(
+                "CREATE OR REPLACE FUNCTION {s}.pg_terminate_backend(pid int, bound bigint) \
+                 RETURNS bool LANGUAGE sql SECURITY DEFINER AS $$ {body} $$"
+            ))
+            .unwrap();
+    };
+    stand_in("SELECT false");
+    let role = format!("lfs1625_exits_{}", std::process::id());
+    pg.grant(&role);
+    let see = |sql: &str| pg.admin().batch_execute(sql).unwrap();
+    see(&format!("GRANT pg_read_all_stats TO {role}"));
+    let proxy = BarrierPause::start(&pg.url);
+    let url = format!(
+        "{} options='-c search_path={s},pg_catalog -c role={role}'",
+        proxy.url
+    );
+    let handles =
+        PostgresHandles::open_writable(&PostgresSelection::new(&url, s), BINDING, CURSOR).unwrap();
+    let fixture = Fixture::new(
+        handles.storage.clone(),
+        &handles.history,
+        Box::new(|| handles.diagnostics().unwrap()),
+    );
+    let (tail, writer, _) = lose_in_barrier(&pg, &proxy, &fixture);
+    see(&format!(
+        "INSERT INTO {s}.gc_intent(op_id,kind,scope_kind,scope_id,state,uncertain,updated_ms) \
+         VALUES (decode(repeat('07',16),'hex'),'mount','branch',decode(repeat('11',17),'hex'), \
+         'live',false,1)"
+    ));
+    let intents = || {
+        let count = format!("SELECT count(*) FROM {s}.gc_intent");
+        pg.admin().query_one(&count, &[]).unwrap().get::<_, i64>(0)
+    };
+    for start in ["seen", "hidden"] {
+        if start == "hidden" {
+            see(&format!("REVOKE pg_read_all_stats FROM {role}"));
+        }
+        let still_there = fixture.history.gc_release_lost(&[7; 16]);
+        assert!(
+            matches!(still_there, Err(HistoryError::Busy)),
+            "{start}: {still_there:?}"
+        );
+        assert_eq!(intents(), 1, "{start}");
+    }
+    see(&format!("GRANT pg_read_all_stats TO {role}"));
+    stand_in(
+        "SELECT pg_catalog.pg_terminate_backend(pid, 10000); \
+         SELECT pg_catalog.pg_terminate_backend(pid, bound)",
+    );
+    fixture.history.gc_release_lost(&[7; 16]).unwrap();
+    assert_eq!(intents(), 0);
+    // As when another thread's reopen has proven it first.
+    fixture.history.gc_release_lost(&[7; 16]).unwrap();
+    let listed = pg
+        .admin()
+        .query("SELECT 1 FROM pg_stat_activity WHERE pid = $1", &[&writer])
+        .unwrap();
+    assert!(listed.is_empty(), "the backend is gone");
+    drop(tail);
+    drop(fixture);
+    drop(handles);
+    see(&format!("DROP OWNED BY {role}; DROP ROLE {role}"));
 }

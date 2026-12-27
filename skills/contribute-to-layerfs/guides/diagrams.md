@@ -1,7 +1,7 @@
 # Diagrams
 
 One architecture diagram by default. Add another only when it answers a
-different question. All numbers here are examples. For `{perf}`, start from
+different question. All numbers here are examples. For `perf`, start from
 its [scenario](perf-scenarios.md), which has the diagram ready.
 
 **Contents:** [Which ones](#which-ones) · [Architecture](#architecture) · [Order and waiting](#order-and-waiting) · [Rules](#rules)
@@ -10,19 +10,19 @@ its [scenario](perf-scenarios.md), which has the diagram ready.
 
 | What changed | Draw |
 | --- | --- |
-| any `{perf}` or `{feat}` | [architecture](#architecture) |
+| any `perf` or `feat` | [architecture](#architecture) |
 | fewer round trips, or less waiting | and [order](#order-and-waiting) |
 | less disk, or a new format | and stored data ([scenario 6](perf-scenarios.md#6-less-disk)) |
 | less memory, or a new buffer | and memory ([scenario 5](perf-scenarios.md#5-less-memory)) |
-| `{correctness}`, where two things clash | [order](#order-and-waiting), showing the moment it goes wrong |
-| `{refactor}` | architecture, or the file layout |
-| `{change}` | none; the output before and after. Architecture when parts move |
-| `{docs}`, `{setting}`, a one-line fix | none |
+| `fix`, where two things clash | [order](#order-and-waiting), showing the moment it goes wrong |
+| `refactor` | architecture, or the file layout |
+| `change` | none; the output before and after. Architecture when parts move |
+| `docs`, `setting`, a one-line fix | none |
 
 ## Architecture
 
 Where the change sits: the whole path, what changed, and a count on each
-arrow. For `{perf}`, use the measured [counts](mini-bench.md#counts).
+arrow. For `perf`, use the measured [counts](mini-bench.md#counts).
 
 ```text
 Reading 1,000 small files          * changed   + new   - removed

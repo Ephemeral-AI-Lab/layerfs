@@ -142,7 +142,7 @@ applies.
 | Reading depth | every changed production line; every changed assertion, fixture and golden; callers of every changed public port | every changed line in gate-risk and lock code, read end to end; the rest by diff; tests read for weakened or deleted assertions | every line of custody, secret, worker-protocol, isolation and deletion code; the rest by diff | the diff; call-table entries and refusal text in full |
 | The reviewer runs again | the boundary guard; the covering tests on Linux | the boundary guard; one covering test of the reviewer's choice | the boundary guard | nothing more |
 
-- **A `correctness` or `perf` change is run again at every tier.** The
+- **A `fix` or `perf` change is run again at every tier.** The
   maintainer sees the failure on `main` and not on the change, or runs a copy
   of the `perf/` script once and sees the gain with every answer still right.
 - **The review record** is a PR comment or review, by any account, that starts
@@ -546,7 +546,7 @@ commit that adds it to the topic table.
 
 | Label | Colour | Description |
 | --- | --- | --- |
-| `correctness` | `#D73A4A` | Something LayerFS does wrong, or its fix |
+| `fix` | `#D73A4A` | Something LayerFS does wrong, or its fix |
 | `feat` | `#1F883D` | A new user-facing capability |
 | `change` | `#BF8700` | Works as intended, and should work differently |
 | `perf` | `#8250DF` | Faster or smaller, same behaviour |
@@ -554,12 +554,12 @@ commit that adds it to the topic table.
 | `docs` | `#0075CA` | Documentation only |
 | `setting` | `#6E7781` | Build, CI, tooling, dependencies or repository configuration |
 
-`correctness`, `feat` and `perf` replace `bug`, `new feature` and
-`optimization`, and `docs` replaces `documentation` (a rename keeps its
-history); `enhancement` and `document` duplicate
-`feat` and `docs` and are retired. Version labels (`v2.0.0` and the
-rest), `hold` (do not merge), `release`, `plugin` and the existing
-cross-cutting labels such as `postgresql` and `garbage collection` stay.
+`fix`, `feat` and `perf` replace `bug` (for a time `correctness`),
+`new feature` and `optimization`, and `docs` replaces `documentation`
+(a rename keeps its history); `enhancement` and `document` duplicate `feat` and `docs`
+and are retired. Version labels (`v2.0.0` and the rest), `hold` (do not
+merge), `release`, `plugin` and the existing cross-cutting labels such as
+`postgresql` and `garbage collection` stay.
 Severity and urgency stay in the issue form and the triage comment.
 
 ## Path sets
@@ -590,7 +590,7 @@ belongs in a set updates this table in the same commit.
 - **Maintainer:** answer every PR: merge, fix and merge, reply or reject;
   confirm the tier; read at the tier's depth; run the boundary
   guard again; check measurements, never sample them again, except one run of
-  a `perf/` script; run a `correctness` or `perf` change again; write the review record against the head commit.
+  a `perf/` script; run a `fix` or `perf` change again; write the review record against the head commit.
 - **Owner:** approve P0 and gate risks; grant waivers in the PR or the
   release record.
 

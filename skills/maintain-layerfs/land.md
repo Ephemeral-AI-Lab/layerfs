@@ -104,7 +104,7 @@ lands after the merge in its own pull request, but only when it does not
    belongs to ([start one](agent-review.md#start-one)). Give it the Branch
    `pr-<pr>`, `main`'s commit and the head commit: it forks a review Branch
    from `pr-<pr>` and reads the diff on a host mount of that. A fix to merge,
-   Commit or storage gets two agents. For a `{correctness}` or `{perf}` change,
+   Commit or storage gets two agents. For a `fix` or `perf` change,
    [run it again](maintainer-review.md#3-run-it-again) with the fix in. A
    finding that [holds the change](classify.md#a-finding) sends you back to
    step 4, or to a [reply](decide.md#reply) when all the fixes together are no

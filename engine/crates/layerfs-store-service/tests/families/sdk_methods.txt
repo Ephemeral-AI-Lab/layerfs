@@ -10,7 +10,7 @@ branch.fork -> refused NameTaken "the name feat is taken by a Branch; choose ano
 branch.fork -> refused NoSuchBranch "Branch nope does not exist" null
 file.write -> ok {kind: "Committed", branch: "feat", head: "<hex>", commit: {id: "<hex>", branch: "feat", parent: null, secondParent: null, base: "<hex>", root: "<hex>", via: "fs", message: "first", caller: null, mergedFrom: null, time: <varies>, logical: 43, newCanonical: 957, newStored: <varies>, newMetadata: <varies>, displaced: null, lww: [], lwwTruncated: false}, replaced: 0}
 file.write -> refused ReadOnly "main changes only through publish" null
-file.write -> ok {kind: "UpToDate", branch: "feat", head: "<hex>", root: "<hex>", replaced: 0}
+file.write -> ok {kind: "UpToDate", branch: "feat", head: "<hex>", baseLayer: null, root: "<hex>", replaced: 0}
 file.write -> refused InvalidInput "expected an absolute path without empty, dot or parent components" {index: 0}
 file.write -> refused InvalidInput "write content must be text or bytes" {index: 0}
 file.write -> refused InvalidInput "message must be text" null

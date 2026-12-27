@@ -25,7 +25,7 @@ Not run: <NOT_RUN (reason)>, or none.
 
 Test time added: <+a s quick, +b s slow for one turn, c new test files; or none>.
 
-<If a mini benchmark ran and the type is not {perf}: a `## Benchmark` section with the tables your script printed. Otherwise delete this line.>
+<If a mini benchmark ran and the type is not `perf`: a `## Benchmark` section with the tables your script printed. Otherwise delete this line.>
 
 ## Docs
 

@@ -28,7 +28,7 @@ export or a Sandbox. Report it privately.
 
 ## Open an issue
 
-For `{correctness}`, `{perf}`, `{refactor}` and `{setting}`. The number
+For `fix`, `perf`, `refactor` and `setting`. The number
 comes first, so the proof can carry its tag.
 
 1. **Open it** from the type's template, evidence left empty, after the
@@ -36,12 +36,12 @@ comes first, so the proof can carry its tag.
 
    | Type | Template |
    | --- | --- |
-   | `{correctness}` | [templates/issue/correctness.md](../templates/issue/correctness.md) |
-   | `{perf}` | [templates/issue/perf.md](../templates/issue/perf.md) |
-   | `{refactor}`, `{setting}` | [templates/issue/other.md](../templates/issue/other.md) |
+   | `fix` | [templates/issue/fix.md](../templates/issue/fix.md) |
+   | `perf` | [templates/issue/perf.md](../templates/issue/perf.md) |
+   | `refactor`, `setting` | [templates/issue/other.md](../templates/issue/other.md) |
 
    ```bash
-   gh issue create --repo Ephemeral-AI-Lab/<repo> --title '{<type>} <what is wrong>' --body-file <scratch>/issue.md
+   gh issue create --repo Ephemeral-AI-Lab/<repo> --title '<type>(<area>): <what is wrong>' --body-file <scratch>/issue.md
    ```
 
 2. **Show it under the tag,** inside LayerFS with develop-in-layerfs: the
@@ -50,7 +50,7 @@ comes first, so the proof can carry its tag.
    the tag: calls without the tag are not evidence. Keep the commands; they
    go in the body. For a failure, run the doctor of what failed
    (`workspace doctor`, `sandbox doctor`, `store doctor`) under the tag
-   too. For `{perf}`, run the slow step once by hand at both sizes: the script
+   too. For `perf`, run the slow step once by hand at both sizes: the script
    uses a throwaway home, so its calls are not in the log.
 3. **Make the evidence:**
 
@@ -73,11 +73,11 @@ comes first, so the proof can carry its tag.
 
 ## A feature
 
-A `{feat}` needs a maintainer's approval before any code, and the owner's
+A `feat` needs a maintainer's approval before any code, and the owner's
 when it adds something [public](../guides/public-changes.md#the-class), such
 as a command or an option ([rule 2](../SKILL.md#rules)). Open it with
 [templates/issue/feat.md](../templates/issue/feat.md) and a title that
-starts with `{feat}`, and fill in every heading.
+starts with `feat`, and fill in every heading.
 
 The LayerFS usage behind it is welcome as evidence: work under the tag
 that ran into the limit, then `evidence.py make --kind issue` and
@@ -90,10 +90,10 @@ declined, with the approved scope. Only after an approval, start the
 
 ## A change
 
-A `{change}` needs the owner's approval before any code
+A `change` needs the owner's approval before any code
 ([rule 2](../SKILL.md#rules)). Open it with
 [templates/issue/change.md](../templates/issue/change.md) and a title that
-starts with `{change}`, and fill in every heading. It needs no evidence.
+starts with `change`, and fill in every heading. It needs no evidence.
 
 Then wait for the owner's `Implementation approval`, as for
 [a feature](#a-feature). A maintainer's yes is not enough here.
@@ -123,11 +123,11 @@ Authors cannot set labels; the triage workflow applies the ones you
 propose. Propose them in the body as one line, `Proposed labels: <priority>, <type>, <topics>`, with the
 names from the [label table](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/policy/code-review.md#labels):
 exactly one priority (`P0` to `P3`), exactly one type, then topics. The
-type is the word in the title's curly brackets, without them. Every name
+type is the first word of the title, before its area. Every name
 must be a label of the repository, not a retired one (`enhancement`) and
 not one triage sets (`needs-evidence`, `cannot-run`, `awaiting-approval`).
 
-The earlier type names still pass: `bug` is read as `correctness`,
+The earlier type names still pass: `correctness` and `bug` are read as `fix`,
 `new feature` as `feat` and `optimization` as `perf`.
 
 ## The triage check

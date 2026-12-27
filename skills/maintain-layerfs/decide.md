@@ -11,7 +11,7 @@ something is not wanted, was already done, or is too large to read.
 Read the title, the issue, the list of changed files, and the other open pull
 requests on the same thing. Run nothing yet. Say its
 [type](../contribute-to-layerfs/SKILL.md#pick-the-type) yourself: a title can
-be wrong, and a change can be both `{correctness}` and `{perf}`.
+be wrong, and a change can be both `fix` and `perf`.
 
 ```text
  A pull request comes in. The first line that fits decides
@@ -161,7 +161,7 @@ Reject when the author would have to start again, not only continue:
 
 - the problem does not exist on `main`: it does not show with the author's own
   steps, you asked, and nobody could show it;
-- a `{perf}` change gains nothing: your run on the author's kind of mount and
+- a `perf` change gains nothing: your run on the author's kind of mount and
   system shows no gain, you asked, and the author cannot show one either;
 - it needs something LayerFS does not do: another concurrency model, a retry
   that hides a failure, a buffer without a limit, a wrong answer for speed;

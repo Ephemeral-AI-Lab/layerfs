@@ -1,4 +1,4 @@
-# {feat}
+# feat
 
 LayerFS cannot do this yet: a new capability, public call, CLI option,
 backend, platform or dependency.

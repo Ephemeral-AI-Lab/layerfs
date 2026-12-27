@@ -11,11 +11,11 @@ before you report it.
 
    | The author says | but the diff | so it is |
    | --- | --- | --- |
-   | `{refactor}` or `{perf}` | changes a result, a refusal or a message | also `{correctness}`, `{feat}` or `{change}`: split it. If it cannot be split, it has the type that comes first in the [list](../contribute-to-layerfs/SKILL.md#pick-the-type), and brings what both ask |
-   | `{correctness}` | adds an option, a call or a new behaviour | `{feat}`: it needs approval first |
-   | `{correctness}` | gives the same results, only faster or with less memory | `{perf}`: it needs a script and a gain. Memory that grew without a limit stays `{correctness}` |
-   | any other type | makes something work differently that worked as the docs say, and nothing was wrong | `{change}`: it needs the owner's approval first |
-   | `{docs}` or `{setting}` | changes shipped code | the type of that code |
+   | `refactor` or `perf` | changes a result, a refusal or a message | also `fix`, `feat` or `change`: split it. If it cannot be split, it has the type that comes first in the [list](../contribute-to-layerfs/SKILL.md#pick-the-type), and brings what both ask |
+   | `fix` | adds an option, a call or a new behaviour | `feat`: it needs approval first |
+   | `fix` | gives the same results, only faster or with less memory | `perf`: it needs a script and a gain. Memory that grew without a limit stays `fix` |
+   | any other type | makes something work differently that worked as the docs say, and nothing was wrong | `change`: it needs the owner's approval first |
+   | `docs` or `setting` | changes shipped code | the type of that code |
 
 2. **Check for a public change,** at any type. Compare the
    [command table](tests.md#by-what-the-change-touches) before and after, and
