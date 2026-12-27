@@ -11,7 +11,8 @@
 //! (#178 step 4), quiet too: the roots of `native`, a page, a window, and
 //! a path outside its LayerFS folders refused.
 use crate::common;
-use common::{layerfs, run, tempdir, text};
+use common::{bare_layerfs, layerfs, run, tempdir, text};
+use layerfs_cli::view::quote;
 use layerfs_home::json;
 use layerfs_protocol::sdk::SdkValue;
 use std::path::Path;
@@ -189,6 +190,16 @@ fn run_cli(home: &Path, words: &[&str]) -> (Option<i32>, String, String) {
     (out.status.code(), text(&out.stdout), text(&out.stderr))
 }
 
+/// [`run_cli`] in the default text form, with no `--json` added.
+fn run_readable(home: &Path, words: &[&str]) -> (Option<i32>, String, String) {
+    let mut command = bare_layerfs(home, words);
+    command
+        .env_remove("LAYERFS_LOGS")
+        .env_remove("LAYERFS_LOGS_TAG");
+    let out = run(&mut command);
+    (out.status.code(), text(&out.stdout), text(&out.stderr))
+}
+
 #[test]
 fn the_cli_reads_a_sandbox_s_daemon_log_by_cursor_and_logs_no_line() {
     let home = tempdir("logs-inspect");
@@ -303,7 +314,7 @@ fn the_cli_reads_a_sandbox_s_files_and_logs_no_line() {
         let mut line = vec!["sandbox", "files", "s1"];
         line.extend(words);
         let (code, out, err) = run_cli(&home, &line);
-        assert_eq!(code, Some(0), "{words:?}: {err}");
+        assert_eq!((code, err.as_str()), (Some(0), ""), "{words:?}");
         json::parse(out.trim()).unwrap()
     };
     let each = |answer: &SdkValue, field: &str| -> Vec<String> {
@@ -335,6 +346,45 @@ fn the_cli_reads_a_sandbox_s_files_and_logs_no_line() {
         json::print(&window),
         r#"{"text":"lph","next_byte_offset":4}"#
     );
+    // read as text, a window that is not the last names the next on
+    // stderr (#1642): the default 256 KiB window of a larger file; a
+    // window whose offset was given (as `--byte_offset` too) gives it once,
+    // and after a `--` that ends the options, before it
+    std::fs::write(tmp.join("big.txt"), "x".repeat(262_145)).unwrap();
+    let readable = |words: &[&str]| {
+        let mut line = vec!["sandbox", "files", "s1"];
+        line.extend(words);
+        let (code, out, err) = run_readable(&home, &line);
+        assert_eq!(code, Some(0), "{words:?}: {err}");
+        (out, err)
+    };
+    let (big, a) = (name("big.txt"), name("a.txt"));
+    let (out, err) = readable(&[&big]);
+    assert!(out.len() == 262_144 && out.bytes().all(|b| b == b'x'));
+    let more = format!(
+        "more: layerfs sandbox files s1 {} --byte-offset 262144\n",
+        quote(&big)
+    );
+    assert_eq!(err, more);
+    // the last window names none
+    assert_eq!(
+        readable(&[&big, "--byte-offset", "262144"]),
+        ("x".into(), "".into())
+    );
+    let (out, err) = readable(&[&a, "--byte_offset", "1", "--byte-length", "3"]);
+    assert_eq!(out, "lph");
+    let more = format!(
+        "more: layerfs sandbox files s1 {} --byte-length 3 --byte-offset 4\n",
+        quote(&a)
+    );
+    assert_eq!(err, more);
+    let (_, err) = readable(&["--byte-length", "3", "--", &a]);
+    let more = format!(
+        "more: layerfs sandbox files s1 --byte-length 3 --byte-offset 3 -- {}\n",
+        quote(&a)
+    );
+    assert_eq!(err, more);
+    assert_eq!(readable(&[&a]), ("alpha\n".into(), "".into()));
 
     // refusals are JSON on stderr, exit 125
     let log = folder.join("daemon.log").display().to_string();
@@ -416,7 +466,7 @@ fn the_cli_reads_a_machine_s_files_and_logs_no_line() {
         let mut line = vec!["machine", "files", layerfs_api::names::HOST_MACHINE];
         line.extend(words);
         let (code, out, err) = run_cli(&home, &line);
-        assert_eq!(code, Some(0), "{words:?}: {err}");
+        assert_eq!((code, err.as_str()), (Some(0), ""), "{words:?}");
         json::parse(out.trim()).unwrap()
     };
     let each = |answer: &SdkValue, field: &str| -> Vec<String> {
@@ -459,6 +509,28 @@ fn the_cli_reads_a_machine_s_files_and_logs_no_line() {
     assert_eq!(
         json::print(&window),
         r#"{"text":"lph","next_byte_offset":4}"#
+    );
+    // read as text, the window names the next on stderr (#1642), and an
+    // offset given with `=` is given once; the last window names none
+    let host = layerfs_api::names::HOST_MACHINE;
+    let readable = |words: &[&str]| {
+        let mut line = vec!["machine", "files", host];
+        line.extend(words);
+        let (code, out, err) = run_readable(&home, &line);
+        assert_eq!(code, Some(0), "{words:?}: {err}");
+        (out, err)
+    };
+    let a = name("tmp/a.txt");
+    let (out, err) = readable(&[&a, "--byte-offset=1", "--byte-length", "3"]);
+    assert_eq!(out, "lph");
+    let more = format!(
+        "more: layerfs machine files {host} {} --byte-length 3 --byte-offset 4\n",
+        quote(&a)
+    );
+    assert_eq!(err, more);
+    assert_eq!(
+        readable(&[&a, "--byte-offset", "4"]),
+        ("a\n".into(), "".into())
     );
 
     // refusals are JSON on stderr, exit 125
