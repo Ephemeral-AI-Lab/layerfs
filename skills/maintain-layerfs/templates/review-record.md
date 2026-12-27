@@ -9,7 +9,7 @@ Review record
 - **Places:** <for a fix: each place the same failure can start, and covered, not covered or cannot happen; or: not a fix>
 - **Tried:**
   1. <what was tried>: <what happened>
-- **Run again:** <{correctness}: the failure on `main` and on this head; {perf}: your own numbers beside the author's>
+- **Run again:** <`fix`: the failure on `main` and on this head; `perf`: your own numbers beside the author's>
   - `<command>`: <result>
 - **Findings:**
   1. <S1–S4, this change or already on main, seen, read or suspected>: <finding>: <fixed in `<commit>`, issue #<n>, or left to the author>

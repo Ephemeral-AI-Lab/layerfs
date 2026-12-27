@@ -54,11 +54,11 @@ DOC_SUFFIXES = (".md", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp")
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
 # The label rules of docs/policy/code-review.md#labels.
 PRIORITIES = ("P0", "P1", "P2", "P3")
-TYPES = ("correctness", "feat", "change", "perf", "docs", "refactor", "setting")
+TYPES = ("fix", "feat", "change", "perf", "docs", "refactor", "setting")
 # Nothing is built for these before an approval, so their issues need no evidence.
 APPROVED_FIRST = ("feat", "change")
 # The type names used before; a body that proposes one is read as its new name.
-OLD_TYPES = {"bug": "correctness", "new feature": "feat", "optimization": "perf"}
+OLD_TYPES = {"correctness": "fix", "bug": "fix", "new feature": "feat", "optimization": "perf"}
 RETIRED = ("enhancement", "document", "documentation")
 # Set only by the triage workflow, never proposed.
 TRIAGE = ("needs-evidence", "cannot-run", "awaiting-approval")
@@ -869,7 +869,7 @@ def judge_issue(body, repo, number, existing):
     else:
         problems = [
             (
-                "no layerfs-evidence block: every issue but a {feat} or a {change} carries one, made under the tag "
+                "no layerfs-evidence block: every issue but a `feat` or a `change` carries one, made under the tag "
                 f"gh:{repo.rsplit('/', 1)[-1]}:{number}; if LayerFS will not install or start, "
                 "the first line is `Cannot run LayerFS`; a feature request proposes the type `feat`, a change request `change`"
             )

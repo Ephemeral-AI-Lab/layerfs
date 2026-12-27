@@ -54,11 +54,11 @@ what you found:
 - the `Agent review report` is for another commit, leaves a finding open that
   [holds the change](classify.md#a-finding), has a finding without a class, or
   misses a [test the change asks for](tests.md);
-- a `{perf}` change has no `perf/` script;
+- a `perf` change has no `perf/` script;
 - something its [type page](../contribute-to-layerfs/SKILL.md#pick-the-type)
   lists under **Bring** is missing;
-- a `{feat}` has no `Implementation approval` on its issue; or one of these
-  has none from the owner, at any type: a `{change}`, a
+- a `feat` has no `Implementation approval` on its issue; or one of these
+  has none from the owner, at any type: a `change`, a
   [public change](../contribute-to-layerfs/guides/public-changes.md) that
   breaks or adds something, a new dependency, a change to a stored format or
   to the concurrency model.
@@ -72,7 +72,7 @@ Documentation only needs none of this:
 
 ## 3. Run it again
 
-Every `{correctness}` and every `{perf}` change, at every tier, is run again
+Every `fix` and every `perf` change, at every tier, is run again
 by the maintainer. The author's result is a claim until then.
 
 **Read first.** Read every changed line you are about to run, the tests and
@@ -86,15 +86,15 @@ where a fix would go.
 
 | Type | Run | It holds up when |
 | --- | --- | --- |
-| `{correctness}` | the author's steps on the newest `main`, then on the change; then its new tests on both | it fails on `main` and works on the change |
-| `{perf}` | a copy of the author's [`perf/` script](../contribute-to-layerfs/guides/mini-bench.md#where-it-runs), once, yourself, on the author's kind of mount; and the tests of the code it makes faster | your run shows the gain too, every answer is still right, and the [costs](#5-costs) are the ones the author named |
+| `fix` | the author's steps on the newest `main`, then on the change; then its new tests on both | it fails on `main` and works on the change |
+| `perf` | a copy of the author's [`perf/` script](../contribute-to-layerfs/guides/mini-bench.md#where-it-runs), once, yourself, on the author's kind of mount; and the tests of the code it makes faster | your run shows the gain too, every answer is still right, and the [costs](#5-costs) are the ones the author named |
 | both | both rows | both hold |
-| `{feat}`, `{change}` | the example from the issue, and one wrong input | it does what was approved, and no more |
-| `{refactor}`, `{setting}` | the tests it reaches | nothing changed for a user |
+| `feat`, `change` | the example from the issue, and one wrong input | it does what was approved, and no more |
+| `refactor`, `setting` | the tests it reaches | nothing changed for a user |
 
 - **It does not fail on `main`?** Try the author's exact steps, version and
   Store. Still nothing: [ask](decide.md#reply).
-- **A `{perf}` change without a script?** It is not run, so it does not merge.
+- **A `perf` change without a script?** It is not run, so it does not merge.
   Do not guess from the code.
 - **Your numbers differ from the author's?** Your run checks theirs and never
   replaces them (root `AGENTS.md`). Show both, and [ask](decide.md#reply) why

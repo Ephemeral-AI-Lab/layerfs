@@ -10,13 +10,13 @@ and change its case.
 
 ## When to run one
 
-- every `{perf}` change;
+- every `perf` change;
 - any change that adds work for each file, line, entry or request, wherever it
   is;
 - any change that touches a speed-sensitive path: the `perf` set in the
   review policy's
   [path sets](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/policy/code-review.md#path-sets);
-- never for `{docs}`.
+- never for `docs`.
 
 It is a first check, not final proof. Add a 1 GB run when the change is to
 Commit or storage speed, or when two of the three pairs are over a
@@ -138,7 +138,7 @@ mount also needs an ordinary user, never root.
 ## Counts
 
 Time says that something is slow. Counts say why, and they barely change
-from run to run. Every `{perf}` result shows the ones on its path:
+from run to run. Every `perf` result shows the ones on its path:
 
 | Count | What it is | Show it when |
 | --- | --- | --- |

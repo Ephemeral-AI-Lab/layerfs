@@ -1,4 +1,4 @@
-# {correctness}
+# fix
 
 LayerFS does something wrong: a wrong result, lost data, a crash, a hang,
 memory that grows without limit, or a wrong refusal or message.
@@ -21,7 +21,7 @@ Beside what [every change brings](../SKILL.md#pick-the-type):
 | What | Detail |
 | --- | --- |
 | a test that fails without the fix | run it on the code before the fix, and say that it failed there |
-| the cause and the fix | [type block](../templates/pr-block/correctness.md) |
+| the cause and the fix | [type block](../templates/pr-block/fix.md) |
 | a timeline [diagram](../guides/diagrams.md#order-and-waiting) | when two things clash: two writers, a stop during a write |
 | what its case needs | [below](#the-case-decides-the-rest) |
 

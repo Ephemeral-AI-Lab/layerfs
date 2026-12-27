@@ -1,6 +1,6 @@
 # Trade-offs
 
-A `{perf}` change often makes one thing better by making another worse. That
+A `perf` change often makes one thing better by making another worse. That
 is allowed when the price is small, known and limited. All numbers here are
 examples.
 

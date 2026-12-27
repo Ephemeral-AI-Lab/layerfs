@@ -45,8 +45,8 @@ review it. Start a fresh session.
    v
  Run it again yourself, in a Sandbox
    |
-   +-- {correctness} --> fails on main, works on the change?
-   +-- {perf} ---------> your own run shows the gain, answers still right?
+   +-- fix ------------> fails on main, works on the change?
+   +-- perf -----------> your own run shows the gain, answers still right?
    v
  Look for problems, classify each one, weigh the costs
    |
