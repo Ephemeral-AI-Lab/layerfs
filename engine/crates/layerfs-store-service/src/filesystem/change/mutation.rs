@@ -71,6 +71,10 @@ pub fn failure(e: WorkspaceError) -> SdkRefusal {
         }
         _ => match store_refusal(&e) {
             Some(refusal) => refusal,
+            None if overlay_full(&e) => (
+                "Capacity",
+                "there is no disk space left for this change. Nothing was changed",
+            ),
             None => return args::refuse("Unknown", e.to_string(), SdkValue::Null),
         },
     };
@@ -93,14 +97,31 @@ pub fn not_folder(at: &str) -> SdkRefusal {
         SdkValue::Null,
     )
 }
+/// A refusal met before the call's Commit. Nothing is published there, so a
+/// failure whose own outcome is `Unknown` is a known `Failed` to the caller:
+/// `Unknown` is only for a Commit that may exist.
+pub fn unpublished(mut refusal: SdkRefusal) -> SdkRefusal {
+    if refusal.code == "Unknown" {
+        refusal.code = "Failed".to_owned();
+        refusal.message = format!(
+            "the call failed before its Commit. Nothing was changed; retrying the call is safe ({})",
+            refusal.message
+        );
+    }
+    refusal
+}
 /// A refused view read. A read changes nothing in the overlay, so an engine
 /// error is a known `Failed`, never the uncertain `Unknown`.
 pub fn read_failure(e: WorkspaceError) -> SdkRefusal {
-    let mut refusal = failure(e);
-    if refusal.code == "Unknown" {
-        refusal.code = "Failed".to_owned();
-    }
-    refusal
+    unpublished(failure(e))
+}
+/// Whether the private overlay refused a change for lack of space. The first
+/// overlay error of the chain decides: one that is itself uncertain is not
+/// classified by its cause.
+fn overlay_full(error: &WorkspaceError) -> bool {
+    std::iter::successors(std::error::Error::source(error), |cause| cause.source())
+        .find_map(|cause| cause.downcast_ref::<layerfs_overlay::OverlayError>())
+        .is_some_and(layerfs_overlay::OverlayError::is_no_space)
 }
 /// A definite port refusal's code; any other port failure is `Unknown`.
 fn store_refusal(error: &WorkspaceError) -> Option<(&'static str, &'static str)> {

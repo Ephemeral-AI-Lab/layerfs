@@ -73,6 +73,10 @@ fn postgresql_calls_that_lose_their_connection_give_their_slots_back() {
         let faulted = proxy.disarm();
         assert!(faulted.fired.is_some(), "n{n}: the fault fired");
         assert_reached(&window.log, &faulted.log, n, &format!("n{n}"));
+        assert_ne!(
+            refusal.code, "Unknown",
+            "n{n}: the call never reached its Commit: {refusal:?}"
+        );
         let next = match apply(&service, "next", vec![write(&format!("/dir/next{n}"))]) {
             Ok(answer) => answer.get_text("kind").unwrap_or_default().to_owned(),
             Err(refusal) => format!("{} {:.60}", refusal.code, refusal.message),

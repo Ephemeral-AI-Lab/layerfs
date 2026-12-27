@@ -201,6 +201,54 @@ fn refused(
     fixture.cleanup();
 }
 
+/// Changes past the space their overlay may use: a large write, and copies
+/// of a folder of hard links, in the Workspace and from another Branch. The
+/// reader is whole here.
+#[test]
+fn a_change_with_no_space_for_its_overlay_is_capacity() {
+    let fixture = Fixture::with_quota("refused-full", 200, |source| {
+        std::fs::create_dir(source.join("many")).unwrap();
+        for n in 0..1_500 {
+            let name = |link: &str| source.join(format!("many/{n:0>200}{link}"));
+            std::fs::write(name("a"), n.to_string()).unwrap();
+            std::fs::hard_link(name("a"), name("b")).unwrap();
+        }
+        3_001
+    });
+    fixture.fork("left");
+    let noise: Vec<u8> = (0..4_000_000u32)
+        .map(|n| (n.wrapping_mul(0x9e37_79b9) >> 24) as u8)
+        .collect();
+    let write = |bytes: Vec<u8>| {
+        let fields = vec![
+            ("branch", SdkValue::text("left")),
+            ("path", SdkValue::text("/n")),
+            ("bytes", SdkValue::Bytes(bytes)),
+        ];
+        fixture.try_call("file.write", fields)
+    };
+    let copy = |at: Option<&str>| {
+        let mut fields = vec![
+            ("branch", SdkValue::text("left")),
+            ("from", SdkValue::text("/many")),
+            ("to", SdkValue::text("/copy")),
+        ];
+        fields.extend(at.map(|at| ("at", SdkValue::text(at))));
+        fixture.try_call("file.cp", fields)
+    };
+    for refused in [write(noise), copy(None), copy(Some("main"))] {
+        let refusal = refused.unwrap_err();
+        assert_eq!(refusal.code, "Capacity", "{refusal:?}");
+        assert!(
+            refusal.message.contains("Nothing was changed"),
+            "{refusal:?}"
+        );
+    }
+    let next = write(b"new".to_vec()).unwrap();
+    assert_eq!(next.get_text("kind"), Some("Committed"));
+    fixture.cleanup();
+}
+
 /// An edit of a path the overlay does not hold asks the base tree whether the
 /// path is hidden.
 #[test]
@@ -211,7 +259,7 @@ fn an_edit_whose_hidden_path_check_fails_gives_its_slot_back() {
         ("oldText", SdkValue::text("a")),
         ("newText", SdkValue::text("b")),
     ];
-    refused(fixture, &fail, ("file.edit", "Unknown"), &fields);
+    refused(fixture, &fail, ("file.edit", "Failed"), &fields);
 }
 
 /// A copy of a path as another Branch holds it reads that Branch's tree.
@@ -223,7 +271,7 @@ fn a_copy_whose_source_tree_fails_gives_its_slot_back() {
         ("to", SdkValue::text("/b")),
         ("at", SdkValue::text("main")),
     ];
-    refused(fixture, &fail, ("file.cp", "Unknown"), &fields);
+    refused(fixture, &fail, ("file.cp", "Failed"), &fields);
 }
 
 /// With more path markers than a bind keeps, every call reads them before its
