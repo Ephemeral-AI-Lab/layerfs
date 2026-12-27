@@ -77,8 +77,8 @@ words against its entry:
 | --- | --- |
 | a word not starting with `-` (or `-` itself) | the next positional, in table order; the count must lie between the required and the total, else exit 2 |
 | `--` | every later word is positional, except in file calls where it quotes the next word and options can follow |
-| `--<name> <value>`, `--<name>=<value>` | option `<name>` with `-` read as `_`, parsed by its kind (`Int`, `Bool` `true`/`false`, `Json`, `Size` such as `8G`, else text) |
-| `--<bool-option>` alone | `true`; `--force=false` gives false |
+| `--<name> <value>`, `--<name>=<value>` | option `<name>` with `-` read as `_`, parsed by its kind (`Int`, `Json`, `Size` such as `8G`, else text); a `Bool` takes its value only after `=` |
+| `--<bool-option>` alone, `--<bool-option>=<value>` | `true` alone; with `=`, `true` or `false` (`--force=false` gives false). `--force false` is `--force` followed by the positional `false` |
 | `--<text-argument>-from <file>` | that optional `Text` option read from the file |
 | `-m <text>` | the `message` option (nine calls); exit 2 when the call has none |
 | `--detail` | the long form (every call) |
