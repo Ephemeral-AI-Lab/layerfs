@@ -4,12 +4,15 @@
 //! serial, and an inode's reference count is not a POSIX link count. The
 //! number of a base directory's bindings that are directories is therefore
 //! derived, by visiting them in name order and reading the kinds of their
-//! serials in bounded windows. A serial's kind never changes, so the answer is a pure
-//! function of the directory's content root and is remembered under it.
+//! serials in bounded windows. A serial's kind never changes within its scope,
+//! so the answer is a pure function of the scope and the directory's content
+//! root, and is remembered under both. The content root alone is not enough:
+//! every project numbers its inodes from 1 in a scope of its own, so two
+//! projects can bind the same names to the same serials of other kinds.
 use crate::BaseView;
 use layerfs_content::filesystem::tree::directory::{root_shapes, visit_serials};
 use layerfs_content::filesystem::tree::inode::{visit_many, InodeReadWork};
-use layerfs_content::filesystem::{DirectoryRoot, FilesystemRead, FilesystemRootId};
+use layerfs_content::filesystem::{DirectoryRoot, FilesystemRead, FilesystemRootId, InodeScope};
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::object::Recency;
 use layerfs_content::AuthenticatedObjects;
@@ -18,9 +21,9 @@ use std::collections::BTreeMap;
 
 /// Remembered counts. A fixed number of entries for the whole daemon, shared
 /// by every Workspace through the canonical cache owner: it does not grow
-/// with directories, files or mutations. One entry is 84 logical bytes: the
-/// 32-byte content root, the count and its place in the map, the content root
-/// and two links in the order of use; 1,376,256 bytes at capacity. This is
+/// with directories, files or mutations. One entry is 148 logical bytes: the
+/// 64-byte key, the count and its place in the map, the key and two links in
+/// the order of use; 2,424,832 bytes at capacity. This is
 /// accounting of the stored values, not a measured allocation.
 pub const DIRECTORY_COUNT_CAPACITY: usize = 16_384;
 /// Changed directories one Commit remembers counts for, one inode demand.
@@ -35,29 +38,33 @@ const NOT_REMEMBERED: ContentError = ContentError::ProviderFailure {
     what: "base directory count not resident",
 };
 
-/// Least-recently-used counts by content root. Eviction loses a remembered
-/// answer and nothing else: the next demand derives it again.
+/// What one count belongs to: the scope of the directory's serials and its
+/// content root.
+pub(crate) type CountKey = (InodeScope, ObjectId);
+
+/// Least-recently-used counts by scope and content root. Eviction loses a
+/// remembered answer and nothing else: the next demand derives it again.
 #[derive(Default)]
 pub(crate) struct DirectoryCounts {
     /// Each count and its place in `order`.
-    counts: BTreeMap<ObjectId, (u64, u32)>,
-    order: Recency<ObjectId>,
+    counts: BTreeMap<CountKey, (u64, u32)>,
+    order: Recency<CountKey>,
 }
 impl DirectoryCounts {
-    pub(crate) fn get(&mut self, root: ObjectId) -> Option<u64> {
-        let (count, place) = self.counts.get(&root)?;
+    pub(crate) fn get(&mut self, key: CountKey) -> Option<u64> {
+        let (count, place) = self.counts.get(&key)?;
         self.order.touch(*place);
         Some(*count)
     }
-    pub(crate) fn insert(&mut self, root: ObjectId, count: u64) {
-        if let Some((kept, place)) = self.counts.get_mut(&root) {
+    pub(crate) fn insert(&mut self, key: CountKey, count: u64) {
+        if let Some((kept, place)) = self.counts.get_mut(&key) {
             *kept = count;
             self.order.touch(*place);
             return;
         }
         while self.counts.len() >= DIRECTORY_COUNT_CAPACITY {
-            let moved = |root, to| {
-                if let Some((_, place)) = self.counts.get_mut(&root) {
+            let moved = |key, to| {
+                if let Some((_, place)) = self.counts.get_mut(&key) {
                     *place = to;
                 }
             };
@@ -66,13 +73,17 @@ impl DirectoryCounts {
             };
             self.counts.remove(&oldest);
         }
-        self.counts.insert(root, (count, self.order.add(root)));
+        self.counts.insert(key, (count, self.order.add(key)));
     }
     pub(crate) fn len(&self) -> usize {
         self.counts.len()
     }
 }
 impl BaseView {
+    /// The key a count of this base's directory `root` is remembered under.
+    pub(crate) fn count_key(&self, root: ObjectId) -> CountKey {
+        (self.root().scope(), root)
+    }
     /// The number of this base directory's bindings that are directories.
     /// Reads the directory root page for its entry count; see
     /// [`BaseView::subdirs_among`].
@@ -96,7 +107,8 @@ impl BaseView {
             return Ok(0);
         }
         let client = self.client();
-        if let Some(count) = client.directory_count(value.content_root)? {
+        let key = self.count_key(value.content_root);
+        if let Some(count) = client.directory_count(key)? {
             return Ok(count);
         }
         if client.is_resident() {
@@ -134,16 +146,17 @@ impl BaseView {
         if listed != entries {
             return Err(ContentError::InvalidRecord("directory entry count"));
         }
-        client.remember_directory_count(value.content_root, count)?;
+        client.remember_directory_count(key, count)?;
         Ok(count)
     }
 
     /// Remembers each changed directory's count under its content root in
-    /// the just-built `root` (#367). A Commit gives every changed directory
-    /// a new root, and without this the next change there lists the whole
-    /// directory again in `subdirs_among`. `rows` are the Workspace's
-    /// (serial, entries, subdirs): exact counts of what was constructed. A
-    /// row whose new root page holds another entry count is not remembered.
+    /// the just-built `root` (#367), a root of this base's scope. A Commit
+    /// gives every changed directory a new root, and without this the next
+    /// change there lists the whole directory again in `subdirs_among`.
+    /// `rows` are the Workspace's (serial, entries, subdirs): exact counts of
+    /// what was constructed. A row whose new root page holds another entry
+    /// count is not remembered.
     pub(crate) fn remember_constructed_counts(
         &self,
         objects: &dyn AuthenticatedObjects,
@@ -171,7 +184,7 @@ impl BaseView {
         let client = self.client();
         for ((root, entries, subdirs), (_, count)) in kept.into_iter().zip(shapes) {
             if count == entries {
-                client.remember_constructed_count(root.0, subdirs)?;
+                client.remember_constructed_count(self.count_key(root.0), subdirs)?;
             }
         }
         Ok(())

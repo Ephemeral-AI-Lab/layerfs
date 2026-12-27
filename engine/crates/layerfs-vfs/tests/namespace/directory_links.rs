@@ -11,7 +11,7 @@ use common::{file, metadata, name, Fixture, Store};
 use harness::{create, link, mkdir, path, rename, rmdir, unlink, Bench, T1, T2};
 use layerfs_content::filesystem::{
     build_filesystem, scope_for_seed, DirectoryUpdate, FilesystemInput, FilesystemObjects,
-    FilesystemResources, InodeUpdate, SymlinkTarget,
+    FilesystemResources, InodeScope, InodeUpdate, SymlinkTarget,
 };
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::{ContentError, FinalizedConsumer, ObjectId};
@@ -84,7 +84,9 @@ impl Plan {
             .is_none());
     }
     fn build(self) -> Fixture {
-        let scope = scope_for_seed([13; 32]);
+        self.build_in(scope_for_seed([13; 32]))
+    }
+    fn build_in(self, scope: InodeScope) -> Fixture {
         let inodes: Vec<_> = self
             .inodes
             .iter()
@@ -261,6 +263,58 @@ fn a_base_directory_counts_its_child_directories_and_nothing_else() {
     assert_eq!(again.directory_counts, work.directory_counts);
     for serial in [1, DIRS, MIXED, WIDE, EMPTY] {
         assert_eq!(b.overlay.inode(serial).unwrap(), None);
+    }
+}
+
+/// `/links/{x,y}`, both directories or both symlinks. Every project numbers
+/// its inodes from 1 in a scope of its own, so `/links` has one content root
+/// in both trees while its names are of other kinds (#1426).
+fn numbered_alike(seed: u8, directories: bool) -> Fixture {
+    let mut plan = Plan::new();
+    plan.directory(1);
+    plan.directory(2);
+    plan.bind(1, "links", 2);
+    for (child, serial) in [("x", 3), ("y", 4)] {
+        if directories {
+            plan.directory(serial);
+        } else {
+            plan.symlink(serial);
+        }
+        plan.bind(2, child, serial);
+    }
+    plan.build_in(scope_for_seed([seed; 32]))
+}
+#[test]
+fn a_remembered_count_never_answers_for_another_projects_directory() {
+    let root = |b: &Bench| {
+        let base = b.workspace.base().unwrap();
+        base.inode(2).unwrap().value.content_root
+    };
+    // Whichever project is read first, the other one gets its own count.
+    for first in [true, false] {
+        let a = Bench::over("links-scope-a", numbered_alike(21, first), CACHE);
+        let b = numbered_alike(22, !first);
+        let b = Bench::sharing("links-scope-b", b, a.cache.clone());
+        assert_eq!(root(&a), root(&b), "one directory page in both projects");
+        for (bench, directories) in [(&a, first), (&b, !first)] {
+            counts(bench, &[(2, if directories { 2 } else { 0 })]);
+        }
+        // The count is what a removal checks: a wrong one fails the request,
+        // and a failed request stops its mount.
+        for (bench, directories) in [(&a, first), (&b, !first)] {
+            for child in ["x", "y"] {
+                let removal = if directories { rmdir } else { unlink };
+                bench.applied(removal(2, child), T1);
+            }
+            bench.applied(rmdir(1, "links"), T1);
+        }
+        // Remembered per project: neither answer replaced the other.
+        let scans = a.cache.diagnostics().unwrap().directory_count_scans;
+        let again = numbered_alike(21, first);
+        let again = Bench::sharing("links-scope-c", again, a.cache.clone());
+        counts(&again, &[(2, if first { 2 } else { 0 })]);
+        let work = a.cache.diagnostics().unwrap();
+        assert_eq!(work.directory_count_scans, scans);
     }
 }
 
