@@ -2,10 +2,9 @@
 //! Never render an SDK error, which can contain signed URLs or response bodies.
 use crate::backup::bucket::RemoteError;
 use http::{header, Request, Response, StatusCode};
+use layerfs_persistence::object_store::{self, ObjectStoreError};
 use opendal_core::{Buffer, Error, ErrorKind, HttpBody, HttpTransport, HttpTransporter, Operator};
-use opendal_http_transport_reqwest::ReqwestTransport;
 use std::error::Error as _;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 pub(super) fn operator(
@@ -16,25 +15,15 @@ pub(super) fn operator(
     if connect.is_zero() || read.is_zero() {
         return Err(RemoteError::Invalid("zero HTTP timeout".into()));
     }
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .no_proxy()
-        .tls_backend_native()
-        .connect_timeout(connect)
-        .read_timeout(read)
-        .build()
+    let transport = object_store::transport(connect, read, None)
         .map_err(|_| RemoteError::Invalid("cannot build bucket HTTP client".into()))?;
-    let op =
-        Operator::new(builder).map_err(|_| RemoteError::Invalid("bucket configuration".into()))?;
-    let transport = Checked(ReqwestTransport::new(client));
-    let ctx = op
-        .context()
-        .with_http_transport(HttpTransporter::new(transport));
-    Ok(op.with_context(ctx))
+    object_store::operator(builder, Checked(transport)).map_err(|e| match e {
+        ObjectStoreError::Unsupported => RemoteError::Unsupported("bucket capability".into()),
+        _ => RemoteError::Invalid("bucket configuration".into()),
+    })
 }
 
-struct Checked(ReqwestTransport);
+struct Checked(HttpTransporter);
 
 fn failure(error: RemoteError) -> Error {
     Error::new(ErrorKind::Unexpected, "bucket request failed").set_source(error)
@@ -88,18 +77,7 @@ impl HttpTransport for Checked {
             }));
         }
         if let Some(requested) = range.filter(|_| status.is_success()) {
-            let requested = requested
-                .to_str()
-                .ok()
-                .and_then(|s| s.strip_prefix("bytes="));
-            let returned = response
-                .headers()
-                .get(header::CONTENT_RANGE)
-                .and_then(|h| h.to_str().ok()?.strip_prefix("bytes ")?.split_once('/'));
-            if status != StatusCode::PARTIAL_CONTENT
-                || returned.is_none()
-                || returned.map(|(span, _)| span) != requested
-            {
+            if !object_store::valid_range(&requested, &response, None) {
                 return Err(failure(RemoteError::Integrity(
                     "wrong ranged GET response".into(),
                 )));
@@ -109,36 +87,12 @@ impl HttpTransport for Checked {
     }
 }
 
-// Bound actual pages, including empty pages with a continuation token.
-struct Pages {
-    inner: HttpTransporter,
-    remaining: AtomicUsize,
-}
-
-impl HttpTransport for Pages {
-    async fn fetch(&self, req: Request<Buffer>) -> opendal_core::Result<Response<HttpBody>> {
-        if self
-            .remaining
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-            .is_err()
-        {
-            return Err(failure(RemoteError::Invalid(
-                "bucket listing exceeds page limit".into(),
-            )));
-        }
-        self.inner.fetch(req).await
-    }
-}
-
 pub(super) fn listing(op: &Operator, pages: usize) -> Operator {
-    let transport = Pages {
-        inner: op.context().http_transport().clone(),
-        remaining: AtomicUsize::new(pages),
-    };
-    op.clone().with_context(
-        op.context()
-            .with_http_transport(HttpTransporter::new(transport)),
-    )
+    object_store::listing(op, pages, || {
+        failure(RemoteError::Invalid(
+            "bucket listing exceeds page limit".into(),
+        ))
+    })
 }
 
 pub(super) fn remote(error: Error) -> RemoteError {

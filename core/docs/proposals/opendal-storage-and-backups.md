@@ -1,32 +1,33 @@
-# Apache OpenDAL 0.60.0 for Backup Buckets and Hybrid PostgreSQL Stores
+# Apache OpenDAL 0.60.0 for Backup, Hybrid PostgreSQL and Cloudflare R2
 
 > **Status:** Proposal (open decisions remain — see [§8 Open Decisions](#8-open-decisions)).
-> Written against `main` at `269d464`; implemented by the commits on
-> `xuanwo/opendal-integration` that land with this file. Where code differs
-> from this text, the source and `docs/architecture/` govern.
+> The Cloudflare section describes an engine-side proof of concept. The
+> existing Store kinds and backup records keep their public contracts.
 
 ## 1. Summary
 
 Integrate modular **Apache OpenDAL 0.60.0** (`opendal-core`, `opendal-service-s3`,
 `opendal-service-gcs`, `opendal-service-azblob`, `opendal-http-transport-reqwest`)
-at two storage boundaries while keeping `core/` completely free of network and
-transport dependencies:
+in the host persistence layer. Core crates remain free of network and
+transport dependencies.
 
 1. **Backup buckets (`control/crates/layerfs-store`)**: Replace the hand-written
    HTTP/1.1 + SigV4 + XML + multipart stack (`backup/s3_api/`) with one
    `OpenDalDriver` implementing the sealed `Driver` trait and OpenDAL-backed
    `probe` / `write_test` diagnostics, supporting MinIO, Cloudflare R2, S3, GCS,
-   and Azure Blob (`-896` production LOC).
+   and Azure Blob.
 2. **Hybrid PostgreSQL Stores (`engine/crates/layerfs-persistence`)**: Add a
    dedicated, create-only Hybrid PostgreSQL Store mode that keeps history,
    indexes, `pack.directory`, `pack.record_index`, and `PackDomain::Metadata`
    bodies inline in PostgreSQL while storing immutable `PackDomain::Payload`
    (`Chunk`, `WholeFile`, `Singleton`) packs in S3-compatible object storage via
-   OpenDAL (`+1,417` production LOC, `0` changes in `core/`).
+   OpenDAL.
+3. **Cloudflare R2 proof of concept**: Store immutable packs from all four
+   lanes, catalog snapshots and optional transfers in R2. A SQLite test
+   catalog models the Durable Object side of a cold start.
 
-Combined net delta is `+521` production LOC (`303,103 -> 303,624`) with zero new
-workspace crates and zero OpenDAL dependencies in guest worker builds
-(`layerfs-cli --no-default-features`).
+The integration adds no workspace crate. Guest worker builds
+(`layerfs-cli --no-default-features`) exclude OpenDAL and reqwest.
 
 ## 2. Problem
 
@@ -41,15 +42,33 @@ workspace crates and zero OpenDAL dependencies in guest worker builds
 
 ## 3. Shared OpenDAL 0.60.0 Contract
 
-Both boundaries share the same transport and security invariants:
+The [object_store module](../../../engine/crates/layerfs-persistence/src/object_store/mod.rs)
+belongs to `layerfs-persistence`. Its optional `object-store` feature is enabled
+by `hybrid` and by the control layer's `s3` feature. The `cloud` feature
+includes both. Control may depend on this engine module. The engine has no
+dependency on backup records, progress tracking or the control layer.
 
-| Invariant | Mechanism | Source |
-| --- | --- | --- |
-| **Strict layer direction (`core < engine < control < api`)** | No OpenDAL dependency in `core/`; no new workspace crates; verified by `tools/check_product_boundary.py` | [`Cargo.toml`](../../../Cargo.toml) |
-| **One attempt, no implicit replay** | No `RetryLayer`; custom `reqwest::Client` injected via `HttpTransporter` with `redirect::Policy::none()`, `retry::never()`, `no_proxy()`, `tls_backend_native()`, and explicit connect/read timeouts | [`backup/opendal/transport.rs:11-36`](../../../control/crates/layerfs-store/src/backup/opendal/transport.rs#L11-L36), [`blobs/opendal.rs:27-57`](../../../engine/crates/layerfs-persistence/src/backend/postgresql/blobs/opendal.rs#L27-L57) |
-| **Explicit static credentials only** | Ambient discovery disabled (`disable_config_load()`, `disable_ec2_metadata()`); static credentials supplied explicitly via `reqsign 0.21`; secrets never written to SQL or error strings | [`blobs/opendal.rs:30-37`](../../../engine/crates/layerfs-persistence/src/backend/postgresql/blobs/opendal.rs#L30-L37), [`blobs.rs:28-35`](../../../engine/crates/layerfs-persistence/src/backend/postgresql/blobs.rs#L28-L35) |
-| **RFC-9605 capability fail-fast** | Required `op.info().capability()` flags verified before any network I/O | [`backup/opendal/driver.rs:48-61`](../../../control/crates/layerfs-store/src/backup/opendal/driver.rs#L48-L61), [`blobs/opendal.rs:51-55`](../../../engine/crates/layerfs-persistence/src/backend/postgresql/blobs/opendal.rs#L51-L55) |
-| **Guest worker isolation** | `layerfs-cli --no-default-features` excludes OpenDAL and `reqwest` from normal dependencies | [`control/crates/layerfs-store/Cargo.toml`](../../../control/crates/layerfs-store/Cargo.toml), [`engine/crates/layerfs-persistence/Cargo.toml`](../../../engine/crates/layerfs-persistence/Cargo.toml) |
+[Client construction](../../../engine/crates/layerfs-persistence/src/object_store/client.rs)
+disables redirects, retries and proxy discovery, uses native TLS, and sets
+connect and read timeouts. Immutable requests also have a total timeout.
+A host can supply an OpenDAL `HttpTransport` with the same one-attempt
+contract. The operator checks read, write and delete capabilities through
+`op.info().capability()` (RFC 9605). Immutable writes require conditional
+creation. Backup checks streaming, metadata and recursive listing support.
+A page budget counts HTTP requests, including empty continuation pages.
+
+S3 and MinIO use path-style requests with an explicit region and a static
+credential provider. The R2 preset derives the endpoint from the account ID
+and optional `eu` or `fedramp` jurisdiction and signs with region `auto`.
+An explicit endpoint overrides account routing for local services. Both
+builders disable ambient credential discovery and EC2 metadata lookup.
+
+[Immutable objects](../../../engine/crates/layerfs-persistence/src/object_store/immutable.rs)
+use a single conditional PUT. HTTP 412 permits a GET under the same deadline
+to verify equality of every byte. A mismatch returns `Integrity`. HTTP 429
+returns `RateLimited` without a retry. The [Hybrid adapter](../../../engine/crates/layerfs-persistence/src/backend/postgresql/blobs/opendal.rs)
+maps that error to the existing `BackendUnavailable` contract. Backup keeps
+its own stop checks and provider-specific refusal details.
 
 ## 4. Backup Buckets over OpenDAL
 
@@ -70,7 +89,7 @@ Both boundaries share the same transport and security invariants:
   `progress::check_stop()` around stream reads/writes and running `writer.abort()`
   inside `progress::unstoppable(...)` on failure or stop. Azure metadata keys
   apply reversible `lf_` + `_`/`-` translation to satisfy Azure naming rules.
-- **Transport wrapper (`Checked` & `Pages`)** ([`backup/opendal/transport.rs:42-135`](../../../control/crates/layerfs-store/src/backup/opendal/transport.rs#L42-L135)):
+- **[Backup transport](../../../control/crates/layerfs-store/src/backup/opendal/transport.rs)**
   - Re-checks `progress::check_stop()` before every HTTP request (including multipart completion).
   - Maps `reqwest::Error::is_connect()` to `Unavailable`, `5xx` and unknown I/O
     to `Uncertain`, `4xx` to `Refused` (extracting only whitelisted `probe::KNOWN`
@@ -102,9 +121,9 @@ end-user recovery dependency *(Verified in source)*:
   contract tests asserting no retries/redirects, stop-before-publish, and abort
   on failure.
 
-## 5. Hybrid PostgreSQL + OpenDAL Pack Store
+## 5. Immutable Pack Storage
 
-### 5.1 Public Semantics & Delta
+### 5.1 Hybrid PostgreSQL Store
 
 - Existing SQLite and inline PostgreSQL (schema 8) Stores are untouched; there is
   no in-place conversion between inline and Hybrid modes.
@@ -119,7 +138,7 @@ end-user recovery dependency *(Verified in source)*:
   daemons via the existing private setup file (8,192 B cap, scrubbed after load;
   [`daemon_setup.rs:110`](../../../engine/crates/layerfs-protocol/src/provision/daemon_setup.rs#L110)).
 
-### 5.2 Schema & Static Routing
+### 5.2 Hybrid schema and routing
 
 [`hybrid.sql`](../../../engine/crates/layerfs-persistence/sql/postgresql/schema/hybrid.sql)
 extends schema 8 at creation time with an immutable trigger on `store_policy`:
@@ -158,7 +177,7 @@ OpenDAL 0.60.0 (S3 / MinIO / R2)
   `layerfs-storage` framing (`TIGHT_GROUPS = 16`, `GROUP_LIMIT = 64 KiB`) and
   avoids unauthenticated cache layers until larger workload measurements justify them.
 
-### 5.3 Write, Read, Compaction & Doctor Invariants
+### 5.3 Hybrid publication, reads, compaction and Doctor
 
 1. **Two-phase publication** ([`blobs.rs:133-220`](../../../engine/crates/layerfs-persistence/src/backend/postgresql/blobs.rs#L133-L220),
    [`provider.rs:594`](../../../engine/crates/layerfs-persistence/src/backend/postgresql/objects/provider.rs#L594),
@@ -199,6 +218,42 @@ OpenDAL 0.60.0 (S3 / MinIO / R2)
      OpenDAL and verifies SHA-256, length, `pack.directory` header match, and
      `pack.record_index` re-encoding match.
 
+### 5.4 Cloudflare R2 object layer proof of concept
+
+[CloudflareObjectStore](../../../engine/crates/layerfs-persistence/src/object_store/cloudflare.rs)
+uses the shared immutable operations in a namespace separate from Hybrid's
+instance and pack IDs. The catalog owns publication order, sequence numbers
+and the decision to delete an object.
+
+| Relative key | Contents and verification |
+| --- | --- |
+| `packs/<sha256_hex>` | Sealed Ordinary, WholeFile, Chunk and Singleton packs. Whole reads authenticate the catalog length and SHA-256 with `PersistedPack::authenticate`. |
+| `snapshots/<seq:020>` | Write-once catalog image. The reader checks the restored sequence. |
+| `transfer/<sha256_hex>` | Optional concatenated packs. The adapter checks the aggregate digest on upload and download. |
+
+Chunk reads issue one ranged GET per nonempty extent in order. A speculative
+short read clamps at EOF. Each response must have status 206, the requested
+`Content-Range`, the catalog's total length and exactly the requested bytes.
+A full 200 response fails with `Integrity`. A range alone cannot authenticate
+a pack digest. Storage must verify the reconstructed canonical object ID.
+
+A bounded listing of `packs/` returns digests for comparison with catalog
+rows. Exhausting the page budget fails the audit. An unreferenced key alone
+cannot establish safe deletion while publishers may still be active. Deletes
+are idempotent.
+
+The [cold-start test](../../../engine/crates/layerfs-persistence/tests/object_store/minio.rs)
+uses a local MinIO bucket and a SQLite catalog. It discards the source
+directory, restores the snapshot in a fresh directory and feeds authenticated
+pack bodies to the Storage reader to verify BLAKE3 object identities.
+[Wire tests](../../../engine/crates/layerfs-persistence/tests/object_store/wire.rs)
+exercise throttling, redirects, malformed range replies, page bounds and
+signed R2 requests without cloud credentials.
+
+This proof of concept adds no CLI Store kind, Durable Object service, change
+log, cache, lease or garbage collector. It does not qualify live R2 behavior
+or execution inside a guest.
+
 ## 6. Compatibility and Migration
 
 - **SQLite and inline PostgreSQL Stores**: Fully backward-compatible; existing
@@ -214,7 +269,20 @@ OpenDAL 0.60.0 (S3 / MinIO / R2)
 
 ## 7. Validation & Empirical Evidence
 
-### 7.1 Verification Executed *(Measured on real containers)*
+### 7.1 Shared layer verification
+
+With a disposable MinIO service and the `layerfs-packs` bucket, set
+`LAYERFS_TEST_MINIO`, `MINIO_ROOT_USER` and `MINIO_ROOT_PASSWORD` in the
+test environment. Build with
+`cargo test --locked --workspace --test object_store --no-run`, then run the
+reported executable with `--include-ignored` under a 120-second timeout.
+The MinIO test writes and deliberately corrupts objects in its own prefix.
+The local HTTP and signing tests require no service. The MinIO run observed
+one successful PUT, a second conditional PUT returning 412, then a single
+GET to verify the existing bytes. A same-length overwrite failed both the
+conditional publication check and the authenticated read.
+
+### 7.2 Earlier Backup and Hybrid validation
 
 - **Builds & guards**: `cargo +1.95.0 check --workspace --tests --locked`,
   `cargo check --workspace --tests --locked` (`rustc 1.99.1`),
@@ -234,7 +302,7 @@ OpenDAL 0.60.0 (S3 / MinIO / R2)
   refusal, repack + interrupted Phase A/B/C recovery, and Doctor tamper/delete
   detection.
 
-### 7.2 Pure PostgreSQL vs Hybrid Measurement *(Measured, local dev build)*
+### 7.3 Pure PostgreSQL vs Hybrid Measurement *(Measured, local dev build)*
 
 Workload: 64 × 512 KiB files + 1 × 8 B file + 1 × 4 MiB file write (66 files,
 37,748,744 logical bytes) on local PostgreSQL 17.12 and MinIO containers; object
@@ -276,7 +344,7 @@ release-build benchmark, WAL byte accounting, and live PITR restore drill.
 3. **Future Payload `PACK_LIMIT` enlargement & host-local authenticated read cache**
    - *Recommendation*: Defer to follow-up proposals after release-build 1.8 GB
      benchmarks.
-   - *Decisive reason*: Current v1 achieves zero `core/` changes; request-count
+   - *Decisive reason*: The adapter leaves core crate code unchanged; request-count
      and export-latency trade-offs should be decided on release-build data.
    - *Closing evidence*: 1.8 GB release-build benchmark comparing 256 KiB vs larger
      payload packs and warm multi-Workspace reads.

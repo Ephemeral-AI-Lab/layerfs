@@ -89,5 +89,17 @@ impl R2Settings {
 pub fn connect(
     settings: &R2Settings,
 ) -> Result<crate::backup::opendal::OpenDalDriver, RemoteError> {
-    settings.config()?.connect()
+    let config = settings.config()?;
+    let builder = layerfs_persistence::object_store::CloudflareR2Config {
+        account_id: &settings.account,
+        jurisdiction: &settings.jurisdiction,
+        endpoint: None,
+        bucket: &config.bucket,
+        prefix: &config.prefix,
+        access_key: &config.credentials.access_key,
+        secret_key: &config.credentials.secret_key,
+    }
+    .builder()
+    .map_err(|_| RemoteError::Invalid("R2 configuration".into()))?;
+    config.connect_with(builder)
 }

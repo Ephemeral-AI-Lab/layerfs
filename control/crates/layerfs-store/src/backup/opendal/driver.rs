@@ -48,13 +48,10 @@ impl OpenDalDriver {
         limits.validate()?;
         let op = transport::operator(builder, connect, read)?;
         let cap = op.info().capability();
-        if !(cap.read()
-            && cap.stat()
-            && cap.write()
+        if !(cap.stat()
             && cap.write_can_empty()
             && cap.write_can_multi()
             && cap.write_with_user_metadata()
-            && cap.delete()
             && cap.list()
             && cap.list_with_recursive())
         {

@@ -120,7 +120,7 @@ impl HybridBlobConfig {
 
 pub(crate) trait ExternalPackStore: Send + Sync {
     fn put(&self, key: &str, bytes: &[u8], deadline: Instant) -> Result<()>;
-    fn get(&self, key: &str, range: Option<Range<usize>>) -> Result<Vec<u8>>;
+    fn get(&self, key: &str, range: Option<Range<usize>>, length: usize) -> Result<Vec<u8>>;
     fn delete(&self, key: &str) -> Result<()>;
 }
 
@@ -161,7 +161,7 @@ impl Blobs {
         {
             Ok(Self {
                 config: config.clone(),
-                driver: Arc::new(opendal::OpenDalPackStore::connect(config)?),
+                driver: Arc::new(opendal::connect(config)?),
                 instance: Arc::default(),
                 puts: Arc::default(),
                 reads: Arc::default(),
@@ -248,7 +248,7 @@ impl Blobs {
         PersistedPack::authenticate(
             p,
             self.driver
-                .get(&self.key(p.pack_id, p.key.as_bytes())?, None)?,
+                .get(&self.key(p.pack_id, p.key.as_bytes())?, None, p.length)?,
         )
     }
     pub fn range(&self, p: PackInfo, start: usize, len: usize, short: bool) -> Result<Vec<u8>> {
@@ -262,13 +262,11 @@ impl Blobs {
         let end = end.min(p.length);
         self.reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let bytes = self
-            .driver
-            .get(&self.key(p.pack_id, p.key.as_bytes())?, Some(start..end))?;
-        if bytes.len() != end - start {
-            return Err(PersistenceError::Malformed);
-        }
-        Ok(bytes)
+        self.driver.get(
+            &self.key(p.pack_id, p.key.as_bytes())?,
+            Some(start..end),
+            p.length,
+        )
     }
     pub fn group(&self, r: &GroupRead, classified: bool) -> Result<GroupReadAnswer> {
         if r.ranges.is_empty() {

@@ -19,6 +19,20 @@ pub struct S3Config {
 
 impl S3Config {
     pub fn connect(&self) -> Result<OpenDalDriver, RemoteError> {
+        self.connect_with(layerfs_persistence::object_store::s3(
+            &self.bucket,
+            &self.prefix,
+            &self.endpoint,
+            &self.region,
+            &self.credentials.access_key,
+            &self.credentials.secret_key,
+        ))
+    }
+
+    pub(crate) fn connect_with(
+        &self,
+        builder: impl opendal_core::Builder,
+    ) -> Result<OpenDalDriver, RemoteError> {
         super::super::cloud::validate_bucket(&self.bucket, "s3")?;
         super::super::cloud::validate_region(&self.region)?;
         super::super::cloud::validate_endpoint(&self.endpoint)?;
@@ -28,19 +42,6 @@ impl S3Config {
                 "S3 part size outside provider limits".into(),
             ));
         }
-        let builder = opendal_service_s3::S3::default()
-            .root(&self.prefix)
-            .bucket(&self.bucket)
-            .region(&self.region)
-            .endpoint(&self.endpoint)
-            .disable_config_load()
-            .disable_ec2_metadata()
-            .credential_provider(
-                opendal_service_s3::reqsign_aws_v4::StaticCredentialProvider::new(
-                    &self.credentials.access_key,
-                    &self.credentials.secret_key,
-                ),
-            );
         OpenDalDriver::new(
             builder,
             &self.prefix,
