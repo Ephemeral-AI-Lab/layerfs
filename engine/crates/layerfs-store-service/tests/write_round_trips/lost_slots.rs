@@ -89,5 +89,19 @@ fn postgresql_calls_that_lose_their_connection_give_their_slots_back() {
         answers.entry(key).or_default().push(n);
         service.abandon();
     }
+    // A write that commits and loses the reply to its publication, the last
+    // message beside the mount rows' connection: it may have landed.
+    let service = one_slot(window.seen as usize + 1);
+    apply(&service, "next", vec![write("/dir/warm")]).unwrap();
+    proxy.arm(None);
+    apply(&service, "next", vec![write("/dir/clean")]).unwrap();
+    let commits = proxy.disarm();
+    let mounts = commits.log[0].0;
+    let published = commits.log.iter().rposition(|sent| sent.0 != mounts);
+    proxy.arm(Some((published.unwrap() as u64, Fault::Drop)));
+    let lost = apply(&service, "next", vec![write("/dir/lost")]).unwrap_err();
+    assert!(proxy.disarm().fired.is_some(), "the fault fired");
+    assert_eq!(lost.code, "Unknown", "{lost:?}");
+    service.abandon();
     println!("LOST_SLOTS K={} {answers:?}", window.seen);
 }

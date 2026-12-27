@@ -40,8 +40,7 @@
 //! a read ([`run_read`]) no more than its first statement, whose reply goes
 //! with the session, so nothing is retried. That statement does not fail the
 //! probe: a session that answered the check is waited for. A call whose
-//! outcome is `Unknown` or `StaleStore` drops the session it used, and so
-//! does any refusal that left its overlay owner stopped.
+//! outcome is `Unknown` or `StaleStore` drops the session it used.
 //!
 //! Bounds: [`PER_STORE`] sessions per Store and [`PER_PROCESS`] in all, of
 //! both kinds, idle, lent and reserved. An idle session of the other kind
@@ -459,11 +458,7 @@ fn run_kind(
     layerfs_home::log::trace::step("call");
     lent.keep = match &outcome {
         Ok(_) => true,
-        Err(error) => {
-            let service = lent.service.as_ref().and_then(|held| held.service.as_ref());
-            !matches!(error.code.as_str(), "Unknown" | "StaleStore")
-                && !service.is_some_and(StoreService::stopped)
-        }
+        Err(error) => !matches!(error.code.as_str(), "Unknown" | "StaleStore"),
     };
     drop(lent);
     outcome

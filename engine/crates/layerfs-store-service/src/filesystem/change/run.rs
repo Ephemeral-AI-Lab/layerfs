@@ -184,13 +184,9 @@ pub fn commit(
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(failure) => {
-            if failure.locally_settled
-                && failure.local_error.is_none()
-                && failure
-                    .namespace
-                    .as_ref()
-                    .is_none_or(|held| !held.retained())
-            {
+            // Nothing was published, so no outcome depends on the Workspace,
+            // even when its overlay broke and still holds the capture.
+            if failure.unpublished() {
                 let code = match &failure.error {
                     crate::store::CommitError::History(
                         layerfs_history::HistoryError::HeadMoved(_),
@@ -213,11 +209,20 @@ pub fn commit(
                     }
                     _ => "Failed",
                 };
-                let refusal = match &failure.error {
+                let mut refusal = match &failure.error {
                     crate::store::CommitError::Storage(error) => args::spill_refusal(error),
                     _ => None,
                 }
                 .unwrap_or_else(|| args::refuse(code, failure.to_string(), SdkValue::Null));
+                let settled = failure.locally_settled
+                    && failure.local_error.is_none()
+                    && (failure.namespace.as_ref()).is_none_or(|held| !held.retained());
+                if !settled {
+                    refusal.message = format!(
+                        "the call failed in its Commit. Nothing was committed; retrying the call is safe ({})",
+                        refusal.message
+                    );
+                }
                 close(service, &workspace);
                 return Err(refusal);
             }
@@ -379,10 +384,10 @@ fn workspace_id() -> Result<WorkspaceId, SdkRefusal> {
 /// The private Workspace on Branch `branch` of `project`, bound by name
 /// (#818 W2) with the refusals [`resolve`] gives, in its order: a refusal
 /// the call meets before the bind reads the project and Branch (no
-/// Workspace key, SQLite's deferred writer refused, overlay maintenance
-/// stopped or its start failed, call capacity full, a reader that did not
-/// open) comes after the lookups, as before, and is `Failed` (the writer's
-/// own refusal for the writer) when they pass.
+/// Workspace key, SQLite's deferred writer refused, the overlay owner's
+/// start failed, call capacity full, a reader that did not open) comes after
+/// the lookups, as before, and is `Failed` (the writer's own refusal for the
+/// writer) when they pass.
 fn bind_named(
     service: &StoreService,
     project: &str,

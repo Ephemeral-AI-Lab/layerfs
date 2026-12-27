@@ -673,9 +673,9 @@ fn held_sessions_run_at_most_one_pooler_probe_and_reuse_without_reconnecting() {
 
 const LIMITED: &str = "LAYERFS_TEST_LIMITED_WRITES";
 
-/// The child of [`a_write_session_whose_overlay_broke_serves_no_later_write`],
-/// under a file size limit with `SIGXFSZ` ignored: a large change breaks the
-/// session's overlay, and the next write is served by a new session.
+/// The child of [`a_write_whose_overlay_broke_refuses_no_later_write`], under a
+/// file size limit with `SIGXFSZ` ignored: a large change breaks its overlay,
+/// and the next write is served.
 #[test]
 fn limited_writes_child() {
     if std::env::var_os(LIMITED).is_none() {
@@ -715,7 +715,7 @@ fn limited_writes_child() {
 }
 
 #[test]
-fn a_write_session_whose_overlay_broke_serves_no_later_write() {
+fn a_write_whose_overlay_broke_refuses_no_later_write() {
     if url().is_none() {
         return;
     }
