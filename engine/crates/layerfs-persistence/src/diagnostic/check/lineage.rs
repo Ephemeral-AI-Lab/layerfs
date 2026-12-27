@@ -126,9 +126,15 @@ pub(super) fn run(
         let query = format!(
             "SELECT {columns} FROM expected_{table} EXCEPT SELECT {columns} FROM saved_{table}"
         );
-        let reverse = format!(
-            "SELECT {columns} FROM saved_{table} EXCEPT SELECT {columns} FROM expected_{table}"
-        );
+        // A publication may also save a shallower absorbed Commit of a run at
+        // the same height: each saved row must be a rebuilt Commit fact.
+        let reverse = if table == "absorbed" {
+            "SELECT run,depth,height FROM saved_absorbed EXCEPT SELECT c.run,c.depth,a.height FROM absorption a JOIN saved_commit c ON c.id=a.id".to_owned()
+        } else {
+            format!(
+                "SELECT {columns} FROM saved_{table} EXCEPT SELECT {columns} FROM expected_{table}"
+            )
+        };
         for query in [query, reverse] {
             let mut stmt = db.prepare(&query).map_err(sql)?;
             let mut rows = stmt.query([]).map_err(sql)?;

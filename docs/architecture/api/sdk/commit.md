@@ -201,7 +201,10 @@ compares). The CLI's patch view prints each file without lines on stderr
 with its reason, for example `layerfs: no text diff for /package-lock.json:
 its lines did not fit this answer beside the other files; read them alone
 with --path /package-lock.json`; with `--path` it names `file read --at`
-on both sides instead. The answer's
+on both sides instead. An added or removed 0-byte regular file prints a
+file header with a zero-line hunk (`@@ -0,0 +0,0 @@`); `layerfs file apply
+--patch` reads it back to recreate or remove the empty file, while
+`git apply` and GNU `patch` reject that zero-line hunk. The answer's
 long form adds `from`, `to`, `from_root` and `to_root` (`from` and
 `from_root` null for the empty tree). The `next_cursor` carries both
 Commits the first page compared and the filters, so a later page compares

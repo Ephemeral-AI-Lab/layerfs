@@ -1,6 +1,6 @@
 # LayerFS API packages
 
-> **Status:** Current implementation guide for LayerFS 2.0.0. The calling
+> **Status:** Current implementation guide for LayerFS 2.0.1. The calling
 > conventions, every call and the front ends are documented in
 > [docs/architecture/api](../docs/architecture/api/README.md).
 
@@ -45,8 +45,8 @@ const lfs = layerfs.client({ root: "/data/lfs", scope: { project: "shop/api", fo
 ```
 
 Each function takes its positional arguments in the table's order and then an
-options object. Function options (`on_progress`, `stdout`, `stderr`) receive
-the call's events. A refusal throws `LayerFSError` with `error` (also read as
+options object. Calls that report progress accept an `on_progress` callback.
+A refusal throws `LayerFSError` with `error` (also read as
 `code`), `message`, `fix` and the refusal's other keys; results are plain objects with snake_case keys, and bytes are
 `Buffer`s. Whole numbers are exact: a `bigint` is sent as its digits, and a
 result is a `number` when it is a safe integer and a `bigint` when it is not;
@@ -56,6 +56,42 @@ TypeScript typings generated from the call table. Where a call runs (in this
 process, or in a machine's worker) is decided by the home's records, not by
 the package. A runnable flow is
 [`node/examples/file-history.mjs`](node/examples/file-history.mjs).
+
+## Reading command output
+
+[`workspace.exec`](../docs/architecture/api/sdk/workspace.md#workspaceexec)
+returns `exit_code`, `stdout` and `stderr` when the command finishes.
+`on_progress` receives the command's start event. Since 2.0.1, passing
+`stdout` or `stderr` as a callback raises `InvalidInput`.
+
+Each stream up to 1 MiB is returned in full. For a larger stream, the result
+contains only its tail (up to 1 MiB) and a path to the **entire** stream in
+`stdout_file` or `stderr_file`. Read the file before unmounting the Workspace.
+Unmounting deletes the output files.
+
+This example reads UTF-8 test output from a Workspace mounted as
+`host:agent` on this computer.
+
+```js
+import { readFile } from "node:fs/promises";
+import layerfs from "@layerfs/node";
+
+const result = await layerfs.workspace.exec("host:agent", "npm test", {
+  on_progress: console.log,
+});
+const stdout = typeof result.stdout_file === "string"
+  ? await readFile(result.stdout_file, "utf8")
+  : result.stdout;
+const stderr = typeof result.stderr_file === "string"
+  ? await readFile(result.stderr_file, "utf8")
+  : result.stderr;
+console.log(result.exit_code, stdout, stderr);
+```
+
+The paths belong to the machine that ran the command. For a `namespaces`
+Sandbox, use [`sandbox.files`](../docs/architecture/api/sdk/sandbox.md#sandboxfiles)
+with the Sandbox name and the returned path to read text. Pass each
+`next_byte_offset` as `byte_offset` on the next call until no offset remains.
 
 ## Builds
 
