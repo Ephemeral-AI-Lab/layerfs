@@ -1,6 +1,6 @@
 # store family
 
-> **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
+> **Status:** Current architecture guide for LayerFS 2.0.1; maintained with the source.
 
 The `store` calls: list and read Stores, create a sqlite Store, connect a PostgreSQL database as a Store with its login, attach machines to it, move, remove, compact, upgrade and check a Store, within the [SDK](README.md). `store.doctor` is one of [the doctors](../../control/doctor/README.md).
 
@@ -71,7 +71,7 @@ operation clears `last_op` while preserving any `last_op` of another operation. 
 upgrade, restore) refuses `Busy` for reads; a live compaction or backup does
 not refuse reads. This is the one records-only derivation `store list`,
 `store get` and the Store nodes of `home get --with tree` use
-([`tree.rs`](../../../../control/crates/layerfs-inspect/src/home/tree.rs)).
+([`children.rs`](../../../../control/crates/layerfs-inspect/src/node/children.rs)).
 
 ### store.list
 
@@ -876,7 +876,7 @@ whatever was asked. A lost reply or killed process leaves `Unknown` with
 | Refusal | When | Next |
 | --- | --- | --- |
 | `InUse` | a Workspace of the Store is mounted, a lease is held, a Sandbox uses it, or (sqlite) another process has the file open; a gone host daemon (daemon liveness, one-root §3.4a: it ended itself idle, crashed or was killed, or was never recorded; a busy one holds) holds it no longer, whatever Workspace records it left: once the Store is free, the call closes it with its Workspaces, their overlays with them (one-root §3.4a; `built_ins::forget_gone`, [sandboxes](../../control/sandboxes/README.md)). | the call that releases it, when known |
-| `Busy` | another Store op runs (named, with `op`), the Writer lane or a lock was not granted at once, or live or uncertain `gc_intent` rows this run's process cannot prove dead name this Store (#300: rows proven dead — another boot of this machine, or a vanished or reused pid in this namespace — settle with the upgrade; an uncertain row, and one this build cannot read, is never settled by the upgrade) | this build does not open the Store before its upgrade: release the rows with the build that wrote it, then upgrade again. An owner that still runs releases its own; a Branch's or project's row whose owner is gone takes `store repair-mount-holders` `settle`, then `release` (a settle alone leaves it uncertain, which still holds the Store); a Store-scope row is cleared at the engine with `gc_mark_uncertain`, then `gc_release`. The refusal names at most three rows this build cannot read and counts the rest |
+| `Busy` | another Store op runs (named, with `op`), the Writer lane or a lock was not granted at once, or live or uncertain `gc_intent` rows this run's process cannot prove dead name this Store (#300: rows proven dead — another boot of this machine, or a vanished, ended or reused pid in this PID namespace, or this kernel on macOS; a pid this process may not read proves nothing — settle with the upgrade; an uncertain row, and one this build cannot read, is never settled by the upgrade) | this build does not open the Store before its upgrade: release the rows with the build that wrote it, then upgrade again. An owner that still runs releases its own; a Branch's or project's row whose owner is gone takes `store repair-mount-holders` `settle`, then `release` (a settle alone leaves it uncertain, which still holds the Store); a Store-scope row is cleared at the engine with `gc_mark_uncertain`, then `gc_release`. The refusal names at most three rows this build cannot read and counts the rest |
 | `Unavailable` | the Store's machine is stopped, its worker is of another build, or the OS refused to start the run's cancel watcher thread over a worker (no upgrade request was sent) | as for `store.compact` |
 | `Unsupported` | not a format this build can upgrade: an unrecognized source, a version with no step, a pre-2.0 Store, or one newer than this build (said as such) | `fix: layerfs store remove <store>` (sqlite), `layerfs store disconnect <store>` (PostgreSQL); none for a newer Store |
 | `Failed` | a check before COMMIT failed (named), or the OS refused to start the run's cancel watcher thread in this process (named; SQLite changed nothing and PostgreSQL sent no conversion request) | |
@@ -951,6 +951,33 @@ const report = await layerfs.store.verify("shop", {
   signal: controller.signal,
 });
 ```
+
+**Reading a lineage finding.** Run `layerfs store verify shop --json` and
+check the report's `status`. The [CLI](../../../../api/crates/layerfs-cli/src/run.rs)
+can exit 0 even when the report says `error`. Check `layers` and
+`problems_count` too. The [report](../../../../control/crates/layerfs-store/src/admin/verify/layers.rs)
+lists only the first 64 problems.
+
+After a merge and publish, look for these [fields](../../../../control/crates/layerfs-store/src/admin/verify/reach.rs)
+together in one `problems` entry.
+
+| Field | Value |
+| --- | --- |
+| `layer` | `structural` |
+| `check` | `store.history.lineage` |
+| `message` | `absorption differs from independent authoritative-graph reconstruction` |
+
+In the 2.0.1 release this can be a false positive. For example, fork
+`piece` from `task` at a Commit, commit on `piece` first, then on `task`,
+merge `piece` into `task` and publish `task`. The [publication walk](../../../../engine/crates/layerfs-persistence/src/history/lineage/records.rs)
+can save a redundant absorption row. The [lineage check](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/lineage.rs)
+in that release reports the same message for this row and for a missing
+row. A clean [`store doctor`](../../control/doctor/checks.md#what-is-not-a-doctor-check)
+does not rule out a history problem.
+
+Keep the JSON report, the output of `layerfs --version` and the order
+of the fork, Commits, merge and publish. Investigate other findings
+separately. Do not edit Store records based on this message alone.
 
 The result and cancellation rules are in [data verification](../../../versioned/2.0.0/calls.md#data-verification).
 Source: [`store.verify`](../../../../api/crates/layerfs-api/src/families/store/status/verify.rs).

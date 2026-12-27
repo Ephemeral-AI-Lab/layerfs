@@ -181,7 +181,14 @@ ALLOWED_DEPENDENCIES = {
     "layerfs-content": {"layerfs-telemetry"},
     "layerfs-storage": {"layerfs-content", "layerfs-telemetry"},
     "layerfs-history": {"layerfs-content"},
-    "layerfs-persistence": {"layerfs-storage", "layerfs-history", "layerfs-content", "layerfs-telemetry"},
+    "layerfs-persistence": {
+        "layerfs-storage",
+        "layerfs-history",
+        "layerfs-content",
+        "layerfs-telemetry",
+        # a GC intent owner's boot and process, as its writer recorded them
+        "layerfs-os",
+    },
     "layerfs-project": {
         "layerfs-content",
         "layerfs-storage",

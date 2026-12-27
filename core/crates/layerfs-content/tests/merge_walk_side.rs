@@ -1614,6 +1614,36 @@ fn symlinks_and_an_included_rule() {
     );
 }
 
+/// `%include ./.gitignore` reads `/.gitignore`. `dir/` over the directory
+/// `/dir`, `a//b` below `/a` and `../x` refused the merge with `InvalidPath`;
+/// now the first two read a directory and an absent file, and the last is a
+/// rule.
+#[test]
+fn an_include_path_is_normalized_and_an_unnamable_one_is_ignored() {
+    let pool = Pool::default();
+    let mut base = Model::new();
+    seed(&mut base);
+    base.write(
+        "/.lww",
+        "%include ./.gitignore\n%include ../x\n%include dir/\n%include a//b\n",
+    )
+    .write("/.gitignore", "*.gen\n")
+    .mkdir("/dir");
+    let mut ours = base.fork(10_000, 2_000_000);
+    ours.write("/a/g.gen", "g ours\n");
+    let mut theirs = base.fork(20_000, 3_000_000);
+    theirs.write("/a/g.gen", "g theirs\n");
+    let roots = roots(&pool, &base, &ours, &theirs);
+    let merged = merge(&pool, roots, WalkSide::Ours, RulesFrom::Ours).expect("merge");
+    assert!(conflict_kinds(&merged).is_empty());
+    let lww = &merged.outcome.lww;
+    assert_eq!(lww.len(), 1);
+    assert_eq!(
+        (lww[0].path.as_str(), lww[0].rule.as_str()),
+        ("/a/g.gen", "*.gen")
+    );
+}
+
 // The left side of `a_trigger_mid_folder_stops_the_walk_there`.
 fn mid_folder_left(model: &mut Model) {
     model

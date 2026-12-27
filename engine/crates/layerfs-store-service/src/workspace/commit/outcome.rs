@@ -178,6 +178,9 @@ pub struct MergeReport {
     /// True when `written` may omit changed paths: the comparison stopped at
     /// its bound (#355 F-041). False only for a complete list.
     pub written_truncated: bool,
+    /// The files a conflicted merge wrote marker blocks into; the next
+    /// Commit is refused while one of them still holds a block.
+    pub marked: layerfs_content::merge::MarkedFiles,
     /// Paths the in-lane step decided when the head moved again after the
     /// merge; `None` when it did not (#355).
     pub lane_paths: Option<usize>,
@@ -269,6 +272,11 @@ impl CommitFailure {
             CommitPhase::Publish if self.published.is_none() => self.error.uncertain(),
             _ => self.error.locally_uncertain(),
         }
+    }
+    /// Whether it is known that nothing was published: it failed before the
+    /// Publish phase, or the publication was refused. What is left is local.
+    pub fn unpublished(&self) -> bool {
+        self.published.is_none() && (self.phase != CommitPhase::Publish || !self.error.uncertain())
     }
 }
 impl fmt::Display for CommitFailure {

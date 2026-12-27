@@ -58,7 +58,7 @@ impl OwnerClient {
         &self,
         route: Route,
     ) -> Result<layerfs_overlay::WorkspaceState, OwnerError> {
-        self.call_deferred(route, move |db| db.state())
+        self.observe(route, move |db| db.state())
     }
     /// One window of the changed names the installed base does not hold yet
     /// (`Overlay::changed_names`).

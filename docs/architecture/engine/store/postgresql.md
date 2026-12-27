@@ -188,7 +188,7 @@ compaction holds one already and never retains the URL.
 | The guard `SELECT` itself refused with another definite error (a `statement_timeout`, a cancel) | The server skipped the `COMMIT` and left the transaction aborted: the session sends `ROLLBACK` and answers that error, definite. After a refused `COMMIT` (a deferred constraint) the same `ROLLBACK` finds no transaction and only warns. A failed `ROLLBACK` quarantines. Not covered by a test: neither error can be made to hit the instant `SELECT 1` deterministically | [`transaction.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/transaction.rs) |
 | `round_trips` | each exchange that waits for the server; the handshake is not one | same |
 | `prepares`, `connects` | statement-cache misses and COPY statements; new connections (session and lane, a reopen included) | same |
-| `connect_ns`, `probe_connects`, `returned_bytes` | connection handshake wall time, `Connector::one_row` pooler-probe connections (separate from `connects`), and wire column payload bytes returned (layerfs-project#290 R0) | [`connection.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/connection.rs), [`rows.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/rows.rs) |
+| `connect_ns`, `probe_connects`, `returned_bytes` | connection handshake wall time, `Connector::ask` connections (the pooler probe, and those that end a lost reply's backend; separate from `connects`), and wire column payload bytes returned (layerfs-project#290 R0) | [`connection.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/connection.rs), [`rows.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/rows.rs) |
 | `reopens`, `last_reopen_ms` | writer reopens that settled and served (a failed attempt is not counted), and the wall-clock time of the last one in ms since the Unix epoch ([Writer reopen](#writer-reopen)) | [`reopen.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/reopen.rs) |
 
 The ordinary driver is a tokio-postgres client on a current-thread runtime
@@ -372,7 +372,7 @@ order, before the new connection serves anything:
 
 | Step | What it does | A failure |
 | --- | --- | --- |
-| 1. End the old backends | One statement ends every recorded lost backend by pid and start (`pg_terminate_backend` bounded by `lock_timeout`, 30 s when unset) and reads which are gone. One whose start is unknown (the role could not read it) is never ended: the pid alone may name another client's backend | A backend not proven gone stays recorded and the reopen proceeds; a later `pass_lane` ends it before any resolution concludes "not committed". Only a lost reply fails the reopen |
+| 1. End the old backends | One message ends every recorded lost backend by pid and start (`pg_terminate_backend` bounded by `lock_timeout`, 30 s when unset), then reads the list of backends anew: one no longer listed is gone, also when it exited by itself before the signal. One whose start is unknown (the role could not read it) is never ended: the pid alone may name another client's backend | A backend not proven gone stays recorded and the reopen proceeds; a later `pass_lane` ends it before any resolution concludes "not committed". Only a lost reply fails the reopen |
 | 2. Read the new backend | The Store's generation, `pg_backend_pid()` and the backend start in one statement | a moved generation `Stale` |
 | 3. Take held keys again | The advisory keys of every intent the session still holds (`held_ops`: its live mounts) went with the old connection. They are taken again, all or none, in the statement a registration uses (`gc_lock_session`, generation and backend checked) | a refused key `Busy`, a moved generation `Stale`, a key on another backend (a transaction-pooling proxy) `Integrity`: the new connection is closed, the writer stays quarantined and the call fails. The intent rows were never touched, so they kept refusing removals and compaction |
 | 4. Release orphaned rows | Two kinds of intent row no caller will release: a mount whose admission reply was lost (it may have committed its row and never reached its caller), and an op whose release found the writer quarantined and could not be sent (its owner has closed; the closed connection gave its keys back, so it left `held_ops` and step 3 does not take them again). Each was recorded inside the turn that found it; its row is deleted by the owner release's generation-checked statement, by op id (token `reopen`). This step runs only when step 1 proved every closed connection's backend gone, so no admission `COMMIT` can land after the delete; otherwise every orphan waits for a later reopen | An orphan whose delete was answered is forgotten (a definite refusal leaves the row). One whose delete may not have run (a lost reply, its prepare's included) stays, with those not yet attempted, and the reopen fails. The delete names one op and is a no-op once the row is gone, so sending it at a later reopen never touches another op's row |
@@ -435,8 +435,45 @@ the backend's FATAL and close reach it, and that statement's reply is lost.
 
 Retained uncertain Commits are not resolved inside the reopen: the Store
 service keeps no Workspace registry, and an owner job run from inside the
-writer's turn could wait on that turn. Each is resolved by its Workspace's
-next Commit (`resolve_retained`, [Fused Commit](#fused-commit)): the
+writer's turn could wait on that turn. A file call's private Workspace has
+no next Commit: when its publication's reply is lost, the call runs
+`Session::release_lost` once: on one new connection it ends the lost backends,
+as the first step of `pass_lane` does, and once all are proven gone deletes the
+mount intent's row. It takes no lane, so it holds no other writer up; it may
+wait for the statement another thread runs on the same session. The dial, the
+login and both steps share the connect limit (5 s, or the URL's
+`connect_timeout`), of which the server waits at most half for the backends to
+exit, and the rest of the call reopens neither session. Then the call closes the
+Workspace, without reading the outcome; the answer stays `Unknown`. A file call
+whose bind loses the reply gives up that intent the same way, and so does a
+merge, a `branch.publish` or a `branch.remove` that loses the reply to its own
+row's registration or release (`gc_admission.rs`). A merge's or publish's row
+refuses every removal in the project; a removal's row refuses every other
+removal of its Branch, and those of the whole project. A Commit known to be
+published closes its Workspace without this step.
+
+**A server that cannot be reached at that moment, falls silent, or refuses or
+loses the one release, leaves the hold.** Nothing is tried again, and the Branch
+counts as mounted (`MountsActive`); the row of a merge, a publish or a removal
+keeps refusing what it refused (`Busy`). What ends the hold depends on where the
+owning process ran (for the CLI the host worker, which ends 60 s after its last
+call; an SDK program itself); a lost bind's hold goes earlier, at the same
+session's next file write or mount:
+
+- Linux: once that process has ended, `branch remove` from the same boot and
+  PID namespace finds it gone and settles the hold. From another container or
+  computer it stays.
+- macOS: it stays after the process has ended too, because no PID namespace is
+  recorded there and nothing proves the owner gone.
+
+Where it stays, an operator who knows that the process has ended runs `store
+repair-mount-holders`: `preview`, `settle --op OP --force` (the holder still
+looks `live`), then `release --op OP`. The cleanup above does not cover the
+last release of a finished write (#1651), the release of a write that failed
+before it published, or a lost reply in `project.init` or `project.delete`.
+
+A mounted
+Workspace's Commit is resolved by its next Commit (`resolve_retained`, [Fused Commit](#fused-commit)): the
 `pass_lane` that resolution runs first ends any lost backend still recorded,
 then the attempt lookup installs it or folds it back. Nothing is resent.
 `SqlWork.reopens` counts reopens that served and `last_reopen_ms` records
@@ -1003,9 +1040,10 @@ the writer before its delete was sent (the reply to a prepare in that
 flight lost, after a full statement cache cleared its statements): the op
 left `held_ops` before the flight, so it is recorded as an orphan directly
 (`writer_reopen_release.rs`). A release whose delete was sent and whose
-outcome is unknown is not an orphan: the row stays, marked uncertain by
-`release_or_mark`, and no reopen deletes it a second time (the documented
-limit below).
+outcome is unknown is not an orphan: no reopen deletes it a second time (the
+documented limit below). The row of a merge, a publish or a removal is given
+up once ([Writer reopen](#writer-reopen)); any other row stays, marked
+uncertain by `release_or_mark`.
 
 `postgresql_gc_sessions` pins the counts of one warm mount register and
 release: register 1 round trip since step B (the one message; 6 before it,
@@ -1946,9 +1984,9 @@ session's backend pid and start with the other meta columns (no extra round
 trip), and `Session::pass_lane` first runs
 `pg_terminate_backend(pid, lock_timeout)` on every closed connection's
 backend still recorded as lost (the session quarantined, or reopened while
-one was not yet proven gone), if it is still listed, which answers true
-only once the process has exited; a backend proven gone is no longer
-recorded, and one not proven gone is `Busy`, and a pid a session lock showed on another backend (a
+one was not yet proven gone), if it is still listed, which returns once the
+process has exited, and then reads the list anew; a backend no longer listed
+is proven gone and no longer recorded, and one not proven gone is `Busy`, and a pid a session lock showed on another backend (a
 transaction-pooling proxy) is `Unknown`. A start the check could not read
 (hidden from a role set with `-c role=`, or not decoded) is also `Unknown`,
 with nothing sent: the pid alone may since name another client's backend

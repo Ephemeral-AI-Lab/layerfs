@@ -259,18 +259,18 @@ fn commits_layers_and_epochs_are_backfilled_in_deterministic_order() {
     writable(&path).expect("a pre-T1.4 Store opens writable");
     let sql = rusqlite::Connection::open(&path).unwrap();
 
-    // Commits take consecutive Store serials in (created_ms, commit_id) order.
-    let mut commits: Vec<(Vec<u8>, i64, i64)> = {
+    // Commits take consecutive Store serials in (created_ms, stack, id) order.
+    let mut commits: Vec<(i64, Vec<u8>, Vec<u8>, i64)> = {
         let mut statement = sql
-            .prepare("SELECT commit_id,created_ms,history_serial FROM \"commit\"")
+            .prepare("SELECT created_ms,layer_stack_id,commit_id,history_serial FROM \"commit\"")
             .unwrap();
         let rows = statement
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .unwrap();
         rows.map(|r| r.unwrap()).collect()
     };
-    commits.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
-    let ordered: Vec<i64> = commits.iter().map(|c| c.2).collect();
+    commits.sort();
+    let ordered: Vec<i64> = commits.iter().map(|c| c.3).collect();
     assert_eq!(
         ordered,
         (1..=ordered.len() as i64).collect::<Vec<_>>(),
@@ -296,7 +296,7 @@ fn commits_layers_and_epochs_are_backfilled_in_deterministic_order() {
     assert_eq!(genesis_one.max(genesis_two), commits.len() as i64 + 2);
 
     // Every republished tree carries the serial of the Commit it publishes.
-    for (commit_id, _, serial) in &commits {
+    for (_, _, commit_id, serial) in &commits {
         let layer: i64 = sql
             .query_row(
                 "SELECT history_serial FROM layer WHERE source_commit_id=?1",

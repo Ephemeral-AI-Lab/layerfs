@@ -106,7 +106,7 @@ gh pr create --repo <owner>/<repo> --head <task> --base main --title '<title>' -
   of what was pushed.
 - **A LayerFS repository** (layerfs, dsh-layerfs, layerfs-project) needs
   evidence and trailers in this commit: follow
-  [contribute-to-layerfs](../../contribute-to-layerfs/references/pr.md#make-the-evidence)
+  [contribute-to-layerfs](../../contribute-to-layerfs/contribute/pull-request.md#make-the-evidence)
   from "Make the evidence", before the git commit. A documentation-only
   change needs neither.
 - Without write access, push to your fork and pass

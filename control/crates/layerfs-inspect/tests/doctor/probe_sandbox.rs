@@ -174,7 +174,7 @@ fn a_forward_is_checked_by_its_process_identity() {
     .unwrap();
     assert_eq!(probe(&home), Verdict::ok());
     // a reused pid: another start time
-    forwarded(&home, "127.0.0.1:4001", "0");
+    forwarded(&home, "127.0.0.1:4001", &(start + 1).to_string());
     let verdict = probe(&home);
     runtime(&verdict);
     assert_eq!(verdict.evidence.get_text("cause"), Some("forward_process"));

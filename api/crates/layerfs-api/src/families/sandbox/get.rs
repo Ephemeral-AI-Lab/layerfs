@@ -227,7 +227,11 @@ fn workspace(listed: &ListedWorkspace) -> SdkValue {
             ("caller", field(command, "caller")),
         ])
     });
-    let state = activity(item.get_text("activity").unwrap_or("idle"), &listed.ws);
+    let state = activity(
+        item.get_text("activity").unwrap_or("idle"),
+        item.get_bool("mountStopped"),
+        &listed.ws,
+    );
     state.write(SdkValue::map([
         ("workspace", SdkValue::text(&listed.ws)),
         ("branch", field(item, "branch")),

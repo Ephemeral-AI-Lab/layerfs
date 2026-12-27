@@ -109,7 +109,10 @@ The first request refused after a retained failure writes one stderr line
 (`daemon.log`), `LAYERFS_MOUNT_STOPPED <mount directory>: <cause>`, in one
 attempt and after its own reply, so a log that blocks does not hold the
 caller; a mount nobody uses after the failure gets no line. The doctor
-reports the same cause as [`workspace.activity`](../../control/doctor/checks.md). Both take only
+reports the same cause as [`workspace.activity`](../../control/doctor/checks.md), while `workspace status`
+(from the FUSE Status record's `work.retained`) and `sandbox get` (from `Kernel::stopped_by`)
+read the stopped mount as `broken` with no `fix` (`unresolved` for `uncertain`, `failed` otherwise;
+#1426, [`workspace.status`](../../api/sdk/workspace.md#workspacestatus), [`sandbox.get`](../../api/sdk/sandbox.md#sandboxget)). Both take only
 the innermost cause: the outer errors print the request, which can hold file
 bytes.
 

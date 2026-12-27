@@ -227,7 +227,15 @@ impl Store {
                 // such as a transaction-pooled PostgreSQL connection that
                 // cannot keep a session key, refuses the mount (#776 C1).
                 Err(error) if error.no_admission() => {}
-                Err(error) => return Err(BindError::History(error)),
+                Err(error) => {
+                    // A lost reply may have left the row, which a file call
+                    // gives up here (PostgreSQL); its refusal stays the
+                    // answer. A mount's goes at the session's next reopen.
+                    if pooled && error.unknown() {
+                        let _ = self.history().gc_release_lost(&intent.op_id);
+                    }
+                    return Err(BindError::History(error));
+                }
             }
             phase = BindPhase::Root;
             let ports = self.ports_for(captured.scope, workspace);
@@ -240,7 +248,7 @@ impl Store {
                         .unwrap_or_else(|error| Some(Arc::new(error))),
                 })?;
             phase = BindPhase::Open;
-            let (route, owner) = crate::telemetry::timed("bind.overlay", |_| {
+            let (route, client) = crate::telemetry::timed("bind.overlay", |_| {
                 let route = owner.open(
                     None,
                     workspace.to_bytes(),
@@ -251,7 +259,7 @@ impl Store {
             .map_err(BindError::Owner)?;
             let bound = BoundWorkspace {
                 store: self.clone(),
-                owner,
+                owner: client,
                 snapshot: std::sync::Mutex::new(captured),
                 identity: workspace,
                 workspace: Arc::new(Workspace::bind(route, base)),
@@ -277,6 +285,7 @@ impl Store {
             };
             if bound.materialize_removals_with(known).is_err() {
                 let _ = bound.owner.close(route);
+                let _ = owner.retire_namespace(route.namespace());
                 if let Some(op) = bound.gc_op {
                     let _ = crate::history::gc_admission::release_or_mark(self.history(), &op);
                 }

@@ -355,7 +355,7 @@ impl BaseView {
             if level != 0 || count == 0 || !fits || client.is_resident() {
                 continue;
             }
-            if client.directory_count(root.0)?.is_some() {
+            if client.directory_count(self.count_key(root.0))?.is_some() {
                 continue;
             }
             let page = list_after(client, root, None, count as usize, usize::MAX, work)?;
@@ -371,7 +371,7 @@ impl BaseView {
                 let value = value.ok_or(ContentError::InvalidRecord("bound inode is absent"))?;
                 count += u64::from(value.kind == InodeKind::Directory);
             }
-            client.remember_directory_count(root, count)?;
+            client.remember_directory_count(self.count_key(root), count)?;
         }
         Ok(found
             .into_iter()

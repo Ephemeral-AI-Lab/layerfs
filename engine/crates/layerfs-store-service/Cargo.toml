@@ -28,6 +28,8 @@ postgres = "=0.19.14"
 layerfs-project = { path = "../layerfs-project" }
 rusqlite = { version = "=0.40.2", features = ["cache", "limits", "blob"] }
 blake3 = { version = "=1.8.5", default-features = false }
+# A file size limit set inside a test process (removal/refused_change).
+nix = { version = "=0.31.3", default-features = false, features = ["resource"] }
 
 [[test]]
 name = "commit_fused_sizes_seeded"
