@@ -5,9 +5,7 @@ use super::{
     work::Running,
 };
 use crate::{JobWork, OwnerWork, ServiceClass};
-use layerfs_overlay::{
-    DatabaseProfile, OpenDisposals, Overlay, OverlayError, ProfileConfig, StatementKind,
-};
+use layerfs_overlay::{DatabaseProfile, OpenDisposals, Overlay, OverlayError, ProfileConfig};
 use layerfs_vfs::Route;
 use std::{
     fmt, io,
@@ -235,9 +233,13 @@ impl OwnerClient {
     where
         F: FnOnce(&Overlay) -> layerfs_overlay::OverlayResult<T> + Send + 'static,
     {
-        self.job(Some(route), class, ready, (true, false), move |db, _| {
-            action(db).map_err(OwnerError::Overlay)
-        })
+        self.job(
+            Some(route),
+            class,
+            ready,
+            (Queue::Hand, false),
+            move |db, _| action(db).map_err(OwnerError::Overlay),
+        )
         .map(|(value, _)| value)
     }
     /// `call` with the receipt of what the job did.
@@ -251,14 +253,14 @@ impl OwnerClient {
     where
         F: FnOnce(&Overlay, Option<Route>) -> Result<T, OwnerError> + Send + 'static,
     {
-        self.job(route, class, ready, (true, true), action)
+        self.job(route, class, ready, (Queue::Hand, true), action)
             .map(|(value, receipt)| (value, receipt.map_or_else(JobWork::default, |r| *r)))
     }
     /// One short operation, as `call`, that leaves the maintenance it readies
-    /// queued without handing it to the reclaim thread; when it wrote, the
-    /// thread takes no further step either. The next job of any caller, or
-    /// `reclaim`, hands the queue over; terminal close deletes it with the
-    /// file. Commit's releases use it so their reclamation follows the reply.
+    /// queued: the reclaim thread takes no further step, whether the job wrote
+    /// or changed memory only. The next `call` of anyone, or `reclaim`, hands
+    /// the queue over; terminal close deletes it with the file. Commit's
+    /// releases use it so their reclamation follows the reply.
     pub fn call_deferred<T, F>(&self, route: Route, action: F) -> Result<T, OwnerError>
     where
         F: FnOnce(&Overlay) -> layerfs_overlay::OverlayResult<T> + Send + 'static,
@@ -267,7 +269,21 @@ impl OwnerClient {
             Some(route),
             ServiceClass::General,
             None,
-            (false, false),
+            (Queue::Defer, false),
+            move |db, _| action(db).map_err(OwnerError::Overlay),
+        )
+        .map(|(value, _)| value)
+    }
+    /// One short read, as `call`, that starts no maintenance and stops none.
+    pub(super) fn observe<T, F>(&self, route: Route, action: F) -> Result<T, OwnerError>
+    where
+        F: FnOnce(&Overlay) -> layerfs_overlay::OverlayResult<T> + Send + 'static,
+    {
+        self.job(
+            Some(route),
+            ServiceClass::General,
+            None,
+            (Queue::Leave, false),
             move |db, _| action(db).map_err(OwnerError::Overlay),
         )
         .map(|(value, _)| value)
@@ -289,14 +305,14 @@ impl OwnerClient {
             }
         }
     }
-    /// Runs one job on this thread under the Workspace lock. `drain` is false
-    /// only for `call_deferred`; `observed` asks for the job's receipt.
+    /// Runs one job on this thread under the Workspace lock. `observed` asks
+    /// for the job's receipt.
     fn job<T, F>(
         &self,
         route: Option<Route>,
         class: ServiceClass,
         ready: Option<Readiness>,
-        (drain, observed): (bool, bool),
+        (queue, observed): (Queue, bool),
         action: F,
     ) -> Result<(T, Option<Box<JobWork>>), OwnerError>
     where
@@ -307,7 +323,7 @@ impl OwnerClient {
                 .ok_or(OwnerError::InvalidAdmission)
                 .and_then(|route| pool.client(route.namespace()));
             return match client {
-                Ok(client) => client.job(route, class, ready, (drain, observed), action),
+                Ok(client) => client.job(route, class, ready, (queue, observed), action),
                 Err(cause) => Err(OwnerError::Unattempted {
                     cause: Box::new(cause),
                     input: OriginalInput::new(action),
@@ -326,15 +342,14 @@ impl OwnerClient {
             return Err(refuse(OwnerError::Overlay(OverlayError::Stale), action));
         }
         let _back = HandBack(shared);
-        let mut job = match Admitted::enter(shared, class, ready, drain) {
+        let mut job = match Admitted::enter(shared, class, ready) {
             Ok(job) => job,
             Err(cause) => return Err(refuse(cause, action)),
         };
         let db = job.state.db.as_deref().expect("open connection");
         let performed = catch_unwind(AssertUnwindSafe(|| action(db, route)));
-        // A failure carries its receipt, and a deferred job is asked whether
-        // it wrote.
-        let ended = job.count(observed || !drain || !matches!(performed, Ok(Ok(_))));
+        // A failure carries its receipt.
+        let ended = job.count(observed || !matches!(performed, Ok(Ok(_))));
         let result = match performed {
             Ok(result) => result,
             Err(panic) => {
@@ -346,7 +361,7 @@ impl OwnerClient {
             Ok(_) => None,
             Err(_) => job.state.backing.clone(),
         };
-        let receipt = job.leave(drain, ended);
+        let receipt = job.leave(queue, ended);
         match result {
             Ok(value) => Ok((value, receipt)),
             Err(cause) => Err(OwnerError::Attempted(Box::new(WorkspaceCallFailure {
@@ -486,6 +501,16 @@ impl OwnerClient {
     }
 }
 
+/// What a job does with the maintenance queue as it gives the lock up.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Queue {
+    /// Hands what is ready to the reclaim thread.
+    Hand,
+    /// Leaves it to a later job: no step runs until then.
+    Defer,
+    /// Leaves the queue, and who may take it, as they are.
+    Leave,
+}
 /// A job past every check before its effect, holding the lock.
 struct Admitted<'a> {
     shared: &'a Arc<Shared>,
@@ -511,11 +536,10 @@ impl<'a> Admitted<'a> {
         shared: &'a Arc<Shared>,
         class: ServiceClass,
         ready: Option<Readiness>,
-        drain: bool,
     ) -> Result<Self, OwnerError> {
         let (mut state, mut wait) = shared.enter()?;
         // Before readiness: it gives the lock up between steps.
-        if drain && class == ServiceClass::Mutation {
+        if class == ServiceClass::Mutation {
             state = step::make_room(shared, state).map_err(|_| OwnerError::Stopped)?;
         }
         if matches!(ready, Some(Readiness::Capture)) {
@@ -651,7 +675,7 @@ impl<'a> Admitted<'a> {
         }
     }
     /// Gives the lock up and hands on what the job left.
-    fn leave(mut self, drain: bool, ended: Ended) -> Option<Box<JobWork>> {
+    fn leave(mut self, queue: Queue, ended: Ended) -> Option<Box<JobWork>> {
         let shared = self.shared;
         let Ended {
             receipt,
@@ -659,25 +683,22 @@ impl<'a> Admitted<'a> {
             needs_maintenance,
             disposals,
         } = ended;
-        // A deferred job that wrote keeps what it readied off the reclaim
-        // thread too, so a Commit's own reclamation follows its answer; any
-        // other job ends that. Both are stored under the lock, before the
-        // thread can take its next step.
-        if drain {
-            shared.deferred.store(false, Ordering::Release);
-        } else if receipt.as_ref().is_some_and(|receipt| {
-            receipt.sql.statements[StatementKind::Begin as usize].executions != 0
-        }) {
-            shared.deferred.store(true, Ordering::Release);
+        // A deferred job keeps what it readied off the reclaim thread too, so
+        // a Commit's own reclamation follows its answer; the next job that
+        // hands over ends that. Stored under the lock, before the thread can
+        // take its next step.
+        let hand = queue == Queue::Hand;
+        if queue != Queue::Leave {
+            shared.deferred.store(!hand, Ordering::Release);
         }
         // A mutation is charged against the queue it leaves behind, and helps
         // with it only once the reclaim thread has fallen far behind.
-        let behind = drain
+        let behind = hand
             && self.class == ServiceClass::Mutation
             && step::charge(shared, &mut self.state, written);
         shared.leave(self.state);
         drop(disposals);
-        shared.hand_back(needs_maintenance && drain);
+        shared.hand_back(needs_maintenance && hand);
         if behind {
             step::assist(shared);
         }
