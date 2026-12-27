@@ -1712,6 +1712,148 @@ fn a_winning_file_moved_to_the_root_keeps_its_edits() {
     fixture.cleanup();
 }
 
+// Both sides move the same inode to the same destination. Reverting the
+// losing name must not turn the selected edit into a modify/delete decision.
+fn matching_moves(with_lww: bool) {
+    let label = if with_lww {
+        "f057-both-lww"
+    } else {
+        "f057-both"
+    };
+    let f = Fixture::new(label, |src| {
+        fs::create_dir(src.join("src")).unwrap();
+        fs::write(src.join("src/s"), "base").unwrap();
+        if with_lww {
+            fs::write(src.join(".lww"), "*\n").unwrap();
+        }
+        2 + usize::from(with_lww)
+    });
+    let edits = |bytes: &str| {
+        vec![
+            mv("/src", "/dst"),
+            write("/dst/s", bytes),
+            write("/outer", bytes),
+        ]
+    };
+    sides(&f, ("l", edits("left")), ("r", edits("right")));
+    // The left unit wins, but an ordinary deletion on the right would
+    // beat the left file's timestamp.
+    f.workspace_commit("l", &[Change::Mtime("/outer", 2_100_000_000)], 10, || {});
+    f.workspace_commit(
+        "r",
+        &[
+            Change::Mtime("/", 2_050_000_000),
+            Change::Mtime("/dst", 2_050_000_000),
+        ],
+        11,
+        || {},
+    );
+    let rules = SdkValue::List(vec![group("all", &["/src", "/dst", "/outer"])]);
+    for (name, branch, with, left) in [("lr", "l", "r", "ours"), ("rl", "r", "l", "theirs")] {
+        let reply = f.call(
+            "branch.merge",
+            vec![
+                ("branch", text(branch)),
+                ("with", text(with)),
+                ("name", text(name)),
+                ("units", rules.clone()),
+            ],
+        );
+        assert_eq!(units_of(&reply)[0].get_text("kept"), Some(left));
+        assert_eq!(read(&f, name, "/dst/s").as_deref(), Some("left"));
+        let tree = view(&f, reply.get_text("root").unwrap());
+        assert!(under(&tree, "/src").is_empty(), "{tree:?}");
+        assert_eq!(under(&tree, "/dst").len(), 2, "{tree:?}");
+        assert_eq!(reply.get("lww"), Some(&bare(&[])));
+    }
+    f.cleanup();
+}
+
+#[test]
+fn matching_directory_moves_keep_the_winning_edit() {
+    matching_moves(false);
+}
+
+#[test]
+fn matching_directory_moves_keep_the_winning_edit_before_lww() {
+    matching_moves(true);
+}
+
+// Each lost path restores the base serial of the other winning path.
+// Check both path orders, including the files beneath swapped directories.
+fn swapped_names(directories: bool) {
+    let label = if directories {
+        "f057-swap-dirs"
+    } else {
+        "f057-swap-files"
+    };
+    let (a, b) = if directories {
+        ("/a/f", "/b/f")
+    } else {
+        ("/a", "/b")
+    };
+    let f = Fixture::new(label, |src| {
+        for path in [a, b] {
+            let path = src.join(&path[1..]);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "base").unwrap();
+        }
+        if directories {
+            4
+        } else {
+            2
+        }
+    });
+    let swap = |first: &str, second: &str| {
+        vec![
+            mv("/a", "/temp"),
+            mv("/b", "/a"),
+            mv("/temp", "/b"),
+            write(a, first),
+            write(b, second),
+            write("/pick-a", first),
+            write("/pick-b", second),
+        ]
+    };
+    sides(&f, ("l", swap("la", "lb")), ("r", swap("ra", "rb")));
+    f.apply("l", vec![write("/pick-a", "left")]);
+    f.apply("r", vec![write("/pick-b", "right")]);
+    let rules = SdkValue::List(vec![
+        group("a", &["/a", "/pick-a"]),
+        group("b", &["/b", "/pick-b"]),
+    ]);
+    for (name, branch, with, left, right) in [
+        ("lr", "l", "r", "ours", "theirs"),
+        ("rl", "r", "l", "theirs", "ours"),
+    ] {
+        let reply = f.call(
+            "branch.merge",
+            vec![
+                ("branch", text(branch)),
+                ("with", text(with)),
+                ("name", text(name)),
+                ("units", rules.clone()),
+            ],
+        );
+        assert_eq!(units_of(&reply)[0].get_text("kept"), Some(left));
+        assert_eq!(units_of(&reply)[1].get_text("kept"), Some(right));
+        assert_eq!(read(&f, name, a).as_deref(), Some("la"));
+        assert_eq!(read(&f, name, b).as_deref(), Some("rb"));
+        assert_eq!(reply.get("lww"), Some(&bare(&[])));
+    }
+    f.cleanup();
+}
+
+#[test]
+fn swapped_files_keep_separately_selected_bytes() {
+    swapped_names(false);
+}
+
+#[test]
+fn swapped_directories_keep_separately_selected_bytes() {
+    swapped_names(true);
+}
+
 #[test]
 fn a_move_cannot_assign_conflicting_edits_to_one_inode() {
     let fixture = seeded("f057-moved-edits");

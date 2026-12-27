@@ -326,15 +326,27 @@ pub fn revert_units_with_peer(
             if let Some(s) = s.filter(|s| is_directory(Some(*s))) {
                 // A retained name must not follow its directory to a
                 // different path during ordinary serial-based merge.
+                // If both sides moved it here, reverting the losing move
+                // can delete the whole directory, including selected edits.
                 let split = moves
                     && b.map(|e| e.serial) != Some(s.serial)
                     && (matches!(parent.listing, Listing::Split)
                         || spill.get(UNIT_MOVE, single(s.serial))?.is_some()
                         || (won
                             && revert.resolver.value(BASE, s.serial)?.is_some()
-                            && revert
-                                .required_directory(reader, &spill, input.units, path, peer_kept)?
-                                .is_some()));
+                            && (revert
+                                .resolver
+                                .entry(PEER, path)?
+                                .is_some_and(|entry| entry.serial == s.serial)
+                                || revert
+                                    .required_directory(
+                                        reader,
+                                        &spill,
+                                        input.units,
+                                        path,
+                                        peer_kept,
+                                    )?
+                                    .is_some())));
                 let (serial, listing) = if split {
                     let serial = revert.fresh_serial(&changes, fresh)?;
                     changes.fresh(serial)?;
@@ -364,15 +376,26 @@ pub fn revert_units_with_peer(
                 {
                     revert.checks.conflict(path, ConflictKind::Type)?;
                 }
-                // A moved file retained only here must not be compared as
-                // an edit of the peer's deleted name. Genuine links keep
-                // their shared serial.
+                // A losing revert can drop the peer's copy of the same
+                // move, or reset its serial while undoing a swap. Keep
+                // the selected bytes separate in both cases. A serial
+                // still under a different name can be a genuine link.
                 let moved = member.is_some()
                     && (won || parent.kept != Kept::Outside)
                     && file.value.namespace_ref_count == 1
                     && relinked
                     && revert.resolver.value(BASE, file.serial)?.is_some()
-                    && revert.resolver.value(PEER, file.serial)?.is_none();
+                    && match revert.resolver.value(PEER, file.serial)? {
+                        None => true,
+                        Some(other) => {
+                            won && other.namespace_ref_count == 1
+                                && peer.directories.unit_binding
+                                && revert
+                                    .resolver
+                                    .entry(PEER, path)?
+                                    .is_some_and(|entry| entry.serial == file.serial)
+                        }
+                    };
                 let wanted = if moved {
                     let serial = revert.fresh_serial(&changes, fresh)?;
                     changes.fresh(serial)?;
