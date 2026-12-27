@@ -70,12 +70,17 @@ filesystem or restrict the final Windows goal to browsing. The proposed
 
 Native daemon startup, control transport, record/Workspace routing and the full
 daemon-backed lifecycle remain unqualified. Controlled wire checks included a
-mutation refusal and orderly shutdown, but
-did not demonstrate Windows writes. File mutation and exact readback, explicit
+mutation refusal and orderly shutdown, but did not demonstrate Windows writes.
+File mutation and exact readback, explicit
 Commit, moved-head merge, continuing edits after installation, client-cache
 preparation and visibility, dirty-stop refusal and explicit discard all need
 new evidence. So do crash/lost-reply custody, the declared client baseline and
 relevant macOS/Linux regression.
+
+No observations qualify native product installation or upgrade, public NTFS
+Store/Branch setup from a clean installation, or concurrent Windows client
+Workspaces. The [platform baseline](support.md) is a comparison, not a substitute
+for candidate results on the declared Windows configurations.
 
 No performance or power-loss guarantee is inferred. Normal remains the only
 Store profile; Durable execution is not authorized. The [proposal](RFC.md)

@@ -2,25 +2,28 @@
 
 > **Status:** Proposal package for review; no target release selected. Not a released product contract.
 
-The target is a **native Windows read-write NFSv3 Workspace hosted by the
-LayerFS daemon**, backed by an existing local SQLite Store and stored Branch.
-Use the existing Workspace control path for explicit LayerFS Commit and
-unmount. Read-only remains a mode and early milestone, not the endpoint.
-Native daemon startup, control transport and the necessary Workspace routing
-are part of this proposal; broad machine/worker/Sandbox parity is separate.
+The target is a **first-class native Windows NFSv3 Workspace route**, at the
+same support level as macOS NFS and Linux FUSE for the shared host workflow.
+The native LayerFS daemon owns the writable Workspace over a local NTFS SQLite
+Store and stored Branch. Use the existing control path for explicit LayerFS
+Commit, same-mount continuation and safe unmount. Read-only is an early
+milestone and mode, not the endpoint.
 
-The existing NFS route already serves daemon-owned writable Workspaces on macOS. Windows
-feasibility observations establish only an independent read and a client mount,
-not a writable or committed Windows workflow. Nothing in this package changes
-the current support matrix or install route.
+Equal support includes native installation and public Store/Branch setup,
+independent overlapping Workspaces, named release configurations and ongoing
+regression coverage. It does not imply that every host has the same machine,
+worker, Sandbox or Store capabilities. Windows feasibility observations only
+establish an independent read and a client mount. This proposal does not change
+the current support matrix or the existing WSL2 route.
 
 | Read | Purpose |
 | --- | --- |
-| [RFC](RFC.md) | Goal, scope, reusable architecture, risks, implementation slices and decisions requested. |
+| [RFC](RFC.md) | Equal-support objective, scope, reusable architecture, risks, implementation slices and decisions. |
+| [Platform baseline](support.md) | What macOS, Linux and WSL2 ship, what has been verified, and which comparisons apply to the Windows route. |
 | [Workspace contract](workspace.md) | File writes versus Branch publication, control operations, Commit preparation and failure/stop custody. |
 | [NFS server reuse](reuse.md) | Shared server boundary and Windows adaptation. |
 | [Evidence](evidence.md) | Observed feasibility, existing public capabilities and the Windows proofs still missing. |
-| [Acceptance plan](validation.md) | Repeatable public candidate requirements and gates for writable operation, Commit and client compatibility. |
+| [Acceptance plan](validation.md) | Repeatable, release-blocking checks for the native workflow, artifacts and shared-route regressions. |
 
 **Review the lifecycle before enabling writes.** A successful file save is not
 a LayerFS Commit; a clean-looking server is not proof that the client has
