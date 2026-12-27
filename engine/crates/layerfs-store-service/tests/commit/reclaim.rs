@@ -18,6 +18,7 @@ use layerfs_store_service::store::{
 };
 use layerfs_store_service::{MaintenanceHold, OwnerError, OwnerWork, ServiceClass};
 use layerfs_vfs::{Operation, Outcome, Position, Time, ViewStat};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -190,6 +191,13 @@ fn drained(workspace: &BoundWorkspace) {
 /// The reclaim thread held on another Workspace: a job of `other` keeps that
 /// lock, and `other` is handed to the thread first, so it waits there and
 /// serves no one else. Released, or dropped by a failing test.
+///
+/// A Commit's own jobs hand its Workspace over too, and the thread may still
+/// have that turn ahead of it, or be about to run it. It would then take a
+/// step the test counts as the next call's. So `other` first gets a queue of
+/// several steps: the thread serves the Workspaces in turn, one step each, and
+/// has passed all such turns once that queue is empty. They queue nothing
+/// again: a Commit leaves its queue for the next job.
 struct Pin {
     release: mpsc::Sender<()>,
     job: std::thread::JoinHandle<()>,
@@ -197,6 +205,10 @@ struct Pin {
 
 impl Pin {
     fn hold(fixture: &support::Fixture, other: &BoundWorkspace) -> Self {
+        static PINS: AtomicU64 = AtomicU64::new(0);
+        let pin = PINS.fetch_add(1, Ordering::Relaxed);
+        churn(other, 9600 + pin, &format!("pin{pin}.bin"));
+        drained(other);
         let (entered, inside) = mpsc::channel();
         let (release, released) = mpsc::channel::<()>();
         let client = fixture.owner.client();
@@ -277,11 +289,14 @@ fn a_commit_answers_before_its_reclamation_and_the_idle_thread_drains_it_once() 
     });
     drained(&workspace);
     assert_eq!(work(&fixture).maintenance_caller_jobs, 0);
-    // Nothing is left queued: a second handover runs no step.
+    // Nothing is left queued: a second handover reclaims nothing. The thread
+    // may still owe the one empty turn that tells it so.
     let reclaimed = maintenance(&fixture);
     workspace.reclaim().unwrap();
     std::thread::sleep(Duration::from_millis(20));
-    assert_eq!(maintenance(&fixture), reclaimed);
+    let again = maintenance(&fixture);
+    assert_eq!(again.1, reclaimed.1);
+    assert!(again.0 <= reclaimed.0 + 1, "{again:?} after {reclaimed:?}");
     assert!(fixture
         .owner
         .client()
@@ -309,8 +324,10 @@ fn a_commit_answers_before_its_reclamation_and_the_idle_thread_drains_it_once() 
 fn the_next_job_hands_over_what_a_commit_left_queued_and_close_deletes_the_rest() {
     std::env::set_var("TMPDIR", env!("CARGO_TARGET_TMPDIR"));
     let fixture = fixture("commit-next-job");
+    // From before the Commit: some of its rows may go while it still releases
+    // what it held.
+    let before = maintenance(&fixture);
     let (workspace, _) = committed(&fixture, 72);
-    let answered = maintenance(&fixture);
     // Any later job of the Workspace hands the queue over at its end.
     let operation = workspace.operation().unwrap();
     operation
@@ -319,7 +336,7 @@ fn the_next_job_hands_over_what_a_commit_left_queued_and_close_deletes_the_rest(
         .unwrap();
     drop(operation);
     until("the handed-over drain", || {
-        maintenance(&fixture).1 - answered.1 >= 32
+        maintenance(&fixture).1 - before.1 >= 32
     });
     drained(&workspace);
     workspace.close().unwrap();
@@ -362,8 +379,10 @@ fn the_first_create_after_a_large_commit_runs_none_of_its_backlog() {
             "(steps, rows) by the create's return, backlog of {backlog} rows"
         );
         pin.release();
+        // Counted from the start of this new Workspace: some of the rows may
+        // go while the Commit still releases what it held.
         until("the backlog was that large", || {
-            own(&fixture, &workspace).maintenance_rows - before.maintenance_rows >= backlog
+            own(&fixture, &workspace).maintenance_rows >= backlog
         });
         drained(&workspace);
         workspace.close().unwrap();
@@ -409,12 +428,11 @@ fn rewriting_while_the_reclaim_thread_is_held_elsewhere_keeps_the_queue_bounded(
     assert!(most <= 256 + 2 * 32, "{most} rows queued at once");
     pin.release();
     // Handed back by nothing but the writer's earlier jobs: the freed thread
-    // drains both Workspaces while they are idle.
+    // drains it while it is idle.
     until("the drain after the load", || {
         own(&fixture, &writer).maintenance_rows >= 32 * 32
     });
     drained(&writer);
-    drained(&other);
     assert_eq!(
         writer
             .operation()
