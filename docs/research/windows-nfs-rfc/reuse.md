@@ -6,17 +6,16 @@ The [Windows RFC](RFC.md) can use the same `layerfs-nfs` server as the
 [macOS NFS route](../../architecture/engine/kernel-routes/nfs.md). The
 boundary is [`Server::start`][server]. It takes a TCP listener, an
 `Arc<dyn MountServices>`, a `KernelMount` and an `ExportConfig`. The
-platform selects and protects the Branch, supplies those four inputs and
-owns shutdown. The same server can answer both clients.
+native Windows LayerFS daemon supplies those inputs and owns the export,
+Workspace, Store access and mount registration.
 
 ## Follow one read
 
 1. The [macOS attach path][attach] binds a listener and wraps the bound
    Workspace in [`Mounted`][mounted]. Reuse the [`MountServices`][ports]
-   contract. A foreground Windows exporter would need the adapter in
-   process, with a live root registration and an owner for the Workspace.
+   contract in the native Windows daemon, with a live mount registration.
    Keep the serving path demand-loaded.
-2. Supply a fresh single-component path and set `read_only: true` before
+2. For the read-only milestone, supply a fresh single-component path and set `read_only: true` before
    serving requests. [MOUNT v3][mount] already checks the path,
    ignoring trailing slashes, and returns empty DUMP and EXPORT lists.
    Keep the path out of diagnostics. A caller that knows it can request
@@ -26,11 +25,9 @@ owns shutdown. The same server can answer both clients.
    rejects changes with `NFS3ERR_ROFS`. The [synthetic kernel][kernel]
    keeps descriptors, lookup references and directory positions.
    Keep the same operation and resource limits for both clients.
-4. After the operator unmaps the drive, stop discovery, drain the server
-   and inspect its release result. Revoke the engine mount, close the
-   Workspace and verify the Store registration was released. Keep the
+4. Use daemon-controlled unmount and the [Workspace contract](workspace.md)
+   for client detach, request drain and registration release. Keep the
    [existing custody checks][custody] as the reference for partial failure.
-   An unknown release must be reported as such.
 
 ## What changes at the platform boundary
 
@@ -38,10 +35,10 @@ owns shutdown. The same server can answer both clients.
 | --- | --- |
 | Client discovery | macOS passes the data port to `mount_nfs`. The [Windows mount syntax][win] takes a share name. For opt-in discovery, answer [Portmapper v2][pmap] on TCP and UDP loopback port 111. Return the **same TCP data port** for programs 100005 and 100003, version 3. Return zero for UDP data mappings. Keep file traffic on the existing TCP listener. |
 | Unix source dependencies | [`Server::refresh`][server] constructs Unix paths. [AppleDouble edits][edit] and [spill files][spill] import Unix file extensions. These imports are compiled even when a caller chooses read-only mode. Isolate the host-specific operations and preserve the existing macOS tests. Check a stored `._name` as ordinary Branch data on Windows. |
-| Host lifecycle | Keep the Unix [helper][attach] and [volume flush][flush] with their current callers. The proposed Windows exporter neither maps the drive nor starts a service. Run the client in the same ordinary logon session as Explorer. Exercise stop while an idle connection and a partial RPC record remain open. |
+| Host lifecycle | Keep the Unix [helper][attach] and [volume flush][flush] with their current callers. Adapt native LayerFS daemon startup, control transport and Workspace routing; this does not require installing a Windows Service. Run the client in the same ordinary logon session as Explorer. Exercise stop while an idle connection and a partial RPC record remain open. |
 | Store admission | Reading a Branch still requires writable internal registration. The [NTFS and shutdown checks](validation.md) apply before serving an operator's Store. Verify identity checks, writer coordination and crash cleanup independently. |
 
-## How to tell that both clients reached the same implementation
+## Verify the wire client and Windows read paths
 
 Use the same fixture bytes and expected directory entries for both paths
 under the [acceptance plan](validation.md). Start with the [wire client][client]
@@ -50,16 +47,16 @@ exact read through EOF and refused mutations. Then use a fresh export with
 discovery enabled. Check both GETPORT transports, mount from the ordinary
 Windows session, list the directory and compare the file bytes. Record the
 server's MNT, LOOKUP and READ counters separately for the two runs. A drive
-letter or cached read alone cannot establish which server answered.
+letter or cached read alone cannot establish which server answered. This
+sequence does not exercise macOS client mounting.
 
-Keep the RFC's single read-only export as the first decision. Two later
-experiments would need separate proposals.
+Read-only is an early milestone. The RFC targets writable Workspaces;
+concurrent drive mappings are separate from the first qualification.
 
 - **Writable Workspace.** The [NFS COMMIT procedure][commit] reports the
-  write verifier. It does not publish a LayerFS Commit. A writable test
-  would need to drain client writes, publish once, record the Branch head,
-  unmap and read through a freshly bound Workspace. Check that an older
-  reader still sees its original root.
+  write verifier. It does not publish a LayerFS Commit. Qualify client
+  write-back and explicit Commit through daemon control, then verify Branch
+  publication independently and continue editing on the same Workspace.
 - **Concurrent drives.** GETPORT specifies a program, version and transport.
   It carries no export path. Two exports on the same address cannot select
   different ports by share name in that query. Define how discovery,

@@ -1,25 +1,32 @@
-# Windows NFSv3 Branch export RFC
+# Native Windows NFS Workspace RFC
 
 > **Status:** Proposal package for review; no target release selected. Not a released product contract.
 
-This RFC asks whether LayerFS should take forward a **native, read-only
-loopback export of one stored Branch** for Windows Explorer. An internal
-feasibility exercise read a real SQLite-backed Branch through a wire client;
-the built-in Windows client mounted it from a normal user session. Those
-are separate observations, not a general Windows support claim. The current
-WSL2, macOS NFS and Sandbox paths stay unchanged.
+The target is a **native Windows read-write NFSv3 Workspace hosted by the
+LayerFS daemon**, backed by an existing local SQLite Store and stored Branch.
+Use the existing Workspace control path for explicit LayerFS Commit and
+unmount. Read-only remains a mode and early milestone, not the endpoint.
+Native daemon startup, control transport and the necessary Workspace routing
+are part of this proposal; broad machine/worker/Sandbox parity is separate.
 
-Read these in order:
+The existing NFS route already serves daemon-owned writable Workspaces on macOS. Windows
+feasibility observations establish only an independent read and a client mount,
+not a writable or committed Windows workflow. Nothing in this package changes
+the current support matrix or install route.
 
-1. [RFC: scope, design, risks and decisions](RFC.md) — what maintainers are
-   asked to approve and which current contracts stay in force.
-2. [Reusing the macOS NFS server](reuse.md) — where the existing server
-   ends and Windows discovery, mounting and Store admission begin.
-3. [Experiment observations](evidence.md) — what was seen, why early runs
-   failed and what remains unverified.
-4. [Acceptance plan](validation.md) — the evidence and repeatable tests a
-   public candidate would need before being offered to users.
+| Read | Purpose |
+| --- | --- |
+| [RFC](RFC.md) | Goal, scope, reusable architecture, risks, implementation slices and decisions requested. |
+| [Workspace contract](workspace.md) | File writes versus Branch publication, control operations, Commit preparation and failure/stop custody. |
+| [NFS server reuse](reuse.md) | Shared server boundary and Windows adaptation. |
+| [Evidence](evidence.md) | Observed feasibility, existing public capabilities and the Windows proofs still missing. |
+| [Acceptance plan](validation.md) | Repeatable public candidate requirements and gates for writable operation, Commit and client compatibility. |
 
-This package is documentation only. Review does not require any separate
-checkout or unpublished material. The proposal cites public specifications,
-vendor documentation and LayerFS documentation available in this tree.
+**Review the lifecycle before enabling writes.** A successful file save is not
+a LayerFS Commit; a clean-looking server is not proof that the client has
+flushed its writes; a control caller exiting is not permission to discard a dirty Workspace.
+
+This package is documentation only. It cites public specifications, vendor
+documentation and LayerFS contracts in this tree. A reviewer does not need
+unpublished material; a future implementation must bring its own public
+source pin, commands and evidence.
