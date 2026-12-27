@@ -5,8 +5,9 @@
 Each native Windows NFSv3 Workspace binds a stored Branch in a private local
 NTFS SQLite Store. The [first-class route](RFC.md#what-equal-support-requires)
 must qualify independent overlapping Workspaces, not just one mounted view.
-The current Unix implementation cited here is
-`cdf1350d20946e99c19ad807dd46ba016e0c7b09`; its
+The Unix source references here follow `main` at
+`9535c01cd6772908c390e4533968efacee393e27` (original source pin:
+`cdf1350d20946e99c19ad807dd46ba016e0c7b09`). The
 [kernel routes](../../architecture/engine/kernel-routes/README.md#picture)
 do not include native Windows. This is not a command recipe.
 
@@ -141,7 +142,7 @@ admission for this export, drain and join its request work, return descriptors
 and lookup references, then revoke its engine mount. Keep any shared listener
 available to other Workspaces. Use the
 [existing server shutdown](../../../engine/crates/layerfs-nfs/src/server.rs#L335-L377),
-[Workspace Close](../../../engine/crates/layerfs-store-service/src/workspace/bind/operation.rs#L74-L109)
+[Workspace Close](../../../engine/crates/layerfs-store-service/src/workspace/bind/operation.rs#L74-L121)
 and [checked overlay disposal](../../architecture/engine/overlay/lifetimes.md#terminal-disposal):
 close the owner and reader custody, release or mark the mount intent, and
 require proven identity and released ownership before unlink. Report the exact stage
