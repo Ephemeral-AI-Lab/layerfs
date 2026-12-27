@@ -12,7 +12,9 @@
 //!   at its next checkout, because silence counts from the server's last reply.
 //! * An aged reader whose backend was terminated while the path hid it (the
 //!   proxy holds every later byte, as a silent drop does) is replaced within
-//!   the check's 5 s bound (`READER_CHECK_TIMEOUT`).
+//!   the check's 5 s bound (`READER_CHECK_TIMEOUT`), and the reads after it
+//!   do not stall, the old path still silent. A half-open connection (a NAT
+//!   timeout, a lost server host) looks the same to the client.
 //!
 //! Needs `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it.
 use crate::adversary;
@@ -197,6 +199,10 @@ fn an_aged_reader_whose_backend_died_silently_is_replaced_within_the_bound() {
     opened.store.mount_reader(ws(1)).unwrap();
     checkout(&opened, 1);
     let took = start.elapsed();
+    let reuse = opened.store.reuse_work();
+    let start = Instant::now();
+    checkout(&opened, 1);
+    let later = start.elapsed();
     proxy.release();
     let window = proxy.disarm();
     let fired = window
@@ -207,7 +213,10 @@ fn an_aged_reader_whose_backend_died_silently_is_replaced_within_the_bound() {
         took >= READER_CHECK_TIMEOUT && took < READER_CHECK_TIMEOUT + Duration::from_secs(5),
         "the check waited its bound, then a fresh reader opened: {took:?}"
     );
-    let reuse = opened.store.reuse_work();
+    assert!(
+        later < Duration::from_secs(2),
+        "the next read does not stall: {later:?}"
+    );
     assert_eq!((reuse.readers_opened, reuse.readers_reused), (1, 0));
     opened.store.close_reader(ws(1)).unwrap();
 }

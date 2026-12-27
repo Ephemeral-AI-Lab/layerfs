@@ -9,9 +9,11 @@ use layerfs_history::{
     BranchId, HistoryCatalog, HistoryName, LayerId, LayerStackId, NodeId, Relation,
 };
 use layerfs_protocol::sdk::SdkValue;
+use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+use std::rc::Rc;
 use support::{write, Fixture};
 
 const STACK: [u8; 16] = [23; 16];
@@ -29,7 +31,28 @@ impl Lcg {
 }
 
 /// The reference: every edge, the whole history, as the walk was before #352.
-fn parents(history: &dyn HistoryCatalog, node: NodeId) -> Vec<NodeId> {
+/// Each node's edges are read once, as a saved node never changes.
+pub(crate) struct Whole<'a> {
+    history: &'a dyn HistoryCatalog,
+    edges: RefCell<HashMap<NodeId, Rc<[NodeId]>>>,
+}
+
+impl<'a> Whole<'a> {
+    pub(crate) fn new(history: &'a dyn HistoryCatalog) -> Self {
+        Self {
+            history,
+            edges: RefCell::default(),
+        }
+    }
+}
+
+fn parents(whole: &Whole, node: NodeId) -> Rc<[NodeId]> {
+    let mut edges = whole.edges.borrow_mut();
+    let read = || recorded(whole.history, node).into();
+    edges.entry(node).or_insert_with(read).clone()
+}
+
+fn recorded(history: &dyn HistoryCatalog, node: NodeId) -> Vec<NodeId> {
     match node {
         NodeId::Commit(id) => {
             let record = history.commit(id).unwrap().unwrap();
@@ -52,14 +75,14 @@ fn parents(history: &dyn HistoryCatalog, node: NodeId) -> Vec<NodeId> {
     }
 }
 
-fn walk(history: &dyn HistoryCatalog, start: NodeId, mut visit: impl FnMut(NodeId) -> bool) {
+fn walk(whole: &Whole, start: NodeId, mut visit: impl FnMut(NodeId) -> bool) {
     let mut seen = HashSet::from([start]);
     let mut queue = VecDeque::from([start]);
     while let Some(node) = queue.pop_front() {
         if visit(node) {
             continue;
         }
-        for parent in parents(history, node) {
+        for &parent in parents(whole, node).iter() {
             if seen.insert(parent) {
                 queue.push_back(parent);
             }
@@ -67,9 +90,9 @@ fn walk(history: &dyn HistoryCatalog, start: NodeId, mut visit: impl FnMut(NodeI
     }
 }
 
-fn reference_is_ancestor(history: &dyn HistoryCatalog, ancestor: NodeId, node: NodeId) -> bool {
+fn reference_is_ancestor(whole: &Whole, ancestor: NodeId, node: NodeId) -> bool {
     let mut found = false;
-    walk(history, node, |n| {
+    walk(whole, node, |n| {
         found |= n == ancestor;
         found
     });
@@ -77,23 +100,24 @@ fn reference_is_ancestor(history: &dyn HistoryCatalog, ancestor: NodeId, node: N
 }
 
 /// A Layer's position in its stack chain.
-fn height(history: &dyn HistoryCatalog, layer: LayerId) -> usize {
+fn height(whole: &Whole, layer: LayerId) -> usize {
     let mut steps = 0;
-    let mut current = history.layer(layer).unwrap().unwrap().parent;
-    while let Some(id) = current {
+    let mut current = parents(whole, NodeId::Layer(layer));
+    // A Layer's parent Layer comes first of its edges.
+    while let Some(&below @ NodeId::Layer(_)) = current.first() {
         steps += 1;
-        current = history.layer(id).unwrap().unwrap().parent;
+        current = parents(whole, below);
     }
     steps
 }
 
 /// The #353 order among maximal common ancestors: newest Layer in the
 /// node's ancestry, then deepest first parent, then smallest identity.
-fn rank(history: &dyn HistoryCatalog, node: NodeId) -> (usize, usize, Reverse<Vec<u8>>) {
+fn rank(whole: &Whole, node: NodeId) -> (usize, usize, Reverse<Vec<u8>>) {
     let mut newest = 0;
-    walk(history, node, |n| {
+    walk(whole, node, |n| {
         if let NodeId::Layer(layer) = n {
-            newest = newest.max(height(history, layer));
+            newest = newest.max(height(whole, layer));
         }
         false
     });
@@ -101,23 +125,23 @@ fn rank(history: &dyn HistoryCatalog, node: NodeId) -> (usize, usize, Reverse<Ve
     let mut current = node;
     while let NodeId::Commit(_) = current {
         depth += 1;
-        current = parents(history, current)[0];
+        current = parents(whole, current)[0];
     }
     (newest, depth, Reverse(node.as_slice().to_vec()))
 }
 
 pub(crate) fn reference_merge_base(
-    history: &dyn HistoryCatalog,
+    whole: &Whole,
     left: NodeId,
     right: NodeId,
 ) -> (Option<NodeId>, usize) {
     let mut reachable = HashSet::new();
-    walk(history, left, |n| {
+    walk(whole, left, |n| {
         reachable.insert(n);
         false
     });
     let mut common = Vec::new();
-    walk(history, right, |n| {
+    walk(whole, right, |n| {
         let shared = reachable.contains(&n);
         if shared {
             common.push(n);
@@ -131,14 +155,14 @@ pub(crate) fn reference_merge_base(
             !common
                 .iter()
                 .enumerate()
-                .any(|(j, other)| *i != j && reference_is_ancestor(history, **candidate, *other))
+                .any(|(j, other)| *i != j && reference_is_ancestor(whole, **candidate, *other))
         })
         .map(|(_, node)| *node)
         .collect();
     let best = maximal
         .iter()
         .copied()
-        .max_by_key(|node| rank(history, *node));
+        .max_by_key(|node| rank(whole, *node));
     (best, maximal.len())
 }
 
@@ -234,6 +258,7 @@ fn random_history(seed: u64) {
         }
     }
     let history = fixture.service.store.history();
+    let whole = Whole::new(history);
     // Nodes: every Branch's head or base, a few of their ancestors, and the Layers.
     let mut nodes = Vec::new();
     for name in &branches {
@@ -244,7 +269,7 @@ fn random_history(seed: u64) {
             .map_or(NodeId::Layer(branch.base_layer), NodeId::Commit);
         for _ in 0..3 {
             nodes.push(node);
-            let up = parents(history, node);
+            let up = parents(&whole, node);
             if up.is_empty() {
                 break;
             }
@@ -265,7 +290,7 @@ fn random_history(seed: u64) {
             &nodes[rng.below(nodes.len())],
             &nodes[rng.below(nodes.len())],
         );
-        let want = reference_is_ancestor(history, *a, *b);
+        let want = reference_is_ancestor(&whole, *a, *b);
         assert_eq!(
             history.is_ancestor(*a, *b).unwrap(),
             want,
@@ -274,9 +299,9 @@ fn random_history(seed: u64) {
         related += usize::from(want && a != b);
         let base = history.merge_base(*a, *b).unwrap();
         let held = want;
-        let (want, maximal) = reference_merge_base(history, *a, *b);
+        let (want, maximal) = reference_merge_base(&whole, *a, *b);
         assert_eq!(base, want, "merge_base({a:?}, {b:?})");
-        let want = if reference_is_ancestor(history, *b, *a) {
+        let want = if reference_is_ancestor(&whole, *b, *a) {
             Relation::LeftHolds
         } else if held {
             Relation::RightHolds

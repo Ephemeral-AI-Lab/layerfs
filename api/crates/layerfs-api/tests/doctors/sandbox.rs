@@ -14,8 +14,9 @@ use layerfs_protocol::duplex;
 use layerfs_protocol::sdk::SdkValue;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -86,12 +87,42 @@ fn native_home() -> PathBuf {
     home
 }
 
-/// Saves keys for a daemon at a fresh loopback port and, when `answer`,
-/// serves the doctor's sessions there for 5 s (a Hello, then pages listing
-/// Workspace 1 idle and mounted and Workspace 2 failed and mounted, then
-/// the end of each session). Without `answer` nothing listens on the saved
-/// port.
-fn daemon(home: &Path, answer: bool) -> std::thread::JoinHandle<()> {
+/// A stand-in daemon, serving until it is joined.
+struct Server {
+    stop: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl Server {
+    /// Ends it once the session it serves is over; its panic, if it had one.
+    fn join(self) -> std::thread::Result<()> {
+        self.stop.store(true, Ordering::SeqCst);
+        self.thread.join()
+    }
+}
+
+/// Saves keys for a daemon at a fresh loopback port and serves the doctor's
+/// sessions there (a Hello, then pages listing Workspace 1 idle and mounted
+/// and Workspace 2 failed and mounted, then the end of each session).
+fn daemon(home: &Path) -> Server {
+    let listener = daemon_port(home);
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let thread = std::thread::spawn(move || {
+        while !stopped.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((socket, _)) => session(socket),
+                Err(_) => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
+    });
+    Server { stop, thread }
+}
+
+/// Saves keys for a daemon at a fresh loopback port: its listener, which
+/// serves nothing (dropped, nothing listens there).
+fn daemon_port(home: &Path) -> TcpListener {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let keys = SdkValue::map([
         ("endpoint", t(&listener.local_addr().unwrap().to_string())),
@@ -107,20 +138,7 @@ fn daemon(home: &Path, answer: bool) -> std::thread::JoinHandle<()> {
     layerfs_home::disk::private_dir(folder.parent().unwrap()).unwrap();
     layerfs_home::disk::private_dir(&folder).unwrap();
     write_record(&folder.join("control.json"), &keys).unwrap();
-    if !answer {
-        drop(listener);
-        return std::thread::spawn(|| {});
-    }
-    listener.set_nonblocking(true).unwrap();
-    std::thread::spawn(move || {
-        let until = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < until {
-            match listener.accept() {
-                Ok((socket, _)) => session(socket),
-                Err(_) => std::thread::sleep(Duration::from_millis(2)),
-            }
-        }
-    })
+    listener
 }
 
 /// One doctor session with the stand-in daemon.
@@ -183,7 +201,7 @@ fn session(socket: std::net::TcpStream) {
 #[cfg_attr(not(feature = "machine"), ignore = "needs the machine feature")]
 fn a_native_sandbox_s_failed_workspace_is_its_activity_error() {
     let home = native_home();
-    let server = daemon(&home, true);
+    let server = daemon(&home);
     let sb = [("sandbox", t("sb"))];
     let (answer, events) = call(&home, "sandbox.doctor", &[sb[0].clone(), FULL]);
     let answer = answer.unwrap();
@@ -224,7 +242,7 @@ fn a_native_sandbox_s_failed_workspace_is_its_activity_error() {
     assert_eq!(build.get("remedy"), Some(&SdkValue::Null));
     assert!(build.get_text("no_fix_reason").is_some(), "{build:?}");
     // without --full: the Sandbox and its daemon, no Workspace
-    let server = daemon(&home, true);
+    let server = daemon(&home);
     let report = long(&home, "sandbox.doctor", &sb);
     assert!(
         list(node(&report, "daemon:sb/s"), "workspaces").is_empty(),
@@ -243,7 +261,7 @@ fn a_native_sandbox_s_failed_workspace_is_its_activity_error() {
 #[cfg_attr(not(feature = "machine"), ignore = "needs the machine feature")]
 fn a_lost_daemon_leaves_its_workspaces_blocked_by_it() {
     let home = native_home();
-    daemon(&home, false).join().unwrap();
+    drop(daemon_port(&home));
     let report = long(&home, "sandbox.doctor", &[("sandbox", t("sb")), FULL]);
     let daemon = node(&report, "daemon:sb/s");
     assert_eq!(status(daemon), "error", "{report:?}");

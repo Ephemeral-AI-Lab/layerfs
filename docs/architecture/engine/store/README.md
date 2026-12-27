@@ -129,8 +129,9 @@ own write transaction, which the one writer already orders.
 ### Merge records
 
 A merge's records (`Store::merge_records`: `branch.merge`, its merge units,
-`branch.publish`'s time stamps and a Commit's merge and time stamps before the
-lane) are that
+`branch.publish`'s time stamps, a Commit's merge and time stamps before the
+lane, and taking hidden paths out of a tree from before their hide, which a
+Commit's merge in the lane may also do) are that
 one operation's working state. They stay in the process doing the work and
 are never sent to the Store: a merge costs the Store no transaction on either
 engine ([`merge_records.rs`](../../../../engine/crates/layerfs-persistence/src/storage/merge_records.rs),

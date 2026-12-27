@@ -26,12 +26,13 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Positions one chain contributes at most: its root and every member.
 const CHAIN_ENTRIES: usize = layerfs_content::MAXIMUM_DELTA_MAX_DEPTH as usize + 1;
 
-/// Chains of located roots, the walk's position in each, and pack directories.
-/// Bounded: cleared whole when a bound is reached.
+/// Chains of located roots, the walk's position in each, and pack directories,
+/// each bounded.
 #[derive(Default)]
 pub(super) struct Hints {
-    chains: BTreeMap<ObjectId, (u64, Vec<ChainMember>)>,
-    /// A child's base is member `depth` of `root`'s chain of that generation.
+    pub(super) chains: BTreeMap<ObjectId, (u64, Vec<ChainMember>)>,
+    /// A child the demand bound: its base is member `depth` of `root`'s chain
+    /// of that generation. A root's own is member 0.
     next: BTreeMap<ObjectId, (ObjectId, u64, usize)>,
     directories: BTreeMap<i64, (PackInfo, Vec<u8>)>,
     directory_bytes: usize,
@@ -56,11 +57,22 @@ impl Hints {
         self.directory_bytes += prefix.len();
         self.directories.insert(pack.pack_id, (pack, prefix));
     }
+    /// The pack `id`, when its directory is kept.
+    pub(super) fn pack_of_directory(&self, id: i64) -> Option<PackInfo> {
+        self.directories.get(&id).map(|(pack, _)| *pack)
+    }
+    /// The directory kept of `pack`.
+    pub(super) fn prefix(&self, pack: PackInfo) -> Option<&[u8]> {
+        let kept = self.directories.get(&pack.pack_id);
+        kept.filter(|kept| kept.0 == pack).map(|kept| &kept.1[..])
+    }
     /// `child`'s chain position: root, generation, depth and the remaining members.
     fn rest(&self, child: ObjectId) -> Option<(ObjectId, u64, usize, &[ChainMember])> {
-        let &(root, generation, depth) = self.next.get(&child)?;
-        let (current, members) = self.chains.get(&root)?;
-        (*current == generation).then(|| (root, generation, depth, &members[depth..]))
+        let own = || Some((child, self.chains.get(&child)?.0, 0));
+        let bound = self.next.get(&child).copied();
+        let kept = bound.filter(|at| self.chains.get(&at.0).is_some_and(|c| c.0 == at.1));
+        let (root, generation, depth) = kept.or_else(own)?;
+        Some((root, generation, depth, &self.chains[&root].1[depth..]))
     }
 }
 
@@ -110,17 +122,15 @@ fn missing_pack(error: &StorageError) -> bool {
 }
 
 impl Fetch {
-    /// Validates one chain locate's answer and keeps its chains. A malformed
-    /// answer is a provider defect and fails hard.
-    pub(super) fn install_chains(
+    /// Validates one chain locate's answer. A malformed one is a provider
+    /// defect and fails hard.
+    pub(super) fn check_chains(
         &self,
         located: &BTreeMap<ObjectId, ObjectRole>,
-        rows: &[LocatedObject],
-        answer: LocatedChains,
+        answer: &LocatedChains,
     ) -> StorageResult<()> {
         const BAD: StorageError = StorageError::Integrity("port chain locator");
         let mut roots = std::collections::BTreeSet::new();
-        let mut members = 0;
         for chain in &answer.chains {
             let depth = located.get(&chain.root).map(|role| self.depth_for(*role));
             if !roots.insert(chain.root)
@@ -133,36 +143,33 @@ impl Fetch {
             {
                 return Err(BAD);
             }
-            members += chain.members.len() as u64;
         }
         for directory in &answer.directories {
             check_directory(directory.pack, &directory.prefix).map_err(|_| BAD)?;
         }
+        Ok(())
+    }
+    /// Keeps the chains of a checked answer ([`Self::check_chains`]).
+    pub(super) fn install_chains(&self, rows: &[LocatedObject], answer: LocatedChains) {
         self.remember_captured_locators(rows, &answer);
-        let rows = answer.chains.len() as u64;
+        let members: usize = answer.chains.iter().map(|chain| chain.members.len()).sum();
         self.note(|c| {
-            c.chain_rows += rows;
-            c.chain_members += members;
+            c.chain_rows += answer.chains.len() as u64;
+            c.chain_members += members as u64;
         });
         if !self.trust_hints.get() {
-            return Ok(());
+            return;
         }
         let mut hints = self.hints.borrow_mut();
+        hints.make_room(answer.chains.len(), &self.locators.borrow());
         for chain in answer.chains {
-            if hints.chains.len() >= READ_OBJECT_LIMIT
-                || hints.next.len() >= READ_OBJECT_LIMIT * CHAIN_ENTRIES
-            {
-                (hints.chains, hints.next) = Default::default();
-            }
             hints.generation += 1;
             let generation = hints.generation;
             hints.chains.insert(chain.root, (generation, chain.members));
-            hints.next.insert(chain.root, (chain.root, generation, 0));
         }
         for directory in answer.directories {
             hints.directory(directory.pack, directory.prefix);
         }
-        Ok(())
     }
     /// Keeps the directories of the packs this handle published, so a group
     /// read plans their ranges (#758), when the provider batches chains.
@@ -212,6 +219,7 @@ impl Fetch {
             _ => {
                 hints.chains.remove(&root);
                 drop(hints);
+                self.untell([&root]);
                 return self.stale();
             }
         };
@@ -307,8 +315,10 @@ impl Fetch {
     pub(super) fn forget_member_marks(&self) {
         self.hints.borrow_mut().packs.clear();
     }
-    /// Forgets every descriptor that only a bound member gave.
+    /// Forgets which bases were bound, and every descriptor that only a bound
+    /// member gave.
     pub(super) fn forget_member_packs(&self) {
+        self.hints.borrow_mut().next.clear();
         let packs = std::mem::take(&mut self.hints.borrow_mut().packs);
         let mut cache = self.descriptors.borrow_mut();
         for pack in packs {
@@ -331,15 +341,25 @@ impl Fetch {
             let cache = self.locators.borrow();
             chain.is_empty() || chain.iter().any(|id| cache.is_hinted(id))
         };
-        if !involved || self.forget_hints() == 0 {
+        if !involved || self.forget_hints(&[]) == 0 {
             return Ok(false);
         }
         self.stale().map(|()| true)
     }
     /// Uses no hint until the next demand; returns how many hinted locators
-    /// were evicted. The descriptors only their members gave go with them.
-    pub(super) fn forget_hints(&self) -> usize {
+    /// were evicted. The descriptors only their members gave go with them, and
+    /// so does what the readers told each other of the files whose chains were
+    /// used ([`Self::untell`]): those this demand bound a member of, and those
+    /// with a member in one of `packs`, which did not answer as named.
+    pub(super) fn forget_hints(&self, packs: &[i64]) -> usize {
         self.trust_hints.set(false);
+        {
+            let hints = self.hints.borrow();
+            let bound = hints.next.values().map(|(root, ..)| root);
+            let failed = |member: &ChainMember| packs.contains(&member.pack.pack_id);
+            let named = (hints.chains.iter()).filter(|(_, (_, chain))| chain.iter().any(failed));
+            self.untell(bound.chain(named.map(|(root, _)| root)));
+        }
         self.forget_member_packs();
         *self.hints.borrow_mut() = Hints::default();
         self.locators.borrow_mut().remove_hinted()
@@ -507,6 +527,7 @@ impl Fetch {
                 None => reads.push(GroupRead {
                     pack: info,
                     ranges: Vec::new(),
+                    short: false,
                 }),
             }
         }
@@ -618,12 +639,13 @@ impl Fetch {
             GroupRead {
                 pack: info,
                 ranges: Vec::new(),
+                short: false,
             },
             info.length,
         ))
         .filter(|_| info.length <= DEPENDENCY_PACK_CACHE_BYTES);
         let bound = self.metadata.whole_pack_bytes();
-        let Some((_, prefix)) = hints.directories.get(&info.pack_id).filter(|d| d.0 == info) else {
+        let Some(prefix) = hints.prefix(info) else {
             // An acquisition takes a pack whole only within the provider's bound.
             let bound = bound.max(crate::port::PACK_READ_PREFIX_BYTES);
             return whole.filter(|_| !acquired || info.length <= bound);
@@ -644,7 +666,12 @@ impl Fetch {
                     return whole;
                 }
                 let cost = ranges.iter().map(|range| range.length).sum();
-                Some((GroupRead { pack: info, ranges }, cost))
+                let read = GroupRead {
+                    pack: info,
+                    ranges,
+                    short: false,
+                };
+                Some((read, cost))
             }
             Ok(_) => whole,
             // A member naming a group the directory lacks is a stale position:
@@ -673,13 +700,15 @@ impl Fetch {
             }
             GroupReadAnswer::Ranges(bodies) => {
                 let hints = self.hints.borrow();
-                let directory = hints.directories.get(&read.pack.pack_id);
-                let prefix = directory.filter(|d| d.0 == read.pack).map(|d| &d.1);
-                let lengths = bodies.iter().map(Vec::len);
+                let prefix = hints.prefix(read.pack);
                 let (Some(prefix), false) = (prefix, read.ranges.is_empty()) else {
                     return Err(bad);
                 };
-                if !lengths.eq(read.ranges.iter().map(|range| range.length)) {
+                let mut asked = read.ranges.iter().zip(&bodies);
+                let as_asked = asked.all(|(range, body)| {
+                    body.len() == range.length || read.short && body.len() < range.length
+                });
+                if bodies.len() != read.ranges.len() || !as_asked {
                     return Err(bad);
                 }
                 let mut plan = GroupPlan::ranged(read.pack.pack_id, groups);
@@ -695,7 +724,8 @@ impl Fetch {
                         .zip(&bodies)
                         .find(|(range, _)| range.offset <= at && end <= range.offset + range.length)
                         .ok_or(PersistenceError::Malformed)?;
-                    out.copy_from_slice(&body[at - range.offset..end - range.offset]);
+                    let bytes = body.get(at - range.offset..end - range.offset);
+                    out.copy_from_slice(bytes.ok_or(PersistenceError::Malformed)?);
                     Ok(())
                 });
                 if let Some(error) = plan.error {
@@ -715,7 +745,10 @@ impl Fetch {
 }
 
 /// A directory must be exactly `body[0..body_offset)` of a valid pack of its lane.
-fn check_directory(info: PackInfo, prefix: &[u8]) -> StorageResult<()> {
+pub(super) fn check_directory(
+    info: PackInfo,
+    prefix: &[u8],
+) -> StorageResult<(layout::PackHeader, Vec<layout::GroupView>)> {
     check_info(info)?;
     let header = layout::parse_directory_header(prefix, info.length)?;
     if prefix.len() != header.body_offset
@@ -723,5 +756,5 @@ fn check_directory(info: PackInfo, prefix: &[u8]) -> StorageResult<()> {
     {
         return Err(StorageError::Integrity("pack directory width"));
     }
-    layout::directory_group_views(prefix, header).map(|_| ())
+    Ok((header, layout::directory_group_views(prefix, header)?))
 }

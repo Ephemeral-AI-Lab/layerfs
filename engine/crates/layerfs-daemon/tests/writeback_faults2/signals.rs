@@ -16,10 +16,12 @@ fn record(n: usize) -> Vec<u8> {
 fn kill_writer_mid_burst_then_commit() {
     let rig = rig::Rig::new("wb2-kill9");
     let ready = rig.mount_writeback(1);
+    // An acknowledgement is 64 bytes, so the pipe holds at most about 1,000 of
+    // them and the writer cannot run far ahead of the count read here.
     let script = "import os,sys\n\
 fd=os.open('burst.bin',os.O_RDWR|os.O_CREAT,0o644)\n\
 i=0\n\
-while True: os.pwrite(fd,(b'%08d'%i)*750,i*6000); i+=1; sys.stdout.write('%d\\n'%i); sys.stdout.flush()\n";
+while True: os.pwrite(fd,(b'%08d'%i)*750,i*6000); i+=1; sys.stdout.write('%063d\\n'%i); sys.stdout.flush()\n";
     let mut helper = Helper::spawn("python3", &["-c", script], root(&ready));
     let started = Instant::now();
     let mut acked = 0usize;

@@ -32,6 +32,7 @@ and logical size, within [Filesystem trees](README.md).
 | --- | --- | --- |
 | `build_filesystem[_timed]` | none | resident `PreparedRows` |
 | `update_filesystem[_timed]` | required | resident `PreparedRows` |
+| `update_filesystem_backed` | required | resident `PreparedRows` plus a caller `IndexedConstructionBacking` for serial state: few rows that may release many entries |
 | `build_filesystem_streamed[_timed]`, `update_filesystem_streamed[_timed]` | none / required | `PreparedDirectoryStreams` |
 | `build_filesystem_streamed_backed[_timed]`, `update_filesystem_streamed_backed[_timed]` | none / required | streams plus a caller `IndexedConstructionBacking` for serial state |
 
@@ -43,6 +44,7 @@ when timing is on; disabled timing runs the same code.
 | Caller | Entry | Source |
 | --- | --- | --- |
 | Workspace Commit construction | `update_filesystem_streamed_backed` | [`construction/driver.rs`](../../../../engine/crates/layerfs-vfs/src/construction/driver.rs) |
+| Hidden paths taken out of a tree (`derive_root`, `materialize_commit`) | `update_filesystem_backed` | [`whiteout.rs`](../../../../engine/crates/layerfs-store-service/src/history/whiteout.rs) |
 | Branch merge | `update_filesystem_streamed_backed` | [`plan/build.rs`](../../../../core/crates/layerfs-content/src/merge/plan/build.rs) |
 | Project Init | the primitives `build_directory`, `build_table`, `FilesystemRoot::new` | [`import/namespace.rs`](../../../../engine/crates/layerfs-project/src/import/namespace.rs) |
 

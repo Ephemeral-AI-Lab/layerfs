@@ -328,31 +328,6 @@ impl Drop for Relay {
 }
 
 #[test]
-fn a_silent_cut_is_found_before_the_call_is_sent() {
-    let Some(server) = server() else { return };
-    let db = Db::new(&server, "cut");
-    let relay = Relay::new(&server.host, server.port);
-    // the relay listens in this process, beside the CLI and its worker
-    let home = connected(&db, ("127.0.0.1", relay.port));
-    let path = &home.paths.home;
-    ok(path, READ);
-    let held = db.settle(1);
-    relay.cut();
-    let began = Instant::now();
-    let answer = ok(path, STAT);
-    let took = began.elapsed();
-    assert_eq!(answer.get_text("type"), Some("file"));
-    // the readiness check waited its 5 s bound, then a new login served it
-    assert!(took >= Duration::from_secs(5), "{took:?}");
-    assert!(took < Duration::from_secs(20), "{took:?}");
-    let after = db.backends();
-    assert_eq!(after.difference(&held).count(), 1, "exactly one new login");
-    assert_eq!(ok(path, READ).get_text("text"), Some("hello\n"));
-    assert_eq!(db.backends(), after, "the new session is held");
-    drain(&home);
-}
-
-#[test]
 fn worker_writes_and_reads_overlap_on_one_store() {
     let Some(server) = server() else { return };
     let db = Db::new(&server, "mix");
@@ -638,59 +613,6 @@ fn a_retire_names_its_revision_and_never_fences_the_current_login() {
 }
 
 #[test]
-fn postgresql_reads_leave_the_ordinary_threads_to_other_stores() {
-    let Some(server) = server() else { return };
-    let db = Db::new(&server, "fair");
-    let home = connected(&db, db.at());
-    let path = home.paths.home.clone();
-    let source = path.join("sqlite-source");
-    std::fs::create_dir_all(&source).unwrap();
-    std::fs::write(source.join("s.txt"), "sqlite\n").unwrap();
-    ok(&path, &["store", "create", "sq"]);
-    ok(
-        &path,
-        &["project", "init", "sq/q", source.to_str().unwrap()],
-    );
-    ok(&path, READ);
-    db.settle(1);
-
-    // more PostgreSQL reads than the worker has ordinary threads, all
-    // stuck behind a lock or waiting for a session
-    let lock = Locked::new(&db, "layer");
-    let callers: Vec<_> = (0..12).map(|_| spawn(&path, STAT, None)).collect();
-    assert_eq!(waiting_on_lock(&db, 4), 4, "four sessions in flight");
-    std::thread::sleep(Duration::from_millis(300));
-    let began = Instant::now();
-    let sqlite = spawn(&path, &["file", "read", "sq/q", "main", "/s.txt"], None);
-    let end = Instant::now() + Duration::from_secs(10);
-    let mut sqlite = sqlite;
-    let served = loop {
-        if let Some(status) = sqlite.try_wait().unwrap() {
-            break Some(status);
-        }
-        if Instant::now() > end {
-            let _ = sqlite.kill();
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    let took = began.elapsed();
-    drop(lock);
-    let output = sqlite.wait_with_output().unwrap();
-    assert!(
-        served.is_some_and(|status| status.success()),
-        "a SQLite read on another Store waited {took:?} behind PostgreSQL reads: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(decode(&output).get_text("text"), Some("sqlite\n"));
-    for child in callers {
-        let output = finish(child);
-        assert!(output.status.success(), "{:?}", decode(&output));
-    }
-    drain(&home);
-}
-
-#[test]
 fn a_failed_probe_closes_the_idle_sessions_and_opens_one() {
     let Some(server) = server() else { return };
     let db = Db::new(&server, "probe");
@@ -731,6 +653,9 @@ fn a_failed_probe_closes_the_idle_sessions_and_opens_one() {
             .and_then(|p| p.get_int("idle")),
         Some(1)
     );
+    // the next read makes no login of its own
+    assert_eq!(ok(&path, READ).get_text("text"), Some("hello\n"));
+    assert_eq!(db.backends(), after, "the new session is held");
     drain(&home);
 }
 

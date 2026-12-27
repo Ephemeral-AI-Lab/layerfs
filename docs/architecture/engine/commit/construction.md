@@ -286,7 +286,7 @@ each pack's result. A missing or malformed pack named only by a chain hint
 can invalidate that hint. The same failure on a pack named by an
 authoritative locator, or an error of the whole query, ends the read.
 The reads preserve the resulting roots and stored objects. `commit_batched_directories.rs` pins the counts and
-`commit_fault_directories.rs` faults every message of a grouped read
+`commit_fault/directories.rs` faults every step of a grouped read
 ([Demonstration](README.md#demonstration)).
 
 Backed validation reads the existing parent inodes of up to 128 streamed

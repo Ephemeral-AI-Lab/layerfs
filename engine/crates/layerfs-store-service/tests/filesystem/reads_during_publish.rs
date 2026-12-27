@@ -10,8 +10,9 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use support::{write, Fixture};
 
-/// How long the test holds the lane; a read that waits for it takes this long
-/// (or the Store's 2 s admission window, whichever ends first).
+/// How long the test holds the lane, unless the reads return first; a read that
+/// waits for it takes this long (or the Store's 2 s admission window, whichever
+/// ends first).
 const HELD: Duration = Duration::from_secs(3);
 /// A read that does not wait finishes far within this.
 const READ_LIMIT: Duration = Duration::from_millis(750);
@@ -27,10 +28,11 @@ fn reads_do_not_wait_for_a_held_publication_lane() {
 
     let store = fixture.service.store.clone();
     let (held, holding) = mpsc::channel();
+    let (done, returned) = mpsc::channel();
     let holder = std::thread::spawn(move || {
         let lane = store.history().publish_lane().expect("publication lane");
         held.send(()).ok();
-        std::thread::sleep(HELD);
+        let _ = returned.recv_timeout(HELD);
         drop(lane);
     });
     holding
@@ -75,6 +77,7 @@ fn reads_do_not_wait_for_a_held_publication_lane() {
             slow.push(format!("{method} {took:?}"));
         }
     }
+    done.send(()).ok();
     holder.join().expect("lane holder");
     assert!(slow.is_empty(), "reads waited for the held lane: {slow:?}");
     fixture.cleanup();

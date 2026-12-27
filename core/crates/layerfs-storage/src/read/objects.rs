@@ -1,22 +1,22 @@
 //! One bounded canonical demand using the existing authenticated resolver.
 
-use super::{prefetch, Fetch};
+use super::{prefetch, source::arriving::Carried, Fetch};
 use crate::{
     encoding::{
         codec::DecompressionWorkspace,
-        delta::read::{BodyCaches, ChainCounters, Resolver},
+        delta::read::{rebuild_full, BodyCaches, ChainCounters, Resolver},
         pool::{read::PooledCaches, PoolReader},
         regions::RegionPool,
-        GroupCache,
+        GroupCache, GroupSlice,
     },
     error::{StorageError, StorageResult},
-    location::Source,
+    location::{ObjectLocation, Source},
     policy::{StorageCapacities, READ_CANONICAL_BYTES_LIMIT},
     port::PersistenceError,
 };
 use layerfs_content::{ObjectId, VerifiedObject};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ops::{Deref, DerefMut},
 };
 
@@ -86,6 +86,10 @@ impl ReadState {
     pub(super) fn into_reads(self) -> (crate::encoding::PackCache, GroupCache) {
         (self.packs, self.groups)
     }
+    /// The encoded packs and groups kept.
+    pub(super) fn packs(&self) -> &crate::encoding::PackCache {
+        &self.packs
+    }
     /// Exchanges the chain memo with `other`'s.
     pub(super) fn swap_memo(&mut self, other: &mut PoolReader) {
         let memo = self.pool.take_memo();
@@ -110,8 +114,9 @@ impl ReadState {
         capacities: &StorageCapacities,
         ids: &[ObjectId],
         budget: usize,
+        carries: bool,
     ) -> StorageResult<Vec<VerifiedObject>> {
-        // A caller's budget is checked here, before any fetch (#272).
+        // A caller's budget is checked here, before any object is rebuilt (#272).
         let limit = budget.min(READ_CANONICAL_BYTES_LIMIT);
         if ids.len() > capacities.read_objects {
             return Err(StorageError::CapacityExceeded {
@@ -122,16 +127,39 @@ impl ReadState {
         }
         source.begin_demand(true);
         self.pool.forget_prepared();
-        source.locate_with_packs(ids, &mut self.packs)?;
-        let roots = ids
+        // A demand that carries gets chunk groups with its locate: what they
+        // hold is rebuilt at once, and the rest is read below.
+        let mut carried: BTreeMap<ObjectId, Result<VerifiedObject, usize>> = BTreeMap::new();
+        let groups = &mut self.groups;
+        let rebuild = &mut |row: &ObjectLocation, group: GroupSlice<'_>| {
+            if let Some(object) = rebuild_full(group, row, capacities, workspace, groups)? {
+                carried.insert(row.object_id, Ok(object));
+            }
+            Ok(())
+        };
+        let carry = carries.then_some(Carried { limit, rebuild });
+        source.locate_with_packs(ids, &mut self.packs, carry)?;
+        source.drop_carried(carried.keys(), &self.packs);
+        let mut out: Vec<Option<VerifiedObject>> = Vec::with_capacity(ids.len());
+        for (slot, id) in ids.iter().enumerate() {
+            // A repeated identity copies what its first slot took.
+            out.push(match carried.get_mut(id) {
+                Some(Err(first)) => out[*first].clone(),
+                Some(held) => std::mem::replace(held, Err(slot)).ok(),
+                None => None,
+            });
+        }
+        let slots: Vec<_> = (0..ids.len()).filter(|slot| out[*slot].is_none()).collect();
+        let roots = slots
             .iter()
-            .map(|id| {
+            .map(|slot| {
                 source
-                    .location(*id, i64::MAX)?
-                    .ok_or(StorageError::ObjectMissing(*id))
+                    .location(ids[*slot], i64::MAX)?
+                    .ok_or(StorageError::ObjectMissing(ids[*slot]))
             })
             .collect::<StorageResult<Vec<_>>>()?;
-        let bytes = roots.iter().try_fold(0usize, |total, row| {
+        let rebuilt = out.iter().flatten().map(VerifiedObject::len).sum();
+        let bytes = roots.iter().try_fold(rebuilt, |total: usize, row| {
             total
                 .checked_add(row.canonical_length)
                 .ok_or(StorageError::Integrity("read byte accounting"))
@@ -151,7 +179,6 @@ impl ReadState {
             let row = roots[*position];
             (row.pack_id, row.group_number, row.record_number)
         });
-        let mut out: Vec<Option<VerifiedObject>> = vec![None; ids.len()];
         let sorted: Vec<_> = order.iter().map(|p| roots[*p]).collect();
         // A demand whose packs pass the pack cache's bound is served one
         // cohort of packs at a time, each within the bound, so a pack it
@@ -160,7 +187,7 @@ impl ReadState {
         // of groups covers, their chains' included, in one call.
         let mut start = 0;
         while start < order.len() {
-            let paged = source.page(sorted[start..].chunks(1), &mut self.packs)?;
+            let paged = source.page(sorted[start..].chunks(1), &mut self.packs, carries)?;
             let end = start
                 + match paged {
                     0 => source.cohort(sorted[start..].iter().map(|row| row.pack_id)),
@@ -230,7 +257,7 @@ impl ReadState {
                         &mut counters,
                     )
                     .resolve_at(root)?;
-                    out[position] = Some(verified);
+                    out[slots[position]] = Some(verified);
                 }
                 from = next;
             }
@@ -303,7 +330,7 @@ impl ReadState {
         let live = |out: &[Option<_>], at: usize| out[roots[at].0].is_none();
         let mut start = 0;
         while start < sorted.len() {
-            let paged = source.page(sorted[start..].chunks(1), &mut self.packs)?;
+            let paged = source.page(sorted[start..].chunks(1), &mut self.packs, true)?;
             let end = start
                 + match paged {
                     0 => source.cohort(sorted[start..].iter().map(|row| row.pack_id)),

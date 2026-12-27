@@ -278,15 +278,10 @@ fn restored_just_before() -> impl Iterator<Item = (String, Result<String, String
     })
 }
 
-/// The later chunk is judged after that, whatever was prepared before it.
-#[test]
-fn a_chunk_is_not_refused_for_what_its_root_was_before_it_was_stored_again() {
-    all(restored_just_before());
-}
-
-/// And on the root as it then is, whole: what the walk of a trial ahead
-/// counted before that is forgotten too, so the same is stored with workers
-/// and without.
+/// The later chunk is judged after that, whatever was prepared before it, and
+/// on the root as it then is, whole: what the walk of a trial ahead counted
+/// before that is forgotten too, so the same is stored with workers and
+/// without.
 #[test]
 fn a_chunk_is_rebased_to_the_root_stored_again_with_workers_and_without() {
     for (case, ended) in restored_just_before() {

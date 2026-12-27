@@ -20,8 +20,8 @@ the changed files are the ones the evidence hashed, and that the body's
 request that changes only documentation (Markdown and pictures) passes
 without a block and without a report. An
 issue passes on one of three routes: an issue block tagged with its own
-number, a `Cannot run LayerFS` report, or a feature request (which waits for
-an Implementation approval). An issue and a pull request that is not
+number, a `Cannot run LayerFS` report, or a feature or change request (which
+waits for an Implementation approval). An issue and a pull request that is not
 documentation only also need a `Proposed labels:` line naming existing labels:
 exactly one priority and one type. It exits 0 when every check passes, 1 when
 one fails and 2 on a usage error.
@@ -54,13 +54,17 @@ DOC_SUFFIXES = (".md", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp")
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
 # The label rules of docs/policy/code-review.md#labels.
 PRIORITIES = ("P0", "P1", "P2", "P3")
-TYPES = ("bug", "new feature", "optimization", "refactor", "docs", "setting")
+TYPES = ("correctness", "feat", "change", "perf", "docs", "refactor", "setting")
+# Nothing is built for these before an approval, so their issues need no evidence.
+APPROVED_FIRST = ("feat", "change")
+# The type names used before; a body that proposes one is read as its new name.
+OLD_TYPES = {"bug": "correctness", "new feature": "feat", "optimization": "perf"}
 RETIRED = ("enhancement", "document", "documentation")
 # Set only by the triage workflow, never proposed.
 TRIAGE = ("needs-evidence", "cannot-run", "awaiting-approval")
 PROPOSED = re.compile(r"^\s*(?:#+\s*)?\**proposed labels\**:?\**\s*(.*)$", re.IGNORECASE)
 CANNOT_RUN = "cannot run layerfs"
-# The Agent review report of a pull request (references/pr.md#agent-review):
+# The Agent review report of a pull request (the maintain-layerfs skill):
 # its section runs from its `##` (or `###`) heading to the next heading of
 # level 1 or 2, headings inside fenced code blocks left out. Its `Head` line
 # names the head it reviewed (without one, its first full commit does); a
@@ -74,13 +78,18 @@ FULL_SHA = re.compile(r"\b[0-9a-f]{40}\b")
 MAINTAINER_FIX = re.compile(r"^[ \t]*(?:[-*][ \t]*)?\**maintainer fix\b", re.IGNORECASE)
 FINDINGS = re.compile(r"^[ \t]*(?:[-*]|#{3,6})?[ \t]*\**(?:no[ \t]+)?findings\b", re.IGNORECASE | re.MULTILINE)
 CODE_SPAN = re.compile(r"`[^`\n]*`")
-# The report placeholders of templates/pr-body.md, by their opening words.
+# The report placeholders of templates/pr-body.md, by their opening words, in
+# lower case: the report is lowered before it is searched.
 PLACEHOLDERS = (
     "<the full 40-character head commit>",
     "<harness and model>",
     "<the diff from",
+    "<the rows of the review's tests",
+    "<for a fix: each place",
+    "<s1–s4,",
     "<the tier found from the paths",
     "<each row that applies",
+    "<what was tried>",
     "<finding>",
     "<fixed in",
     "<what it could not check",
@@ -646,7 +655,7 @@ def review_problems(body, head):
     if report is None:
         missing = (
             "no `## Agent review report` section: a fresh agent session reviews the head commit "
-            "before maintainer review (contribute-to-layerfs, references/pr.md#agent-review)"
+            "before maintainer review (the maintain-layerfs skill, agent-review.md)"
         )
         return [missing]
     problems = []
@@ -756,7 +765,8 @@ def proposed_labels(body):
             value = next((later.strip() for later in lines[at + 1 :] if later.strip()), "")
         if value in ("", "_No response_"):
             return []
-        return [name.strip().strip("`").strip() for name in value.split(",") if name.strip().strip("`").strip()]
+        names = [name.strip().strip("`").strip() for name in value.split(",")]
+        return [OLD_TYPES.get(name, name) for name in names if name]
     return None
 
 
@@ -799,14 +809,14 @@ def judge_issue(body, repo, number, existing):
         route, problems = "cannot-run", []
         if "```" not in body:
             problems.append("a `Cannot run LayerFS` report gives the version or install output in a code block")
-    elif proposed and "new feature" in proposed:
+    elif proposed and set(APPROVED_FIRST) & set(proposed):
         route, problems = "feature", []
     else:
         problems = [
             (
-                "no layerfs-evidence block: a bug carries one, made under the tag "
+                "no layerfs-evidence block: every issue but a {feat} or a {change} carries one, made under the tag "
                 f"gh:{repo.rsplit('/', 1)[-1]}:{number}; if LayerFS will not install or start, "
-                "the first line is `Cannot run LayerFS`; a feature request proposes the type `new feature`"
+                "the first line is `Cannot run LayerFS`; a feature request proposes the type `feat`, a change request `change`"
             )
         ]
     return route, evidence, problems + label_problems(proposed, existing)
@@ -847,7 +857,7 @@ def check(args):
     if route == "cannot-run":
         print("PASS Cannot run LayerFS: no evidence needed")
     elif route == "feature":
-        print("PASS feature request: no evidence needed; build nothing before an Implementation approval")
+        print("PASS feature or change request: no evidence needed; build nothing before an Implementation approval")
     elif route == "evidence":
         print(f"PASS evidence for {evidence['tag']} ({evidence['kind']})")
     else:

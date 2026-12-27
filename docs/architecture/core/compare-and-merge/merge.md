@@ -422,7 +422,8 @@ the opening line of every subsequent hunk.
 | --- | --- | --- |
 | Labels | `branch.merge`: `<left>@<commit>` and `<right>@<commit>`; merge-on-commit: `workspace` and `<branch>@<head>` | [`history/branch.rs`](../../../../engine/crates/layerfs-store-service/src/history/branch.rs), [`commit/merge.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/merge.rs) |
 | `has_markers` | true when a text holds an opening line, a later `=======` line and a later closing line. One trailing `\r` on a line is ignored, so a block re-saved with CRLF or mixed line endings is still a block (#276); a separator line with a second `\r` or other text after `=======` is not one | [`text.rs`](../../../../core/crates/layerfs-content/src/merge/decide/text.rs) |
-| `paths_with_markers`, `text_has_markers` | Returns each named regular file with its content root and whether it holds a complete block in valid UTF-8 text without NUL bytes (`text_has_markers`, the one predicate). A root in the given verdicts (sorted by root) is decided by its verdict after the path lookup alone, with no payload read (#272): a root's bytes never change. The merge records the verdict of each conflicted file it writes (`MergeOutcome::verdicts`) from the bytes it wrote. Merge-on-commit checks only the pending conflict paths and refuses a Commit while one still has a block. | [`markers.rs`](../../../../core/crates/layerfs-content/src/merge/decide/markers.rs) |
+| `paths_with_markers`, `text_has_markers` | Returns each named regular file with its content root and whether it holds a complete block in valid UTF-8 text without NUL bytes (`text_has_markers`, the one predicate). A root in the given verdicts (sorted by root) is decided by its verdict after the path lookup alone, with no payload read (#272): a root's bytes never change. The merge records the verdict of each conflicted file it writes (`MergeOutcome::verdicts`) from the bytes it wrote. Merge-on-commit checks the pending conflict paths and the files its merge marked (next row), and refuses a Commit while one still has a block. | [`markers.rs`](../../../../core/crates/layerfs-content/src/merge/decide/markers.rs) |
+| `MarkedFiles` | The files a conflicted merge wrote blocks into, by inode serial and by path and folder serial (#1584). `find` takes them from the merged root: a changed inode whose content root has a marked verdict. `check` looks at the conflict paths, the names, the inodes and the names in their folders, so a rename on either side or another hard link does not hide a block. It returns where it found each, for the next check. A file at no known path is named by listing up to 4,096 folders; one not found there is left out of the list, or the conflict paths stand for it when no other file is listed. With no refused Commit in between, it does not follow a file that the Workspace gives another name or folder and then replaces by a new inode; it does when only a folder above it was renamed. Past the paths the comparison lists, the same goes for a file the other side renamed. A hard link the comparison did not list is not followed once a new file replaced it | [`marked.rs`](../../../../core/crates/layerfs-content/src/merge/decide/marked.rs) |
 
 The 1 MiB input limit applies to the three-way text merge. Its output can
 exceed that limit. A later Commit checks an oversized pending conflict in
@@ -478,7 +479,7 @@ the work and never sent to the Store (`Store::merge_records`,
 in memory up to `RESIDENT_BYTES` (8 MiB), then in a private, nameless SQLite
 file of that one operation in the folder of the process's overlay template,
 which goes with the operation; a merge costs the Store no transaction on
-either engine. Four operations use them, at six call sites:
+either engine. The operations that use them:
 
 | Call | Records for |
 | --- | --- |
@@ -486,6 +487,7 @@ either engine. Four operations use them, at six call sites:
 | `branch.merge` with merge units | reverting each unit to the side it takes (`merge_units`, `units.revert`) |
 | Commit merge before the lane (`merge_candidate`) | the merge of the roots, then the time stamps of the merged root (`merge.time`) |
 | `branch.publish` | the time stamps of the published root (`branch.publish.time`) |
+| any of these, a Commit, and its merge in the lane, over a tree from before a `project.hide_path` | taking the hidden paths out of that tree (`whiteout.rs` `derived`), one set of records per tree: a hidden folder releases everything below it. Under the lane too: the records open nothing of the Store, but the lane is then held for a time that grows with the hidden folder, not bounded by `LANE_MERGE_PATHS`. That needs a Commit whose head before the lane predates the hide and another Commit landing before its lane |
 
 ## Revert
 

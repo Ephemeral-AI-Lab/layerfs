@@ -205,14 +205,14 @@ fn postgresql_planned_paths_answer_as_before() {
 /// The refusal order of a call whose first change is refused before any
 /// read (here by its arguments: a relative path) while a later change
 /// names base paths to plan (W6 review). The connection is dropped at each
-/// server message of the call in turn. Every answer that names a change is
-/// that first change's own refusal, at index 0, as without a plan. A
-/// failure before the changes (the bind, the snapshot, the close) names
-/// none. The call never commits.
+/// step (`fault_proxy::steps`) of the call in turn. Every answer that names a
+/// change is that first change's own refusal, at index 0, as without a plan. A
+/// failure before the changes (the bind, the snapshot, the close) names none.
+/// The call never commits.
 #[test]
 fn postgresql_unread_refusal_comes_before_the_plan() {
     use adversary::{Service, TestStore};
-    use fault_proxy::{Fault, FaultProxy};
+    use fault_proxy::{assert_reached, steps, this_turn, Fault, FaultProxy};
     let _turn = rt::postgresql_turn();
     let seed: &[(&str, &[u8])] = &[("/dir/inner", b"inner\n")];
     let Some(store) = TestStore::postgres("w6order", seed) else {
@@ -246,13 +246,14 @@ fn postgresql_unread_refusal_comes_before_the_plan() {
     service.stop();
     assert_eq!(named(&clean), expected);
     assert!(window.seen > 0, "the call sends something");
-    let mut states = std::collections::BTreeMap::<String, u64>::new();
-    for n in 0..window.seen {
+    let mut states = std::collections::BTreeMap::<String, Vec<u64>>::new();
+    for n in this_turn("planned", steps(&window.log, Fault::Drop)) {
         let service = Service::open(&store, selection.clone());
         proxy.arm(Some((n, Fault::Drop)));
         let armed = call(&service);
-        let fired = proxy.disarm().fired.is_some();
-        assert!(fired, "n{n}: the fault fired");
+        let faulted = proxy.disarm();
+        assert!(faulted.fired.is_some(), "n{n}: the fault fired");
+        assert_reached(&window.log, &faulted.log, n, &format!("n{n}"));
         let refusal = armed.expect_err("the call never commits");
         let answer = named(&refusal);
         match answer.2 {
@@ -262,9 +263,10 @@ fn postgresql_unread_refusal_comes_before_the_plan() {
                 "n{n}: a failure before the changes: {answer:?}"
             ),
         }
-        *states
+        states
             .entry(format!("{} {:?}", answer.0, answer.2))
-            .or_default() += 1;
+            .or_default()
+            .push(n);
         service.abandon();
     }
     println!("W6_ORDER_STATES K={} {states:?}", window.seen);

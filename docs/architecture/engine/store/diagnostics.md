@@ -214,6 +214,13 @@ neither saved reach answers nor saved run labels, and invalid authoritative
 graphs block it explicitly
 ([`lineage.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/lineage.rs)).
 
+The rebuilt absorption map keeps the deepest absorbed depth of each run per
+height, and every one of those rows must be saved. A publication may also save
+a shallower row of a run at the same height: when a parent Commits C on X and
+merges a child's B that continues X's run, the walk reaches X through C's first
+parent before it reaches B through the merge. Every saved row must therefore
+name a Commit of that run at that depth, first absorbed at that height.
+
 ## Tests
 
 | Test | Command | Shows |

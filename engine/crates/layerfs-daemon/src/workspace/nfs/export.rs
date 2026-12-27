@@ -1,11 +1,12 @@
 //! NFS kernel serving: the native route's mount entry, beside FUSE.
 //!
 //! Each Attach serves the Workspace's engine mount as one loopback NFSv3
-//! export (`layerfs-nfs`) on a fresh port, then has the host's own NFS client
-//! mount it on the Workspace's mount directory with the configured helper
-//! (`mount_nfs` on macOS). The registry keeps the export as the entry's
-//! kernel half; the Workspace API, its control records and every engine and
-//! Store step are the ones the FUSE route uses:
+//! export (`layerfs-nfs`) on a fresh port and under a fresh random path, which
+//! admits its client, then has the host's own NFS client mount it on the
+//! Workspace's mount directory with the configured helper (`mount_nfs` on
+//! macOS). The registry keeps the export as the entry's kernel half; the
+//! Workspace API, its control records and every engine and Store step are the
+//! ones the FUSE route uses:
 //!
 //! - Ready carries the same receipt record; an NFS receipt is recognized by
 //!   `abi_major == 0`, and its `mount_id` is the export's TCP port.
@@ -15,6 +16,9 @@
 //!   export's implicit file descriptors, then runs the unchanged Commit. A Commit that installed
 //!   another root closes the export's descriptors again; the client
 //!   revalidates attributes on its own schedule (close-to-open, `actimeo`).
+//! - A normal Unmount without known changes has the client write back first
+//!   too, and so does `Drain`, which a status sends before it: a write the
+//!   client holds is in no overlay row yet.
 //! - Unmount asks the helper to unmount (a busy answer is reversible and the
 //!   export keeps serving), then stops the export (every connection joined,
 //!   every reference and descriptor given back), revokes the engine mount
@@ -35,7 +39,7 @@ use super::{
         registry::{bound_mut, idle},
         Failure, Service, Success,
     },
-    helper::{listed, mounted_under, Helpers, Ran},
+    helper::{export_path, listed, mounted_under, Address, Helpers, Ran},
 };
 use layerfs_nfs::{ExportConfig, Released, Server};
 use layerfs_overlay::{CleanupState, KernelMount};
@@ -123,7 +127,13 @@ impl Mounter {
                 "vers=3,tcp,port={{port}},mountport={{port}},locallocks,nfc,noatime,actimeo=60,rsize={WINDOW},wsize={WINDOW},soft,intr,dumbtimer,timeo=300,retrans=6,mutejukebox,nobrowse"
             );
             Self {
-                mount: helper(&["/sbin/mount_nfs", "-o", &options, "127.0.0.1:/", "{dir}"]),
+                mount: helper(&[
+                    "/sbin/mount_nfs",
+                    "-o",
+                    &options,
+                    "127.0.0.1:{export}",
+                    "{dir}",
+                ]),
                 unmount: helper(&["/sbin/umount", "{dir}"]),
                 force: helper(&["/sbin/umount", "-f", "{dir}"]),
                 flush: None,
@@ -136,7 +146,7 @@ impl Mounter {
                     "nfs",
                     "-o",
                     "vers=3,proto=tcp,port={port},mountport={port},mountproto=tcp,nolock,actimeo=60",
-                    "127.0.0.1:/",
+                    "127.0.0.1:{export}",
                     "{dir}",
                 ]),
                 unmount: helper(&["umount", "{dir}"]),
@@ -157,6 +167,10 @@ pub struct ExportServingConfig {
     /// Address each export listens on, port chosen by the system.
     pub listen: IpAddr,
     pub mounter: Mounter,
+    /// Runs the export volume's own flush for a `Drain` and a normal unmount
+    /// when `mounter.flush` is absent, under `helper_wait`; in the daemon's
+    /// own process, with no limit, when this or its program file is absent.
+    pub write_back: Option<Helper>,
     /// Refuse creating macOS AppleDouble `._*` names.
     pub refuse_apple_double: bool,
     /// Lookup references one export keeps before collecting.
@@ -187,6 +201,7 @@ impl ExportServingConfig {
             command_gid,
             listen: IpAddr::V4(Ipv4Addr::LOCALHOST),
             mounter,
+            write_back: None,
             refuse_apple_double: true,
             lookups_held: layerfs_nfs::kernel::LOOKUPS_HELD,
             helper_wait: HELPER_WAIT,
@@ -201,8 +216,8 @@ impl ExportServingConfig {
 /// export and each terminal operation stops it.
 #[derive(Debug)]
 pub struct ExportServing {
-    config: ExportServingConfig,
-    helpers: Arc<Helpers>,
+    pub(super) config: ExportServingConfig,
+    pub(super) helpers: Arc<Helpers>,
 }
 impl ExportServing {
     pub fn start(config: ExportServingConfig) -> Self {
@@ -224,7 +239,7 @@ impl ExportServing {
     /// the home the daemon owns, never from the mount itself: see [`listed`].
     /// The folder holding the mount point stands in for the mount home, so
     /// an adopted point is judged the same way as one in the home.
-    fn is_mounted(&self, directory: &str) -> std::io::Result<bool> {
+    pub(super) fn is_mounted(&self, directory: &str) -> std::io::Result<bool> {
         let directory = std::path::Path::new(directory);
         let home = directory.parent().unwrap_or(&self.config.mounts);
         let points = mounted_under(home, self.config.mount_table.as_deref())?;
@@ -319,7 +334,11 @@ fn receipt(token: WorkspaceToken, directory: String, mount: KernelMount, port: u
         },
     }
 }
-fn kernel_failure(code: ControlCode, phase: &'static str, detail: impl Into<String>) -> Failure {
+pub(super) fn kernel_failure(
+    code: ControlCode,
+    phase: &'static str,
+    detail: impl Into<String>,
+) -> Failure {
     Failure::Kernel(Box::new(super::super::receipts::KernelFailure {
         code,
         phase,
@@ -463,18 +482,17 @@ impl Service {
                 return Err(unknown(failure));
             }
         };
-        let export = ExportConfig {
-            refuse_apple_double: config.refuse_apple_double,
-            lookups_held: config.lookups_held,
-            companion_spill_dir: Some(serving.companion_spill_dir(token)),
-            ..ExportConfig::writable(config.command_uid, config.command_gid)
-        };
-        let started = TcpListener::bind((config.listen, 0)).and_then(|listener| {
+        let started = export_path().and_then(|path| {
             Server::start(
-                listener,
+                TcpListener::bind((config.listen, 0))?,
                 Arc::new(crate::Mounted(workspace.clone())),
                 mount,
-                export,
+                ExportConfig {
+                    refuse_apple_double: config.refuse_apple_double,
+                    lookups_held: config.lookups_held,
+                    companion_spill_dir: Some(serving.companion_spill_dir(token)),
+                    ..ExportConfig::writable(path, config.command_uid, config.command_gid)
+                },
             )
         });
         let server = match started {
@@ -490,7 +508,7 @@ impl Service {
             }
         };
         let port = server.local_addr().port();
-        match serving.helpers.run(&config.mounter.mount, port, &text) {
+        match (serving.helpers).run(&config.mounter.mount, &Address::of(&server), &text) {
             Ran::Done => {}
             Ran::Interrupted(detail, _) => {
                 // The mount helper may have reached the kernel before its
@@ -557,48 +575,6 @@ impl Service {
                 helper_ended: false,
             })),
         }
-    }
-    /// Before a Commit: the client writes back what it buffered, and the
-    /// export closes its implicit file descriptors. Runs outside the
-    /// registry lock; a Workspace without an export has nothing to flush.
-    pub(crate) fn flush_export(&self, token: WorkspaceToken) -> Result<(), Failure> {
-        let (server, directory) = {
-            let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
-            match &super::super::registry::bound(&entries, token)?.kernel {
-                Kernel::Exported(exported) => {
-                    (exported.server.clone(), exported.ready.directory.clone())
-                }
-                _ => return Ok(()),
-            }
-        };
-        let Some(serving) = self.export.as_ref() else {
-            return Ok(());
-        };
-        match &serving.config.mounter.flush {
-            None => {
-                if let Err(detail) = flush_default(std::path::Path::new(&directory)) {
-                    return Err(kernel_failure(ControlCode::Failed, "commit:flush", detail));
-                }
-            }
-            Some(helper) => {
-                match serving
-                    .helpers
-                    .run(helper, server.local_addr().port(), &directory)
-                {
-                    Ran::Done => {}
-                    Ran::Busy(detail)
-                    | Ran::Failed(detail)
-                    | Ran::Signaled(detail)
-                    | Ran::Interrupted(detail, _) => {
-                        return Err(kernel_failure(ControlCode::Failed, "commit:flush", detail))
-                    }
-                }
-            }
-        }
-        server.close_files().map_err(|failure| {
-            kernel_failure(ControlCode::Failed, "commit:flush", failure.to_string())
-        })?;
-        Ok(())
     }
     /// After a Commit installed another root: the export's descriptors of the
     /// replaced tree are closed, and the inodes the install made stale that
@@ -668,15 +644,12 @@ impl Service {
             .export
             .as_ref()
             .map(|s| pick(&s.config.mounter).clone());
-        let port = exported.server.local_addr().port();
         let ran = match &helper {
-            Some(h) => {
-                self.export
-                    .as_ref()
-                    .unwrap()
-                    .helpers
-                    .run(h, port, &exported.ready.directory)
-            }
+            Some(h) => self.export.as_ref().unwrap().helpers.run(
+                h,
+                &Address::of(&exported.server),
+                &exported.ready.directory,
+            ),
             None => Ran::Failed("export serving not assembled".into()),
         };
         (helper, ran)
@@ -970,19 +943,4 @@ pub(crate) fn take(kernel: &mut Kernel, phase: MountPhase) -> Result<Exported, F
         work: work(&exported.server),
     }));
     Ok(exported)
-}
-
-/// The export volume's own flush on macOS. A failed `sync_volume_np` refuses
-/// the Commit, as a failed flush helper does: `sync(2)` may return before the
-/// writes are flushed, so it cannot stand in for the waited flush.
-#[cfg(target_os = "macos")]
-fn flush_default(directory: &std::path::Path) -> Result<(), String> {
-    layerfs_os::process::sync_volume_wait(directory)
-        .map_err(|error| format!("sync_volume_np({}): {error}", directory.display()))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn flush_default(_directory: &std::path::Path) -> Result<(), String> {
-    nix::unistd::sync();
-    Ok(())
 }

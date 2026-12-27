@@ -165,13 +165,19 @@ impl Client {
         (status, rest[4..].to_vec())
     }
     pub fn mnt(&mut self, path: &str) -> Vec<u8> {
+        self.try_mnt(path).expect("MNT3_OK")
+    }
+    /// MNT: the root handle, or the refusal's `mountstat3`.
+    pub fn try_mnt(&mut self, path: &str) -> Result<Vec<u8>, u32> {
         let mut arguments = Writer::new();
         arguments.opaque(path.as_bytes());
         let (accept, rest) = self.call(MOUNT, 1, arguments.as_bytes());
         assert_eq!(accept, 0);
         let mut reader = Reader::new(&rest);
-        assert_eq!(reader.u32().unwrap(), 0, "MNT3_OK");
-        reader.opaque(64).unwrap().to_vec()
+        match reader.u32().unwrap() {
+            0 => Ok(reader.opaque(64).unwrap().to_vec()),
+            refused => Err(refused),
+        }
     }
     pub fn getattr(&mut self, handle: &[u8]) -> Result<Attr, u32> {
         let mut arguments = Writer::new();

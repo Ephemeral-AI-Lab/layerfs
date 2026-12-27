@@ -7,8 +7,9 @@
 //! Commit) passes the publication lane on a connection of its own and looks
 //! the attempt up on the service's control reader; the next write call
 //! reopens the writer. One `Drop` is injected at server message `N` of the
-//! resolution, for every `N` up to the control reader's lookup (a lost
-//! control-reader reply is `testerwr_control_reader.rs`). The server
+//! resolution, `N` up to the control reader's lookup, a run's turn of them
+//! (`LAYERFS_TEST_TURN`). A lost control-reader reply is `control_reader.rs`.
+//! The server
 //! committed, so the resolution may fail (the Commit stays retained and a
 //! later resolution decides it) or answer committed, never "not
 //! committed": that would fold the change back and the next Commit would
@@ -24,7 +25,7 @@ use crate::fault_proxy;
 use crate::testerwr;
 
 use adversary::{assert_linear, commit, verdict, write, Node, Verdict};
-use fault_proxy::Fault;
+use fault_proxy::{assert_reached, steps, this_turn, Fault};
 use layerfs_history::{CommitId, CommitOutcome};
 use layerfs_store_service::store::BoundWorkspace;
 use testerwr::*;
@@ -70,12 +71,14 @@ fn a_drop_at_every_message_of_an_uncertain_commits_resolution() {
         .iter()
         .position(|(c, _)| *c != first)
         .unwrap_or(window.log.len());
-    let n = lane_end as u64;
+    let selected = steps(&window.log[..lane_end], Fault::Drop);
+    let selected = this_turn("resolve", selected);
+    let n = selected.len() as u64;
     let kinds: String = window.log.iter().map(|(_, kind)| *kind).collect();
     println!("TESTERWR_RESOLVE_FLIGHT N={n} {kinds}");
     let mut states = std::collections::BTreeMap::<String, u64>::new();
     let mut lost_ids: Vec<CommitId> = vec![record.id];
-    for step in 0..n {
+    for step in selected {
         let label = format!("resolve step {step}");
         // A fresh mount each step, so every step starts from a usable
         // Workspace reader: a fault may have ended the last one's
@@ -89,8 +92,7 @@ fn a_drop_at_every_message_of_an_uncertain_commits_resolution() {
         rig.proxy.arm(Some((step, Fault::Drop)));
         let first = workspace.resolve_retained();
         let armed = rig.proxy.disarm();
-        // The flight may be shorter than `step` (statements already
-        // prepared): then nothing fired and the resolution ran unfaulted.
+        assert_reached(&window.log, &armed.log, step, &label);
         let fired_kind = armed.fired.as_ref().map_or('-', |fired| fired.kind);
         let flight: String = (armed.log.iter())
             .map(|(c, kind)| format!("{c}{kind}"))

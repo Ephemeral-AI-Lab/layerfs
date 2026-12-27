@@ -554,7 +554,7 @@ fn a_stored_chain_read_through_a_file_not_sent_yet_says_nothing_about_that_file(
 /// The same size, 100 KiB of it new in each version: two records of them are
 /// all the encoded bytes one chain may read.
 fn rewritten(at: usize) -> FinalizedObject {
-    let mut bytes = support::noise(120 * 1024 * (at + 2)).split_off(120 * 1024 * (at + 1));
+    let mut bytes = support::noise_at(120 * 1024 * (at + 1), 120 * 1024);
     bytes[100 * 1024..].copy_from_slice(&support::noise(20 * 1024));
     bytes.reverse();
     let canonical = support::assembled_small_object(&bytes);
@@ -680,29 +680,30 @@ pub(crate) fn a_chunk_is_not_built_on_one_whose_base_in_flight_loses() {
 fn a_chain_stored_before_any_publication_leaves_every_object_readable() {
     let mut lost = 0;
     let mut noted = [0; 3];
+    // Four families of similar files spread over the waves, half of them
+    // declaring the file one round before, between unlike files.
+    let filler = payloads(300, 0);
+    let mut objects: Vec<FinalizedObject> = Vec::new();
+    let mut last: Option<FinalizedObject> = None;
+    for (round, unlike) in filler.chunks(10).enumerate() {
+        let mut similar = version(round);
+        if let Some(last) = last.as_ref().filter(|_| round % 2 == 1) {
+            similar = on(similar, last);
+        }
+        last = Some(similar.clone());
+        objects.push(similar);
+        objects.extend_from_slice(unlike);
+    }
+    let theirs: Arc<Vec<_>> = Arc::new((0..30).map(deep).collect());
     for turn in 0..12 {
         let store = empty();
         let (handle, script) = Peered::new(store.clone());
         let storage = Storage::new(handle).unwrap();
-        // Four families of similar files spread over the waves, half of them
-        // declaring the file one round before, between unlike files.
-        let filler = payloads(300, 0);
-        let mut objects: Vec<FinalizedObject> = Vec::new();
-        let mut last: Option<FinalizedObject> = None;
-        for (round, unlike) in filler.chunks(10).enumerate() {
-            let mut similar = version(round);
-            if let Some(last) = last.as_ref().filter(|_| round % 2 == 1) {
-                similar = on(similar, last);
-            }
-            last = Some(similar.clone());
-            objects.push(similar);
-            objects.extend_from_slice(unlike);
-        }
         let steps = (0..64).map(|at| match at == turn {
             true => {
-                let other = store.clone();
+                let (other, theirs) = (store.clone(), theirs.clone());
                 Step::Other(Box::new(move || {
-                    (0..30).for_each(|at| other_stores(&other, &deep(at)));
+                    theirs.iter().for_each(|chain| other_stores(&other, chain));
                 }))
             }
             false => Step::Slow(Duration::from_millis(3)),
@@ -890,9 +891,8 @@ pub(crate) fn a_later_wave_loses_too(
 
 /// `count` unlike chunks, enough to fill packs, from the `skip`th.
 pub(crate) fn unlike_chunks(skip: usize, count: usize) -> Vec<FinalizedObject> {
-    let bytes = support::noise((skip + count + 1) * 32 * 1024);
-    let chunks = bytes.chunks_exact(32 * 1024).skip(skip + 1);
-    chunks.map(unlike_chunk).collect()
+    let bytes = support::noise_at((skip + 1) * 32 * 1024, count * 32 * 1024);
+    bytes.chunks_exact(32 * 1024).map(unlike_chunk).collect()
 }
 
 /// Versions 0 to `depth` of the chunk, each on the one before.

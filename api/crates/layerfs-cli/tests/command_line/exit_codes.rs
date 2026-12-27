@@ -30,6 +30,11 @@ fn usage_error_refusal_and_success_have_their_own_codes() {
         assert_eq!(c, Some(2), "{words:?}: {err}");
         assert!(out.is_empty() && err.starts_with("layerfs: "), "{words:?}");
     }
+    // so is a call that was removed: it is named, and nothing runs
+    let (c, out, err) = code(&home, &["project", "remove", "shop/api"]);
+    assert_eq!((c, out.as_str()), (Some(2), ""), "{err}");
+    assert!(err.contains("no call `project remove`"), "{err}");
+    assert!(!home.join("store").exists(), "no call reached a home");
     // the library refused: exit 125, a JSON refusal on stderr
     let (c, out, err) = code(&home, &["store", "get", "nope"]);
     assert_eq!(c, Some(125));

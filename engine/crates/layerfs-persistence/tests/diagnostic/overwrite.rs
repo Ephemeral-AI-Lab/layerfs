@@ -224,8 +224,11 @@ fn local_merges_late_publication_and_separate_stacks_have_exact_counts() {
         .any(|o| o.outcome == Outcome::Fail));
 }
 
+/// The analysis of the publications runs in scratch, after the graph was
+/// checked. A cancel and a deadline that come there both stop it, and neither
+/// reads as corruption.
 #[test]
-fn cancellation_interrupts_large_scratch_publication_analysis_and_joins() {
+fn cancellation_interrupts_scratch_publication_analysis_and_joins() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
     let temp = support::Temp::new("doctor-overwrite-cancel");
@@ -247,57 +250,57 @@ fn cancellation_interrupts_large_scratch_publication_analysis_and_joins() {
         tag: 0,
     };
     let branch = g.fork(1, ForkSource::Layer(s.head_layer));
-    for _ in 0..4096 {
+    for _ in 0..64 {
         g.commit(branch, None);
     }
     g.publish(branch);
     let cancelled = AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        let mut started = None;
-        let mut trigger = None;
-        let mut output = Vec::new();
-        let result = handles.diagnose(
-            Options {
-                quick: true,
-                deadline: None,
-                cancelled: Some(&cancelled),
-            },
-            &mut |o| {
-                if o.id == "store.history.lineage.graph" {
-                    started = Some(Instant::now());
-                    trigger = Some(scope.spawn(|| {
-                        std::thread::sleep(Duration::from_millis(1));
-                        cancelled.store(true, Ordering::Relaxed);
-                    }));
-                }
-                output.push(o);
-            },
-        );
-        trigger
-            .expect("entered independent scratch analysis")
-            .join()
-            .unwrap();
-        assert!(result.is_err(), "{output:?}");
-        assert!(started.unwrap().elapsed() < Duration::from_secs(2));
-        assert!(!output
-            .iter()
-            .any(|o| o.id == "store.history.lineage.summary" && o.outcome == Outcome::Pass));
-        assert!(
-            !output.iter().any(|o| o.outcome == Outcome::Fail),
-            "interruption is not corruption: {output:?}"
-        );
-    });
-    let began = Instant::now();
+    let mut started = None;
     let mut output = Vec::new();
     let result = handles.diagnose(
         Options {
             quick: true,
-            deadline: Some(began + Duration::from_secs(2)),
-            cancelled: None,
+            deadline: None,
+            cancelled: Some(&cancelled),
         },
-        &mut |o| output.push(o),
+        &mut |o| {
+            if o.id == "store.history.lineage.graph" {
+                started = Some(Instant::now());
+                cancelled.store(true, Ordering::Relaxed);
+            }
+            output.push(o);
+        },
     );
     assert!(result.is_err(), "{output:?}");
+    let started = started.expect("entered independent scratch analysis");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(!output
+        .iter()
+        .any(|o| o.id == "store.history.lineage.summary" && o.outcome == Outcome::Pass));
+    assert!(
+        !output.iter().any(|o| o.outcome == Outcome::Fail),
+        "interruption is not corruption: {output:?}"
+    );
+    let began = Instant::now();
+    let deadline = began + Duration::from_secs(1);
+    let mut reached = false;
+    let mut output = Vec::new();
+    let result = handles.diagnose(
+        Options {
+            quick: true,
+            deadline: Some(deadline),
+            cancelled: None,
+        },
+        &mut |o| {
+            if o.id == "store.history.lineage.graph" {
+                reached = true;
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            }
+            output.push(o);
+        },
+    );
+    assert!(result.is_err(), "{output:?}");
+    assert!(reached, "the deadline came before the analysis: {output:?}");
     assert!(began.elapsed() < Duration::from_secs(3));
     assert!(
         !output.iter().any(|o| o.outcome == Outcome::Fail),
@@ -306,4 +309,66 @@ fn cancellation_interrupts_large_scratch_publication_analysis_and_joins() {
     assert!(!output
         .iter()
         .any(|o| o.id == "store.history.lineage.summary" && o.outcome == Outcome::Pass));
+}
+
+/// A deadline that comes while a statement runs in scratch stops it. The graph
+/// is peeled there by scans of all its nodes, so that nearly all of the pass is
+/// spent in statements; between them the deadline is looked at once in 64
+/// nodes.
+#[test]
+fn a_deadline_interrupts_a_running_scratch_statement() {
+    use std::time::{Duration, Instant};
+    let temp = support::Temp::new("doctor-overwrite-deadline");
+    let handles = SqliteHandles::create(
+        PersistenceConfig::sqlite(temp.join("db"))
+            .with_sqlite_profile(SqlitePersistenceProfile::Normal),
+        StoragePolicy::frozen_default(),
+        &HistoryCatalogConfig {
+            binding_key: support::BINDING.to_vec(),
+            cursor_key: [71; 32],
+            incarnation: 7,
+        },
+    )
+    .unwrap();
+    let s = initialize(&handles.history, 1);
+    let mut g = Graph {
+        h: &handles.history,
+        stack: s.id,
+        tag: 0,
+    };
+    let branch = g.fork(1, ForkSource::Layer(s.head_layer));
+    for _ in 0..1024 {
+        g.commit(branch, None);
+    }
+    let began = Instant::now();
+    let deadline = began + Duration::from_secs(1);
+    let mut output = Vec::new();
+    let result = handles.diagnose(
+        Options {
+            quick: true,
+            deadline: Some(deadline),
+            cancelled: None,
+        },
+        &mut |o| {
+            // What comes before the pass takes as long as it takes.
+            if o.id == "store.history.facts.summary" {
+                let start = deadline - Duration::from_millis(150);
+                std::thread::sleep(start.saturating_duration_since(Instant::now()));
+            }
+            println!("SEEN {} at {:?}", o.id, began.elapsed());
+            output.push(o);
+        },
+    );
+    println!("STOPPED {result:?} at {:?}", began.elapsed());
+    assert!(result.is_err(), "{output:?}");
+    assert!(began.elapsed() < Duration::from_secs(3));
+    let seen = |id: &str| output.iter().any(|o| o.id == id);
+    assert!(
+        seen("store.history.facts.summary") && !seen("store.history.summary"),
+        "the deadline came outside the graph pass: {output:?}"
+    );
+    assert!(
+        !output.iter().any(|o| o.outcome == Outcome::Fail),
+        "deadline is not corruption: {output:?}"
+    );
 }

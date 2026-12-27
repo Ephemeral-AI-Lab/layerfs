@@ -663,57 +663,6 @@ fn history_busy_after_save_has_no_stage_and_counts_only_acknowledged_save_writes
     f.cleanup();
 }
 
-#[test]
-fn unknown_history_acknowledgement_retains_original_intent_and_capture() {
-    use layerfs_history::HistoryCatalog;
-    let f = support::Fixture::new(8, "commit-unknown-ack");
-    let (store, handles) = observed_store(&f, history_boundary::Boundary::LostAcknowledgement);
-    let owner = Owner::start(
-        &f.directory.join("overlay.sqlite"),
-        ProfileConfig::default(),
-        OwnerConfig::default(),
-    )
-    .unwrap();
-    let workspace = bind(&store, &owner, &f, 1);
-    let original = workspace.snapshot().unwrap();
-    write(&workspace, &bytes(b'F'));
-    let failed = workspace
-        .commit(|save, _, snapshot| {
-            construct(save, snapshot, &bytes(b'F'), store.policy().construction())
-        })
-        .unwrap_err();
-    assert_eq!(failed.phase, CommitPhase::Publish);
-    assert!(matches!(
-        failed.error,
-        CommitError::History(HistoryError::UnknownOutcome)
-    ));
-    assert!(failed.capture.is_some() && failed.intent.is_some() && failed.prepared.is_some());
-    assert!(failed.published.is_none() && !failed.locally_settled && failed.local_error.is_none());
-    assert_eq!(workspace.snapshot().unwrap(), original);
-    assert!(matches!(
-        workspace
-            .commit(|_, _, _| unreachable!())
-            .unwrap_err()
-            .error,
-        CommitError::InFlight
-    ));
-    let observer = layerfs_persistence::SqliteHandles::open_read_only(
-        f.config.clone(),
-        support::BINDING,
-        support::CURSOR,
-    )
-    .unwrap();
-    let observed = observer.history.branch_snapshot(f.branch).unwrap().unwrap();
-    assert_eq!(
-        observed.effective_root,
-        failed.intent.as_ref().unwrap().candidate_root
-    );
-    println!("STORE_UNKNOWN_ACK original=UnknownOutcome capture_and_intent=retained local_resolution=not-attempted install=not-attempted observer_does_not_resolve=true fixture_teardown=explicit-after-owner-stop");
-    owner.stop().unwrap();
-    drop((observer, failed, workspace, store, handles));
-    f.cleanup();
-}
-
 /// A Storage outcome before publication, nested unknowns included, is
 /// definite: nothing was published, so the capture folds back and a later
 /// explicit Commit runs (finding #4; an unknown before the publication's
@@ -805,6 +754,7 @@ fn unknown_publication(
     )
     .unwrap();
     let workspace = bind(&store, &owner, &f, 1);
+    let original = workspace.snapshot().unwrap();
     write(&workspace, value);
     let failed = workspace
         .commit(|save, _, snapshot| construct(save, snapshot, value, store.policy().construction()))
@@ -816,6 +766,7 @@ fn unknown_publication(
     ));
     assert!(!failed.locally_settled && failed.published.is_none());
     assert!(workspace.has_retained(), "custody kept for its resolution");
+    assert_eq!(workspace.snapshot().unwrap(), original);
     (f, store, owner, workspace, failed)
 }
 
@@ -829,7 +780,29 @@ fn a_lost_acknowledgement_is_resolved_by_installing_the_commit() {
         history_boundary::Boundary::LostAcknowledgement,
         &bytes(b'R'),
     );
+    // Until then the original intent and capture are kept, no other Commit is
+    // admitted, and a second reader seeing the Commit resolves nothing.
+    assert!(failed.capture.is_some() && failed.prepared.is_some() && failed.local_error.is_none());
     let candidate = failed.intent.as_ref().unwrap().candidate_root;
+    let original = workspace.snapshot().unwrap();
+    assert!(matches!(
+        workspace
+            .commit(|_, _, _| unreachable!())
+            .unwrap_err()
+            .error,
+        CommitError::InFlight
+    ));
+    use layerfs_history::HistoryCatalog;
+    let observer = layerfs_persistence::SqliteHandles::open_read_only(
+        f.config.clone(),
+        support::BINDING,
+        support::CURSOR,
+    )
+    .unwrap();
+    let observed = observer.history.branch_snapshot(f.branch).unwrap().unwrap();
+    assert_eq!(observed.effective_root, candidate);
+    drop(observer);
+    assert_eq!(workspace.snapshot().unwrap(), original);
     let resolved = workspace.resolve_retained().unwrap().expect("retained");
     let Some(CommitOutcome::Committed { record, displaced }) = resolved.outcome else {
         panic!("{resolved:?}");

@@ -281,6 +281,28 @@ pub fn update_filesystem_streamed_backed_counted(
     Ok((built, logical.finish(before, built.root)))
 }
 
+/// Applies resident rows with the operation's serial state in the caller's
+/// records. A few rows can release any number of entries (one absent name of
+/// a folder releases everything below it), so what the operation holds is
+/// bounded by the records, not by the size of its input.
+pub fn update_filesystem_backed(
+    objects: &mut FilesystemObjects<'_>,
+    input: &impl PreparedRows,
+    records: &mut dyn IndexedConstructionBacking,
+) -> ContentResult<FilesystemResult> {
+    if input.base().is_none() {
+        return Err(ContentError::InvalidRecord("update base root"));
+    }
+    run_state(
+        objects,
+        &ResidentInput::new(input),
+        None,
+        Some(records),
+        &FilesystemPhases::disabled(),
+        None,
+    )
+}
+
 fn run(
     objects: &mut FilesystemObjects<'_>,
     input: &dyn OperationInput,

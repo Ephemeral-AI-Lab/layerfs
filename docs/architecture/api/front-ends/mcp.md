@@ -62,7 +62,7 @@ node src/server.js --help
 | `--scope-project <store>/<project>` | the folder scope's project; must be given with `--scope-folder` |
 | `--scope-folder <dir>` | the folder scope inside the project; the library checks every scoped call |
 | `--scope-branch <name>` | the scope's Branch namespace; needs both scope flags |
-| `--export-root <dir>` | a directory `project_export` may write under; repeatable. An absolute path to an existing directory, not `/`; anything else is a usage error (exit 2) |
+| `--export-root <dir>` | a directory `project_export` may write beneath, never the destination itself; repeatable. An absolute path to an existing directory, not `/`; anything else is a usage error (exit 2) |
 | `--help`, `--version` | the usage line, or the package version, on stdout, then exit 0 |
 
 The scope flags are the command's [`--scope-project` and `--scope`](README.md#the-layerfs-command)
@@ -83,9 +83,15 @@ client picks the path, so the operator names where it may write at launch
 | Destination | Result |
 | --- | --- |
 | no `--export-root` given | refused, `InvalidInput`, naming `--export-root` |
-| a root itself, or beneath one, after resolving the parent through symlinks | passed to the library |
+| beneath a root, after resolving the parent through symlinks | passed to the library |
+| a root itself, also when it lies beneath another root or is named by another spelling on a case-insensitive disk | refused; the message asks for a new or empty folder beneath a root |
 | a link inside a root that leads out; a sibling sharing a root's prefix (`<root>-x`) | refused |
 | a relative path, a `..` path, a missing parent, a trailing separator, a NUL byte | refused |
+
+A root itself is refused because the library stages an export beside its
+destination and renames it into place: an export to a root would write in the
+root's parent, which the operator did not name, and would replace the root with
+the project's top folder, mode included.
 
 A refusal names the allowed roots, is a tool result with `isError`, and comes
 before the library is called, so nothing is created or uncertain. The

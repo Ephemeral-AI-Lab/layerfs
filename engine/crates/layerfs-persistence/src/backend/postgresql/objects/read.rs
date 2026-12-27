@@ -410,7 +410,7 @@ const SPAN_FILL: usize = 8 * 1024;
 /// `(pack, ranges)` of `requests`, in order, the bytes of each range, in
 /// order. A pack's ranges are sorted and disjoint. A pack that is absent is
 /// `Missing`; a range that reaches past its body comes back short and is
-/// `Malformed`.
+/// `Malformed`, or is left so to the reader ([`ranges_or_short`]).
 ///
 /// The body is stored uncompressed out of line, so `substring` fetches only
 /// the stored pieces it covers. Ranges of one pack no further apart than
@@ -422,12 +422,23 @@ pub(crate) fn ranges(
     requests: &[(i64, Vec<PackRange>)],
     out: &mut Vec<Vec<Vec<u8>>>,
 ) -> Result<(), PersistenceError> {
+    ranges_or_short(tx, requests, |_| false, out)
+}
+
+/// [`ranges`] by the same text, where the requests that `short` picks by their
+/// place take what is there: their readers compare the lengths.
+pub(crate) fn ranges_or_short(
+    tx: &Transaction<'_>,
+    requests: &[(i64, Vec<PackRange>)],
+    short: impl Fn(usize) -> bool,
+    out: &mut Vec<Vec<Vec<u8>>>,
+) -> Result<(), PersistenceError> {
     let mut rows = range_rows(tx, requests, false)?.into_iter();
-    for (_, ranges) in requests {
+    for (at, (_, ranges)) in requests.iter().enumerate() {
         let mut bodies = Vec::with_capacity(ranges.len());
         for (range, row) in ranges.iter().zip(rows.by_ref()) {
             let body: Vec<u8> = row.try_get(1).map_err(|e| rows::error(&e))?;
-            if body.len() != range.length {
+            if body.len() > range.length || body.len() < range.length && !short(at) {
                 return Err(PersistenceError::Malformed);
             }
             bodies.push(body);

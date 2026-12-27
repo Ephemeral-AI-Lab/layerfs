@@ -577,11 +577,30 @@ fn refused_at_the_service(reduced: Reduced) {
 
 /// FP-31, the kernel's FORGET of a reference the engine no longer records:
 /// the decrement is refused, the unit is retained, nothing is guessed, and
-/// the later Unmount stops `Retained` at `Requests`.
+/// the later Unmount stops `Retained` at `Requests`. It runs in a child, whose
+/// log says once that the mount stopped.
 #[test]
 fn fp31_a_kernel_forget_of_a_row_the_owner_port_removed_is_retained_and_unmount_stops_at_requests()
 {
-    refused_at_the_service(Reduced::Absent);
+    const CHILD: &str = "LAYERFS_FORGET_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return refused_at_the_service(Reduced::Absent);
+    }
+    let _alone = RECLAIMING.lock().unwrap_or_else(|held| held.into_inner());
+    let test = "forget_underflow::fp31_a_kernel_forget_of_a_row_the_owner_port_removed_is_retained_and_unmount_stops_at_requests";
+    let child = Process::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&child.stderr);
+    print!("{}", String::from_utf8_lossy(&child.stdout));
+    assert!(child.status.success(), "{log}");
+    let lines: Vec<_> = (log.lines())
+        .filter(|line| line.starts_with("LAYERFS_MOUNT_STOPPED /"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{log}");
+    assert!(lines[0].ends_with(": Stale"), "{log}");
 }
 
 /// FP-31, the literal underflow branch: the kernel's one unit of 2 against a
@@ -589,24 +608,6 @@ fn fp31_a_kernel_forget_of_a_row_the_owner_port_removed_is_retained_and_unmount_
 #[test]
 fn fp31_a_kernel_forget_of_two_against_a_row_of_one_underflows_and_the_row_keeps_exactly_one() {
     refused_at_the_service(Reduced::TooSmall);
-}
-
-/// The log line of a stopped mount, read from a child that runs the first test.
-#[test]
-fn fp31_a_mount_that_a_failed_request_stopped_is_logged_once() {
-    let _alone = RECLAIMING.lock().unwrap_or_else(|held| held.into_inner());
-    let test = "forget_underflow::fp31_a_kernel_forget_of_a_row_the_owner_port_removed_is_retained_and_unmount_stops_at_requests";
-    let child = Process::new(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--nocapture"])
-        .output()
-        .unwrap();
-    let log = String::from_utf8_lossy(&child.stderr);
-    assert!(child.status.success(), "{log}");
-    let lines: Vec<_> = (log.lines())
-        .filter(|line| line.starts_with("LAYERFS_MOUNT_STOPPED /"))
-        .collect();
-    assert_eq!(lines.len(), 1, "{log}");
-    assert!(lines[0].ends_with(": Stale"), "{log}");
 }
 
 // ------------------------------------------------------------ session scope

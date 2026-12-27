@@ -1,12 +1,13 @@
 name: Bug report
 description: Report something LayerFS does wrong, with evidence made inside LayerFS.
+title: "{correctness} "
 labels:
-  - bug
+  - correctness
 body:
   - type: markdown
     attributes:
       value: |
-        Follow [contribute-to-layerfs › issue](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/skills/contribute-to-layerfs/references/issue.md#a-bug).
+        Follow [contribute-to-layerfs › issue](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/skills/contribute-to-layerfs/contribute/issue.md#open-an-issue).
         Open the issue first, reproduce the bug under the tag `gh:layerfs:<this issue's number>`, then edit
         the issue to paste the block `evidence.py make --kind issue` wrote. If LayerFS will not install or start,
         use the **LayerFS cannot run** form instead. The triage check labels the issue `needs-evidence` until
@@ -56,7 +57,7 @@ body:
     id: labels
     attributes:
       label: Proposed labels
-      description: One priority (P0–P3), the type `bug`, then topics, from the label table in docs/policy/code-review.md. A triager sets the real labels.
-      placeholder: P2, bug, engine/workspace
+      description: One priority (P0–P3), the type `correctness`, then topics, from the label table in docs/policy/code-review.md. A triager sets the real labels.
+      placeholder: P2, correctness, engine/workspace
     validations:
       required: true

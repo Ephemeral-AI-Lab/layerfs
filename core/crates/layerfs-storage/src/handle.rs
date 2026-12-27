@@ -130,6 +130,17 @@ impl Storage {
         self.source.retain_inode_locators();
         self
     }
+    /// Shares with the Store's other readers that hold `places` where whole
+    /// files lie (#412), so a file one of them located for its length is read
+    /// by any other without a second locate. For the readers of one Store on
+    /// a provider that names its generation
+    /// (`PackPersistence::captured_locator_generation`); with any other the
+    /// table stays unused.
+    #[must_use]
+    pub fn sharing_places(mut self, places: Arc<crate::read::SharedPlaces>) -> Self {
+        self.source.places = Some(places);
+        self
+    }
     /// Returns the ordinals this handle kept from its last finished Save
     /// (#768): one publication of their release, which rewinds the Store's
     /// counter only while it still ends them (nothing was reserved after

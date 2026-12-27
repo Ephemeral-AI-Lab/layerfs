@@ -17,10 +17,12 @@
 use crate::adversary;
 use crate::fault_proxy;
 
-use adversary::{verdict, write, Service, TestStore, Verdict};
+use adversary::{apply, verdict, write, Op, Service, TestStore, Verdict};
 use fault_proxy::{Fault, FaultProxy};
 use layerfs_history::BranchId;
-use layerfs_store_service::store::{BoundWorkspace, CommitFailure, CommitOptions, CommitSuccess};
+use layerfs_store_service::store::{
+    BoundWorkspace, CommitError, CommitFailure, CommitOptions, CommitSuccess,
+};
 use layerfs_store_service::telemetry::{mark_phases, Recording};
 use layerfs_telemetry::timer::TimingNode;
 use std::{cell::Cell, rc::Rc};
@@ -110,7 +112,18 @@ fn ready(store: &TestStore, service: &Service, name: &str) -> (BoundWorkspace, B
 
 #[test]
 fn a_writeback_fold_back_carries_the_pending_verdicts() {
-    let Some(store) = TestStore::postgres("foldverdicts", SEED) else {
+    fold_back("foldverdicts", false);
+}
+
+/// The files the merge marked are carried too: one that gets its block back
+/// after the fold-back and is renamed is still refused, at its new path.
+#[test]
+fn a_writeback_fold_back_carries_the_marked_files() {
+    fold_back("foldmarked", true);
+}
+
+fn fold_back(label: &str, renamed: bool) {
+    let Some(store) = TestStore::postgres(label, SEED) else {
         return;
     };
     let (url, _) = store.postgres.clone().unwrap();
@@ -178,6 +191,19 @@ fn a_writeback_fold_back_carries_the_pending_verdicts() {
         Some(vec!["/a.txt".to_owned()]),
         "the fold-back keeps the conflicted path"
     );
+    if renamed {
+        const BLOCK: &[u8] = b"<<<<<<< a\nours\n=======\ntheirs\n>>>>>>> b\n";
+        write(&workspace, "/a.txt", BLOCK);
+        let rename = Op::Rename("/a.txt".to_owned(), "/b.txt".to_owned());
+        apply(&workspace, &rename).unwrap();
+        match commit(&workspace).0.map_err(|failure| failure.error) {
+            Err(CommitError::Markers(paths)) => assert_eq!(paths, ["/b.txt"]),
+            other => panic!("not refused on markers: {other:?}"),
+        }
+        service.unmount(workspace);
+        service.stop();
+        return;
+    }
     // The next Commit decides `/a.txt` by the carried verdict, reading no
     // file, and merges the row with the head, which already holds both the
     // publication and those bytes: nothing more to publish.

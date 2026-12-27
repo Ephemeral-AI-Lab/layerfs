@@ -123,7 +123,7 @@ const SQLITE: &[Pin] = &[
 // check, prepare flight) and reads the root's five dependent objects: 15 ->
 // 9 (writer 6 -> 2, reader [1, 9, 8, 1] -> [1, 7, 6, 1]).
 // #274 WS4B: cold root read fetches locator + bounded whole pack inline
-// (`whole_packs_all`), cutting first mount workspace reads from [1, 7, 6, 1]
+// (`carried_packs`), cutting first mount workspace reads from [1, 7, 6, 1]
 // to [1, 6, 5, 1] (-1 round trip, -1 statement).
 // #412: a new session prepares what its call sends with its check:
 // `mount.by_id.first` 8 to 7, `mount.by_name.first` 8 to 7.

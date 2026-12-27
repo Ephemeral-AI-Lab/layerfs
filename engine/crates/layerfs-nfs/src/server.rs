@@ -20,17 +20,36 @@ use std::{
     io,
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-/// What the export shows and allows.
-#[derive(Clone, Debug)]
+/// Connections one export serves at once. With all of them taken, a new one
+/// takes the place of the oldest that has not named the export ([`Standing`]),
+/// and is closed as soon as it is accepted when every one has. The host's
+/// client keeps one for NFS, opens a short one for MNT and UMNT, and after a
+/// reconnect its old one counts until that connection's thread has seen the
+/// end, so sixteen leaves it room. Each costs a thread, two descriptors and the
+/// record it is reading.
+pub const CONNECTIONS_HELD: usize = 16;
+/// Between an accept that failed and the next one: a process out of
+/// descriptors is refused at once, so without it the loop would spin.
+const PAUSE: Duration = Duration::from_millis(50);
+/// The longest one wake of the accept thread may take to connect, and the
+/// time that thread then has to end before the next wake.
+const WAKE: Duration = Duration::from_millis(100);
+const WAKE_PAUSE: Duration = Duration::from_millis(1);
+
+/// What the export shows and allows. It has no `Debug`, which would print
+/// [`path`](Self::path).
+#[derive(Clone)]
 pub struct ExportConfig {
-    /// The path MNT accepts, normally "/".
+    /// The path MNT accepts, starting with `/`: it is what admits a client. The
+    /// daemon draws a random one for each export, and it is never printed or
+    /// recorded.
     pub path: String,
     /// The identity every inode is shown as.
     pub uid: u32,
@@ -61,11 +80,11 @@ pub struct ExportConfig {
     pub companions_held: usize,
 }
 impl ExportConfig {
-    /// A writable export of "/" shown as `uid`:`gid`, refusing AppleDouble
-    /// names, with the default reference bound.
-    pub fn writable(uid: u32, gid: u32) -> Self {
+    /// A writable export mounted as `path` and shown as `uid`:`gid`, refusing
+    /// AppleDouble names, with the default reference bound.
+    pub fn writable(path: String, uid: u32, gid: u32) -> Self {
         Self {
-            path: "/".into(),
+            path,
             uid,
             gid,
             read_only: false,
@@ -170,13 +189,44 @@ struct Shared {
     stopping: AtomicBool,
     exited: AtomicBool,
     joined: AtomicBool,
-    connections: Mutex<Vec<(TcpStream, JoinHandle<()>)>>,
+    /// In the order they were accepted.
+    connections: Mutex<Vec<Connection>>,
+}
+/// One accepted connection.
+struct Connection {
+    /// Its stream once more, to shut it down.
+    control: TcpStream,
+    thread: JoinHandle<()>,
+    standing: Arc<Standing>,
+}
+/// Whether a connection has named the export, with its path or a handle of it
+/// ([`names_export`]), or was ended before it did. Each connection leaves
+/// `NEW` once, so none is ended while it runs a call on the export.
+#[derive(Default)]
+struct Standing(AtomicU8);
+impl Standing {
+    const NEW: u8 = 0;
+    const NAMED: u8 = 1;
+    const ENDED: u8 = 2;
+    /// False when the connection stood elsewhere already.
+    fn leave_new(&self, to: u8) -> bool {
+        self.0
+            .compare_exchange(Self::NEW, to, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+    fn ended(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::ENDED
+    }
 }
 /// A running export.
 pub struct Server {
     address: SocketAddr,
     shared: Arc<Shared>,
     accept: Option<JoinHandle<()>>,
+    /// The listener once more: [`Self::shutdown`] stops new waits on it, then
+    /// gives its descriptor back to connect with, in a process that may have
+    /// no other left.
+    spare: Option<TcpListener>,
 }
 impl Server {
     /// Serves the engine mount `mount` over `services` on `listener`.
@@ -187,6 +237,7 @@ impl Server {
         config: ExportConfig,
     ) -> io::Result<Self> {
         let address = listener.local_addr()?;
+        let spare = listener.try_clone()?;
         let kernel = Kernel::new(services, mount, config.uid, config.gid)
             .refusing_apple_double(config.refuse_apple_double)
             .holding(config.lookups_held)
@@ -214,10 +265,16 @@ impl Server {
             address,
             shared,
             accept: Some(accept),
+            spare: Some(spare),
         })
     }
     pub fn local_addr(&self) -> SocketAddr {
         self.address
+    }
+    /// The path MNT accepts, for the client's mount helper only (see
+    /// [`ExportConfig::path`]).
+    pub fn path(&self) -> &str {
+        &self.shared.config.path
     }
     pub fn counters(&self) -> Vec<Count> {
         self.shared.counters.snapshot()
@@ -286,8 +343,21 @@ impl Server {
             return Released::default();
         };
         self.shared.stopping.store(true, Ordering::Release);
-        // Wake the blocking accept; it sees the flag and returns.
-        drop(TcpStream::connect(self.address));
+        // From here an accept that starts returns at once, so it cannot take
+        // the spare descriptor and wait with it; only one already waiting
+        // needs the wake below.
+        if let Some(spare) = self.spare.take() {
+            drop(spare.set_nonblocking(true));
+        }
+        // Wake the accept thread until it has ended; it sees the flag and
+        // returns. A connect can fail for a moment (another thread took the
+        // descriptor, no local port is free), and the join would then never
+        // return. This repeats no operation: a wake is a signal to this
+        // server's own thread, carries no request and changes nothing.
+        while !accept.is_finished() {
+            drop(TcpStream::connect_timeout(&self.address, WAKE));
+            thread::sleep(WAKE_PAUSE);
+        }
         drop(accept.join());
         self.shared.exited.store(true, Ordering::Release);
         let connections = std::mem::take(
@@ -297,11 +367,11 @@ impl Server {
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner()),
         );
-        for (stream, _) in &connections {
-            drop(stream.shutdown(Shutdown::Both));
+        for connection in &connections {
+            drop(connection.control.shutdown(Shutdown::Both));
         }
-        for (_, thread) in connections {
-            drop(thread.join());
+        for connection in connections {
+            drop(connection.thread.join());
         }
         self.shared.joined.store(true, Ordering::Release);
         self.shared.kernel.release()
@@ -318,31 +388,87 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
             shared.exited.store(true, Ordering::Release);
             return;
         }
-        let Ok(stream) = stream else { continue };
-        drop(stream.set_nodelay(true));
-        let Ok(control) = stream.try_clone() else {
+        let mut connections = shared
+            .connections
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        // A closed connection's thread has ended, but its entry still holds a
+        // descriptor; forget it, above all when none was left to accept with.
+        connections.retain(|connection| !connection.thread.is_finished());
+        let Ok(stream) = stream else {
+            thread::sleep(PAUSE);
             continue;
         };
+        if connections.len() >= CONNECTIONS_HELD && !give_way(&mut connections) {
+            // Dropping the stream closes it.
+            continue;
+        }
+        let Ok(control) = stream.try_clone() else {
+            thread::sleep(PAUSE);
+            continue;
+        };
+        drop(stream.set_nodelay(true));
         let serving = shared.clone();
+        let standing = Arc::<Standing>::default();
+        let own = standing.clone();
         let spawned = thread::Builder::new()
             .name("layerfs-nfs-connection".into())
-            .spawn(move || connection(stream, &serving));
+            .spawn(move || connection(stream, &serving, &own));
         if let Ok(thread) = spawned {
-            let mut connections = shared
-                .connections
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            // A closed connection's thread has ended; forget it.
-            connections.retain(|(_, thread)| !thread.is_finished());
-            connections.push((control, thread));
+            connections.push(Connection {
+                control,
+                thread,
+                standing,
+            });
         }
     }
 }
-fn connection(mut stream: TcpStream, shared: &Shared) {
+/// Ends the oldest connection that has not named the export; false when every
+/// one has. Its thread waits for a record or answers a call that reaches no
+/// file, so the join is short.
+fn give_way(connections: &mut Vec<Connection>) -> bool {
+    let ended =
+        (connections.iter()).position(|connection| connection.standing.leave_new(Standing::ENDED));
+    let Some(at) = ended else {
+        return false;
+    };
+    let Connection {
+        control, thread, ..
+    } = connections.remove(at);
+    drop(control.shutdown(Shutdown::Both));
+    drop(thread.join());
+    true
+}
+/// Whether `record` is a call that carries the export's path or a handle of it:
+/// MNT or UMNT of the path, or an NFS call on a handle, with which every NFS
+/// procedure but NULL begins.
+fn names_export(shared: &Shared, record: &[u8]) -> bool {
+    let Ok((call, mut arguments)) = rpc::parse_call(record) else {
+        return false;
+    };
+    match (call.program, call.version) {
+        (program::PROGRAM, program::VERSION) => {
+            program::names_handle(&shared.kernel, call.procedure, &mut arguments)
+        }
+        (mount::PROGRAM, mount::VERSION) => {
+            mount::names_path(&shared.config.path, call.procedure, &mut arguments)
+        }
+        _ => false,
+    }
+}
+fn connection(mut stream: TcpStream, shared: &Shared, standing: &Standing) {
     let mut records = rpc::Records::new();
+    let mut named = false;
     while let Ok(Some(record)) = records.read(&mut stream) {
-        if shared.stopping.load(Ordering::Acquire) {
+        // Records that came before the stream was shut down can still be read.
+        if shared.stopping.load(Ordering::Acquire) || standing.ended() {
             return;
+        }
+        if !named && names_export(shared, &record) {
+            if !standing.leave_new(Standing::NAMED) {
+                return;
+            }
+            named = true;
         }
         let mut tickets = Tickets::default();
         let Some(reply) = answer(shared, &record, &mut tickets) else {

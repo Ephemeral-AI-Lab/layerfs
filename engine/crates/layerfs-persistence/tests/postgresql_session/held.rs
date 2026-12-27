@@ -219,12 +219,25 @@ fn a_first_read_its_call_does_not_ask_for_answers_no_later_call() {
         return;
     };
     type Use = fn(&PostgresHandles, &HistoryName);
-    let uses: [(&str, Use); 5] = [
+    let uses: [(&str, Use); 6] = [
         ("another history read", |reader, project| {
             assert!(reader.history.layer_stack_named(project).unwrap().is_some());
         }),
         ("a read of objects", |reader, _| {
             let read = reader.storage.locate(&[support::root(9)], &mut Vec::new());
+            assert_eq!(read, Ok(()));
+        }),
+        ("a read whose rows are taken as they come", |reader, _| {
+            let (ids, mut rows) = ([support::root(9)], Vec::new());
+            let (mut chains, mut bodies) = Default::default();
+            let read = (reader.storage).locate_chains_with_all_packs(
+                &ids,
+                &[],
+                &mut rows,
+                &mut chains,
+                &mut bodies,
+                None,
+            );
             assert_eq!(read, Ok(()));
         }),
         ("a read transaction", |reader, _| {

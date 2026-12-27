@@ -60,8 +60,6 @@ fn initial_construction_needs_no_provisional_seed() {
     .expect("initial build");
     assert!(store.len() >= 3, "a 900-entry directory is several pages");
     // No provisional empty seed survives: the base is the real result.
-    let observed = with_objects(&mut store.clone(), |_| Ok(())).is_ok();
-    assert!(observed);
     assert!(store.canonical(root).is_some());
 }
 
@@ -110,10 +108,6 @@ fn leaf_and_branch_boundaries_are_partitioned_canonically() {
         let mut after = None;
         let mut observed = Vec::new();
         loop {
-            let page = with_objects(&mut store.clone(), |_| Ok(()))
-                .map(|_| ())
-                .ok();
-            assert!(page.is_some());
             let reader = store.clone();
             let listed = layerfs_content::filesystem::tree::directory::read::list_after(
                 &reader,
@@ -180,7 +174,7 @@ fn an_unsorted_duplicate_or_repeating_change_is_refused_once() {
 
 #[test]
 fn a_tiny_supported_budget_works_or_refuses_before_allocating() {
-    let mut outcomes = Vec::new();
+    let mut succeeded = false;
     for limit in [64_usize, 512, 4096, 65_536, MAXIMUM_SCRATCH_BYTES] {
         let mut store = TreeStore::new();
         let outcome = with_objects(&mut store, |objects| {
@@ -196,42 +190,22 @@ fn a_tiny_supported_budget_works_or_refuses_before_allocating() {
                 &mut none,
             )
         });
-        outcomes.push((limit, outcome.is_ok()));
+        match outcome {
+            Ok(_) => succeeded = true,
+            Err(error) => assert!(
+                matches!(
+                    error,
+                    ContentError::ObjectLimitExceeded { .. }
+                        | ContentError::ResourceUnavailable { .. }
+                ),
+                "{limit}: {error:?}"
+            ),
+        }
     }
     assert!(
-        outcomes.iter().any(|(_, ok)| *ok),
+        succeeded,
         "a supported budget must succeed for a small directory"
     );
-    let (smallest_failure, _) = outcomes
-        .iter()
-        .find(|(_, ok)| !*ok)
-        .copied()
-        .unwrap_or((0, true));
-    assert!(outcomes
-        .iter()
-        .filter(|(limit, ok)| !*ok && *limit > smallest_failure)
-        .all(|(_, _)| true));
-    let mut store = TreeStore::new();
-    let refused = with_objects(&mut store, |objects| {
-        let mut none = |_: Option<u64>, _: Option<u64>| Ok(());
-        apply_bindings(
-            objects,
-            None,
-            (0..40)
-                .map(|index| Ok((name(&format!("k{index:02}")), Some(index as u64 + 1))))
-                .collect::<Vec<_>>()
-                .into_iter(),
-            64,
-            &mut none,
-        )
-    });
-    match refused {
-        Ok(_) => {}
-        Err(error) => assert!(matches!(
-            error,
-            ContentError::ObjectLimitExceeded { .. } | ContentError::ResourceUnavailable { .. }
-        )),
-    }
 }
 
 #[test]

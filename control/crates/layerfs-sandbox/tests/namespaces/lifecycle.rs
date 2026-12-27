@@ -2348,7 +2348,7 @@ fn an_orphan_a_real_time_signal_ends_leaves_the_sandbox_alive() {
     let script = "/bin/sh -c '/bin/sleep 0.2; kill -34 $$' & exit 0";
     let (code, out, err) = run(&sandbox, &["/bin/sh", "-c", script], &[]);
     assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
-    std::thread::sleep(Duration::from_millis(1000));
+    std::thread::sleep(Duration::from_millis(600));
     assert_eq!(
         sandbox.inner().map(|process| process.pid),
         Some(inner),

@@ -20,6 +20,13 @@ use layerfs_persistence::internals::postgresql_kept_texts;
 /// Rows of each table that grows, [`filled`].
 const ROWS: usize = 5_000;
 
+/// What a pack of chunks has before its one group of 8 bytes, as SQL: its magic
+/// and version 25, one group, 48 bytes; and in the directory the group's place,
+/// byte 40, and its length, stored and decoded.
+const CHUNK_PACK: &str = "decode('4c465041434b0000\
+    19000000010000003000000000000000\
+    28000000080000000800000001000000','hex')";
+
 /// The tables every Store's size is in.
 const GROWING: [&str; 9] = [
     "pack",
@@ -59,10 +66,11 @@ fn filled(url: &str, tag: &str, count: usize) -> chains::Store {
     store
 }
 
-/// The rows `from` to `to` of each: object `n` is alone in pack `n`, value
-/// block `n` holds the ordinals from `10 * n` to `10 * n + 2`, hint block `n`
-/// is alone in group `n`, and Layer `n` of the one project publishes Commit
-/// `n` of Branch `n` over Layer `n - 1`.
+/// The rows `from` to `to` of each: object `n` is alone in pack `n`, a pack of
+/// chunks with one group of 8 bytes; value block `n` holds the ordinals from
+/// `10 * n` to `10 * n + 2`, hint block `n` is alone in group `n`, and Layer
+/// `n` of the one project publishes Commit `n` of Branch `n` over Layer
+/// `n - 1`.
 fn fill(admin: &mut postgres::Client, from: usize, to: usize) {
     let (stack, own) = (project("1"), layer("n"));
     let (first, below) = (layer("1"), layer("n-1"));
@@ -86,8 +94,8 @@ fn fill(admin: &mut postgres::Client, from: usize, to: usize) {
              INSERT INTO layer_lineage(layer_id,layer_stack_id,height,overwrote_count) \
              SELECT {own},{stack},n-1,0 FROM generate_series({from},{to}) n; \
              INSERT INTO pack(pack_id,domain,digest,length,directory,body) \
-             SELECT n,0,sha256(b),32,substring(b FROM 1 FOR 24),b \
-             FROM (SELECT n,sha256(int8send(n)) AS b FROM generate_series({from},{to}) n) made; \
+             SELECT n,1,sha256(b),48,substring(b FROM 1 FOR 40),b \
+             FROM (SELECT n,{CHUNK_PACK}||int8send(n) AS b FROM generate_series({from},{to}) n) made; \
              INSERT INTO object_location(object_id,role,canonical_length,pack_id,group_number,record_number,ancestors) \
              SELECT sha256(int8send(n)),1,8,n,0,0,'' FROM generate_series({from},{to}) n; \
              INSERT INTO inode_value_block(first_ordinal,last_ordinal,body) \
@@ -155,10 +163,15 @@ fn values(what: &str, ns: &[usize]) -> (String, usize) {
     match what {
         "locate" | "locate twice" => (ids, ns.len()),
         "chains" => (ids, 2 * ns.len()),
-        // Its packs are no whole-file packs, so no body comes with them.
+        // Its packs are packs of chunks, so no whole body comes with them.
         "chains and packs" | "chains and base packs" => {
             (format!("{ids},ARRAY[]::bigint[],1000000"), 2 * ns.len())
         }
+        // An object's row, its pack's and the group it lies in.
+        "chains and groups" => (
+            format!("{ids},ARRAY[]::bigint[],1000000,1000000,ARRAY[]::bigint[]"),
+            3 * ns.len(),
+        ),
         "packs" => (packs, ns.len()),
         "whole packs" => (format!("{packs},1000000,1000000"), ns.len()),
         "heads ahead" => (format!("{packs},64,1000000"), ns.len()),

@@ -29,7 +29,8 @@ pub use construction::operation::{
 };
 pub use construction::operation::{
     build_filesystem_streamed_backed, build_filesystem_streamed_backed_timed,
-    update_filesystem_streamed_backed, update_filesystem_streamed_backed_timed,
+    update_filesystem_backed, update_filesystem_streamed_backed,
+    update_filesystem_streamed_backed_timed,
 };
 pub use construction::validate::checked::{check, CheckedInput, FilesystemTopology};
 pub use name::bytes::NameBytes;

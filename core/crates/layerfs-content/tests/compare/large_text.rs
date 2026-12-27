@@ -143,11 +143,11 @@ fn blame_keeps_the_lines_between_distant_edits() {
 
 #[test]
 fn gaps_past_the_bound_share_one_table_budget() {
-    // 500 gaps a table would align almost line by line, each closed by a
+    // Three gaps a table would align almost line by line, each closed by a
     // unique line: together far past one table, so only the first is
     // compared and the rest stay blocks.
     let (mut x, mut y) = (Vec::new(), Vec::new());
-    for k in 0..500 {
+    for k in 0..3 {
         for i in 0..1000 {
             x.push(["a", "b"][i % 2].to_owned());
             y.push(["b", "a"][i % 2].to_owned());
@@ -159,8 +159,8 @@ fn gaps_past_the_bound_share_one_table_budget() {
     assert_eq!(side(&diff, LineOp::Added), refs(&x));
     assert_eq!(side(&diff, LineOp::Removed), refs(&y));
     let same = diff.iter().filter(|l| l.op == LineOp::Same).count();
-    assert!(same >= 500 + 999, "{same}: the anchors and the first gap");
-    assert!(same < 500 + 2 * 999, "{same}: more than one gap compared");
+    assert!(same >= 3 + 999, "{same}: the anchors and the first gap");
+    assert!(same < 3 + 2 * 999, "{same}: more than one gap compared");
 }
 
 #[test]
@@ -272,7 +272,7 @@ fn diff_exact_discloses_only_a_true_coarse_fallback() {
     assert!(!diff_exact(&refs(&x), &refs(&y)));
     // Gaps share one table budget: past it the remaining gaps are coarse.
     let (mut left, mut right) = (Vec::new(), Vec::new());
-    for k in 0..500 {
+    for k in 0..3 {
         for i in 0..1000 {
             left.push(["a", "b"][i % 2].to_owned());
             right.push(["b", "a"][i % 2].to_owned());

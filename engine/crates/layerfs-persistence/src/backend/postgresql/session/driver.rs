@@ -9,6 +9,7 @@ use super::{
 };
 use crate::backend::{error::BackendError, seam::Param};
 use crate::PostgresSelection;
+use futures_core::Stream;
 use postgres::{types::ToSql, Row, SimpleQueryMessage, SimpleQueryRow, Statement};
 use std::{
     future::{poll_fn, Future},
@@ -367,6 +368,34 @@ impl Driver {
             Self::Diagnostic(client) => client.run(client.client.query(statement, params)),
             Self::Closed => Err(Error::Refused(BackendError::Unknown)),
         }
+    }
+    /// [`Self::query`], whose rows `each` takes one at a time as the server
+    /// sends them, answering whether it takes more. The socket is read only
+    /// when `each` waits for a row, so a long reply waits in the kernel's
+    /// socket buffers, not here. The rest of a reply `each` ended is read and
+    /// dropped: the server's statement, with its snapshot and locks, is over
+    /// when this returns.
+    pub(crate) fn query_each(
+        &mut self,
+        statement: &Statement,
+        params: &[&(dyn ToSql + Sync)],
+        mut each: impl FnMut(Row) -> bool,
+    ) -> Result<(), Error> {
+        let Self::Ordinary(client) = self else {
+            let rows = self.query(statement, params)?;
+            let _ = rows.into_iter().all(each);
+            return Ok(());
+        };
+        client.run(async {
+            let rows = client.client.query_raw(statement, params.iter().copied());
+            let mut rows = std::pin::pin!(rows.await?);
+            let mut taking = true;
+            while let Some(row) = std::future::poll_fn(|cx| rows.as_mut().poll_next(cx)).await {
+                let row = row?;
+                taking = taking && each(row);
+            }
+            Ok(())
+        })
     }
     pub(crate) fn query_one(
         &mut self,

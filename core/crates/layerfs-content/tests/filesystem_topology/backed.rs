@@ -402,7 +402,8 @@ fn a_wide_directory_change_is_classified_in_bounded_windows() {
 
 #[test]
 fn a_deep_chain_of_fresh_directories_is_one_linear_proof_in_either_serial_order() {
-    const DEPTH: u64 = 200;
+    // More than two classification windows.
+    const DEPTH: u64 = 130;
     let base = small();
     for descending in [false, true] {
         let serial =
@@ -842,10 +843,12 @@ fn fresh_and_stored_nondirectories_cannot_gain_references_in_a_dropped_parent() 
             let run = update_backed(&base.tree, &rows, resources());
             refused(&run, "binding in dropped directory");
             assert!(run.emitted.is_empty(), "a dropped parent builds no page");
+            let (resident, emitted) = update_resident(&base.tree, &rows, resources());
             assert_eq!(
-                update_resident(&base.tree, &rows, resources()).0.err(),
+                resident.err(),
                 Some(ContentError::InvalidRecord("binding in dropped directory"))
             );
+            assert!(emitted.is_empty());
 
             // The same aliases are valid once their parent has a reachable name.
             let live = rows.bind(ROOT, "live", dead).bind(ROOT, "other", child);

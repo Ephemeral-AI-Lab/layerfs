@@ -21,7 +21,8 @@
 //! After either, a second round reuses the aborted attempt's bytes at new
 //! paths (so the Save dedups against objects the attempt never published)
 //! and Commits again. A fresh service reads every byte back, and the Store
-//! passes its own audit, amcheck and the allocation checks. Needs
+//! passes its own audit, amcheck and the allocation checks. A run takes its
+//! turn of the tables (`LAYERFS_TEST_TURN`), five runs all of them. Needs
 //! `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it.
 use crate::adversary;
 use crate::verify768;
@@ -232,7 +233,13 @@ fn matrix(tag: &str, code: &str, cold: bool) {
         return;
     };
     let mut lines = Vec::new();
-    for (n, target) in TARGETS.iter().enumerate() {
+    // A serialization failure is classified by its code alone, whatever the
+    // table: the first, a middle (the hints, which every one of these Commits
+    // writes) and the last table. The other two codes visit each. Every run
+    // takes its turn of them.
+    let visited = |n: &usize| code != "40001" || [0, 6, TARGETS.len() - 1].contains(n);
+    let targets = TARGETS.iter().enumerate().filter(|(n, _)| visited(n));
+    for (n, target) in crate::fault_proxy::turn::this_turn(tag, targets) {
         lines.push(case(&store, n as u64 + 1, *target, code, cold));
     }
     for line in &lines {
@@ -247,7 +254,7 @@ fn matrix(tag: &str, code: &str, cold: bool) {
 }
 
 #[test]
-fn a_fused_commit_refused_busy_at_each_table() {
+fn a_fused_commit_refused_busy_at_a_table() {
     matrix("v768_busy", "40001", false);
 }
 
@@ -262,7 +269,7 @@ fn a_fused_commit_reported_racing_at_each_table() {
 }
 
 #[test]
-fn a_first_commit_refused_busy_at_each_table() {
+fn a_first_commit_refused_busy_at_a_table() {
     matrix("v768_cbusy", "40001", true);
 }
 

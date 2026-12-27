@@ -1,13 +1,19 @@
 //! #818 Init pins at 10k files (lane I owns this file with
 //! `init_round_trips.rs`, which states the method): Namespace Init into a
-//! new Store, exactly as the #818 probe's `init.nested_10k` and
-//! `init.flat_10k` cases, on SQLite and on PostgreSQL. Two sizes above every
+//! new Store, on SQLite exactly as the #818 probe's `init.nested_10k` and
+//! `init.flat_10k` cases, and on PostgreSQL. Two sizes above every
 //! threshold: 10k files is past the shared locator cache
 //! (`READ_OBJECT_LIMIT` = 4,096), the 512-entry wide-directory placement
 //! and the 4,096-row write windows.
 //!
 //! - `nested_10k`: 100 directories of 100 files;
 //! - `flat_10k`: one directory of 10,000 files.
+//!
+//! PostgreSQL's cases have 4,200 files (`nested_4k`: 42 directories of 100;
+//! `flat_4k`: one directory), past each of those thresholds too: most of a
+//! case there is the walk that checks the logical bytes, a round trip or
+//! more a file. What Init does past 10,000 files alike on both backends,
+//! SQLite's cases hold.
 //!
 //! **Slack.** At 10k the baseline's statement and round-trip counts are not
 //! exactly repeatable, while the 1k shapes are. Inferred cause (not yet
@@ -42,9 +48,8 @@
 //! pins kept until #1384 (macOS's temporary folder is longer: a Linux
 //! `TMPDIR` as long as macOS's measured the macOS pins, 1,837 and 2,502).
 //!
-//! Each PostgreSQL case took 9–17 s in the test profile at baseline (6–13 s
-//! after I1); the two run one after the other under the binary's PostgreSQL
-//! turn.
+//! The two PostgreSQL cases run one after the other under the binary's
+//! PostgreSQL turn.
 use crate::rt;
 
 use rt::{Backend, InitMeasured, InitPin, Store};
@@ -83,49 +88,26 @@ const SQLITE_FLAT: InitPin = pin(
     "a0b8d9600c933c0a",
 );
 
-// PostgreSQL: session `[connects, round_trips, statements, transactions]`.
-// probe init.nested_10k at 056e920166 (`pg.log`): [0, 10,955, 10,666, 120];
-// after I1 [0, 624, 335, 120]; after I3a (87 read units, each one fenced
-// statement instead of a transaction with an owner select and one or two
-// reads) [0, 339, 226, 33]; after I3c (8 Save publications, each one
-// fenced flight; 6 carry packs) [0, 303, 250, 33]; after I3b part C (3
-// root units and 5 removal jobs, each one fenced flight) [0, 245, 271, 33];
-// after I3b part A (5 `put_entries` units, each one flight per wait plus
-// the closing flight) [0, 215, 286, 33]; after #818 W4 merged on top (the
-// serial reservation one pipelined message: -6 trips, +1 statement)
-// [0, 209, 287, 33]; after layerfs PR #866 (#862:
-// the Init intent's owner release one pipelined transaction, its BEGIN and
-// COMMIT in the same flight: +2 statements, +1 transaction) [0, 209, 289, 34]; after #389 (no lane
-// row) [0, 209, 281, 34]
-// after #412 (a Save's small transactions take one message each)
-// [0, 203, 287, 33]
+// PostgreSQL: session `[connects, round_trips, statements, transactions]`,
+// at 4,200 files since 2026-12-26. At 10,000 files #818 brought the counts
+// from [0, 10,955, 10,666, 120] nested and [0, 31,039, 30,700, 144] flat
+// (probe at 056e920166) to [0, 209, 281, 34] and [0, 241, 321, 37], which are
+// [0, 140, 175, 25] and [0, 158, 202, 28] at 4,200. After #412 (a Save's small
+// transactions take one message each) 6 trips and 1 transaction fewer and 6
+// statements more, at both sizes.
 const POSTGRESQL_NESTED: InitPin = pin(
-    "nested_10k",
-    [0, 203, 287, 33],
-    108000,
-    1379418,
-    "a68d83d36cfcc6aa",
+    "nested_4k",
+    [0, 134, 181, 24],
+    44780,
+    578772,
+    "0e41f6239def1a7d",
 );
-// probe init.flat_10k at 056e920166 (`pg.log`): [0, 31,039, 30,700, 144];
-// after I1 [0, 20,720, 20,381, 144]; after I2a (three placement units, each
-// one dependency check and one placement statement) [0, 726, 387, 144];
-// after I3a (108 read units, each one fenced statement) [0, 378, 257, 36];
-// after I3c (8 Save publications in fenced flights) [0, 342, 281, 36];
-// after I3b part C (root units and removal jobs in fenced flights)
-// [0, 284, 302, 36]; after I3b part A (5 `put_entries` and 3
-// `place_children` units over one flight per wait) [0, 247, 326, 36]; after
-// #818 W4 merged on top (reservation one pipelined message) [0, 241, 327, 36];
-// after layerfs PR #866 (the owner release one pipelined transaction:
-// +2 statements, +1 transaction) [0, 241, 329, 37]; after #389 (no lane row)
-// [0, 241, 321, 37]
-// after #412 (a Save's small transactions take one message each)
-// [0, 235, 327, 36]
 const POSTGRESQL_FLAT: InitPin = pin(
-    "flat_10k",
-    [0, 235, 327, 36],
-    118890,
-    1380691,
-    "a0b8d9600c933c0a",
+    "flat_4k",
+    [0, 152, 208, 27],
+    49290,
+    579343,
+    "dec78abd12d1bb72",
 );
 
 const fn pin(
@@ -203,13 +185,13 @@ fn sqlite_init_flat_10k() {
 }
 
 #[test]
-fn postgresql_init_nested_10k() {
+fn postgresql_init_nested_4k() {
     let _turn = rt::postgresql_turn();
-    one(Backend::Postgresql, POSTGRESQL_NESTED, 100, 100);
+    one(Backend::Postgresql, POSTGRESQL_NESTED, 42, 100);
 }
 
 #[test]
-fn postgresql_init_flat_10k() {
+fn postgresql_init_flat_4k() {
     let _turn = rt::postgresql_turn();
-    one(Backend::Postgresql, POSTGRESQL_FLAT, 1, 10_000);
+    one(Backend::Postgresql, POSTGRESQL_FLAT, 1, 4_200);
 }

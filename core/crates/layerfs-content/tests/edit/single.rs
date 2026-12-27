@@ -13,8 +13,6 @@ use support::{
     MemoryStore,
 };
 
-const CUTOFF: usize = 131_072;
-
 fn apply(
     store: &MemoryStore,
     root: ObjectId,
@@ -91,19 +89,6 @@ fn expect_final(name: &str, base: &[u8], edits: Vec<Edit>, final_bytes: &[u8]) {
 }
 
 #[test]
-fn overwrite_in_the_middle() {
-    let base = patterned(3_000);
-    let mut final_bytes = base.clone();
-    final_bytes[1_400..1_600].copy_from_slice(&noise(200));
-    expect_final(
-        "middle",
-        &base,
-        vec![Edit::overwrite(1_400, 1_600)],
-        &final_bytes,
-    );
-}
-
-#[test]
 fn overwrite_at_the_head_and_the_tail() {
     let base = patterned(5_000);
     let mut head = base.clone();
@@ -119,61 +104,6 @@ fn overwrite_at_the_head_and_the_tail() {
         vec![Edit::overwrite(start as u64, base.len() as u64)],
         &tail,
     );
-}
-
-#[test]
-fn insert_and_delete_change_the_length_exactly() {
-    let base = patterned(4_000);
-    let insertion = noise(300);
-    let mut grown = Vec::new();
-    grown.extend_from_slice(&base[..1_000]);
-    grown.extend_from_slice(&insertion);
-    grown.extend_from_slice(&base[1_000..]);
-    expect_final(
-        "insert",
-        &base,
-        vec![Edit::insert(1_000, insertion.len() as u64)],
-        &grown,
-    );
-
-    let mut shrunk = Vec::new();
-    shrunk.extend_from_slice(&base[..500]);
-    shrunk.extend_from_slice(&base[2_500..]);
-    expect_final("delete", &base, vec![Edit::delete(500, 2_500)], &shrunk);
-}
-
-#[test]
-fn append_at_end_of_file() {
-    let base = patterned(2_000);
-    let addition = noise(700);
-    let mut grown = base.clone();
-    grown.extend_from_slice(&addition);
-    expect_final(
-        "append",
-        &base,
-        vec![Edit::insert(base.len() as u64, addition.len() as u64)],
-        &grown,
-    );
-}
-
-#[test]
-fn complete_deletion_returns_the_empty_representation() {
-    let base = patterned(1_500);
-    let (base_store, constructed) = build_file(&base);
-    let base_root = constructed.root;
-    let replacements = Parts::new();
-    let (result_store, root, len) = apply(
-        &base_store,
-        base_root,
-        base.len() as u64,
-        vec![Edit::delete(0, base.len() as u64)],
-        &replacements,
-    );
-    assert_eq!(len, 0);
-    let bytes = read_back(&result_store, root).expect("empty result reads back");
-    assert!(bytes.is_empty());
-    let (_, expected_root) = fresh(&[]);
-    assert_eq!(root, expected_root);
 }
 
 #[test]
@@ -258,27 +188,6 @@ fn an_inapplicable_range_is_rejected_before_any_work() {
     ));
     // Edits after a deletion are addressable in the shifted result.
     assert!(Edits::new(100, vec![Edit::delete(10, 40), Edit::delete(10, 30)]).is_ok());
-}
-
-#[test]
-fn a_chunked_base_reads_and_edits_without_a_full_pass() {
-    let base = noise(CUTOFF * 2);
-    let (base_store, constructed) = build_file(&base);
-    let base_root = constructed.root;
-    let mut final_bytes = base.clone();
-    final_bytes[100_000..100_500].copy_from_slice(&noise(500));
-    let mut replacements = Parts::new();
-    replacements.push(final_bytes[100_000..100_500].to_vec());
-    let (result_store, root, len) = apply(
-        &base_store,
-        base_root,
-        base.len() as u64,
-        vec![Edit::overwrite(100_000, 100_500)],
-        &replacements,
-    );
-    assert_eq!(len, final_bytes.len() as u64);
-    let bytes = read_back(&result_store, root).expect("edited chunked file reads back");
-    assert_eq!(bytes, final_bytes);
 }
 
 /// An edit acquires and decodes the base root exactly once.

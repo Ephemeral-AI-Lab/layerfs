@@ -75,10 +75,13 @@ pub(super) fn answer(value: &SdkValue, replaced: Option<SdkValue>) -> SdkValue {
         true => take(&commit, "root"),
         false => take(value, "root"),
     };
-    let mut fields = vec![
-        ("commit", take(value, "head")),
-        ("unchanged", SdkValue::Bool(!committed)),
-    ];
+    // the Branch's head as `branch get` names it: its head Commit, else the
+    // Layer it stands on (#1628)
+    let head = match take(value, "head") {
+        SdkValue::Null => take(value, "baseLayer"),
+        head => head,
+    };
+    let mut fields = vec![("commit", head), ("unchanged", SdkValue::Bool(!committed))];
     fields.extend(replaced.map(|replaced| ("replaced", replaced)));
     if value.get("changedLines").is_some() {
         fields.extend([

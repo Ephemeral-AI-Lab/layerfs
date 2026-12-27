@@ -443,6 +443,7 @@ fn open_postgres(
     let binding = binding.to_vec();
     let observations = registry();
     let registry = observations.clone();
+    let places: Arc<layerfs_storage::read::SharedPlaces> = Arc::default();
     let factory: crate::store::ReaderFactory = Arc::new(move |index| {
         // #768: a Workspace reader (the control reader is index 0) prepares
         // its mount statements in the message of its open's check: at the
@@ -459,7 +460,13 @@ fn open_postgres(
         let provider: Weak<dyn Observed> = Arc::downgrade(&opened.storage) as Weak<_>;
         let session = opened.storage.clone();
         let stop = opened.storage.stopper();
-        let reader = StoreReader::new(Storage::new(opened.storage)?, Arc::new(opened.history))
+        // The pool lends any of its readers to a demand, so they tell each
+        // other where files lie (#412). Reader 0 is not in the pool.
+        let mut storage = Storage::new(opened.storage)?;
+        if index != 0 {
+            storage = storage.sharing_places(places.clone());
+        }
+        let reader = StoreReader::new(storage, Arc::new(opened.history))
             .with_usable(move || session.usable())
             .with_stop(stop)
             .reopening();

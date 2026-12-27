@@ -129,8 +129,8 @@ fn endpoint(home: &Path, name: &str, meet: Meet) -> std::thread::JoinHandle<Opti
         stream.read_exact(&mut hello).ok()?;
         assert_eq!(hello, br#"{"secret":"5e"}"#);
         if meet == Meet::Mute {
-            // holds the connection past the host's 2 s limit
-            std::thread::sleep(Duration::from_secs(4));
+            // holds the connection until the host gives up, at its 2 s limit
+            let _ = stream.read(&mut [0u8; 1]);
             return None;
         }
         if meet == Meet::Deny {

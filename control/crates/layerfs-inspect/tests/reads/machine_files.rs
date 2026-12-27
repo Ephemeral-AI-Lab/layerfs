@@ -13,7 +13,7 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 use layerfs_home::disk::{self, paths, write_record};
 use layerfs_home::names::MachineName;
-use layerfs_inspect::{FilesRequest, Side, HARD, SOFT};
+use layerfs_inspect::{FilesRequest, Side};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::record::{DaemonRecord, Local, WorkspaceRecord};
 use std::cell::Cell;
@@ -676,6 +676,10 @@ fn a_home_reads_only_its_layerfs_folders() {
 
 #[test]
 fn a_walk_pages_by_name_and_answers_what_it_has_at_its_soft_budget() {
+    let name = "machine_files::a_walk_pages_by_name_and_answers_what_it_has_at_its_soft_budget";
+    if !crate::shortened::shortened(name, &[crate::SHORT]) {
+        return;
+    }
     let fx = machine("pages");
     let folder = fx.data.join("incoming/big");
     std::fs::create_dir_all(folder.join("m")).unwrap();
@@ -727,18 +731,22 @@ fn a_walk_pages_by_name_and_answers_what_it_has_at_its_soft_budget() {
     assert_eq!(page.get_text("next"), folder.join("e0005").to_str());
 
     // through the request's own budget, as the worker serves the kind: a
-    // request that has used its four seconds before the walk starts
+    // request that has used its soft budget before the walk starts
     // answers no entry, in time, and says why
     let _turn = crate::permits();
     let asked = disk::with_field(asked, "kind", t("machine_files"));
     let (root, request) = (fx.data.clone(), asked.clone());
     let started = Instant::now();
     let late = layerfs_inspect::admit(move |budget| {
-        std::thread::sleep(SOFT + Duration::from_millis(100));
+        std::thread::sleep(crate::SOFT_NOW + Duration::from_millis(100));
         layerfs_inspect::serve(&Side::Worker(&root), &request, budget)
     })
     .unwrap();
-    assert!(started.elapsed() < HARD, "{:?}", started.elapsed());
+    assert!(
+        started.elapsed() < crate::HARD_NOW,
+        "{:?}",
+        started.elapsed()
+    );
     assert_eq!(
         json(&late),
         r#"{"kind":"folder","entries":[],"next":null,"has_more":true,"reason":"deadline"}"#

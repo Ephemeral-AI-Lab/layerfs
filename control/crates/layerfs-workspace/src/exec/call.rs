@@ -21,6 +21,7 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::exec::id::ExecId;
 use layerfs_sandbox::exec::settle::Outcome;
 use layerfs_sandbox::record::exec::{self as record, ExecRecord, Route, Running};
+use layerfs_sandbox::record::WorkspaceScope;
 use layerfs_sandbox::route::machine::send::{on_machine, reach, Asked};
 use layerfs_sandbox::route::machine::{Call, Message};
 use layerfs_sandbox::Stop;
@@ -46,9 +47,9 @@ pub struct ExecRequest {
     pub tag: Option<String>,
     /// The call's caller, kept in the command's record while it runs.
     pub caller: Option<String>,
-    /// The project a folder scope binds the call to (D4): the side that
-    /// keeps the Workspace's record refuses one of another project.
-    pub scope: Option<String>,
+    /// The Workspaces a folder scope binds the call to (D4): the side that
+    /// keeps the Workspace's record refuses any other.
+    pub scope: Option<WorkspaceScope>,
 }
 
 /// `workspace.cancel(workspace, { exec })`.
@@ -58,9 +59,9 @@ pub struct CancelRequest {
     pub ws: String,
     /// The command's exec id; with none, every command running in it.
     pub exec: Option<String>,
-    /// The project a folder scope binds the call to (D4): the side that
-    /// keeps the Workspace's record refuses one of another project.
-    pub scope: Option<String>,
+    /// The Workspaces a folder scope binds the call to (D4): the side that
+    /// keeps the Workspace's record refuses any other.
+    pub scope: Option<WorkspaceScope>,
 }
 
 /// `workspace.exec`: a command in the Workspace, always through the
@@ -71,7 +72,7 @@ pub struct CancelRequest {
 /// A lost reply is the refusal `Unknown` with `exec` and a `fix` naming
 /// `workspace cancel --exec`; nothing is run again.
 pub fn exec(home: &Path, events: &mut Events<'_>, request: &ExecRequest) -> Answer {
-    let at = at(home, &request.ws, (false, true), request.scope.as_deref())?;
+    let at = at(home, &request.ws, (false, true), request.scope.as_ref())?;
     crate::exec::run::checked_env(&request.env)?;
     // the folder it starts in is checked before anything is sent
     crate::exec::run::start_folder("/", request.cwd.as_deref())?;
@@ -221,7 +222,7 @@ fn started(event: &SdkValue) -> Option<Stop> {
 /// changed.
 pub fn cancel_call(home: &Path, events: &mut Events<'_>, request: &CancelRequest) -> Answer {
     let id = request.exec.as_deref().map(ExecId::parse).transpose()?;
-    let at = at(home, &request.ws, (false, true), request.scope.as_deref())?;
+    let at = at(home, &request.ws, (false, true), request.scope.as_ref())?;
     if let Some(workspace) = &at.workspace {
         let dir = at.record.dir(&at.home);
         let wsid = workspace.id().unwrap_or_default();

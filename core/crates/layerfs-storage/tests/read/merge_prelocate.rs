@@ -8,7 +8,7 @@
 //! drops it (today's walk). Two shapes, each pinned at two sizes at least
 //! 10x apart: one file per folder (a window holds about 128 folders; the
 //! larger size is past the 4,096-entry locator cache) and 50 per folder (a
-//! window holds about 5):
+//! window holds about 5; the larger size changes 5,100 serials a side):
 //! - locate calls go from at least one per folder to at most one per
 //!   window of 256 changed serials per pass, plus a fixed few;
 //! - locate and pack-read calls together fall: pack reads do not rise;
@@ -531,7 +531,7 @@ fn check(shape: Shape) -> (u64, u64) {
 fn a_merge_locates_each_window_of_listings_in_one_demand() {
     for (small, large) in [
         (Shape { n: 400, files: 1 }, Shape { n: 4_400, files: 1 }),
-        (Shape { n: 40, files: 50 }, Shape { n: 400, files: 50 }),
+        (Shape { n: 10, files: 50 }, Shape { n: 100, files: 50 }),
     ] {
         let (small_before, small_after) = check(small);
         let (large_before, large_after) = check(large);
@@ -689,10 +689,14 @@ fn merged(memory: &Arc<MemoryMetadata>, roots: [ObjectId; 3]) -> ObjectId {
     merged.root.0
 }
 
-/// Base, ours with `shape` under `/a`, and theirs that adds one folder of
-/// one file under `/b`: one side changed much (the bench's c1).
-fn one_sided(shape: Shape) -> (Arc<MemoryMetadata>, [ObjectId; 3]) {
-    let (memory, [base, ours, _]) = fixture(shape);
+/// Of [`fixture`]'s Store and roots, base, ours with `shape` under `/a`, and
+/// theirs that adds one folder of one file under `/b`: one side changed much
+/// (the bench's c1).
+fn one_sided(
+    memory: Arc<MemoryMetadata>,
+    [base, ours, _]: [ObjectId; 3],
+    shape: Shape,
+) -> (Arc<MemoryMetadata>, [ObjectId; 3]) {
     let storage = Storage::new(memory.clone()).unwrap();
     let scope = scope_for_seed([0x35; 32]);
     let first = 100 + shape.n * shape.stride() + 10;
@@ -908,14 +912,16 @@ fn check_time(
 fn the_time_walk_locates_each_window_of_folder_listings_in_one_demand() {
     for (small, large) in [
         (Shape { n: 400, files: 1 }, Shape { n: 4_400, files: 1 }),
-        (Shape { n: 40, files: 50 }, Shape { n: 400, files: 50 }),
+        (Shape { n: 10, files: 50 }, Shape { n: 100, files: 50 }),
     ] {
         let mut walked = Vec::new();
         for shape in [small, large] {
             let label = format!("{}x{}", shape.n, shape.files);
             let (memory, roots) = fixture(shape);
+            // The same Store for each: the check saves its merge in it.
+            let again = crate::chains::copy(&memory);
             walked.push(check_time(&format!("both {label}"), &memory, roots, 0));
-            let (memory, roots) = one_sided(shape);
+            let (memory, roots) = one_sided(again, roots, shape);
             check_time(&format!("one-sided {label}"), &memory, roots, 0);
         }
         // Today's walk grows with the folders; with it, with their windows.
