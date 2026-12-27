@@ -382,6 +382,61 @@ fn sandbox_family() {
 }
 
 #[test]
+fn workspace_status_and_changes_check_their_path() {
+    // #1646: a folder from the root, `/` at its ends trimmed as the daemon
+    // does; a part no name can be matched no change and answered none
+    let refused = |answer: &str| answer.starts_with("InvalidInput: `path` is a folder");
+    let reached = |answer: &str| answer.starts_with("NotFound: no Sandbox named tests");
+    let long = format!("src/{}", "a".repeat(256));
+    let longest = format!("src/{}", "a".repeat(255));
+    for name in ["workspace.status", "workspace.changes"] {
+        let with = |path: &str| {
+            let args = map(&[("workspace", t("tests:dev")), ("path", t(path))]);
+            code(name, args)
+        };
+        let unmatched = ["./src", ".", "..", "src/.", "src/../src", "a//b", "/./"];
+        let names = ["/src/./", "src/a\0b", "src\\lib", long.as_str()];
+        for path in unmatched.into_iter().chain(names) {
+            let answer = with(path);
+            assert!(refused(&answer), "{name} {path}: {answer}");
+        }
+        let folders = ["src", "/src", "/src/", "src/lib", "//src", "src//", "/", ""];
+        let names = [longest.as_str(), "src/.a", "..."];
+        for path in folders.into_iter().chain(names) {
+            let answer = with(path);
+            assert!(reached(&answer), "{name} {path}: {answer}");
+        }
+    }
+    // the path a `workspace.changes` cursor carries is checked the same way,
+    // and a different explicit path is refused as before
+    let cursor = |path: &str| {
+        let fields = [("workspace", t("tests:dev")), ("path", t(path))];
+        layerfs_home::reply::cursor::make("workspace.changes", t("i0"), &fields)
+    };
+    let resumed = |carried: &str, path: Option<&str>| {
+        let cursor = t(&cursor(carried));
+        let mut args = vec![("workspace", t("tests:dev")), ("cursor", cursor)];
+        args.extend(path.map(|path| ("path", t(path))));
+        code("workspace.changes", map(&args))
+    };
+    let carried = [
+        ("./src", None),
+        ("./src", Some("./src")),
+        ("src\\lib", None),
+    ];
+    for (carried, path) in carried {
+        let answer = resumed(carried, path);
+        assert!(refused(&answer), "{carried} {path:?}: {answer}");
+    }
+    for (carried, path) in [("src", None), ("src", Some("src")), ("/src/", None)] {
+        let answer = resumed(carried, path);
+        assert!(reached(&answer), "{carried} {path:?}: {answer}");
+    }
+    let other = resumed("src", Some("lib"));
+    assert!(other.contains("the cursor carries the filters"), "{other}");
+}
+
+#[test]
 fn workspace_family() {
     assert!(
         code("workspace.exec", map(&[("workspace", t("tests:dev"))]))

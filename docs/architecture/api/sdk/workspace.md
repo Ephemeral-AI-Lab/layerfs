@@ -760,7 +760,7 @@ Node    await layerfs.workspace.status(workspace, { path })
 | Argument | Kind | Rule |
 | --- | --- | --- |
 | `workspace` | text | the handle `<sandbox>:<name>` that `workspace mount` answers |
-| `path` option | text | list only changes under this folder of the Workspace; it filters within the same bounded read |
+| `path` option | text | list only changes under this folder of the Workspace, from its root (`src`, `/src` and `/src/` are one folder; `/` is the root); it filters within the same bounded read. A path with a part between its ends that no name can be (empty, `.`, `..`, over 255 bytes, or with a NUL or `\`: `./src`, `.`, `src/../lib`, `src//lib`) is refused `InvalidInput` before the Workspace is reached (#1646) |
 
 | Answer | Keys |
 | --- | --- |
@@ -832,7 +832,7 @@ Node    await layerfs.workspace.changes(workspace, { path, limit, cursor })
 | Argument | Kind | Rule |
 | --- | --- | --- |
 | `workspace` | text | the handle `<sandbox>:<name>` that `workspace mount` answers |
-| `path` option | text | list only changes under this folder of the Workspace; it filters within each page and reads on past empty ones |
+| `path` option | text | list only changes under this folder of the Workspace, from its root, as `workspace status` takes it (a path with a part between its ends that no name can be is refused `InvalidInput`, also when the cursor carries it); it filters within each page and reads on past empty ones |
 | `limit` option | whole number | the most overlay rows one page reads, 1 to 1000 (default 100); fewer when the page would pass one control record |
 | `cursor` option | text | the `next_cursor` of the page before; it carries the Workspace and `--path` |
 

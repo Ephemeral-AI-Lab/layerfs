@@ -4,8 +4,8 @@ use crate::dispatch::guard::scope::{bound_workspaces, Rule};
 use crate::dispatch::table::Kind::Text;
 use crate::dispatch::table::{a, call, opt, Call};
 use crate::dispatch::{Context, Form, Part};
-use layerfs_home::reply::outcome::Outcome;
-use layerfs_protocol::sdk::SdkValue;
+use layerfs_home::reply::outcome::{refused, Outcome};
+use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_workspace::answers::status as answered;
 use layerfs_workspace::route::send::{status, StatusRequest};
 
@@ -64,9 +64,30 @@ pub(crate) const CALL: Call = call(
 .agent()
 .scoped(Rule::Workspace);
 
+/// Checks the `path` of `workspace.status` and `workspace.changes`, a folder
+/// from the Workspace's root as the daemon matches it: with every `/` at its
+/// ends trimmed (none left is the root), a part that no name can be (empty,
+/// `.`, `..`, over 255 bytes, or with a NUL or `\`, as `PathName` refuses)
+/// names no folder a change can be under, so it is refused, not answered
+/// with no changes (#1646).
+pub(super) fn check_path(path: Option<&str>) -> Result<(), SdkRefusal> {
+    let folder = path.unwrap_or("").trim_matches('/');
+    let unmatched = |part: &str| {
+        matches!(part, "" | "." | "..") || part.len() > 255 || part.contains(['\0', '\\'])
+    };
+    if folder.is_empty() || !folder.split('/').any(unmatched) {
+        return Ok(());
+    }
+    Err(refused(
+        "InvalidInput",
+        "`path` is a folder from the Workspace's root, such as `src` or `/src/lib`, whose parts are names: not empty, `.` or `..`, at most 255 bytes, with no NUL or `\\`",
+    ))
+}
+
 /// Runs `workspace.status`.
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let ws = args.get_text("workspace").unwrap_or("").to_owned();
+    check_path(args.get_text("path"))?;
     let request = StatusRequest {
         ws: ws.clone(),
         path: args.get_text("path").map(str::to_owned),
