@@ -4,7 +4,9 @@ import argparse
 import contextlib
 import io
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import triage
@@ -436,6 +438,165 @@ class PlanTests(unittest.TestCase):
         steps = self.plan(item(body))
         self.assertEqual(steps["add"], ["cannot-run", "correctness", "needs-evidence"])
         self.assertIn("proposed label `api` is not a label of this repository", steps["problems"])
+
+
+def pr_block(runs):
+    """A real pull request block made by evidence.block, and its trailers."""
+    made, _ = evidence.read_block(issue_block("gh:layerfs:7"))
+    del made["failures"]
+    made["summary"]["commits_made"] = 1
+    work = {"project": "s/p", "branch": "task", "head": "c1"}
+    made.update(kind="pr", work=work, last_change_at="t1", final_checks=runs, files={"a.py": "1"})
+    return evidence.block(made), evidence.trailers(made)
+
+
+def raw_block(made):
+    """A block around this evidence.json with its own sha256, as anyone could write one."""
+    return (
+        f"<!-- layerfs-evidence v1 sha256={evidence.digest(made)} -->\n## LayerFS evidence\n\n<details>\n\n"
+        f"```json\n{evidence.canonical(made)}\n```\n</details>\n<!-- layerfs-evidence end -->\n"
+    )
+
+
+# git hash-object of each file's bytes, or of each symlink's target
+BLOBS = {
+    "x\n": "587be6b4c3f93f93c489c0111bba5596147a26cb",
+    "y\n": "975fbec8256d3e8a3797e7a3611380f27c49f4ac",
+    "kept": "1cff52e8f9895f9fc09c3ba990196819913e9c83",
+    "README": "100b93820ade4c16225673b4ca62bb3ade63c313",
+}
+
+
+class ChangedFileTests(unittest.TestCase):
+    """Folders are left out by their `commit diff --detail` type, not by the disk (#1639)."""
+
+    ROWS = (
+        {"path": "/foo", "change": "removed", "type": "dir", "content": False},
+        {"path": "/foo/a.txt", "change": "removed", "type": "file", "content": False},
+        {"path": "/empty", "change": "added", "type": "dir", "content": False},
+        {"path": "/kept", "change": "modified", "type": "dir", "content": False},
+        {"path": "/README", "change": "modified", "type": "dir", "content": True},
+        {"path": "/README/inner.txt", "change": "added", "type": "file", "content": False},
+        # a folder that became a file: the file is hashed, what was under the folder is removed
+        {"path": "/lib", "change": "modified", "type": "file", "content": True},
+        {"path": "/lib/old.txt", "change": "removed", "type": "file", "content": False},
+        # a folder that became a symlink to `kept`, which holds a file and a folder of the removed names
+        {"path": "/alias", "change": "modified", "type": "symlink", "content": True},
+        {"path": "/alias/inner.txt", "change": "removed", "type": "file", "content": False},
+        {"path": "/alias/sub", "change": "removed", "type": "file", "content": False},
+        {"path": "/link", "change": "added", "type": "symlink", "content": False},
+    )
+
+    def files(self, rows):
+        with tempfile.TemporaryDirectory() as folder:
+            tree = Path(folder)
+            for name in ("empty", "kept", "kept/sub", "README"):
+                (tree / name).mkdir()
+            (tree / "README" / "inner.txt").write_text("x\n")
+            (tree / "kept" / "inner.txt").write_text("x\n")
+            (tree / "lib").write_text("y\n")
+            (tree / "alias").symlink_to("kept")
+            (tree / "link").symlink_to("README")
+            with mock.patch.object(evidence, "pages", return_value=(rows, 0)) as pages:
+                files = evidence.changed_files("me", "s/p", "task", "main", tree)
+        return files, pages.call_args.args
+
+    def test_a_removed_folder_is_no_removed_file(self):
+        files, words = self.files(self.ROWS)
+        self.assertIn("--detail", words)
+        # an added or mode-changed folder is left out; a file that became a folder is that file removed;
+        # a removed name is never read through the symlink that took the place of a folder above it
+        want = {
+            "README": None,
+            "README/inner.txt": BLOBS["x\n"],
+            "alias": BLOBS["kept"],
+            "alias/inner.txt": None,
+            "alias/sub": None,
+            "foo/a.txt": None,
+            "lib": BLOBS["y\n"],
+            "lib/old.txt": None,
+            "link": BLOBS["README"],
+        }
+        self.assertEqual(files, want)
+
+    def test_every_page_is_read_with_detail(self):
+        first = {"items": [self.ROWS[1]], "next_cursor": "c2"}
+        second = {"items": [self.ROWS[7]], "next_cursor": None}
+        with mock.patch.object(evidence, "layerfs", side_effect=[first, second]) as call:
+            files = evidence.changed_files("me", "s/p", "task", "main", Path("."))
+        self.assertEqual(files, {"foo/a.txt": None, "lib/old.txt": None})
+        words = [made.args for made in call.call_args_list]
+        self.assertTrue(all("--detail" in said for said in words), words)
+        self.assertEqual(words[1][-2:], ("--cursor", "c2"))
+
+    def test_a_row_without_its_type_is_refused(self):
+        with self.assertRaises(evidence.Refused):
+            self.files([{"path": "/foo", "change": "removed"}])
+
+
+class RefusedFinalCheckTests(unittest.TestCase):
+    """A refused `workspace exec` ran nothing, so it is no final check (#1639)."""
+
+    def problems(self, runs):
+        body, message = pr_block(runs)
+        return evidence.check_evidence("Closes #7\n\n" + body, message, {"a.py": "1"})
+
+    def test_check_needs_a_final_check_that_exited(self):
+        refused = {"workspace": "box:task", "exit_code": None, "outcome": "Busy", "duration_ms": 1, "at": "t2"}
+        exited = dict(refused, exit_code=0, outcome="ok")
+        self.assertEqual(self.problems([refused]), ["no final checks ran after the last change"])
+        self.assertEqual(self.problems([refused, exited]), [])
+
+    def test_a_bool_is_no_exit_code_and_a_failed_check_still_ran(self):
+        ran = {"workspace": "box:task", "outcome": "ok", "duration_ms": 1, "at": "t2"}
+        self.assertEqual(self.problems([dict(ran, exit_code=True)]), ["no final checks ran after the last change"])
+        self.assertEqual(self.problems([dict(ran, exit_code=1)]), [])
+        body, _ = pr_block([dict(ran, exit_code=None, outcome="Busy"), dict(ran, exit_code=1)])
+        notes = evidence.notes_on(evidence.read_block(body)[0])
+        self.assertEqual(notes, ["final check 1 on box:task ended Busy", "final check 2 on box:task ended 1"])
+
+    def test_make_refuses_when_every_exec_was_refused(self):
+        mount = {"call": "workspace.mount", "workspace": "box:task", "argv": ["workspace", "mount", "s/p", "task"]}
+        edit = {"call": "file.edit", "commit": "c1", "argv": ["file", "edit", "s/p", "task", "/a"], "logged_at": "t1"}
+        refused = {"call": "workspace.exec", "workspace": "box:task", "error": "Busy", "logged_at": "t2"}
+        with tempfile.TemporaryDirectory() as out:
+            args = argparse.Namespace(
+                tag="gh:layerfs:7", caller="me", kind="pr", project="s/p", branch="task", tree=".", base="main", out=out
+            )
+            with (
+                mock.patch.object(evidence, "call_log", return_value=([edit, mount, refused], 0)),
+                mock.patch.object(evidence, "environment", return_value={}),
+                mock.patch.object(evidence, "layerfs", return_value={"commit": "c1"}),
+                mock.patch.object(evidence, "changed_files", return_value={"a.py": "1"}) as changed,
+                self.assertRaisesRegex(evidence.Refused, "ran to an exit code"),
+            ):
+                evidence.make(args)
+        changed.assert_not_called()
+
+
+class MisshapenBlockTests(unittest.TestCase):
+    """A block whose evidence.json lacks a field is a problem, never a crash of triage (#1639)."""
+
+    def test_missing_or_misshapen_fields_are_problems(self):
+        made, _ = evidence.read_block(issue_block("gh:layerfs:7"))
+        no_time = json.loads(json.dumps(made))
+        del no_time["summary"]["time"]
+        broken = {
+            "no summary": {key: value for key, value in made.items() if key != "summary"},
+            "a pr without its work": dict(made, kind="pr"),
+            "no summary time": no_time,
+            "not an object": [made],
+            "a kind that is a list": dict(made, kind=[]),
+            "a kind that is an object": dict(made, kind={}),
+        }
+        for name, shape in broken.items():
+            body = raw_block(shape) + "\nProposed labels: P2, correctness\n"
+            with self.subTest(name):
+                route, _, problems = evidence.judge_issue(body, REPO, 7, EXISTING)
+                self.assertIsNone(route)
+                self.assertTrue(any(problem.startswith("evidence.json ") for problem in problems), problems)
+                self.assertTrue(evidence.check_evidence("Closes #7\n\n" + body, "", {"a.py": "1"}))
+                self.assertIn("needs-evidence", triage.plan(REPO, 7, item(body), EXISTING, [], None, set())["add"])
 
 
 if __name__ == "__main__":
