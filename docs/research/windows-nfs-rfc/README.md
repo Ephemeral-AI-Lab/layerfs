@@ -10,11 +10,11 @@ Commit, same-mount continuation and safe unmount. Read-only is an early
 milestone and mode, not the endpoint.
 
 Equal support includes native installation and public Store/Branch setup,
-independent overlapping Workspaces, named release configurations and ongoing
-regression coverage. It does not imply that every host has the same machine,
-worker, Sandbox or Store capabilities. Windows feasibility observations only
-establish an independent read and a client mount. This proposal does not change
-the current support matrix or the existing WSL2 route.
+host command execution and cancellation, independent Workspaces, safe
+upgrades and ongoing regression coverage. It does not imply identical
+machine, worker, Sandbox or Store capabilities. Windows feasibility
+observations establish only an independent read and a client mount. This
+proposal does not change the current support matrix or the existing WSL2 route.
 
 | Read | Purpose |
 | --- | --- |

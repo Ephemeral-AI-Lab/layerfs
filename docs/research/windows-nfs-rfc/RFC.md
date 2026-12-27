@@ -47,10 +47,11 @@ or execution backends.
 - **Same shared workflow and correctness.** From a clean supported host, use
   public LayerFS operations to provision or adopt an eligible Store, prepare a
   project and Branch, and mount and manage Workspaces. Ordinary applications
-  can read and write without Exec registration. Commit, reuse of the mounted
-  Workspace, independent overlapping Workspaces, ordinary and explicit forced
-  unmount, discard and stale-mount recovery keep the applicable outcomes and
-  failure custody of the [shared Workspace calls](../../architecture/api/sdk/workspace.md).
+  can read and write without Exec registration. Qualify public host command
+  execution and cancellation separately. Commit, same-mount continuation,
+  overlapping Workspaces, normal and forced unmount, discard and stale-mount
+  recovery keep the applicable outcomes and failure custody of the
+  [shared Workspace calls](../../architecture/api/sdk/workspace.md).
   Read-only use, detached-only Commit and a single-Workspace restriction are
   preview limits, not qualification of the full workflow.
 - **Same public delivery and support.** Ship version-matched native artifacts
@@ -84,17 +85,19 @@ or execution backends.
 Native daemon bootstrap and the minimal control/API/record routing needed to
 reach it are in scope, as are the native Store and Branch setup pieces needed
 for the public workflow. The first-class designation attaches to this route,
-not to every row in the machine support matrix. Native worker/Sandbox execution,
-other Store kinds for this route and wider filesystem or protocol compatibility
-are separate capabilities. Publish a capability matrix that distinguishes
-supported behavior, reviewed gaps and platform-specific mechanisms. Include
-public bindings and host invocation/cancellation modes: ordinary process
-access does not qualify `workspace.exec`. Do not classify a missing common
-capability as platform-specific to pass its gate. Do not claim whole-platform
-parity without evidence. Do not add network or cross-kernel SQLite access,
-LAN NFS, NFSv4, Network Lock Manager or Kerberos as incidental work. Document
-Windows name, case, link, metadata and lock behavior; do not silently weaken
-the common file and Workspace contract.
+not to every row in the machine support matrix. The comparable Unix host
+routes offer `workspace.exec` and `workspace.cancel`; preserve their
+applicable host behavior, not their shell or process-control mechanisms.
+The control-side executor owns command launch and cancellation, not the
+filesystem daemon. Ordinary application access does not qualify Exec.
+Native worker and separate Sandbox execution, other Store kinds, and wider
+filesystem or protocol compatibility remain separate capabilities. The
+published matrix must distinguish supported behavior, reviewed gaps and
+platform-specific mechanisms; a missing common capability blocks parity.
+Do not add network or cross-kernel SQLite access, LAN NFS, NFSv4, Network
+Lock Manager or Kerberos as incidental work. Document Windows name, case,
+link, metadata and lock behavior without weakening the common file and
+Workspace contract.
 
 ## Intended operator workflow
 
@@ -116,11 +119,14 @@ the common file and Workspace contract.
    and export for capture, report the actual outcome, and install the new base
    while retaining later mutations under the shared Commit contract. Keep the
    same export usable.
-6. Request normal Workspace unmount through the daemon after qualified client
-   preparation/detach. Dirty or uncertain state remains owned on refusal. Use
-   explicit discard or an admitted force operation with its documented loss
-   behavior, not an inferred clean result. A control caller ending, being
-   cancelled or losing stdin does not unmount its Workspace.
+6. Request normal Workspace unmount through the public workflow. Reversible
+   client preparation may precede the decision. A conclusive Dirty/Busy
+   refusal leaves the same attached Workspace usable; undo any preparation
+   that would otherwise leave it unavailable. If detach or rollback is
+   uncertain, report that separately and retain custody. Terminal cleanup
+   requires an admitted close. Use explicit discard or force only as
+   authorized and with its documented loss behavior. Caller exit,
+   cancellation and lost stdin do not unmount a Workspace.
 7. Keep a second admitted Workspace usable while the first Commits or unmounts.
    Verify isolation through both Windows client mounts and the Branch reader.
    Shared listeners or discovery must not turn one unmount into global teardown.
