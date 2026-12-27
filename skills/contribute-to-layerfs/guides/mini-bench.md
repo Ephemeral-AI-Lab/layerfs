@@ -20,7 +20,7 @@ and change its case.
 
 It is a first check, not final proof. Add a 1 GB run when the change is to
 Commit or storage speed, or when two of the three pairs are over a
-[limit](../../review-layerfs/costs.md#limits).
+[limit](../../maintain-layerfs/costs.md#limits).
 
 ## The folder
 
@@ -237,7 +237,7 @@ Each pair of numbers is `[main, change]`: the median of the three, and for
   or database address.
 
 When the pairs disagree on which build is better, the result is unclear: the
-maintainer's one run, on a quiet machine, decides. Both results are kept.
+maintainer's one run, on a quiet machine, breaks the tie. Both results are kept.
 
 ## Keep it small
 

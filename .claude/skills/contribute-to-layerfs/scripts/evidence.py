@@ -64,7 +64,7 @@ RETIRED = ("enhancement", "document", "documentation")
 TRIAGE = ("needs-evidence", "cannot-run", "awaiting-approval")
 PROPOSED = re.compile(r"^\s*(?:#+\s*)?\**proposed labels\**:?\**\s*(.*)$", re.IGNORECASE)
 CANNOT_RUN = "cannot run layerfs"
-# The Agent review report of a pull request (the review-layerfs skill):
+# The Agent review report of a pull request (the maintain-layerfs skill):
 # its section runs from its `##` (or `###`) heading to the next heading of
 # level 1 or 2, headings inside fenced code blocks left out. Its `Head` line
 # names the head it reviewed (without one, its first full commit does); a
@@ -655,7 +655,7 @@ def review_problems(body, head):
     if report is None:
         missing = (
             "no `## Agent review report` section: a fresh agent session reviews the head commit "
-            "before maintainer review (the review-layerfs skill, agent-review.md)"
+            "before maintainer review (the maintain-layerfs skill, agent-review.md)"
         )
         return [missing]
     problems = []

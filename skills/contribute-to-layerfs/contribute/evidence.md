@@ -29,7 +29,8 @@ proceed. Never edit the block to hide something; the check refuses it.
 
 ## Checking
 
-A maintainer runs, from a checkout of the repository:
+A maintainer runs, from a checkout of `main` or the installed skill, never of
+the pull request:
 
 ```bash
 python3 skills/contribute-to-layerfs/scripts/evidence.py check --pr <number> --repo Ephemeral-AI-Lab/<repo>
@@ -49,7 +50,7 @@ For a pull request it answers `PASS` only when:
 - its `## Agent review report` (the last one, if the body has several)
   names the pull request's full head commit on its `Head` line or on a
   `Maintainer fix` line, has a `Findings` line (`none` when there are none) and keeps none of the
-  template's placeholders ([agent review](../../review-layerfs/agent-review.md#the-report));
+  template's placeholders ([agent review](../../maintain-layerfs/agent-review.md#the-report));
 - its `Proposed labels:` line names exactly one priority and one type,
   all existing labels.
 

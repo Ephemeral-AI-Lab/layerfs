@@ -13,7 +13,7 @@ last release   |   last week's main   |   this week's main
   week and one against the last release. Do not keep the `result.json` it
   overwrites.
 - **FUSE and `none` cases** run on Linux with Docker, NFS cases on a Mac.
-- **Over a [limit](../../review-layerfs/costs.md#limits):** open a public
+- **Over a [limit](../../maintain-layerfs/costs.md#limits):** open a public
   `{perf}` issue with the case and the numbers. Rerun that one case on the
   commits in between to find the cause.
 - **Priority:** P1 on a common path, fixed before the next release;

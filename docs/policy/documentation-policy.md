@@ -50,7 +50,7 @@
   its `scripts/evidence.py` writes from the call log, and checking it.
   It requires `skills/develop-in-layerfs/`. Informative, not a product
   contract.
-- `skills/review-layerfs/` is the skill for reviewing and landing pull
+- `skills/maintain-layerfs/` is the skill for reviewing and landing pull
   requests on a LayerFS repository. It requires the two above. Informative,
   not a product contract.
 - `skills/ephemeral-ai-lab-optimization-skill/` is the skill for optimizing

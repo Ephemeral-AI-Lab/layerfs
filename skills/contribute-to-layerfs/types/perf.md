@@ -75,7 +75,7 @@ Read only the scenario that fits; its table is at the top of that page.
 - **Several cases, one goal:** one script each, one table together.
 - **One change improves several numbers:** mark each of them, and name one
   main goal. Over a maintainer's
-  [limits](../../review-layerfs/costs.md#limits) it has to be at least 10%
+  [limits](../../maintain-layerfs/costs.md#limits) it has to be at least 10%
   better.
 - **Two separate changes:** two pull requests. Otherwise nobody can tell
   which one helped and which one cost something.
