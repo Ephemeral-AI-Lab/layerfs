@@ -1,4 +1,4 @@
-<For {refactor} and {setting}.>
+<For `refactor` and `setting`.>
 
 ### What is hard or wrong today
 

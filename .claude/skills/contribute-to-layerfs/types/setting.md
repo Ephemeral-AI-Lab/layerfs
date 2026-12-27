@@ -1,10 +1,10 @@
-# {setting}
+# setting
 
 Build, tests, tools, dependencies or repository settings.
 
 ## Before coding
 
-A new dependency is a [{feat}](feat.md). Updating one that is already there
+A new dependency is a [`feat`](feat.md). Updating one that is already there
 belongs here.
 
 ## Bring

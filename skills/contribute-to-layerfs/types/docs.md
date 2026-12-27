@@ -1,7 +1,7 @@
-# {docs}
+# docs
 
 The code is right and the text is wrong or missing. If the text promises
-something the code does not do, it is [{correctness}](correctness.md).
+something the code does not do, it is [`fix`](fix.md).
 
 ## Documentation only
 

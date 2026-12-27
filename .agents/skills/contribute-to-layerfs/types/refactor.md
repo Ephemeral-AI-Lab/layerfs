@@ -1,4 +1,4 @@
-# {refactor}
+# refactor
 
 Cleaner code, with the same behaviour and the same speed.
 

@@ -1,6 +1,6 @@
 name: Change request
 description: Something works as intended and should work differently; nothing is built before the owner's Implementation approval.
-title: "{change} "
+title: "change(area): "
 labels:
   - change
 body:

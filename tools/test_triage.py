@@ -13,7 +13,7 @@ import triage
 
 evidence = triage.evidence
 REPO = "Ephemeral-AI-Lab/layerfs"
-EXISTING = {"P0", "P1", "P2", "P3", "correctness", "feat", "change", "docs", "setting", "api/sdk", "enhancement", "postgresql"}
+EXISTING = {"P0", "P1", "P2", "P3", "fix", "feat", "change", "docs", "setting", "api/sdk", "enhancement", "postgresql"}
 
 
 def issue_block(tag, kind="issue"):
@@ -53,24 +53,24 @@ def item(body, labels=(), pr=False):
 
 class ProposedLabelTests(unittest.TestCase):
     def test_inline_line_and_form_heading_both_read(self):
-        self.assertEqual(evidence.proposed_labels("x\nProposed labels: P2, correctness, `api/sdk`\n"), ["P2", "correctness", "api/sdk"])
+        self.assertEqual(evidence.proposed_labels("x\nProposed labels: P2, fix, `api/sdk`\n"), ["P2", "fix", "api/sdk"])
         self.assertEqual(evidence.proposed_labels("### Proposed labels\n\nP3, docs\n"), ["P3", "docs"])
         self.assertEqual(evidence.proposed_labels("### Proposed labels\n\n_No response_\n"), [])
         self.assertIsNone(evidence.proposed_labels("### Summary\n\nnothing\n"))
 
     def test_the_old_type_names_still_read(self):
         old = "Proposed labels: P2, {}, api/sdk\n"
-        for name, now in (("bug", "correctness"), ("new feature", "feat"), ("optimization", "perf")):
+        for name, now in (("correctness", "fix"), ("bug", "fix"), ("new feature", "feat"), ("optimization", "perf")):
             self.assertEqual(evidence.proposed_labels(old.format(name)), ["P2", now, "api/sdk"])
 
     def test_problems_name_each_wrong_label(self):
-        problems = evidence.label_problems(["correctness", "api", "enhancement", "needs-evidence"], EXISTING)
+        problems = evidence.label_problems(["fix", "api", "enhancement", "needs-evidence"], EXISTING)
         self.assertIn("proposed label `api` is not a label of this repository", problems)
         self.assertIn("proposed label `enhancement` is retired (see the label table)", problems)
         self.assertIn("proposed label `needs-evidence` is set by triage, not proposed", problems)
         self.assertTrue(any("0 priorities" in problem for problem in problems))
-        self.assertEqual(evidence.label_problems(["P2", "correctness", "api/sdk", "postgresql"], EXISTING), [])
-        self.assertTrue(any("2 types" in p for p in evidence.label_problems(["P2", "correctness", "docs"], EXISTING)))
+        self.assertEqual(evidence.label_problems(["P2", "fix", "api/sdk", "postgresql"], EXISTING), [])
+        self.assertTrue(any("2 types" in p for p in evidence.label_problems(["P2", "fix", "docs"], EXISTING)))
         self.assertTrue(evidence.label_problems(None, EXISTING)[0].startswith("no `Proposed labels:` line"))
 
 
@@ -80,28 +80,28 @@ class IssueRouteTests(unittest.TestCase):
         return route, problems
 
     def test_block_with_this_issues_tag_passes(self):
-        body = "### Summary\n\nx\n\n" + issue_block("gh:layerfs:7") + "\nProposed labels: P2, correctness\n"
+        body = "### Summary\n\nx\n\n" + issue_block("gh:layerfs:7") + "\nProposed labels: P2, fix\n"
         self.assertEqual(self.judge(body), ("evidence", []))
 
     def test_block_from_another_issue_fails(self):
-        route, problems = self.judge(issue_block("gh:layerfs:8") + "\nProposed labels: P2, correctness\n")
+        route, problems = self.judge(issue_block("gh:layerfs:8") + "\nProposed labels: P2, fix\n")
         self.assertEqual(route, "evidence")
         self.assertEqual(problems, ["the block's tag is gh:layerfs:8, not gh:layerfs:7, this issue's tag"])
 
     def test_edited_block_fails(self):
-        body = issue_block("gh:layerfs:7").replace("Calls:** 2", "Calls:** 3") + "\nProposed labels: P2, correctness\n"
+        body = issue_block("gh:layerfs:7").replace("Calls:** 2", "Calls:** 3") + "\nProposed labels: P2, fix\n"
         self.assertIn("the readable part was edited: it is not what evidence.json renders", self.judge(body)[1])
 
     def test_cannot_run_must_be_the_first_line_and_show_output(self):
-        good = "Cannot run LayerFS\n\n```\nnpm ERR! EBADPLATFORM\n```\n\nProposed labels: P1, correctness\n"
+        good = "Cannot run LayerFS\n\n```\nnpm ERR! EBADPLATFORM\n```\n\nProposed labels: P1, fix\n"
         self.assertEqual(self.judge(good), ("cannot-run", []))
         self.assertEqual(
-            self.judge("### Cannot run LayerFS\n\n```\nx\n```\nProposed labels: P1, correctness\n")[0], "cannot-run"
+            self.judge("### Cannot run LayerFS\n\n```\nx\n```\nProposed labels: P1, fix\n")[0], "cannot-run"
         )
-        route, problems = self.judge("Cannot run LayerFS\n\nit fails\n\nProposed labels: P1, correctness\n")
+        route, problems = self.judge("Cannot run LayerFS\n\nit fails\n\nProposed labels: P1, fix\n")
         self.assertEqual(route, "cannot-run")
         self.assertEqual(len(problems), 1)
-        route, problems = self.judge("### Summary\n\nCannot run LayerFS — by inspection\n\nProposed labels: P1, correctness\n")
+        route, problems = self.judge("### Summary\n\nCannot run LayerFS — by inspection\n\nProposed labels: P1, fix\n")
         self.assertIsNone(route)
         self.assertTrue(problems[0].startswith("no layerfs-evidence block"))
 
@@ -247,7 +247,7 @@ class ReviewReportTests(unittest.TestCase):
 
     def test_a_pull_request_needs_the_report_but_documentation_only_does_not(self):
         args = argparse.Namespace(repo=REPO, pr=5, issue=None)
-        body = "Closes #4\n\nProposed labels: P2, correctness\n"
+        body = "Closes #4\n\nProposed labels: P2, fix\n"
         gh = mock.patch.object(evidence, "gh", return_value=json.dumps({"body": body}))
         labels = mock.patch.object(evidence, "repo_labels", return_value=EXISTING)
         with gh, labels:
@@ -293,29 +293,29 @@ class PlanTests(unittest.TestCase):
         return triage.plan(REPO, 7, made, EXISTING, list(comments), labeller, set(owners))
 
     def test_p0_added_by_someone_else_is_removed(self):
-        body = "Cannot run LayerFS\n\n```\nx\n```\nProposed labels: P1, correctness\n"
-        steps = self.plan(item(body, ["P0", "correctness"]), labeller="maintainer")
+        body = "Cannot run LayerFS\n\n```\nx\n```\nProposed labels: P1, fix\n"
+        steps = self.plan(item(body, ["P0", "fix"]), labeller="maintainer")
         self.assertIn("P0", steps["remove"])
         self.assertIn("P1", steps["add"])
         self.assertIn("only the owner sets it", steps["comment"])
-        kept = self.plan(item(body, ["P0", "correctness"]), labeller="owner")
+        kept = self.plan(item(body, ["P0", "fix"]), labeller="owner")
         self.assertNotIn("P0", kept["remove"])
         self.assertEqual(kept["add"], ["cannot-run"])
         self.assertIsNone(kept["comment"])
 
     def test_failing_issue_gets_label_type_and_one_comment_edited_in_place(self):
-        body = "### Summary\n\nbroken\n\nProposed labels: P2, correctness\n"
+        body = "### Summary\n\nbroken\n\nProposed labels: P2, fix\n"
         steps = self.plan(item(body))
-        self.assertEqual(steps["add"], ["P2", "correctness", "needs-evidence"])
+        self.assertEqual(steps["add"], ["P2", "fix", "needs-evidence"])
         self.assertTrue(steps["comment"].startswith(triage.MARKER))
         self.assertIsNone(steps["comment_id"])
         again = self.plan(item(body, steps["add"]), comments=[{"id": 9, "body": steps["comment"]}])
         self.assertEqual((again["add"], again["remove"], again["comment"]), ([], [], None))
 
     def test_passing_issue_clears_triage_labels_and_says_so(self):
-        body = issue_block("gh:layerfs:7") + "\nProposed labels: P2, correctness\n"
+        body = issue_block("gh:layerfs:7") + "\nProposed labels: P2, fix\n"
         old = {"id": 9, "body": triage.MARKER + "\n\nold problems"}
-        steps = self.plan(item(body, ["needs-evidence", "P2", "correctness"]), comments=[old])
+        steps = self.plan(item(body, ["needs-evidence", "P2", "fix"]), comments=[old])
         self.assertEqual((steps["add"], steps["remove"]), ([], ["needs-evidence"]))
         self.assertEqual(steps["comment_id"], 9)
         self.assertIn("checks pass", steps["comment"])
@@ -423,20 +423,20 @@ class PlanTests(unittest.TestCase):
             triage.main(["--repo", "o/r"])
 
     def test_proposed_labels_fill_only_empty_kinds(self):
-        body = "Cannot run LayerFS\n\n```\nx\n```\nProposed labels: P2, correctness, api/sdk, postgresql\n"
-        self.assertEqual(self.plan(item(body))["add"], ["P2", "api/sdk", "cannot-run", "correctness"])
+        body = "Cannot run LayerFS\n\n```\nx\n```\nProposed labels: P2, fix, api/sdk, postgresql\n"
+        self.assertEqual(self.plan(item(body))["add"], ["P2", "api/sdk", "cannot-run", "fix"])
         corrected = self.plan(item(body, ["P1", "setting", "engine/commit", "cannot-run"]))
         self.assertEqual((corrected["add"], corrected["remove"]), ([], []))
 
     def test_proposed_p0_is_applied_to_a_pr_but_never_an_issue(self):
-        body = "Cannot run LayerFS\n\n```\nx\n```\nProposed labels: P0, correctness\n"
-        self.assertEqual(self.plan(item(body))["add"], ["cannot-run", "correctness"])
-        self.assertTrue(triage.from_proposal("Proposed labels: P0, correctness\n", EXISTING, set(), True) >= {"P0"})
+        body = "Cannot run LayerFS\n\n```\nx\n```\nProposed labels: P0, fix\n"
+        self.assertEqual(self.plan(item(body))["add"], ["cannot-run", "fix"])
+        self.assertTrue(triage.from_proposal("Proposed labels: P0, fix\n", EXISTING, set(), True) >= {"P0"})
 
     def test_unknown_proposed_names_are_skipped_and_reported(self):
-        body = "Cannot run LayerFS\n\n```\nx\n```\nProposed labels: correctness, api, build\n"
+        body = "Cannot run LayerFS\n\n```\nx\n```\nProposed labels: fix, api, build\n"
         steps = self.plan(item(body))
-        self.assertEqual(steps["add"], ["cannot-run", "correctness", "needs-evidence"])
+        self.assertEqual(steps["add"], ["cannot-run", "fix", "needs-evidence"])
         self.assertIn("proposed label `api` is not a label of this repository", steps["problems"])
 
 
@@ -848,7 +848,7 @@ class MisshapenBlockTests(unittest.TestCase):
             "a kind that is an object": dict(made, kind={}),
         }
         for name, shape in broken.items():
-            body = raw_block(shape) + "\nProposed labels: P2, correctness\n"
+            body = raw_block(shape) + "\nProposed labels: P2, fix\n"
             with self.subTest(name):
                 route, _, problems = evidence.judge_issue(body, REPO, 7, EXISTING)
                 self.assertIsNone(route)

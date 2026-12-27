@@ -22,7 +22,7 @@ Change: git -C <dir> diff <base commit> <head commit>
 LayerFS: project <project>, Branch <task>-pub; to run things, fork a new Branch review-<n>, review-<n>-2, …
 Caller: <a caller of its own>; tag: gh:<repo>:<n>
 Builds, for a benchmark: <scratch>/main and <scratch>/change
-Type: {<type>}
+Type: <type>
 Draft body, to read last: <path>
 ```
 

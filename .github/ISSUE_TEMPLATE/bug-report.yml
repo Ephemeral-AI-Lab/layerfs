@@ -1,8 +1,8 @@
 name: Bug report
 description: Report something LayerFS does wrong, with evidence made inside LayerFS.
-title: "{correctness} "
+title: "fix(area): "
 labels:
-  - correctness
+  - fix
 body:
   - type: markdown
     attributes:
@@ -57,7 +57,7 @@ body:
     id: labels
     attributes:
       label: Proposed labels
-      description: One priority (P0–P3), the type `correctness`, then topics, from the label table in docs/policy/code-review.md. A triager sets the real labels.
-      placeholder: P2, correctness, engine/workspace
+      description: One priority (P0–P3), the type `fix`, then topics, from the label table in docs/policy/code-review.md. A triager sets the real labels.
+      placeholder: P2, fix, engine/workspace
     validations:
       required: true
