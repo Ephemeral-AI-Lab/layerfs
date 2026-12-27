@@ -1506,6 +1506,148 @@ fn removing_one_name_does_not_hide_competing_hard_link_decisions() {
     fixture.cleanup();
 }
 
+// The file existed before its directory moved. The first unit chooses the
+// moved file, while the second keeps the old directory from the peer.
+fn winning_child_of_a_losing_move(with_lww: bool) {
+    let tag = if with_lww {
+        "f057-move-lww"
+    } else {
+        "f057-move-child"
+    };
+    let fixture = Fixture::new(tag, |source| {
+        fs::create_dir(source.join("old")).unwrap();
+        for path in ["old/f", "inner", "outer"] {
+            fs::write(source.join(path), "base").unwrap();
+        }
+        if with_lww {
+            fs::write(source.join(".lww"), "/new/f\n/old/f\n").unwrap();
+        }
+        4 + usize::from(with_lww)
+    });
+    sides(
+        &fixture,
+        (
+            "l",
+            vec![
+                mv("/old", "/new"),
+                write("/new/f", "selected"),
+                write("/inner", "l"),
+                write("/outer", "l"),
+            ],
+        ),
+        (
+            "r",
+            vec![
+                write("/old/f", "other"),
+                write("/inner", "r"),
+                write("/outer", "r"),
+            ],
+        ),
+    );
+    // The peer's directory time would beat the file in an ordinary
+    // modify/delete decision. Neither ordinary merge nor .lww gets a vote.
+    fixture.workspace_commit("l", &[Change::Mtime("/inner", 2_100_000_000)], 10, || {});
+    fixture.workspace_commit("r", &[Change::Mtime("/outer", 2_100_000_000)], 11, || {});
+    fixture.workspace_commit(
+        "r",
+        &[
+            Change::Mtime("/", 2_050_000_000),
+            Change::Mtime("/old", 2_050_000_000),
+        ],
+        12,
+        || {},
+    );
+    let rules = SdkValue::List(vec![
+        group("inner", &["/old/f", "/new/f", "/inner"]),
+        group("outer", &["/old", "/new", "/outer"]),
+    ]);
+    for (name, branch, with, child, parent) in [
+        ("lr", "l", "r", "ours", "theirs"),
+        ("rl", "r", "l", "theirs", "ours"),
+    ] {
+        let reply = fixture.call(
+            "branch.merge",
+            vec![
+                ("branch", text(branch)),
+                ("with", text(with)),
+                ("name", text(name)),
+                ("units", rules.clone()),
+            ],
+        );
+        assert_eq!(units_of(&reply)[0].get_text("kept"), Some(child));
+        assert_eq!(units_of(&reply)[1].get_text("kept"), Some(parent));
+        assert_eq!(read(&fixture, name, "/new/f").as_deref(), Some("selected"));
+        let tree = view(&fixture, reply.get_text("root").unwrap());
+        assert!(under(&tree, "/old/f").is_empty(), "{tree:?}");
+        assert_eq!(under(&tree, "/old").len(), 1, "{tree:?}");
+        assert_eq!(reply.get("lww"), Some(&SdkValue::List(Vec::new())));
+    }
+    fixture.cleanup();
+}
+
+#[test]
+fn a_winning_child_survives_its_parents_losing_move() {
+    winning_child_of_a_losing_move(false);
+}
+
+#[test]
+fn lww_cannot_delete_a_winning_child_of_a_losing_move() {
+    winning_child_of_a_losing_move(true);
+}
+
+#[test]
+fn a_winning_move_keeps_an_unchanged_file_the_peer_deleted() {
+    let fixture = seeded("f057-move-unchanged");
+    sides(
+        &fixture,
+        (
+            "l",
+            vec![
+                mv("/src", "/dst"),
+                rm("/dst/t"),
+                write("/outer", "l"),
+                write("/inner", "l"),
+            ],
+        ),
+        (
+            "r",
+            vec![
+                rm("/src/s"),
+                write("/src/t", "edited"),
+                write("/outer", "r"),
+                write("/inner", "r"),
+            ],
+        ),
+    );
+    fixture.apply("l", vec![write("/outer", "latest")]);
+    let rules = SdkValue::List(vec![
+        group("inner", &["/src/t", "/dst/t", "/inner"]),
+        group("outer", &["/src", "/dst", "/outer"]),
+    ]);
+    for (name, branch, with, child, parent) in [
+        ("lr", "l", "r", "theirs", "ours"),
+        ("rl", "r", "l", "ours", "theirs"),
+    ] {
+        let reply = fixture.call(
+            "branch.merge",
+            vec![
+                ("branch", text(branch)),
+                ("with", text(with)),
+                ("name", text(name)),
+                ("units", rules.clone()),
+            ],
+        );
+        assert_eq!(units_of(&reply)[0].get_text("kept"), Some(child));
+        assert_eq!(units_of(&reply)[1].get_text("kept"), Some(parent));
+        assert_eq!(read(&fixture, name, "/dst/s").as_deref(), Some("1\n2\n3\n"));
+        assert_eq!(read(&fixture, name, "/src/t").as_deref(), Some("edited"));
+        let tree = view(&fixture, reply.get_text("root").unwrap());
+        assert_eq!(under(&tree, "/src").len(), 2, "{tree:?}");
+        assert_eq!(under(&tree, "/dst").len(), 2, "{tree:?}");
+    }
+    fixture.cleanup();
+}
+
 #[test]
 fn a_move_winning_the_only_unit_keeps_its_destination() {
     for occupied in [true, false] {

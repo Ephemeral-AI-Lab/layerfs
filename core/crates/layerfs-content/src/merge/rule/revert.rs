@@ -441,10 +441,25 @@ pub fn revert_units_with_peer(
             }
             continue;
         };
-        let removed = b.is_some()
+        let absent = b.is_some()
             && peer.root != input.side
             && (s.is_none() || !is_directory(*b))
             && revert.resolver.entry(PEER, path)?.is_none();
+        // A move also vacates the old name. Undo a losing edit or deletion
+        // in place so it cannot follow the winning directory to its new path.
+        // Never reset a serial still bound elsewhere on the losing side.
+        let moved = if let Some(base) =
+            b.filter(|_| absent && !linked && !is_directory(*b) && (s.is_none() || !relinked))
+        {
+            revert
+                .resolver
+                .value(PEER, base.serial)?
+                .is_some_and(|file| file.namespace_ref_count == 1)
+                && (s.is_some() || revert.resolver.value(SIDE, base.serial)?.is_none())
+        } else {
+            false
+        };
+        let removed = absent && !moved;
         if removed && s.is_none() {
             // Both sides removed this name. Restoring it can overwrite
             // the retained value of a serial now bound at another name.
