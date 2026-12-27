@@ -55,9 +55,7 @@ mod held {
         postgresql: &PgSelection,
         within: Option<Duration>,
     ) -> Result<Option<PostgresHandles>> {
-        let url = postgresql.url()?;
         let schema = postgresql.schema()?;
-        let sync = postgresql.setting()?;
         // the server is reached first, as a reach check needs; a
         // record without a full identity is refused after, unless its
         // binding already differs (the cursor key pages nothing here)
@@ -65,8 +63,7 @@ mod held {
         let cursor = identity
             .as_ref()
             .map_or([1; 32], |identity| identity.cursor_key);
-        let mut selection = crate::backend::postgresql::open::selection(url, &schema, &sync)
-            .with_check(PostgresCheck::Light);
+        let mut selection = postgresql.persistence()?.with_check(PostgresCheck::Light);
         selection.closes_after = within;
         let (binding, handles) =
             PostgresHandles::attach_read_only(&selection, cursor).map_err(|error| {

@@ -42,6 +42,82 @@ impl PostgresStorage {
             .load(std::sync::atomic::Ordering::SeqCst)
             != 0
     }
+    // A real read transaction pins the catalog until the remote GET ends.
+    // The swap's ACCESS EXCLUSIVE lock conflicts with that reader.
+    fn pack_read<T>(
+        &self,
+        call: impl FnOnce(&Transaction<'_>) -> Result<T, PersistenceError>,
+    ) -> Result<T, PersistenceError> {
+        if self.session.settings.blobs.is_some() {
+            self.session.run(false, call)
+        } else {
+            self.session.read_immutable(call)
+        }
+    }
+    fn hybrid_groups(
+        &self,
+        reads: &[GroupRead],
+        classified: bool,
+    ) -> Result<Vec<Result<GroupReadAnswer, PersistenceError>>, PersistenceError> {
+        use layerfs_storage::location::PackDomain;
+        let store = self
+            .session
+            .settings
+            .blobs
+            .as_ref()
+            .ok_or(PersistenceError::Malformed)?;
+        let mut out = Vec::with_capacity(reads.len());
+        // Keep adjacent inline reads on their existing batched path.
+        for run in reads.chunk_by(|a, b| a.pack.domain == b.pack.domain) {
+            if run[0].pack.domain == PackDomain::Metadata {
+                if classified {
+                    let mut rows = Vec::new();
+                    self.read_groups_classified(run, &mut rows)?;
+                    out.extend(rows)
+                } else {
+                    let mut rows = Vec::new();
+                    self.read_groups(run, &mut rows)?;
+                    out.extend(rows.into_iter().map(Ok));
+                }
+                continue;
+            }
+            self.pack_read(|tx| {
+                let ids: Vec<_> = run.iter().map(|r| r.pack.pack_id).collect();
+                let sql = format!(
+                    "SELECT pack_id,domain,digest,length FROM {}.pack WHERE pack_id=ANY($1::bigint[])",
+                    tx.schema
+                );
+                let mut found = std::collections::HashMap::new();
+                for row in tx.typed(&sql, &[&ids], 8 * ids.len() as u64)? {
+                    let row = super::super::session::rows::record_first(&row, 4)?;
+                    let id = row.get::<i64>(0)?;
+                    let digest: Vec<u8> = row.get(2)?;
+                    let info = crate::backend::seam::pack_info(id,row.get(1)?,&digest,row.get(3)?);
+                    found.insert(id,info);
+                }
+                for r in run {
+                    let answer = match found.get(&r.pack.pack_id) {
+                        None => Err(PersistenceError::Missing),
+                        Some(Ok(info)) if info == &r.pack => store.group(r,classified),
+                        _ => Err(PersistenceError::Malformed),
+                    };
+                    match answer {
+                        Ok(_) => out.push(answer),
+                        Err(PersistenceError::Missing | PersistenceError::Malformed) if classified => out.push(answer),
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(out)
+    }
+    fn has_payload(&self, reads: &[GroupRead]) -> bool {
+        self.session.settings.blobs.is_some()
+            && reads
+                .iter()
+                .any(|r| r.pack.domain == layerfs_storage::location::PackDomain::Payload)
+    }
     fn locate_root_packs(
         &self,
         roots: &[ObjectId],
@@ -66,6 +142,23 @@ impl PostgresStorage {
         })
     }
 
+    /// Conditional payload uploads attempted by this session and its peers.
+    pub fn external_puts(&self) -> u64 {
+        self.session
+            .settings
+            .blobs
+            .as_ref()
+            .map_or(0, |b| b.puts.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Number of external payload reads attempted by this session.
+    pub fn external_reads(&self) -> u64 {
+        self.session
+            .settings
+            .blobs
+            .as_ref()
+            .map_or(0, |b| b.reads.load(std::sync::atomic::Ordering::Relaxed))
+    }
     /// Counters of this session's attempted work, read without a query.
     pub fn diagnostics(&self) -> Result<SqlWork, PersistenceError> {
         self.session.diagnostics().map_err(Into::into)
@@ -153,6 +246,7 @@ impl PostgresStorage {
             && super::super::schema::serves_within(
                 &mut state.client,
                 (schema, &self.binding),
+                self.session.settings.blobs.as_ref(),
                 crate::READER_CHECK_TIMEOUT,
                 first,
                 |checked| checked.incarnation == opened && Some(&checked.policy) == policy,
@@ -275,6 +369,12 @@ impl PackPersistence for PostgresStorage {
         out: &mut Vec<GroupReadAnswer>,
     ) -> Result<(), PersistenceError> {
         out.clear();
+        if self.has_payload(reads) {
+            for answer in self.hybrid_groups(reads, false)? {
+                out.push(answer?);
+            }
+            return Ok(());
+        }
         let mut rest = reads;
         while !rest.is_empty() {
             let mut bytes = 0;
@@ -339,6 +439,10 @@ impl PackPersistence for PostgresStorage {
                 .filter(|bytes| *bytes <= layerfs_storage::policy::GROUP_READ_BYTES)
                 .ok_or(PersistenceError::Malformed)?;
         }
+        if self.has_payload(reads) {
+            *out = self.hybrid_groups(reads, true)?;
+            return Ok(());
+        }
         let requests = reads
             .iter()
             .map(|read| {
@@ -373,24 +477,21 @@ impl PackPersistence for PostgresStorage {
         out: &mut Vec<PersistedPack>,
     ) -> Result<(), PersistenceError> {
         out.clear();
-        self.session
-            .read_immutable(|tx| crate::storage::objects::read(tx, ids, out))
+        self.pack_read(|tx| crate::storage::objects::read(tx, ids, out))
     }
     fn read_pack_selection(
         &self,
         id: i64,
         plan: &mut dyn PackReadPlan,
     ) -> Result<PersistedPackRead, PersistenceError> {
-        self.session
-            .read_immutable(|tx| super::read::selection(tx, id, plan))
+        self.pack_read(|tx| super::read::selection(tx, id, plan))
     }
     fn read_scoped_pack(
         &self,
         id: i64,
         plan: &mut dyn PackReadPlan,
     ) -> Result<AcquiredPackRead, PersistenceError> {
-        self.session
-            .read_immutable(|tx| super::read::scoped(tx, id, plan))
+        self.pack_read(|tx| super::read::scoped(tx, id, plan))
     }
     fn inode_values(
         &self,
@@ -502,6 +603,9 @@ impl PackPersistence for PostgresStorage {
         // by binary COPY with no conflict to meet; locations use schema 7's
         // `UNIQUE (object_id)` with `ON CONFLICT DO NOTHING`. Both commit
         // atomically in one `Mode::Admit` transaction.
+        if let Some(store) = &self.session.settings.blobs {
+            store.stage(batch, held)?;
+        }
         let mode = if held { Mode::Write } else { Mode::Admit };
         self.session.run_as::<_, PersistenceError>(mode, |tx| {
             if !batch.packs.is_empty() {
@@ -514,7 +618,12 @@ impl PackPersistence for PostgresStorage {
     fn publish_captured(&self, batch: &Publication) -> Result<Published, PersistenceError> {
         publication::validate(batch, self.publication_bytes())?;
         match super::publish_flight::eligible(&self.session, batch)? {
-            true => super::publish_flight::run(&self.session, batch).map_err(Into::into),
+            true => {
+                if let Some(store) = &self.session.settings.blobs {
+                    store.stage(batch, false)?;
+                }
+                super::publish_flight::run(&self.session, batch).map_err(Into::into)
+            }
             false => self.publish(batch),
         }
     }
@@ -544,6 +653,13 @@ impl PackPersistence for PostgresStorage {
         publication::validate(batch, self.publication_bytes())?;
         match super::publish_flight::eligible_ordered(&self.session)? {
             true => {
+                let after = if let Some(store) = &self.session.settings.blobs {
+                    layerfs_storage::port::previous_committed(after)?;
+                    store.stage(batch, false)?;
+                    None
+                } else {
+                    after
+                };
                 super::publish_flight::run_ordered(&self.session, batch, after).map_err(Into::into)
             }
             false => {
@@ -556,7 +672,12 @@ impl PackPersistence for PostgresStorage {
     fn publish_captured_tail(&self, batch: &Publication) -> Result<Published, PersistenceError> {
         publication::validate(batch, self.publication_bytes())?;
         match super::publish_flight::eligible(&self.session, batch)? {
-            true => super::publish_flight::run_tail(&self.session, batch).map_err(Into::into),
+            true => {
+                if let Some(store) = &self.session.settings.blobs {
+                    store.stage(batch, false)?;
+                }
+                super::publish_flight::run_tail(&self.session, batch).map_err(Into::into)
+            }
             false => self.publish(batch),
         }
     }

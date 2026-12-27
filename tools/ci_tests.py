@@ -168,7 +168,7 @@ FEATURED = {
 
 def metadata():
     out = subprocess.run(
-        ["cargo", "+1.85.1", "metadata", "--manifest-path", str(MANIFEST), "--no-deps", "--format-version", "1"],
+        ["cargo", "+1.95.0", "metadata", "--manifest-path", str(MANIFEST), "--no-deps", "--format-version", "1"],
         check=True,
         capture_output=True,
         text=True,

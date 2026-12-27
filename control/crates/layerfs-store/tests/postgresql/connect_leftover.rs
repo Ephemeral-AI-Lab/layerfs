@@ -66,6 +66,7 @@ impl Fixture {
     fn connect(&self) -> Result<SdkValue, SdkRefusal> {
         let login = server::login(&self.url);
         let request = StoreConnect {
+            blob_config: None,
             store: StoreName::parse("pg").unwrap(),
             url: login.address,
             user: Some(login.user),
@@ -173,6 +174,7 @@ fn only_a_changed_address_or_login_gives_a_new_dial_revision() {
     let address = server::login(&fixture.url).address;
     let again = |url: &str, synchronous_commit: Option<&str>| {
         let request = StoreConnect {
+            blob_config: None,
             store: StoreName::parse("pg").unwrap(),
             url: url.to_owned(),
             user: None,
@@ -198,6 +200,7 @@ fn only_a_changed_address_or_login_gives_a_new_dial_revision() {
     // one that repeats what it read is saved over others saved meanwhile:
     // daemons may have been started with theirs
     let request = StoreConnect {
+        blob_config: None,
         store: StoreName::parse("pg").unwrap(),
         url: address.clone(),
         user: None,
@@ -230,6 +233,7 @@ fn a_changed_password_alone_gives_a_new_dial_revision() {
     };
     let connect = |password: Option<&str>| {
         let request = StoreConnect {
+            blob_config: None,
             store: StoreName::parse("pg").unwrap(),
             url: server::login(&fixture.url).address,
             user: Some(role.clone()),

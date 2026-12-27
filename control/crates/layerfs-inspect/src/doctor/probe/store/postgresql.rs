@@ -51,6 +51,17 @@ pub(super) fn probe(probe: &Probe<'_>, record: &StoreRecord, identity: &Identity
     if let Some(verdict) = fold(probe.home, record, &seen, probe.expired()) {
         return verdict;
     }
+    if probe.options.full && record.text("blob_namespace").is_some() {
+        if let Err(error) =
+            layerfs_store::backend::postgresql::diagnostic::verify_payloads(record, probe.deadline)
+        {
+            if probe.expired() {
+                return Verdict::unchecked(Reason::Timeout, Some(CONNECTION));
+            }
+            return Verdict::found(Status::Error,if error.code=="Integrity"{FORMAT}else{CONNECTION},error.message)
+                .no_fix("check object storage access and restore missing or damaged packs from a matching backup");
+        }
+    }
     here(probe, record);
     let mut findings = Findings::default();
     match findings.see(mount_holders::postgresql(probe, record)) {

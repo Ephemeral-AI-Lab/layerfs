@@ -107,10 +107,16 @@ impl DaemonSetup {
             out.put(&idle.after_ms.to_be_bytes())?;
             out.blob(idle.guard.as_bytes())?;
         }
+        if out.0.len() > 8192 {
+            return Err(ControlError("daemon setup exceeds 8192 bytes"));
+        }
         Ok(out.0)
     }
     /// Decodes exactly one config without fallback or profile selection.
     pub fn decode(bytes: &[u8]) -> Result<Self, ControlError> {
+        if bytes.len() > 8192 {
+            return Err(ControlError("daemon setup exceeds 8192 bytes"));
+        }
         let mut input = Reader::new(bytes, MAGIC)?;
         let listen = input.text(128)?;
         let overlay = input.text(4096)?;

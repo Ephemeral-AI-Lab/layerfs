@@ -74,6 +74,27 @@ impl HistoryStatements for Transaction<'_> {
 }
 
 impl Mechanics for Transaction<'_> {
+    fn indexed_edges(
+        &self,
+        wave: &[ObjectLocation],
+    ) -> Result<Vec<(ObjectId, layerfs_storage::encoding::delta::read::ChainEdge)>, BackendError>
+    {
+        if self.blobs.is_none() {
+            return Ok(Vec::new());
+        }
+        super::blob_index::edges(self, wave)
+    }
+    fn indexed_directories(
+        &self,
+        pack: i64,
+        groups: &[layerfs_storage::pack::layout::GroupView],
+    ) -> Result<Option<Vec<layerfs_storage::encoding::delta::edge::RecordDirectory>>, BackendError>
+    {
+        if self.blobs.is_none() {
+            return Ok(None);
+        }
+        super::blob_index::directories(self, pack, groups)
+    }
     fn policy(&self) -> Result<StoragePolicy, PersistenceError> {
         metadata::policy::policy(self)
     }

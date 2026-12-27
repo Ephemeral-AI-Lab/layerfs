@@ -161,7 +161,10 @@ pub(crate) fn create_scratch(
     }
     stage(session, |tx| {
         tx.batch(&format!("CREATE SCHEMA {scratch}"))?;
-        for table in ["pack", "object_location"] {
+        for table in ["pack", "object_location"]
+            .into_iter()
+            .chain(tx.blobs.map(|_| "object_delta_base"))
+        {
             let (tablespace, options) = table_storage(tx, schema, table)?;
             let mut sql = format!(
                 "CREATE TABLE {scratch}.{table} (LIKE {schema}.{table} INCLUDING STORAGE INCLUDING COMPRESSION INCLUDING CONSTRAINTS)"
@@ -348,6 +351,7 @@ pub(crate) fn build(
         ))?;
         Ok(())
     })?;
+    super::retirement::prepare(session, scratch, &request.op_id)?;
     let repacked = super::repack::repack_scratch_packs(session, schema, scratch)?;
     verify_ancestors(session, schema, scratch)?;
     stage(session, |tx| {
@@ -362,8 +366,12 @@ pub(crate) fn build(
     // Store-schema function and run in the swap instead).
     let failures = stage(session, |tx| {
         tx.batch(&format!("SET LOCAL search_path TO {scratch}, pg_catalog"))?;
-        check_table_objects(tx, &["pack", "object_location"], &["C", "I"])
-            .map_err(HistoryError::from)
+        let tables: &[&str] = if tx.blobs.is_some() {
+            &["pack", "object_location", "object_delta_base"]
+        } else {
+            &["pack", "object_location"]
+        };
+        check_table_objects(tx, tables, &["C", "I"]).map_err(HistoryError::from)
     })?;
     if !failures.is_empty() {
         return Err(HistoryError::Integrity("compaction scratch contract"));

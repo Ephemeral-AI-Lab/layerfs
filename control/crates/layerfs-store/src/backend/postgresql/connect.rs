@@ -32,13 +32,28 @@ pub const SCHEMA: &str = "layerfs";
 
 /// What a call on Store `record` dials: its URL with its login.
 pub fn selection(record: &StoreRecord) -> Result<PgSelection> {
-    Ok(selection_at(record, url(record)?))
+    saved_selection(record, url(record)?)
+}
+
+pub(crate) fn saved_selection(record: &StoreRecord, url: String) -> Result<PgSelection> {
+    let mut chosen = selection_at(record, url);
+    if record.text("blob_namespace").is_some() {
+        let mut login = login::saved(record)?;
+        chosen.blob_config = Some(login.blob_config.take().ok_or_else(|| {
+            refused(
+                "InvalidInput",
+                "Hybrid Store requires a saved blob configuration",
+            )
+        })?);
+    }
+    Ok(chosen)
 }
 
 /// [`selection`] dialling `url`, the record's address with a login in it.
 pub fn selection_at(record: &StoreRecord, url: String) -> PgSelection {
     PgSelection {
         url: Some(url),
+        blob_config: None,
         schema: Some(SCHEMA.to_owned()),
         synchronous_commit: Some(
             record
@@ -53,6 +68,8 @@ pub fn selection_at(record: &StoreRecord, url: String) -> PgSelection {
 /// No `Debug`: it holds the password.
 #[derive(Clone)]
 pub struct StoreConnect {
+    /// Private object-store configuration, including the bucket URL.
+    pub blob_config: Option<String>,
     /// The Store's name.
     pub store: StoreName,
     /// The database's URL, an address alone: no user, no password.
@@ -250,7 +267,12 @@ pub fn connect(home_dir: &Path, request: &StoreConnect) -> Outcome {
         return Err(refused("Exists", format!("a Store named {name} exists")));
     }
     let record = StoreRecord::connected(name, given_url, user, SCHEMA, sync).in_home(home_dir);
-    let probe = selection_at(&record, with_login(given_url, user, password)?);
+    let mut probe = selection_at(&record, with_login(given_url, user, password)?);
+    probe.blob_config = request.blob_config.clone();
+    let record = match probe.persistence()?.blobs {
+        Some(c) => record.with("blob_namespace", SdkValue::text(c.namespace())),
+        None => record,
+    };
     let checked = check::first(&probe);
     if request.dry_run {
         let here = match checked {
@@ -321,7 +343,7 @@ pub fn connect(home_dir: &Path, request: &StoreConnect) -> Outcome {
     )?;
     disk::private_dir(&directory)?;
     // the password first: a login revision is never visible without it
-    login::save(home_dir, name, password)?;
+    login::save_with_blobs(home_dir, name, password, request.blob_config.as_deref())?;
     if let Err(mut refusal) = record.write(home_dir) {
         // a forget that fails is said: the home then holds a password for
         // a Store it has no record of, which the next connect replaces
@@ -469,7 +491,8 @@ fn update(home_dir: &Path, request: &StoreConnect) -> Result<Update> {
     if let Some(sync) = &request.synchronous_commit {
         synchronous_commit(sync)?;
     }
-    let redials = record.text("url") != Some(request.url.as_str())
+    let redials = request.blob_config.is_some()
+        || record.text("url") != Some(request.url.as_str())
         || record.text("user") != Some(user.as_str())
         || saved.as_ref().map(login::Saved::password) != Some(password.as_str());
     let trial = changed(record.clone(), request, &user);
@@ -477,6 +500,16 @@ fn update(home_dir: &Path, request: &StoreConnect) -> Result<Update> {
     layerfs_home::secret::wipe::text(password);
     let dial = dial?;
     let mut probe = selection_at(&trial, dial.clone());
+    probe.blob_config = request
+        .blob_config
+        .clone()
+        .or_else(|| saved.as_ref()?.blob_config.clone());
+    if probe.persistence()?.blobs.as_ref().map(|b| b.namespace()) != record.text("blob_namespace") {
+        return Err(refused(
+            "InvalidInput",
+            "Hybrid Store namespace or mode mismatch",
+        ));
+    }
     let here = super::check::same_store(&trial, &probe).map_err(|refusal| SdkRefusal {
         message: format!("PostgreSQL Store {name}: {}", refusal.message),
         ..refusal
@@ -579,9 +612,19 @@ impl Update {
         // the password first: a login revision is never visible without it;
         // a record that cannot be written puts the login it replaced back
         let mut before = None;
-        if let Some(password) = &self.new_password {
+        if self.new_password.is_some() || request.blob_config.is_some() {
+            let old = login::read(home_dir, name)?;
+            let password = self
+                .new_password
+                .as_deref()
+                .or_else(|| old.as_ref().map(login::Saved::password))
+                .ok_or_else(|| refused("InvalidInput", "missing PostgreSQL login"))?;
+            let config = request
+                .blob_config
+                .as_deref()
+                .or_else(|| old.as_ref()?.blob_config.as_deref());
             let kept = login::kept(home_dir, name)?;
-            if let Err(refusal) = login::save(home_dir, name, password) {
+            if let Err(refusal) = login::save_with_blobs(home_dir, name, password, config) {
                 if let Some(kept) = kept {
                     layerfs_home::secret::wipe::value(kept);
                 }
@@ -733,5 +776,5 @@ pub fn dialled(
         let _ = (home, machine);
         None
     };
-    Ok(Ok((selection_at(record, url), hint)))
+    Ok(Ok((saved_selection(record, url)?, hint)))
 }

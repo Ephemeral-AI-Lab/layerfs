@@ -125,6 +125,12 @@ pub(crate) fn evidence(url: &str, schema: &str) -> Result<FormatEvidence, Upgrad
         4 => step::variant_4(&checked).map(|(variant, ..)| variant.to_owned()),
         5 => step::variant_5(&checked).map(|(variant, ..)| variant.to_owned()),
         6 => step::variant_6(&checked).map(|(variant, ..)| variant.to_owned()),
+        POSTGRESQL_LATEST
+            if checked.source_sha256
+                == frozen::sha256_hex(&super::super::schema::hybrid_source()) =>
+        {
+            Some("hybrid-v1".to_owned())
+        }
         7 => step::variant_7(&checked).map(|(variant, ..)| variant.to_owned()),
         _ => None,
     };

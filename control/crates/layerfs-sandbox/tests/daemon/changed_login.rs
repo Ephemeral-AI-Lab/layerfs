@@ -77,6 +77,7 @@ fn setup(url: &str) -> DaemonSetup {
             serial_low_water: 0,
         },
         store: DaemonStore::Postgres {
+            blob_config: None,
             url: url.to_owned(),
             schema: "layerfs".to_owned(),
             synchronous_commit: "on".to_owned(),

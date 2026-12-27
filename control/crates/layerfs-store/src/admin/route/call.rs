@@ -197,10 +197,10 @@ fn postgresql(
         project: Some(target.project.clone()),
         store_path: Some(key.display().to_string()),
         store_record: Some(record.to_record().clone()),
-        postgresql: Some(PgSelection {
-            url: Some(url),
-            ..PgSelection::default()
-        }),
+        postgresql: Some(crate::backend::postgresql::connect::saved_selection(
+            &target.record,
+            url,
+        )?),
     };
     cache::run(
         method,

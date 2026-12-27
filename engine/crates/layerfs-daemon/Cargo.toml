@@ -56,6 +56,7 @@ name = "idle_memory"
 path = "tests/standalone/idle_memory.rs"
 
 [features]
+default = ["layerfs-persistence/hybrid"]
 # Test-only fault switches for daemon Activity custody and reclaim panic
 # recovery tests (#214). Never a default feature; only forwards
 # layerfs-store-service/daemon-fault, as the boundary guard checks.

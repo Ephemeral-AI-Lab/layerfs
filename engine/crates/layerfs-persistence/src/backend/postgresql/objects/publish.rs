@@ -41,6 +41,33 @@ pub(crate) const COPY: &str =
 /// Every pack body of a plain publication, by binary COPY.
 pub(crate) fn packs(tx: &Transaction<'_>, packs: &[PublishedPack]) -> Result<(), BackendError> {
     let directories = packs.iter().map(directory).collect::<Result<Vec<_>, _>>()?;
+    if tx.blobs.is_some() {
+        let indexes = packs
+            .iter()
+            .map(|p| super::super::blob_index::encode(p.body()))
+            .collect::<Result<Vec<_>, _>>()?;
+        tx.copy_in(
+            "COPY pack (pack_id,domain,digest,length,body,directory,record_index) FROM STDIN (FORMAT binary)",
+            &[Type::INT8,Type::INT8,Type::BYTEA,Type::INT8,Type::BYTEA,Type::BYTEA,Type::BYTEA],
+            |writer| {
+                for ((pack,dir),index) in packs.iter().zip(&directories).zip(&indexes) {
+                    let info = pack.info();
+                    let payload = info.domain == PackDomain::Payload;
+                    writer.write(&[
+                        &info.pack_id,
+                        &i64::from(payload),
+                        &info.key.as_bytes().as_slice(),
+                        &(info.length as i64),
+                        &(!payload).then_some(pack.body().as_slice()),
+                        dir,
+                        index,
+                    ])?;
+                }
+                Ok(())
+            },
+        )?;
+        return Ok(());
+    }
     tx.copy_in(
         COPY,
         &[
@@ -114,6 +141,24 @@ fn directory(pack: &PublishedPack) -> Result<&[u8], BackendError> {
 /// could read a record on it. Only a row whose own base gives it a NULL list
 /// is looked at, one probe of the unique id key each, so a batch whose lists
 /// are all recorded pays none.
+pub(crate) fn rows_sql(
+    sql: &'static str,
+    schema: Option<&str>,
+    hybrid: bool,
+) -> std::borrow::Cow<'static, str> {
+    if !hybrid {
+        return sql.into();
+    }
+    let prefix = schema.map(|s| format!("{s}.")).unwrap_or_default();
+    // Only the winning location owns the edge, including in a deduplication race.
+    let edges = format!(
+        "edges AS (INSERT INTO {prefix}object_delta_base(object_id,base_object_id)
+         SELECT ins.object_id,s.b FROM ins JOIN src s ON s.i=ins.object_id
+         WHERE s.b IS NOT NULL),"
+    );
+    sql.replace("/*hybrid_edges*/", &edges).into()
+}
+
 pub(crate) const ROWS: &str = include_str!("../../../../sql/postgresql/metadata/publish_rows.sql");
 
 /// Where the Save measured each row's base, in three columns; NULL is not
@@ -193,7 +238,7 @@ pub(crate) fn rows(tx: &Transaction<'_>, batch: &Publication) -> Result<Publishe
         + 48;
     let mut inserted = BTreeSet::new();
     for row in tx.typed(
-        ROWS,
+        &rows_sql(ROWS, None, tx.blobs.is_some()),
         &[
             &ids,
             &roles,

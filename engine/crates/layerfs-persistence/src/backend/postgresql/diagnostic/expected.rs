@@ -1,5 +1,26 @@
 //! Normative schema-6 (Commit caller) live-object signatures; generated from the shipped DDL.
 //! PostgreSQL 17 deparse, whitespace normalized; healthy DDL fixtures verify drift.
+#[rustfmt::skip]
+pub(super) const HYBRID:&[(&str,&str,&str,&str)]=&[
+    ("C", "gc_blob_retirement_batch", "gc_blob_retirement_batch_pkey", "PRIMARY KEY (op_id)"),
+    ("C", "gc_blob_retirement_batch", "gc_blob_retirement_batch_state_check", "CHECK (state >= 0 AND state <= 2)"),
+    ("C", "gc_blob_retirement_item", "gc_blob_retirement_item_digest_check", "CHECK (octet_length(digest) = 32)"),
+    ("C", "gc_blob_retirement_item", "gc_blob_retirement_item_op_id_fkey", "FOREIGN KEY (op_id) REFERENCES gc_blob_retirement_batch(op_id) ON DELETE CASCADE"),
+    ("C", "gc_blob_retirement_item", "gc_blob_retirement_item_pkey", "PRIMARY KEY (op_id, pack_id, digest)"),
+    ("C", "object_delta_base", "object_delta_base_base_object_id_check", "CHECK (octet_length(base_object_id) = 32)"),
+    ("C", "object_delta_base", "object_delta_base_object_id_fkey", "FOREIGN KEY (object_id) REFERENCES object_location(object_id) ON DELETE CASCADE"),
+    ("C", "object_delta_base", "object_delta_base_pkey", "PRIMARY KEY (object_id)"),
+    ("C", "pack", "pack_domain_body", "CHECK ((domain = 1) = (body IS NULL) AND (domain = 1) = (record_index IS NOT NULL))"),
+    ("C", "store_policy", "store_policy_blob_retention_seconds_check", "CHECK (blob_retention_seconds >= '-1'::integer)"),
+    ("C", "store_policy", "store_policy_storage_mode_check", "CHECK (storage_mode = 1)"),
+    ("C", "store_policy", "store_policy_store_instance_id_check", "CHECK (octet_length(store_instance_id) = 16)"),
+    ("I", "gc_blob_retirement_batch", "gc_blob_retirement_batch_pkey", "CREATE UNIQUE INDEX gc_blob_retirement_batch_pkey ON gc_blob_retirement_batch USING btree (op_id)"),
+    ("I", "gc_blob_retirement_item", "gc_blob_retirement_item_pkey", "CREATE UNIQUE INDEX gc_blob_retirement_item_pkey ON gc_blob_retirement_item USING btree (op_id, pack_id, digest)"),
+    ("I", "object_delta_base", "object_delta_base_pkey", "CREATE UNIQUE INDEX object_delta_base_pkey ON object_delta_base USING btree (object_id)"),
+    ("T", "store_policy", "immutable_blob_policy", "CREATE TRIGGER immutable_blob_policy BEFORE DELETE OR UPDATE OF storage_mode, blob_namespace, store_instance_id, blob_retention_seconds, clone_guard ON store_policy FOR EACH ROW EXECUTE FUNCTION pack_immutable()"),
+];
+
+#[rustfmt::skip]
 pub(super) const EXPECTED: &[(&str, &str, &str, &str)] = &[
     ("C", "absorbed", "absorbed_depth_check", "CHECK (depth >= 1)"),
     ("C", "absorbed", "absorbed_height_check", "CHECK (height >= 0)"),
