@@ -444,14 +444,16 @@ login and both steps share the connect limit (5 s, or the URL's
 exit, and the rest of the call reopens neither session. Then the call closes the
 Workspace, without reading the outcome; the answer stays `Unknown`. A file call
 whose bind loses the reply gives up that intent the same way, and so does a
-merge or a `branch.publish` that loses the reply to its own row's registration
-or release (`SharedIntent`): that row refuses every removal in the project. A
-Commit known to be published closes its Workspace without this step.
+merge, a `branch.publish` or a `branch.remove` that loses the reply to its own
+row's registration or release (`gc_admission.rs`). A merge's or publish's row
+refuses every removal in the project; a removal's row refuses every other
+removal of its Branch, and those of the whole project. A Commit known to be
+published closes its Workspace without this step.
 
 **A server that cannot be reached at that moment, falls silent, or refuses or
 loses the one release, leaves the hold.** Nothing is tried again, and the Branch
-counts as mounted (`MountsActive`); a merge's or publish's row keeps refusing
-the project's removals (`Busy`). What ends the hold depends on where the
+counts as mounted (`MountsActive`); the row of a merge, a publish or a removal
+keeps refusing what it refused (`Busy`). What ends the hold depends on where the
 owning process ran (for the CLI the host worker, which ends 60 s after its last
 call; an SDK program itself); a lost bind's hold goes earlier, at the same
 session's next file write or mount:
@@ -466,7 +468,7 @@ Where it stays, an operator who knows that the process has ended runs `store
 repair-mount-holders`: `preview`, `settle --op OP --force` (the holder still
 looks `live`), then `release --op OP`. The cleanup above does not cover the
 last release of a finished write (#1651), the release of a write that failed
-before it published, or a lost reply in `branch.remove` itself (#1669).
+before it published, or a lost reply in `project.init` or `project.delete`.
 
 A mounted
 Workspace's Commit is resolved by its next Commit (`resolve_retained`, [Fused Commit](#fused-commit)): the
@@ -1036,9 +1038,10 @@ the writer before its delete was sent (the reply to a prepare in that
 flight lost, after a full statement cache cleared its statements): the op
 left `held_ops` before the flight, so it is recorded as an orphan directly
 (`writer_reopen_release.rs`). A release whose delete was sent and whose
-outcome is unknown is not an orphan: the row stays, marked uncertain by
-`release_or_mark`, and no reopen deletes it a second time (the documented
-limit below).
+outcome is unknown is not an orphan: no reopen deletes it a second time (the
+documented limit below). The row of a merge, a publish or a removal is given
+up once ([Writer reopen](#writer-reopen)); any other row stays, marked
+uncertain by `release_or_mark`.
 
 `postgresql_gc_sessions` pins the counts of one warm mount register and
 release: register 1 round trip since step B (the one message; 6 before it,

@@ -1,7 +1,8 @@
 //! A `branch.merge` or a `branch.publish` holds one row that refuses every
-//! removal in its project. When PostgreSQL's connection is lost while that
-//! row is written or deleted, it goes with the call: a Branch the call never
-//! touched can be removed as soon as it has answered. NOT_RUN without
+//! removal in its project; a `branch.remove` holds one that refuses every
+//! other removal of its Branch, and those of the whole project. When
+//! PostgreSQL's connection is lost while that row is written or deleted, it
+//! goes with the call: the next removal is not refused. NOT_RUN without
 //! `LAYERFS_TEST_POSTGRES_URL`.
 use crate::adversary::{Service, TestStore};
 use crate::fault_proxy::{assert_reached, Fault, FaultProxy};
@@ -24,6 +25,10 @@ fn publish(service: &Service, name: &str) -> Answer {
     service.call("branch.publish", vec![("branch", t(name))])
 }
 
+fn remove(service: &Service, name: &str) -> Answer {
+    service.call("branch.remove", vec![("branch", t(name))])
+}
+
 /// A new Branch `name` of main that writes `path`.
 fn changed(service: &Service, name: &str, path: &str) {
     service
@@ -38,7 +43,19 @@ fn remove_free(service: &Service, name: &str) -> String {
     service
         .call("branch.fork", vec![("name", t(name))])
         .unwrap();
-    code(service.call("branch.remove", vec![("branch", t(name))]))
+    code(remove(service, name))
+}
+
+/// `branch.remove` again: `Ok`, or the refusal's code. Where the Branch is
+/// gone, `gone` and what `project.hide_path` answers.
+fn remove_again(service: &Service, name: &str) -> String {
+    match code(remove(service, name)) {
+        gone if gone == "NoSuchBranch" => {
+            let hidden = service.call("project.hide_path", vec![("path", t("/none"))]);
+            format!("gone, {}", code(hidden))
+        }
+        again => again,
+    }
 }
 
 fn code(answer: Answer) -> String {
@@ -58,8 +75,13 @@ const LOSE_DELETES: &str = "
         RETURN OLD;
     END $$;
     CREATE TRIGGER lose BEFORE DELETE ON gc_intent
-        FOR EACH ROW WHEN (OLD.kind = 'merge')
+        FOR EACH ROW WHEN (OLD.kind = '$KIND')
         EXECUTE FUNCTION lose('$SCHEMA.deletes', $TIMES);";
+
+#[test]
+fn postgresql_a_removal_that_loses_its_connection_does_not_hold_its_branch() {
+    does_not_hold_the_project("removal", remove);
+}
 
 #[test]
 fn postgresql_a_merge_that_loses_its_connection_does_not_hold_the_project() {
@@ -85,12 +107,13 @@ fn does_not_hold_the_project(kind: &str, call: fn(&Service, &str) -> Answer) {
     changed(&direct, "right", "/right");
     let run = |label: &str, fault, times: &str| {
         let lose = LOSE_DELETES
+            .replace("$KIND", if kind == "removal" { kind } else { "merge" })
             .replace("$SCHEMA", &schema)
             .replace("$TIMES", times);
         store.admin().batch_execute(&lose).unwrap();
         let name = format!("{kind}-{label}");
-        if kind == "publish" {
-            changed(&direct, &name, "/published");
+        if kind != "merge" {
+            changed(&direct, &name, "/changed");
         }
         let service = Service::open(&store, store.selection_via(&proxied));
         proxy.arm(fault);
@@ -99,21 +122,29 @@ fn does_not_hold_the_project(kind: &str, call: fn(&Service, &str) -> Answer) {
         service.abandon();
         let deletes = "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM deletes";
         let deletes: i64 = store.admin().query_one(deletes, &[]).unwrap().get(0);
-        let removed = remove_free(&direct, &format!("free-{name}"));
+        let removed = match kind {
+            "removal" => remove_again(&direct, &name),
+            _ => remove_free(&direct, &format!("free-{name}")),
+        };
         ((answer, deletes, removed), window.log)
     };
     let ended =
         |answer: &str, deletes, removed: &str| (answer.to_owned(), deletes, removed.to_owned());
+    // A removal is over before its row is deleted.
+    let (free, held) = match kind {
+        "removal" => ("gone, Ok", "gone, Busy"),
+        _ => ("Ok", "Busy"),
+    };
     let (clean, log) = run("clean", None, "0");
-    assert_eq!(clean, ended("Ok", 1, "Ok"));
+    assert_eq!(clean, ended("Ok", 1, free));
     let kinds: String = log.iter().map(|(_, kind)| *kind).collect();
     let registered = kinds.find("DCCZ").unwrap() as u64 + 3;
     let (lost, faulted) = run("registered", Some((registered, Fault::Drop)), "0");
     assert_reached(&log, &faulted, registered, kind);
     assert_eq!(lost, ended("Unknown", 1, "Ok"), "registered, then deleted");
     let (lost, _) = run("once", None, "1");
-    assert_eq!(lost, ended("Unknown", 2, "Ok"), "the second delete stands");
+    assert_eq!(lost, ended("Unknown", 2, free), "the second delete stands");
     let (lost, _) = run("twice", None, "2");
-    assert_eq!(lost, ended("Unknown", 2, "Busy"), "nothing is tried again");
+    assert_eq!(lost, ended("Unknown", 2, held), "nothing is tried again");
     direct.stop();
 }
