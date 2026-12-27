@@ -10,12 +10,15 @@ mod retired_docker;
 #[path = "../support/root.rs"]
 mod root;
 mod run_root_live;
+mod second_store;
 mod settle;
 mod sweep_points;
 mod workspace_names;
 
 #[path = "../support/env.rs"]
 mod env;
+#[path = "../support/postgres_url.rs"]
+mod postgres_url;
 use env::env_lock;
 
 /// The host daemon of build folder `build` (`LAYERFS_BUILD`): on macOS

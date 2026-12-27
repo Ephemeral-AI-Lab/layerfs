@@ -488,7 +488,7 @@ pub fn commit(
             ("project", SdkValue::text(&host.project)),
             ("commit", SdkValue::text(text)),
         ]);
-        layerfs_store::admin::open::service::call("commit.get", &open, args)
+        layerfs_store::admin::open::service::read("commit.get", &open, args)
     };
     commit_with(
         host,
@@ -500,7 +500,7 @@ pub fn commit(
                     ("project", SdkValue::text(&host.project)),
                     ("name", SdkValue::text(name?)),
                 ]);
-                let listed = layerfs_store::admin::open::service::call("branch.list", &open, args);
+                let listed = layerfs_store::admin::open::service::read("branch.list", &open, args);
                 listed_head(&listed.ok()?, id)
             },
             &mut resolve,

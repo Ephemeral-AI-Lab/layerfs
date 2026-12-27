@@ -138,6 +138,14 @@ A live competing Store operation keeps its intent and the new compaction
 returns `Busy`. The Store's ordinary admission continues to govern
 independent SDK and Sandbox holders.
 
+Within one process a read shares a lease only through `share_claimed`
+(#1666): one more use of a lease a call's checked admission (`claim`) took,
+counted under the lock that counts the lease's uses, so its last holder
+cannot release it in between, with nothing read or written. A lease an
+exclusive operation holds through `hold_locked` is never shared: such a read
+goes through `claim`, whose record check refuses it while that operation
+runs. Each use keeps the lease file until the last one ends.
+
 The worker records maintenance and drain close outcomes in
 `log/worker-close.jsonl`, including the checkpoint result and observed WAL
 presence. Valid WAL may remain while another process holds the Store.

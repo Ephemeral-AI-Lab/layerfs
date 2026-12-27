@@ -513,8 +513,14 @@ fn host_op(
             // Store service (#65): the lease covers this call, and a read
             // (a status's head) runs on the
             // process's one held read session, opened when one is needed;
-            // a mount, exec, Commit, unmount and close open nothing. A create runs
-            // on no Store. A sqlite Store of an older format, which this
+            // a mount, exec, unmount and close open nothing, nor does a
+            // Commit without `--expected`: with it, each of its two reads
+            // takes one read session of its own (`service::read`). The
+            // Workspace call runs on its own Store, which need not be this
+            // one: each such read holds its own use of that Store's lease
+            // (`service::lease_of`), and a sqlite Store this process does
+            // not hold is opened and closed for the read. A create runs on
+            // no Store. A sqlite Store of an older format, which this
             // build does not open, does not stop an unmount ([`opened_for`]):
             // the lease alone covers it then. A close here keeps the
             // refusal, with its forced fix (a worker's close goes on). A

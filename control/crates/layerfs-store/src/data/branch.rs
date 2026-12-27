@@ -374,6 +374,11 @@ pub fn remove(home: &Path, events: &mut Events<'_>, request: &BranchRemove) -> O
 }
 
 /// The newest Commit of `branch`, read in this process; `None` when it has none.
+/// It is read under its own use of the Store's lease
+/// ([`lease_of`](crate::admin::open::service::lease_of)), on the Store's
+/// service when this process holds one, else opened for the read and closed
+/// after (a Workspace on a Sandbox's second Store, whose call holds only the
+/// first).
 pub fn head(
     args: &OpenArgs,
     branch: layerfs_history::BranchId,
@@ -381,19 +386,23 @@ pub fn head(
     if args.postgresql.is_some() {
         return crate::backend::postgresql::reader::head(args, branch);
     }
-    let service = service(args, Route::Direct)?;
-    let page = service
-        .store
-        .published(|history| {
+    let newest = |service: &layerfs_store_service::StoreService| {
+        let page = service.store.published(|history| {
             history.commit_history(&layerfs_history::CommitHistoryRequest {
                 branch,
                 start: None,
                 cursor: None,
                 limit: 1,
             })
-        })
-        .map_err(failed)?;
-    Ok(page.records.first().map(|record| record.id))
+        });
+        let page = page.map_err(failed)?;
+        Ok(page.records.first().map(|record| record.id))
+    };
+    let _lease = crate::admin::open::service::lease_of(args)?;
+    match service(args, Route::Direct) {
+        Ok(service) => newest(&service),
+        Err(_) => with_service(args, |service| newest(service)),
+    }
 }
 
 /// The id of Branch `name` of project `project` in the Store `args` names,
