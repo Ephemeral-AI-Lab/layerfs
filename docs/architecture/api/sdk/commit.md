@@ -162,7 +162,9 @@ Compares `from` to `ref`. Each is read as a Branch name first and, when no
 Branch has that name, as a Commit. Without `--from` the side compared from
 is a Branch's fork point, a Commit's parent, the base of a Branch's first
 Commit, and for `main`'s first publication the empty tree (every path
-`added`); `main`, which has no fork, is compared as its head Commit is.
+`added`). With `--with patch`, that first publication includes the added
+text lines under the same size limits as any later diff. The `main` Branch
+has no fork, so it is compared as its head Commit is.
 `--path P` keeps only `P` and what is under it. A row's short form is
 `{ path, change }` (`added`, `removed`, `modified`, `mtime` when the
 same inode keeps its kind, content and mode and only its modification time

@@ -38,6 +38,33 @@ fn lock(entries: usize, changed: usize) -> String {
 }
 
 #[test]
+fn first_publication_has_patch_lines_against_the_empty_tree() {
+    let source = tempdir("first-patch-src");
+    let home = tempdir("first-patch-home");
+    std::fs::write(source.join("seed.txt"), "seed\n").unwrap();
+    let large = "x".repeat(52 * 1024);
+    std::fs::write(source.join("wide.txt"), &large).unwrap();
+    ok(call(&home, &["store", "create", "s"]));
+    ok(call(
+        &home,
+        &["project", "init", "s/p", source.to_str().unwrap()],
+    ));
+
+    let diff = ["commit", "diff", "s/p", "main", "--with", "patch"];
+    let patch = ok(call(&home, &diff));
+    assert!(patch.contains("+++ b/seed.txt\n"));
+    assert!(patch.contains("\n+seed\n"));
+    assert!(!patch.contains("b/wide.txt"));
+    // The scoped patch has the larger text budget, as on later commits.
+    let scoped = [diff.as_slice(), &["--path", "/wide.txt"]].concat();
+    let patch = ok(call(&home, &scoped));
+    assert!(patch.contains(&format!("\n+{large}\n")));
+
+    std::fs::remove_dir_all(source).unwrap();
+    remove_home(&home);
+}
+
+#[test]
 fn an_empty_list_and_a_missing_patch_say_why() {
     let source = tempdir("history-reads-src");
     let home = tempdir("history-reads-home");

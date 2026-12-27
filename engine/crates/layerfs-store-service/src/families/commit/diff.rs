@@ -113,15 +113,16 @@ fn added(
         return Ok((Vec::new(), SdkValue::Null));
     }
     let mut walk = Walker::after(reader, to, scope, request.cursor.as_deref())?;
-    let (mut items, mut spent, mut budget) = (
-        Vec::new(),
-        0usize,
-        crate::filesystem::tree::positional::REPLY_BUDGET,
-    );
+    let (mut items, mut spent) = (Vec::new(), 0usize);
+    let mut budget = request.reply_budget();
     let mut more = false;
     while let Some((path, entry)) = walk.next()? {
         if seen.hidden(&path).is_some() || within(&path, request.scope.as_deref()) != Within::In {
             continue;
+        }
+        if items.len() == request.limit {
+            more = true;
+            break;
         }
         let change = PathChange {
             path: path.clone(),
@@ -129,12 +130,11 @@ fn added(
             left: None,
             right: Some(entry),
         };
-        let Some(item) = diff::change(reader, &change, &mut budget, false)? else {
+        let Some(item) = diff::change(reader, &change, &mut budget, request.hunks)? else {
             continue;
         };
         let cost = reply_cost(&item);
-        if items.len() == request.limit || (!items.is_empty() && spent + cost > listing::PAGE_BYTES)
-        {
+        if !items.is_empty() && spent + cost > listing::PAGE_BYTES {
             more = true;
             break;
         }

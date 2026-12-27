@@ -244,6 +244,16 @@ pub struct Request {
     pub scope: Option<String>,
 }
 
+impl Request {
+    /// The same text budget applies when the earlier side is the empty tree.
+    pub(crate) fn reply_budget(&self) -> usize {
+        match self.scope {
+            Some(_) => SCOPED_REPLY_BUDGET,
+            None => REPLY_BUDGET,
+        }
+    }
+}
+
 /// Where `path` is from `scope`: in it, on the way to it, or elsewhere.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Within {
@@ -543,11 +553,7 @@ fn contents(
 fn emit(mut rows: Rows<'_>) -> Result<(Vec<SdkValue>, SdkValue), SdkRefusal> {
     let (reader, request) = (rows.reader, rows.request);
     let limit = request.limit;
-    let budget = match request.scope {
-        Some(_) => SCOPED_REPLY_BUDGET,
-        None => REPLY_BUDGET,
-    };
-    let (mut items, mut budget, mut more) = (Vec::new(), budget, false);
+    let (mut items, mut budget, mut more) = (Vec::new(), request.reply_budget(), false);
     let mut work = AttributeReadWork::default();
     let mut last = None;
     // One row past the limit says whether there are more.
