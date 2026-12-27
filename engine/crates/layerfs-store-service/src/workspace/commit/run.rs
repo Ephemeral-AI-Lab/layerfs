@@ -273,6 +273,7 @@ impl BoundWorkspace {
                         )
                         .map_err(crate::history::whiteout::commit_error)?;
                     crate::history::whiteout::materialize_commit(
+                        &self.store,
                         &save,
                         FilesystemRootId(local),
                         found,
@@ -401,7 +402,7 @@ impl BoundWorkspace {
                         super::live::changed_serials(&reader, candidate, root)
                     })?;
                 }
-                drop(reader);
+                reader.leave();
                 // Rows written since the capture are checked first here,
                 // before the lane and unheld: an overlap already present
                 // refuses without taking the lane. The held check before the
@@ -627,10 +628,18 @@ impl BoundWorkspace {
                             // The stepped root is saved and will not be published.
                             // Its reply can name paths after releasing the writer.
                             drop(lane.take());
-                            (step.written, step.written_truncated) =
-                                phase(timing, "merge.written", || {
-                                    super::merge::written_paths(&reader, candidate, stepped)
-                                })?;
+                            let written = phase(timing, "merge.written", || {
+                                super::merge::written_paths(
+                                    &reader,
+                                    candidate,
+                                    stepped,
+                                    &step.verdicts,
+                                    &step.conflicts,
+                                )
+                            })?;
+                            step.written = written.paths;
+                            step.written_truncated = written.truncated;
+                            step.marked = written.marked;
                         }
                         changed = super::live::union(&changed, &step_changed);
                         merge = Some(match merge.take() {
@@ -747,6 +756,10 @@ impl BoundWorkspace {
                         .as_ref()
                         .map(|report| report.conflicts.iter().map(|c| c.path.clone()).collect())
                         .unwrap_or_default(),
+                    marked: merge
+                        .as_ref()
+                        .map(|report| report.marked.clone())
+                        .unwrap_or_default(),
                     verdicts: merge
                         .as_ref()
                         .map(|report| report.verdicts.clone())
@@ -820,6 +833,12 @@ impl BoundWorkspace {
                 .map_err(|_| CommitError::Workspace(WorkspaceError::BindingPoisoned))? = pending;
             Ok(())
         })();
+        // A file call's handle goes to the Store's one idle slot when its
+        // Workspace closes, with the packs its Save read. A mounted
+        // Workspace keeps its own, one of many, without them.
+        if let Some(storage) = producer.as_ref().filter(|_| via != CommitVia::Files) {
+            storage.forget_reads();
+        }
         if let Err(error) = result {
             retained.error = error;
             // A failed Commit drops its handle: on a definite failure the

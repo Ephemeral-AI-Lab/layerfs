@@ -6,18 +6,18 @@ use crate::{ContentError, ContentResult, ObjectId};
 
 pub(super) const CONTEXT: u32 = 0x4653_0000;
 pub(super) const PARENT: u32 = CONTEXT + 1;
-pub(super) const ROOT: u32 = CONTEXT + 2;
+pub(crate) const ROOT: u32 = CONTEXT + 2;
 pub(super) const COUNT: u32 = CONTEXT + 3;
 /// Whole-root qualification pass context, inode rows and directory queue.
 /// Kinds +4..=+9 belong to the indexed reference rows.
 pub(crate) const QUALIFY_CONTEXT: u32 = CONTEXT + 0x10;
 pub(crate) const QUALIFY_INODE: u32 = CONTEXT + 0x11;
 pub(crate) const QUALIFY_QUEUE: u32 = CONTEXT + 0x12;
-/// Validation topology evidence: placements, territory marks, rooted marks, the
+/// Validation topology evidence: placements, territory marks, walk marks, the
 /// territory queue and scanned parents. Kinds +0x20..=+0x2F are reserved for it.
 pub(crate) const TOPOLOGY_PLACED: u32 = CONTEXT + 0x20;
 pub(crate) const TOPOLOGY_TERRITORY: u32 = CONTEXT + 0x21;
-pub(crate) const TOPOLOGY_ROOTED: u32 = CONTEXT + 0x22;
+pub(crate) const TOPOLOGY_WALKED: u32 = CONTEXT + 0x22;
 pub(crate) const TOPOLOGY_QUEUE: u32 = CONTEXT + 0x23;
 pub(crate) const TOPOLOGY_SCANNED: u32 = CONTEXT + 0x24;
 /// Full file-length windows captured from the canonical inode merge.
@@ -96,7 +96,7 @@ pub(super) fn encode_count(count: u64) -> Vec<u8> {
     bytes.extend_from_slice(&count.to_be_bytes());
     bytes
 }
-pub(super) fn root(bytes: &[u8]) -> ContentResult<ObjectId> {
+pub(crate) fn root(bytes: &[u8]) -> ContentResult<ObjectId> {
     if bytes.len() != 33 || bytes[0] != 1 {
         return Err(ContentError::InvalidRecord("filesystem rebuilt root state"));
     }

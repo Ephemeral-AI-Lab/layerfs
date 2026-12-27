@@ -1,4 +1,4 @@
-//! #818 I2a: drop and kill every server message of one wide-directory
+//! #818 I2a: drop and kill every reply ([`steps`]) of one wide-directory
 //! placement unit on PostgreSQL. The unit holds two set windows (each a
 //! dependency check and one placement statement, the new messages) and a
 //! one-child window (the per-row bind and place). Whatever is lost, the unit
@@ -14,7 +14,9 @@ use layerfs_content::{inode_leaf::InodeKind, ObjectId};
 use layerfs_persistence::{PostgresHandles, PostgresSelection};
 use layerfs_storage::port::{acquisition::*, PersistenceError};
 use std::time::{Duration, Instant};
-use support::pg::fault_proxy::{Fault, FaultProxy, Window};
+use support::pg::fault_proxy::{
+    assert_reached, flight, steps, this_turn, Fault, FaultProxy, Window,
+};
 use support::pg::{url, Schema};
 
 const BINDING: &[u8] = b"placement-fault";
@@ -128,8 +130,17 @@ fn wait_backend_gone(admin: &mut postgres::Client, pid: i32) {
     }
 }
 
+/// Empties the working tables, as a new Store has them: the points of a sweep
+/// share one Store, and `before` shows that each starts from the same rows.
+fn clear(admin: &mut postgres::Client) {
+    admin
+        .batch_execute("TRUNCATE init_operation, init_entry, init_host_file RESTART IDENTITY")
+        .unwrap();
+}
+
 struct Sample {
     messages: Window,
+    before: Vec<String>,
     state: Vec<String>,
     answer: AcquisitionResult<Vec<u64>>,
 }
@@ -141,7 +152,8 @@ fn sample(
     damage: Option<(u64, Fault)>,
     clean: Option<&Sample>,
 ) -> Sample {
-    drop(schema.create(BINDING, CURSOR));
+    let mut admin = schema.admin();
+    clear(&mut admin);
     let writer = PostgresHandles::open_writable(
         &PostgresSelection::new(proxied_url, &schema.name),
         BINDING,
@@ -159,8 +171,13 @@ fn sample(
         .unwrap();
     let (rows, placed) = shape();
     port.put_entries(owner, &rows).unwrap();
-    let mut admin = schema.admin();
     let before = state(&mut admin);
+    if let Some(clean) = clean {
+        assert_eq!(
+            before, clean.before,
+            "every point starts from the same rows"
+        );
+    }
     let connections = proxy.pids().len();
     let before_work = writer.diagnostics().unwrap();
     proxy.arm(damage);
@@ -178,7 +195,7 @@ fn sample(
             let fired = messages.fired.as_ref().expect("the armed fault fired");
             let clean = clean.unwrap();
             assert_eq!(fired.at, at);
-            assert_eq!(fired.kind, clean.messages.log[at as usize].1);
+            assert_reached(&clean.messages.log, &messages.log, at, "placement");
             if fault == Fault::HoldKill {
                 assert_eq!(fired.killed, Some(true), "the target backend died");
             }
@@ -192,8 +209,9 @@ fn sample(
             let pid = proxy.pids()[fired.connection].expect("the writer's backend pid");
             wait_backend_gone(&mut admin, pid);
             eprintln!(
-                "placement_fault {fault:?} at {at} {} {answer:?}",
-                fired.kind
+                "placement_fault {fault:?} at {at} {} {answer:?}, stored {}",
+                fired.kind,
+                state(&mut admin) != before
             );
         }
     }
@@ -215,6 +233,7 @@ fn sample(
     drop(writer);
     Sample {
         messages,
+        before,
         state: after,
         answer,
     }
@@ -224,11 +243,11 @@ fn sweep(tag: &str, fault: Fault) {
     let Some(url) = url() else { return };
     let (proxy, proxied_url) = FaultProxy::start(&url);
     let schema = Schema::new(url, tag);
+    drop(schema.create(BINDING, CURSOR));
     let clean = sample(&schema, &proxy, &proxied_url, None, None);
     assert!(clean.messages.seen > 0);
-    eprintln!("placement_clean_messages {}", clean.messages.seen);
-    for at in 0..clean.messages.seen {
-        schema.drop_schema();
+    eprintln!("placement_clean_messages {}", flight(&clean.messages.log));
+    for at in this_turn(tag, steps(&clean.messages.log, fault)) {
         sample(
             &schema,
             &proxy,

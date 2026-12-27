@@ -373,8 +373,8 @@ fn platform_of(record: &DaemonRecord) -> SdkValue {
 }
 
 /// `backend.daemon.workspace.status(ws)` of the Workspace at `path`: for a
-/// writeback Workspace a daemon Drain first (a refused one is `drain`, its
-/// message), then the
+/// writeback Workspace, or one served over NFS, a daemon Drain first (a
+/// refused one is `drain`, its message), then the
 /// daemon's Status, which reads no Store, its changes at or below `under`
 /// from one bounded overlay read ([`changed`]), and the Branch head from
 /// one newest-first History read in this process.
@@ -430,7 +430,8 @@ pub fn status_with(
     let state = sandbox(host)?;
     let mounted = state.workspace(required(path, "path")?)?;
     let mut control = state.controls.lend()?;
-    // a writeback Workspace (its Ready receipt's bit 16) is drained first,
+    // a writeback Workspace (its Ready receipt's bit 16) and one served over
+    // NFS are drained first,
     // so its changes are what a Commit would take; a refused drain is shown
     // as `drain`, not the call's refusal
     let observed = workspace(&mut control)
@@ -698,13 +699,14 @@ const UNMOUNT_STATUS_WAIT: std::time::Duration = std::time::Duration::from_secs(
 pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> Outcome {
     let path = required(path, "path")?;
     // its daemon definitively gone: it is closed with that daemon's
-    // Workspaces, its stale mount detached first (one-root §3.4a)
+    // Workspaces, its stale mount detached first (one-root §3.4a); another
+    // Store's record can name the same `--path` folder
     let directory = layerfs_sandbox::record::discovery::sandbox_dir(host).ok();
     if let Some(directory) = directory.filter(|directory| directory.is_dir()) {
         let _guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
-        if let Some((store, handed)) =
-            reclaim_if_gone(host, &directory, |record| record.path() == Some(path))?
-        {
+        if let Some((store, handed)) = reclaim_if_gone(host, &directory, |record| {
+            record.store() == Some(host.store.as_str()) && record.path() == Some(path)
+        })? {
             return values::unmounted_reclaimed(&store, &handed);
         }
     }

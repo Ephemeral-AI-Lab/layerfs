@@ -37,7 +37,7 @@ impl SynchronousCommit {
 pub enum PostgresCheck {
     /// The whole contract: the exact table set and the live column
     /// definition against the recorded source and definition, read from
-    /// `information_schema` in one REPEATABLE READ snapshot. Init, Store
+    /// the server's catalog in one REPEATABLE READ snapshot. Init, Store
     /// connect and the host's Store service open with it.
     #[default]
     Full,
@@ -45,8 +45,8 @@ pub enum PostgresCheck {
     /// the schema was fully checked once (a Sandbox daemon's writer, every
     /// Workspace and control reader, the host's Sandbox reach check): the
     /// `history_meta` and policy rows, the recorded source's length and the
-    /// acquisition tables' presence by name. It does not scan
-    /// `information_schema`, so a column changed by hand after Store
+    /// acquisition tables' presence by name. It does not read the
+    /// columns, so one changed by hand after Store
     /// connect is found by the statement that uses it, not at open.
     Light,
 }

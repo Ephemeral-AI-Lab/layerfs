@@ -109,7 +109,7 @@ enum Behavior {
     SilentEnd,
 }
 
-const TRICKLE: Duration = Duration::from_millis(400);
+const TRICKLE: Duration = Duration::from_millis(200);
 
 /// A stand-in daemon at its own loopback port.
 fn daemon(answer: Behavior) -> (SocketAddr, Arc<Seen>) {
@@ -192,12 +192,13 @@ fn serve(stream: TcpStream, answer: Behavior, seen: &Seen) {
 }
 
 /// Keeps the far side waiting without ever completing a record, until it ends
-/// the connection itself.
+/// the connection itself: the length of a valid record of 64 bytes, then one
+/// byte of it at a time.
 fn trickle(raw: &mut TcpStream, seen: &Seen) {
-    let byte = [0u8; 1];
-    for _ in 0..20 {
+    let _ = raw.write_all(&64u16.to_be_bytes());
+    for _ in 0..40 {
         std::thread::sleep(TRICKLE);
-        if raw.write_all(&byte).and_then(|()| raw.flush()).is_err() {
+        if raw.write_all(&[0u8]).and_then(|()| raw.flush()).is_err() {
             seen.fenced.store(true, Ordering::SeqCst);
             return;
         }
@@ -276,6 +277,10 @@ fn a_trickling_daemon_is_fenced_at_the_deadline() {
     let refused = capacity::read(&home, &record("s1"), endpoint).err();
     let elapsed = at.elapsed();
     assert!(refused.is_some(), "{refused:?}");
+    assert!(
+        elapsed >= capacity::WAIT,
+        "refused before its deadline: {refused:?} after {elapsed:?}"
+    );
     assert!(
         elapsed < capacity::WAIT + Duration::from_millis(1500),
         "the read outlived its deadline: {elapsed:?}"

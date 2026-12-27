@@ -11,6 +11,7 @@ mod standin;
 #[cfg(target_os = "linux")]
 mod standin_race;
 mod stop_force;
+mod test_wait;
 #[path = "../support/thread_limit.rs"]
 mod thread_limit;
 mod tool_threads;

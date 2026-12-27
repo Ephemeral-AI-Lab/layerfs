@@ -31,6 +31,7 @@ use crate::file::cdc;
 use crate::file::mapping::codec::decode_chunk_payload;
 use crate::file::mapping::node::{ExtentSlice, FileState};
 use crate::file::mapping::walk::{MappingWalk, PageSource};
+use crate::filesystem::tree::pages::decoded::DecodedPages;
 use crate::object::batch::{BatchCounters, ObjectBatcher, ReadBudget, Served};
 use crate::object::{AuthenticatedObjects, ObjectId, ObjectLru, SharedSlice};
 
@@ -163,11 +164,14 @@ pub const READ_NAVIGATION_CACHE_PAGES: usize = 2 * READ_NAVIGATION_WAVE;
 const _: () = assert!(READ_NAVIGATION_WAVE <= READ_NAVIGATION_CACHE_PAGES);
 
 /// Mapping pages through a [`PageCache`]: hits are served from it, the misses
-/// of one call are read in one provider call and kept in it.
+/// of one call are read in one provider call and kept in it. A read of its own
+/// also takes the pages its provider keeps decoded, and leaves it those it
+/// decodes (layerfs-project#412).
 struct CachedPages<'a, 'r, 's> {
     reader: &'a dyn AuthenticatedObjects,
     scope: &'s TimingScope<'r, Active>,
     cache: &'a mut PageCache,
+    decoded: Option<&'a DecodedPages>,
     counters: ReadCounters,
 }
 
@@ -181,7 +185,21 @@ impl<'a, 'r, 's> CachedPages<'a, 'r, 's> {
             reader,
             scope,
             cache,
+            decoded: None,
             counters: ReadCounters::default(),
+        }
+    }
+
+    /// [`Self::new`] for a read whose `cache` no other pass reads from: a page
+    /// the provider keeps decoded does not have to enter it.
+    fn of_one_read(
+        reader: &'a dyn AuthenticatedObjects,
+        scope: &'s TimingScope<'r, Active>,
+        cache: &'a mut PageCache,
+    ) -> Self {
+        Self {
+            decoded: reader.decoded_pages(),
+            ..Self::new(reader, scope, cache)
         }
     }
 
@@ -230,6 +248,10 @@ impl PageSource for CachedPages<'_, '_, '_> {
             .iter()
             .map(|(id, _)| self.cache.shared(*id).ok_or(ContentError::MissingObject))
             .collect()
+    }
+
+    fn decoded(&self) -> Option<&DecodedPages> {
+        self.decoded
     }
 }
 
@@ -386,7 +408,7 @@ pub fn read_range_within(
     }
     let requested = range.end - range.start;
     let mut cache = PageCache::new();
-    let mut pages = CachedPages::new(reader, scope, &mut cache);
+    let mut pages = CachedPages::of_one_read(reader, scope, &mut cache);
     let mut wave = Wave::new(reader, Sink::Legacy(sink), scope, budget);
     push_range(
         &mut MappingWalk::new(state),
@@ -424,7 +446,7 @@ pub(crate) fn read_shared_range(
     }
     let requested = range.end - range.start;
     let mut cache = PageCache::new();
-    let mut pages = CachedPages::new(reader, scope, &mut cache);
+    let mut pages = CachedPages::of_one_read(reader, scope, &mut cache);
     let mut wave = Wave::new(reader, Sink::Shared(output), scope, ReadBudget::STREAM);
     push_range(
         &mut MappingWalk::new(state),
@@ -637,7 +659,7 @@ impl ReadStream {
         }
         let requested = range.end - range.start;
         let mut cache = PageCache::new();
-        let mut pages = CachedPages::new(reader, scope, &mut cache);
+        let mut pages = CachedPages::of_one_read(reader, scope, &mut cache);
         let mut wave = Wave::new(reader, sink, scope, ReadBudget::STREAM);
         let pushed = push_range(
             &mut self.walk,
@@ -692,7 +714,7 @@ fn push_range(
     loop {
         let next = match held.take() {
             Some(extent) => Some(extent),
-            None => walk.next(range.start, ahead, pages)?,
+            None => walk.next_past(range.start, ahead, pages)?,
         };
         let Some((from, to, extent)) = next else {
             return Ok(());

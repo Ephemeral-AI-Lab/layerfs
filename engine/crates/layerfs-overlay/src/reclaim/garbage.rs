@@ -75,6 +75,9 @@ impl Overlay {
     /// tells the keys of its page, and one statement deletes from the first
     /// to the last of them. What is deleted needs no cursor; the item's moves
     /// only past rows an orphan still reads, which its own release retires.
+    ///
+    /// When a table has more than the page takes, the next step looks whether
+    /// the rest of it goes whole (`Self::retire_table`).
     pub(crate) fn retire_generation(&self, item: &Item) -> OverlayResult<(u64, u64, bool)> {
         let from = (item.phase, (item.cursor, item.aux));
         let (mut phase, mut cursor) = from;
@@ -82,6 +85,17 @@ impl Overlay {
         let (mut rows, mut bytes) = (0, 0);
         // An engine that never wrote a piece has none to retire.
         let tables = if self.pieces_seen.get() { 5 } else { 4 };
+        if cursor == (0, at::LOOK) {
+            if let Some(rows) = self.retire_table(phase, item.target)? {
+                let done = phase + 1 == tables;
+                match done {
+                    true => self.finish_item(item)?,
+                    false => self.advance_item(item, phase + 1, 0, at::START, &[])?,
+                }
+                return Ok((rows, 0, done));
+            }
+            cursor = (0, at::PAGES);
+        }
         while phase < tables && page.rows != 0 {
             let taken = match phase {
                 2 => self.retire_names(item.target, page)?,
@@ -95,10 +109,13 @@ impl Overlay {
                 Then::Stop => break,
                 Then::Again if phase == 0 && page.spent() => break,
                 Then::Again => {}
-                Then::Next => (phase, cursor) = (phase + 1, (0, -1)),
+                Then::Next => (phase, cursor) = (phase + 1, (0, at::START)),
             }
         }
         let done = phase >= tables;
+        if cursor == (0, at::START) {
+            cursor = (0, at::LOOK);
+        }
         if done {
             self.finish_item(item)?;
         } else if (phase, cursor) != from {
@@ -376,5 +393,133 @@ impl Overlay {
         }
         self.maintenance_ready.set(true);
         Ok(())
+    }
+}
+
+// Cleanup of a whole table, once nothing is left in it but what has ended.
+//
+// A Workspace that is not written to after its Commit holds the rows of the
+// installed generation, the records of that Commit and nothing else. A page
+// of them is taken out of its table and of each index row by row. A DELETE
+// without a condition gives the pages of the table back instead and looks at
+// each of them once.
+//
+// It is one statement, so it cannot end at a page and go on in the next step.
+// What bounds it is known before it runs: the pages the file has in use.
+
+/// The pages in use up to which a table goes whole. Such a step takes the time
+/// of its rows more than that of its pages, and short names with their index
+/// fill a page with up to 300. With this limit no step holds the Workspace
+/// longer than the longest of those that take a page row by row.
+const PAGES: u64 = 192;
+/// The limit of cells, of which a page has few. One can be a single byte long,
+/// so their number is asked for as well.
+const CELL_PAGES: u64 = 512;
+
+/// A table as the cleanup of one owner sees it.
+struct Table {
+    /// Its limit: `PAGES` or `CELL_PAGES`.
+    pages: u64,
+    /// Whether another owner than ?1 has a row in it, by one seek to either
+    /// side; for cells also whether there may be more than 4,096.
+    others: &'static str,
+    /// Empties it.
+    delete: &'static str,
+}
+/// The tables of a retired generation, by the phase that empties each. The
+/// rows of deleted files belong to a generation of their own.
+const GENERATION: [Table; 5] = [
+    Table {
+        pages: CELL_PAGES,
+        others: "SELECT EXISTS(SELECT 1 FROM fs_data INDEXED BY fs_data_generation
+            WHERE generation>?1) OR EXISTS(SELECT 1 FROM fs_data
+            INDEXED BY fs_data_generation WHERE generation<?1)
+            OR EXISTS(SELECT 1 FROM fs_data WHERE rowid>4096)",
+        delete: "DELETE FROM fs_data",
+    },
+    Table {
+        pages: PAGES,
+        others: "SELECT EXISTS(SELECT 1 FROM fs_truncate INDEXED BY fs_truncate_generation
+            WHERE generation>?1) OR EXISTS(SELECT 1 FROM fs_truncate
+            INDEXED BY fs_truncate_generation WHERE generation<?1)",
+        delete: "DELETE FROM fs_truncate",
+    },
+    Table {
+        pages: PAGES,
+        others: "SELECT EXISTS(SELECT 1 FROM fs_entry INDEXED BY fs_entry_capture
+            WHERE generation>?1) OR EXISTS(SELECT 1 FROM fs_entry
+            INDEXED BY fs_entry_capture WHERE generation<?1)",
+        delete: "DELETE FROM fs_entry",
+    },
+    Table {
+        pages: PAGES,
+        others: "SELECT EXISTS(SELECT 1 FROM fs_inode INDEXED BY fs_inode_capture
+            WHERE generation>?1) OR EXISTS(SELECT 1 FROM fs_inode
+            INDEXED BY fs_inode_capture WHERE generation<?1)",
+        delete: "DELETE FROM fs_inode",
+    },
+    Table {
+        pages: PAGES,
+        others: "SELECT EXISTS(SELECT 1 FROM fs_data_ref WHERE generation>?1)
+            OR EXISTS(SELECT 1 FROM fs_data_ref WHERE generation<?1)",
+        delete: "DELETE FROM fs_data_ref",
+    },
+];
+/// The phase of [`GENERATION`] that ends the inode rows.
+const INODES: i64 = 3;
+/// The records of the operations of Commits and other calls.
+const RECORDS: Table = Table {
+    pages: PAGES,
+    others: "SELECT EXISTS(SELECT 1 FROM commit_record WHERE operation>?1)
+        OR EXISTS(SELECT 1 FROM commit_record WHERE operation<?1)",
+    delete: "DELETE FROM commit_record",
+};
+
+/// Where the cleanup of one table stands before its first row. An item keeps
+/// it as the cursor of the next step; every row lies behind all three.
+pub(crate) mod at {
+    /// Nothing is known: the next step takes a page.
+    pub const START: i64 = -1;
+    /// More than a page was there: the next step looks whether it goes whole.
+    pub const LOOK: i64 = 0;
+    /// It does not: every step takes a page.
+    pub const PAGES: i64 = 1;
+}
+
+impl Overlay {
+    /// Empties the table of `phase` if only the retired generation `gen` has
+    /// rows in it, no deleted file may read them and the file is small.
+    /// Returns how many rows went.
+    ///
+    /// A digest describes an inode row and a predecessor belongs to a file
+    /// with one, so both tables end with the inode rows.
+    pub(crate) fn retire_table(&self, phase: i64, gen: i64) -> OverlayResult<Option<u64>> {
+        if !self.open.borrow().orphans.owners.rows.is_empty() {
+            return Ok(None);
+        }
+        let rows = self.empty_table(&GENERATION[phase as usize], gen)?;
+        if rows.is_some() && phase == INODES {
+            for delete in ["DELETE FROM fs_digest", "DELETE FROM fs_predecessor"] {
+                self.execute(StatementKind::Reclaim, delete, &[], 0)?;
+            }
+        }
+        Ok(rows)
+    }
+    /// Deletes all records if only the ended `operation` has any and the file
+    /// is small. Returns how many went.
+    pub(crate) fn drop_records(&self, operation: i64) -> OverlayResult<Option<u64>> {
+        self.empty_table(&RECORDS, operation)
+    }
+    fn empty_table(&self, table: &Table, owner: i64) -> OverlayResult<Option<u64>> {
+        let kind = StatementKind::Reclaim;
+        let (pages, free) = self.pages()?;
+        if pages.saturating_sub(free) > table.pages {
+            return Ok(None);
+        }
+        let others = self.query(kind, table.others, &[&owner], 8, |r| r.get::<_, bool>(0))?;
+        if others != [false] {
+            return Ok(None);
+        }
+        self.execute(kind, table.delete, &[], 0).map(Some)
     }
 }

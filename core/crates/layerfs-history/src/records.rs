@@ -6,6 +6,7 @@
 //! the same inputs produce the same operation from a direct test client, a
 //! service thread or a future Workspace.
 
+use crate::catalog::HistoryCatalog;
 use crate::error::{HistoryError, HistoryResult};
 use crate::identity::{BranchId, CommitId, HistoryName, LayerId, LayerStackId, NodeId};
 use layerfs_content::ObjectId;
@@ -231,6 +232,17 @@ pub struct LayerRecord {
     pub logical: u64,
 }
 
+/// A publication of main with what a list of them shows beside its record.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Publication {
+    /// The Layer it published.
+    pub record: LayerRecord,
+    /// The name of the Branch it came from, a removed one included.
+    pub branch: Option<HistoryName>,
+    /// The message of the Commit it published.
+    pub message: Option<String>,
+}
+
 /// One consumed half-open inode reservation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Reservation {
@@ -379,6 +391,36 @@ pub enum MergeSide {
     Main,
     /// A Branch.
     Branch(BranchId),
+}
+
+/// How two nodes of one history stand to each other
+/// ([`crate::HistoryCatalog::relation`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Relation {
+    /// The left node is the right one or holds it.
+    LeftHolds,
+    /// The right node holds the left one.
+    RightHolds,
+    /// Neither holds the other: the newest node both hold, if any.
+    Diverged(Option<NodeId>),
+}
+
+impl Relation {
+    /// What [`HistoryCatalog::is_ancestor`] answers both ways and, when
+    /// neither holds the other, their [`HistoryCatalog::merge_base`]. The
+    /// newest node both hold is `left` exactly when `right` holds it.
+    pub fn of<C>(catalog: &C, left: NodeId, right: NodeId) -> HistoryResult<Self>
+    where
+        C: HistoryCatalog + ?Sized,
+    {
+        if catalog.is_ancestor(right, left)? {
+            return Ok(Self::LeftHolds);
+        }
+        Ok(match catalog.merge_base(left, right)? {
+            Some(base) if base == left => Self::RightHolds,
+            base => Self::Diverged(base),
+        })
+    }
 }
 
 /// The first state of a Branch created by a merge.

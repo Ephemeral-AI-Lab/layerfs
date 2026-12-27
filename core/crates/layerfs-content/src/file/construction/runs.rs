@@ -3,12 +3,13 @@ use crate::file::{
     cdc::MAXIMUM_CHUNK_BYTES,
     chunk_runs::ChunkRuns,
     construct_bytes_with_predecessor,
+    content::begin_whole_file_object,
     mapping::{self, Aligner, PredecessorBase, SinglePage},
-    ConstructedFile, FileContent,
+    ConstructedFile, FileContent, FileView,
 };
 use crate::{
-    ConstructionCapacities, ConstructionPolicy, ContentError, ContentResult, FinalizedConsumer,
-    ObjectId,
+    AdvisoryPredecessors, ConstructionCapacities, ConstructionPolicy, ContentError, ContentResult,
+    FinalizedConsumer, FinalizedObject, ObjectId, ObjectRole,
 };
 use layerfs_telemetry::timer::{Active, TimingScope};
 
@@ -194,6 +195,77 @@ pub fn construct_runs_with_predecessor(
             chunks_emitted: build.chunks,
             nodes_emitted: build.nodes,
             peak_pending: build.peak_pending,
+        })
+    })
+}
+
+/// Constructs the next version of a stored file that is stored whole, from the
+/// runs of its complete content, `final_len` bytes.
+///
+/// The result is the one [`apply_indexed_edits_view`] gives for edits that say
+/// the same: the stored version's own root, and nothing accepted, when no byte
+/// differs; else one whole-file object with the stored version as its explicit
+/// predecessor. A length the policy does not store whole is refused.
+///
+/// [`apply_indexed_edits_view`]: crate::file::edit::apply_indexed_edits_view
+pub fn construct_next_whole(
+    policy: ConstructionPolicy,
+    capacities: &ConstructionCapacities,
+    stored: &FileView,
+    final_len: u64,
+    source: &mut dyn FileRuns,
+    consumer: &mut dyn FinalizedConsumer,
+    scope: TimingScope<'_>,
+) -> ContentResult<ConstructedFile> {
+    if policy.validated()?.representation(final_len) != crate::policy::Representation::WholeFile {
+        return Err(ContentError::InvalidRecord("whole file length"));
+    }
+    scope.run(|active| {
+        // The canonical object is the sink, its payload area reserved exactly.
+        let mut canonical = begin_whole_file_object(capacities, final_len)?;
+        let start = canonical.len();
+        let mut input = [0; 16 * 1024];
+        loop {
+            let run = source.read_run(&mut input)?;
+            let length = match run {
+                FileRun::Data(n) if n != 0 && n <= input.len() => n as u64,
+                FileRun::Zero(n) if n != 0 => n,
+                FileRun::End => break,
+                _ => return Err(ContentError::InvalidRecord("file run window")),
+            };
+            let actual = add((canonical.len() - start) as u64, length)?;
+            if actual > final_len {
+                return Err(ContentError::LengthMismatch {
+                    expected: final_len,
+                    actual,
+                });
+            }
+            match run {
+                FileRun::Data(n) => canonical.extend_from_slice(&input[..n]),
+                _ => canonical.resize(start + actual as usize, 0),
+            }
+        }
+        let actual = (canonical.len() - start) as u64;
+        if actual != final_len {
+            return Err(ContentError::LengthMismatch {
+                expected: final_len,
+                actual,
+            });
+        }
+        let object = active
+            .child("content.identify")
+            .run(|_| FinalizedObject::new(ObjectRole::WholeFile, canonical))?;
+        let root = object.id();
+        if root != stored.root() {
+            let object = object.with_predecessors(AdvisoryPredecessors::explicit(stored.root())?);
+            active
+                .child("content.emit")
+                .run(|_| consumer.accept(object))?;
+        }
+        Ok(ConstructedFile {
+            root,
+            logical_len: final_len,
+            counters: Default::default(),
         })
     })
 }

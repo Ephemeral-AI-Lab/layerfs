@@ -11,9 +11,9 @@ use std::rc::Rc;
 
 use layerfs_content::filesystem::{
     build_filesystem, build_filesystem_streamed_backed, scope_for_seed, update_filesystem,
-    update_filesystem_streamed_backed, DirectoryUpdate, FilesystemInput, FilesystemObjects,
-    FilesystemRead, FilesystemResources, FilesystemResult, FilesystemRootId, InodeScope,
-    InodeUpdate, PathName,
+    update_filesystem_backed, update_filesystem_streamed_backed, DirectoryUpdate, FilesystemInput,
+    FilesystemObjects, FilesystemRead, FilesystemResources, FilesystemResult, FilesystemRootId,
+    InodeScope, InodeUpdate, PathName,
 };
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::{
@@ -274,6 +274,21 @@ impl Backed {
 
 /// Runs one update on the streamed-backed route with a fresh record scope.
 pub fn update_backed(tree: &Tree, rows: &Rowset, resources: FilesystemResources) -> Backed {
+    update_backed_in(tree, rows, resources, Records::default())
+}
+
+/// The same over given records.
+pub fn update_backed_in(
+    tree: &Tree,
+    rows: &Rowset,
+    resources: FilesystemResources,
+    mut records: Records,
+) -> Backed {
+    let mut same = Records {
+        missing_kind: records.missing_kind,
+        without_pages: records.without_pages,
+        ..Records::default()
+    };
     let (directories, inodes, new) = rows.rows();
     let input = FilesystemInput {
         base: Some(tree.root),
@@ -290,8 +305,7 @@ pub fn update_backed(tree: &Tree, rows: &Rowset, resources: FilesystemResources)
         base: &tree.store,
         emitted: emitted.clone(),
     };
-    let mut records = Records::default();
-    let streamed = Rows(&input);
+    let streamed = Rows::of(&input);
     let result = update_filesystem_streamed_backed(
         &mut FilesystemObjects::new_with_accepted(&tree.store, &mut consumer, &accepted),
         &prepared(&streamed),
@@ -299,11 +313,35 @@ pub fn update_backed(tree: &Tree, rows: &Rowset, resources: FilesystemResources)
         None,
     );
     let emitted = emitted.borrow().clone();
+    assert_eq!(
+        update_resident_backed(tree, &input, &mut same),
+        result.as_ref().ok().map(|built| built.root),
+        "resident rows over records build what streamed ones do"
+    );
     Backed {
         result,
         emitted,
         records,
     }
+}
+
+/// The root of the same update from resident rows over records with the same
+/// faults, or `None` when it is refused.
+fn update_resident_backed(
+    tree: &Tree,
+    input: &FilesystemInput<'_>,
+    records: &mut Records,
+) -> Option<FilesystemRootId> {
+    let emitted = Rc::new(RefCell::new(TreeStore::new()));
+    let mut consumer = Shared(emitted.clone());
+    let accepted = SameSave {
+        base: &tree.store,
+        emitted,
+    };
+    let mut objects = FilesystemObjects::new_with_accepted(&tree.store, &mut consumer, &accepted);
+    update_filesystem_backed(&mut objects, input, records)
+        .ok()
+        .map(|built| built.root)
 }
 
 /// Runs the same update on the resident route.
@@ -409,7 +447,7 @@ pub fn build_backed(rows: &Rowset) -> (ContentResult<FilesystemResult>, TreeStor
     };
     let mut sink = TreeStore::new();
     let mut records = Records::default();
-    let streamed = Rows(&input);
+    let streamed = Rows::of(&input);
     let result = build_filesystem_streamed_backed(
         &mut FilesystemObjects::new(&TreeStore::new(), &mut sink),
         &prepared(&streamed),

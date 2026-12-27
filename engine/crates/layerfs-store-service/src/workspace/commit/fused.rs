@@ -293,6 +293,7 @@ impl BoundWorkspace {
         let changed = phase(timing, "merge.changed", || {
             super::live::changed_serials(&reader, root, merged)
         })?;
+        reader.leave();
         Ok(Reread {
             current,
             root: merged,

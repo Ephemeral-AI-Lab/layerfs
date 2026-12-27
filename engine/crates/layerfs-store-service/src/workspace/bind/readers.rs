@@ -713,6 +713,11 @@ impl ReadSet {
         Ok(session)
     }
 
+    /// The control reader, if it is open: this opens none.
+    pub fn open_control(&self) -> Option<Arc<ReadSession>> {
+        self.state.lock().ok()?.control.clone()
+    }
+
     /// The control reader's closing flag; read-ahead fetches behind Store-level
     /// operations watch it, even before the control reader opens.
     pub fn control_closing(&self) -> Arc<AtomicBool> {

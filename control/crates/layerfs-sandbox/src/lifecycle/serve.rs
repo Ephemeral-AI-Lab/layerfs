@@ -892,13 +892,15 @@ pub fn reclaim_daemon_handed(
             }
         }
     };
-    let workspaces = (crate::record::discovery::workspaces(&directory)?)
-        .into_iter()
+    let records = crate::record::discovery::workspaces(&directory)?;
+    let points: Vec<_> = (records.iter())
         .filter(|(_, workspace)| workspace.store() == Some(store))
-        .collect::<Vec<_>>();
-    let points: Vec<_> = (workspaces.iter())
+        .filter(|(_, workspace)| !crate::record::discovery::used_since(&records, workspace))
         .filter_map(|(_, workspace)| workspace.path().map(std::path::PathBuf::from))
         .collect();
+    let workspaces = (records.into_iter())
+        .filter(|(_, workspace)| workspace.store() == Some(store))
+        .collect::<Vec<_>>();
     // each one's mount intent, ended once its daemon is stopped or proven gone
     let bound = (workspaces.iter())
         .filter_map(|(path, workspace)| {

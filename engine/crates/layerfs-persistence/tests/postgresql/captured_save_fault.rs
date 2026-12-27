@@ -1,11 +1,11 @@
-//! Fault each server message of an ordinary captured Save's warm publication.
+//! Fault each reply ([`steps`]) of an ordinary captured Save's warm publication.
 //! PostgreSQL may have committed when the reply goes missing, but the earlier
 //! Save's pack and the Branch must survive, and the new batch is atomic.
 use crate::support;
 
 use crate::chains;
 
-use layerfs_history::HistoryCatalog;
+use layerfs_history::{BranchId, HistoryCatalog};
 use layerfs_persistence::{PostgresHandles, PostgresSelection};
 use layerfs_storage::{
     port::{PackPersistence, PersistenceError, Published},
@@ -13,7 +13,9 @@ use layerfs_storage::{
     Storage,
 };
 use std::time::{Duration, Instant};
-use support::pg::fault_proxy::{Fault, FaultProxy, Window};
+use support::pg::fault_proxy::{
+    assert_reached, flight, steps, this_turn, Fault, FaultProxy, Window,
+};
 use support::pg::{project, url, Schema};
 
 const BINDING: &[u8] = b"captured-save-fault";
@@ -68,18 +70,20 @@ fn wait_backend_gone(admin: &mut postgres::Client, pid: i32) {
 
 struct Sample {
     messages: Window,
+    before: [i64; 8],
     state: [i64; 8],
 }
 
+/// One publication on an emptied Store, whose Branch stays.
 fn sample(
     schema: &Schema,
+    (control, branch): (&PostgresHandles, BranchId),
     proxy: &FaultProxy,
     proxied_url: &str,
     damage: Option<(u64, Fault)>,
     clean: Option<&Sample>,
 ) -> Sample {
-    let control = schema.create(BINDING, CURSOR);
-    let (_, branch, _) = project(&control.history, 1);
+    chains::empty(&mut schema.admin());
     let head = control.history.branch_snapshot(branch).unwrap();
     let selection = PostgresSelection::new(proxied_url, &schema.name);
     // A writable open dials its session first, then a short-lived
@@ -128,7 +132,8 @@ fn sample(
             let fired = messages.fired.as_ref().expect("the armed fault fired");
             let clean = clean.unwrap();
             assert_eq!(fired.at, at);
-            assert_eq!(fired.kind, clean.messages.log[at as usize].1);
+            assert_reached(&clean.messages.log, &messages.log, at, "the publication");
+            assert_eq!(before_state, clean.before, "the same setup");
             assert_eq!(fired.connection, session, "the writer's session carries it");
             if fault == Fault::HoldKill {
                 assert_eq!(fired.killed, Some(true), "the target backend died");
@@ -146,8 +151,9 @@ fn sample(
             let pid = proxy.pids()[fired.connection].expect("the writer's backend pid");
             wait_backend_gone(&mut admin, pid);
             eprintln!(
-                "captured_save_fault {fault:?} at {at} {} {result:?}",
-                fired.kind
+                "captured_save_fault {fault:?} at {at} {} {result:?}, stored {}",
+                fired.kind,
+                state(&mut admin) != before_state
             );
         }
     }
@@ -199,6 +205,7 @@ fn sample(
     assert_eq!(control.history.branch_snapshot(branch).unwrap(), head);
     Sample {
         messages,
+        before: before_state,
         state: after_state,
     }
 }
@@ -207,13 +214,19 @@ fn sweep(tag: &str, fault: Fault) {
     let Some(url) = url() else { return };
     let (proxy, proxied_url) = FaultProxy::start(&url);
     let schema = Schema::new(url, tag);
-    let clean = sample(&schema, &proxy, &proxied_url, None, None);
+    let control = schema.create(BINDING, CURSOR);
+    let (_, branch, _) = project(&control.history, 1);
+    let control = (&control, branch);
+    let clean = sample(&schema, control, &proxy, &proxied_url, None, None);
     assert!(clean.messages.seen > 0);
-    eprintln!("captured_save_clean_messages {}", clean.messages.seen);
-    for at in 0..clean.messages.seen {
-        schema.drop_schema();
+    eprintln!(
+        "captured_save_clean_messages {}",
+        flight(&clean.messages.log)
+    );
+    for at in this_turn(tag, steps(&clean.messages.log, fault)) {
         sample(
             &schema,
+            control,
             &proxy,
             &proxied_url,
             Some((at, fault)),

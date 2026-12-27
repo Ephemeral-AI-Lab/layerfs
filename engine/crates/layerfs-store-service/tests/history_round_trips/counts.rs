@@ -65,18 +65,21 @@ const NONE: Counts = [0, 0, 0, 0];
 ///   strict lookup: warm `blame.h100` 5,829 → 779, `blame.h10` 548 → 91,
 ///   `revision.h100` 5,797 → 769, `diff_files` 187 → 71; cold alike
 ///   (`revision.h10` 634 → 147).
+/// - #412: a read finds the caches the last call left: statements
+///   `blame.h100.warm` 779 → 615, `blame.h10.warm` 91 → 72,
+///   `revision.h100.warm` 769 → 609.
 const SQLITE: &[Pin] = &[
     // probe blame.h10: 714 statements
     pin("blame.h10.cold", NONE, [0, 0, 132, 24], NONE),
-    pin("blame.h10.warm", NONE, [0, 0, 91, 24], NONE),
+    pin("blame.h10.warm", NONE, [0, 0, 72, 24], NONE),
     // probe blame.h100: 7,575
     pin("blame.h100.cold", NONE, [0, 0, 1135, 205], NONE),
-    pin("blame.h100.warm", NONE, [0, 0, 779, 205], NONE),
+    pin("blame.h100.warm", NONE, [0, 0, 615, 205], NONE),
     // probe revision.h10 (appended at P0): 1,314
     pin("revision.h10.cold", NONE, [0, 0, 147, 29], NONE),
     // probe revision.h100: 12,658
     pin("revision.h100.cold", NONE, [0, 0, 1113, 203], NONE),
-    pin("revision.h100.warm", NONE, [0, 0, 769, 203], NONE),
+    pin("revision.h100.warm", NONE, [0, 0, 609, 203], NONE),
 ];
 
 /// PostgreSQL: `[connects, round_trips, statements, transactions]` per
@@ -124,18 +127,21 @@ const SQLITE: &[Pin] = &[
 ///   (`locate_with_packs`), so one pack-range read fewer: every `.cold`
 ///   case −1 statement. The joined statement's own prepare takes the round
 ///   trip the range read cost: round trips unchanged. `.warm` unchanged.
+/// - #412: a read finds the caches the last call left: round trips
+///   `blame.h100.warm` 22 → 6, `blame.h10.warm` 12 → 4, `revision.h100.warm`
+///   48 → 22.
 const POSTGRESQL: &[Pin] = &[
     // probe blame.h10: 267 trips
     pin("blame.h10.cold", NONE, [1, 38, 28, 0], NONE),
-    pin("blame.h10.warm", NONE, [0, 12, 12, 0], NONE),
+    pin("blame.h10.warm", NONE, [0, 4, 4, 0], NONE),
     // probe blame.h100: 2,325
     pin("blame.h100.cold", NONE, [1, 65, 55, 0], NONE),
-    pin("blame.h100.warm", NONE, [0, 22, 22, 0], NONE),
+    pin("blame.h100.warm", NONE, [0, 6, 6, 0], NONE),
     // probe revision.h10 (appended at P0)
     pin("revision.h10.cold", NONE, [1, 52, 38, 0], NONE),
     // probe revision.h100: 3,890
     pin("revision.h100.cold", NONE, [1, 92, 78, 0], NONE),
-    pin("revision.h100.warm", NONE, [0, 48, 48, 0], NONE),
+    pin("revision.h100.warm", NONE, [0, 22, 22, 0], NONE),
 ];
 
 /// `(method, F, W, K)`: cold PostgreSQL round trips at V versions are at

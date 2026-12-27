@@ -126,6 +126,10 @@ exploratory performance-only default below; see
    regression screens (`docs/policy/benchmark_rules.md`), which is a different
    activity — screening a tree for a slowdown by median of prospectively declared
    pairs — and is not a licence to repeat a treatment arm.
+
+   Mini benchmarks in `perf/` have their own exception, for the number of
+   samples and for the time limit in rule 7:
+   [root `AGENTS.md`](../../AGENTS.md#measurements).
 2. Fresh `--output` path per run; receipts are append-only evidence and are never
    overwritten. Failures, `INELIGIBLE` rows and discarded attempts stay on disk.
 3. Pin identities: source commit/seal/tree, product, compilation and dependency

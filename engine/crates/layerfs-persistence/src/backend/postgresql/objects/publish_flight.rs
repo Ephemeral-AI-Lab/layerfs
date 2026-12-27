@@ -578,7 +578,10 @@ impl R5Guard {
     }
 }
 
-fn r5_clear_sql(schema: &str) -> String {
+/// The text of a flight's [`R5Guard`]. The condition beside each key keeps a
+/// plan made for a small table from reading the whole of it once it has grown
+/// (`session::prepare`).
+pub(crate) fn r5_clear_sql(schema: &str) -> String {
     format!(
         "WITH batch_pack_objs(p, i) AS (\
              SELECT * FROM unnest($1::bigint[], $2::bytea[])\
@@ -590,11 +593,13 @@ fn r5_clear_sql(schema: &str) -> String {
              SELECT DISTINCT cp.d, cp.dp \
              FROM check_pairs cp \
              JOIN {schema}.object_location xb ON xb.object_id = cp.b \
+               AND (xb.pack_id > 0 OR to_tsvector('') IS NULL) \
              WHERE xb.pack_id <> cp.bp \
                AND NOT EXISTS (\
                    SELECT 1 \
                    FROM batch_pack_objs bpo \
                    JOIN {schema}.object_location xo ON xo.object_id = bpo.i \
+                     AND (xo.pack_id > 0 OR to_tsvector('') IS NULL) \
                    WHERE bpo.p = cp.bp AND xo.pack_id = cp.bp\
                )\
          ) \
@@ -602,6 +607,7 @@ fn r5_clear_sql(schema: &str) -> String {
          SET ancestors = NULL \
          FROM to_clear tc \
          WHERE o.object_id = tc.d \
+           AND (o.pack_id > 0 OR to_tsvector('') IS NULL) \
            AND o.pack_id = tc.dp \
            AND o.ancestors IS NOT NULL"
     )

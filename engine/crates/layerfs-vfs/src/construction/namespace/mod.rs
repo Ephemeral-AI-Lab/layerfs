@@ -4,6 +4,7 @@ mod cursor;
 mod inodes;
 mod normalize;
 mod records;
+mod small_files;
 pub(super) use cursor::Cursor;
 pub(super) use inodes::Builder;
 pub(super) use normalize::{begin, names, seal, values};

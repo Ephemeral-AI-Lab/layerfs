@@ -81,7 +81,7 @@ closes every Sandbox and mount on that machine, other agents' too.
 | `<ws>` | a Workspace, `<sandbox>:<name>` | `work:fix-parser` |
 | `<machine>` | a machine name | `docker` |
 | `<commit>` | a Commit id, or a prefix of 8 or more characters | `3290782a` |
-| `<build>` | the build Branch of `main` that tasks mount and discard, never named after a task | `b1` |
+| `<build>` | the project that keeps the build output of `main`, `<build-store>/<name>` | `build/web` |
 | `<scratch>` | your own scratch folder on this computer (absolute) | `/tmp/agent-1` |
 
 ## The caller
@@ -121,22 +121,15 @@ The user decides. Propose these with their cost, and record the answers
   one build of `main` that every task mounts warm and discards
   ([Rust example](examples/rust-layerfs.md)).
 - **Rust (cargo): already decided.** Two Stores, one for the source and one
-  for build output, and one stripped build of `main` with its test
-  executables kept, saved after `main` moves, at most once a day on a busy
-  project. Every task mounts it warm, keeps that mount from its first build
-  to its last, and discards it: a task never saves its build. Propose it as
-  the default; do not measure the alternatives again. On LayerFS's own
-  23-crate workspace a check with no change took 5 s on a fresh mount (466 s
-  with the test executables pruned, 2026-12-13); a Save stored 136 MB after
-  a one-crate change (2026-12-13), and 0.47–0.97 GB after 11 hours to four
-  days of merges (2026-12-17). Most merges reach a low crate, which relinks
-  nearly every test executable: over half of 55 merges would each rewrite
-  at least 75% of them, and a day of merges about 97% (estimated), so a
-  Save after every merge repeats most of a Save's work many times a day.
-  Time your own first build and record it
-  ([Rust example](examples/rust-layerfs.md),
-  [measurements](experiments/rust-build-shape.md),
-  [Save cadence](experiments/build-save-reuse.md)).
+  for build output, driven by one script
+  ([Rust example](examples/rust-layerfs.md)). A task mounts the saved build
+  of `main` warm, builds and runs only the test programs its change needs,
+  lints the whole workspace, publishes, and discards its output. One builder
+  follows `main`: it builds everything, saves that build for the next tasks,
+  and runs every test. There is no fixed cadence. Propose it as the default;
+  do not measure the alternatives again: on 18 real merges of LayerFS an
+  agent waited 214 s per change instead of 554 s (2026-12-25,
+  [measurements](experiments/rust-two-stores.md)).
 
 ## Rules
 
@@ -144,7 +137,7 @@ The user decides. Propose these with their cost, and record the answers
    uncommitted work ends with them, and a machine restart closes every mount
    in the Sandbox. Commit often; unmount at the end of every step (a task's
    build mount ends with the task:
-   [Rust example](examples/rust-layerfs.md#a-tasks-build)); a mount costs
+   [Rust example](examples/rust-layerfs.md#a-task)); a mount costs
    under a second. Delete what the next build will not reuse
    *before* committing; a Commit keeps what it recorded.
 2. **A `file` call sees Commits only; a mount sees its Branch only at its

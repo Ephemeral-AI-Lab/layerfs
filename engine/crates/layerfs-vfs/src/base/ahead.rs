@@ -10,7 +10,8 @@
 //! the mapping with the walk its stream kept ([`ReadStream`]), so a stream
 //! acquires and decodes each mapping page once instead of once per read. Of
 //! many files read in turn only the last few keep theirs (one per
-//! [`READ_AHEAD_CACHE`]); the others decode their cached pages again.
+//! [`READ_AHEAD_CACHE`]); the others, like random reads, walk from the root
+//! again, over the pages the cache keeps decoded (#412).
 //!
 //! [`Streams`]: super::streams::Streams
 use super::cache::{check_verified, CanonicalCache};
@@ -19,10 +20,10 @@ use super::fetchers::Listing;
 use super::streams::{Fetching, Owner};
 use layerfs_content::file::cdc::MAXIMUM_CHUNK_BYTES;
 use layerfs_content::file::mapping::{
-    chunk_canonical_len, decode_node_with_context, ExtentNode, FileState, ReadCounters, ReadStream,
-    READ_NAVIGATION_WAVE,
+    chunk_canonical_len, ExtentNode, FileState, ReadCounters, ReadStream, READ_NAVIGATION_WAVE,
 };
-use layerfs_content::{AuthenticatedObjects, ContentError, ContentResult, ObjectId};
+use layerfs_content::filesystem::tree::pages::decoded::mapping_pages;
+use layerfs_content::{ContentError, ContentResult, ObjectId};
 use std::ops::Range;
 use std::sync::{atomic::Ordering, Arc, PoisonError};
 
@@ -320,13 +321,13 @@ impl CanonicalClient {
     /// cuts. The mapping pages on the way are demanded a level at a time, at
     /// most [`AHEAD_PAGES`] per level, and at most [`AHEAD_IDS`] chunks the
     /// cache lacks are fetched, each named once. The leaves past where it
-    /// stopped that the decoded bottom branch pages name, up to
-    /// [`READ_AHEAD`] past it, each once, ride along in the same demand
-    /// while it has room under
-    /// [`AHEAD_IDS`] (a leaf, at most 8 KiB, is smaller than any chunk that
-    /// bound allows for): so the next read-ahead of the stream, inline or
-    /// behind the reads, finds the leaves it walks cached and is one demand
-    /// instead of two (#413). The leaves are not part of the chunk bytes a
+    /// stopped that the bottom branch pages name, up to [`READ_AHEAD`] past
+    /// it, each once and only if neither cached nor kept decoded, ride along
+    /// in the same demand while it has room under [`AHEAD_IDS`] (a leaf, at
+    /// most 8 KiB, is smaller than any chunk that bound allows for): so the
+    /// next read-ahead of the stream, inline or behind the reads, finds the
+    /// leaves it walks cached and is one demand instead of two (#413). The
+    /// leaves are not part of the chunk bytes a
     /// stream's earned or shared step bounds: they ride up to one window, at
     /// most [`AHEAD_PAGES`] per level. They are objects of this file's own mapping
     /// (`state`), named by pages this walk decoded and checked against their
@@ -379,18 +380,18 @@ impl CanonicalClient {
                 }
                 pages.push(page);
             }
-            let ids: Vec<ObjectId> = pages.iter().map(|page| page.id).collect();
-            let values = self.read_canonical_shared_batch(&ids)?;
+            let wanted: Vec<(ObjectId, bool)> =
+                pages.iter().map(|page| (page.id, page.root)).collect();
+            let nodes = mapping_pages(self, &wanted)?;
             level = Vec::new();
-            for (page, value) in pages.iter().zip(values) {
-                let node = decode_node_with_context(&value, page.root)?;
+            for (page, node) in pages.iter().zip(nodes) {
                 if node.level() != page.level
                     || node.logical_len() != page.bytes
                     || node.extent_count() != page.extents
                 {
                     return Err(ContentError::InvalidRecord("mapping page summary"));
                 }
-                match node {
+                match node.as_ref() {
                     ExtentNode::Leaf { extents, .. } => {
                         let mut at = page.base;
                         for extent in extents {
@@ -443,9 +444,9 @@ impl CanonicalClient {
         }
         let mut chunks = Vec::new();
         {
-            let (cached, mut seen) = (self.state()?, std::collections::BTreeSet::new());
+            let (mut cached, mut seen) = (self.state()?, std::collections::BTreeSet::new());
             for (at, id) in reached {
-                if cached.cache.within(id, usize::MAX) || !seen.insert(id) {
+                if cached.cache.hold(id) || !seen.insert(id) {
                     continue;
                 }
                 if chunks.len() == AHEAD_IDS {
@@ -455,17 +456,20 @@ impl CanonicalClient {
                 chunks.push(id);
             }
         }
+        // Filtered by where this fetch finally stopped: the leaves before it
+        // were walked here (and are kept), those after it are the next
+        // read-ahead's.
+        let next = end..end.saturating_add(READ_AHEAD);
+        next_leaves.retain(|(base, _)| next.contains(base));
+        let next_leaves = next_leaves.into_iter().map(|(_, id)| id).collect();
+        let next_leaves = self.cache.decoded.lacks_mappings(next_leaves)?;
         {
-            // Filtered by where this fetch finally stopped: the leaves
-            // before it were walked here (and are cached), those after it
-            // are the next read-ahead's.
-            let (cached, mut seen) = (self.state()?, std::collections::BTreeSet::new());
-            let reach = end.saturating_add(READ_AHEAD);
-            for (base, id) in next_leaves {
-                if base < end || cached.cache.within(id, usize::MAX) || !seen.insert(id) {
+            let (mut cached, mut seen) = (self.state()?, std::collections::BTreeSet::new());
+            for id in next_leaves {
+                if cached.cache.hold(id) || !seen.insert(id) {
                     continue;
                 }
-                if base >= reach || chunks.len() == AHEAD_IDS {
+                if chunks.len() == AHEAD_IDS {
                     break;
                 }
                 chunks.push(id);

@@ -331,6 +331,16 @@ impl Reuse {
         self.found.contains_key(id)
     }
 
+    /// Keeps that the content `id` has no matching line, as a scan of it
+    /// would.
+    pub fn none(&mut self, id: ObjectId) {
+        if self.spent + ENTRY <= KEPT && !self.kept(&id) {
+            self.spent += ENTRY;
+            let (lines, binary) = (Vec::new(), false);
+            self.found.insert(id, Found { lines, binary });
+        }
+    }
+
     /// [`matches`] for `entry`, from a kept result when its content was
     /// scanned before in this call.
     #[allow(clippy::too_many_arguments)]

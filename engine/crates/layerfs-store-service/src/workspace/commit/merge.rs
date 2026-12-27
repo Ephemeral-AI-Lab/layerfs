@@ -2,13 +2,16 @@
 //! a Branch head that moved since the Workspace was bound, and a conflicted
 //! Workspace is refused while its marker blocks remain.
 use crate::store::{BoundWorkspace, CommitError, MergeReport};
-use layerfs_content::object::inode_leaf::InodeKind;
+use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::{
-    compare::{binding_changes, inode_changes, root_changes, DifferenceWork, TreeTable},
+    compare::{
+        inode_changes, listing_changes, root_changes, ChangedDirectory, DifferenceWork, TreeTable,
+        DIRECTORY_WINDOW,
+    },
     filesystem::FilesystemRootId,
     merge::{
-        merge_roots, paths_with_markers, stamp_workspace_merge, LoadedRules, MergeInput, RulesFrom,
-        WalkSide, WorkspaceMergeTime,
+        merge_roots, stamp_workspace_merge, Conflict, LoadedRules, MarkedFiles, MergeInput,
+        RulesFrom, WalkSide, WorkspaceMergeTime,
     },
     ContentError, ContentResult,
 };
@@ -27,15 +30,34 @@ const WRITTEN_PATHS: usize = 4096;
 /// stays short and grows with that change, never with the tree.
 pub const LANE_MERGE_PATHS: usize = 1024;
 
+/// What a conflicted merge wrote into the Workspace.
+#[derive(Default)]
+pub(super) struct Written {
+    /// Changed paths, and whether some may be missing.
+    pub(super) paths: Vec<String>,
+    pub(super) truncated: bool,
+    /// The files that got marker blocks.
+    pub(super) marked: MarkedFiles,
+}
+
 /// Compares what the Workspace showed with the root a conflict will install.
+/// `verdicts` are those of the merge that made `installed`.
 pub(super) fn written_paths(
     reader: &dyn AuthenticatedObjects,
     shown: FilesystemRootId,
     installed: FilesystemRootId,
-) -> Result<(Vec<String>, bool), CommitError> {
+    verdicts: &[(ObjectId, bool)],
+    conflicts: &[Conflict],
+) -> Result<Written, CommitError> {
     let changes = root_changes(reader, shown, installed, WRITTEN_PATHS).map_err(content)?;
+    let marked = MarkedFiles::find(reader, shown, installed, verdicts, &changes, conflicts)
+        .map_err(content)?;
     let paths = changes.entries.into_iter().map(|change| change.path);
-    Ok((paths.collect(), changes.truncated))
+    Ok(Written {
+        paths: paths.collect(),
+        truncated: changes.truncated,
+        marked,
+    })
 }
 
 /// A Workspace whose local base or next merge base is not its history
@@ -56,6 +78,10 @@ pub struct PendingMerge {
     pub local_root: ObjectId,
     /// Paths that conflicted.
     pub conflicted: Vec<String>,
+    /// The files the merge wrote marker blocks into, followed through
+    /// renames and hard links that `conflicted` does not name; each check
+    /// that refuses adds where it found one.
+    pub marked: MarkedFiles,
     /// The next merge's base in place of the history binding's root: a
     /// candidate root, above the frontier, so no marker hides anything in
     /// it.
@@ -100,7 +126,8 @@ impl BoundWorkspace {
     }
 
     /// Refuses a candidate whose previously conflicted files still hold a
-    /// complete marker block.
+    /// complete marker block, wherever they are in it
+    /// ([`MarkedFiles::check`]).
     pub(super) fn refuse_markers(
         &self,
         save: &Save<'_>,
@@ -108,26 +135,29 @@ impl BoundWorkspace {
     ) -> Result<(), CommitError> {
         let poisoned = || CommitError::Workspace(WorkspaceError::BindingPoisoned);
         // Copied under the lock and scanned after it: no Store read holds it.
-        let (conflicted, known) = match self.pending.lock().map_err(|_| poisoned())?.as_ref() {
-            Some(pending) => (pending.conflicted.clone(), pending.verdicts.clone()),
-            None => return Ok(()),
-        };
-        let scanned = crate::telemetry::timed("markers", |timing| {
-            paths_with_markers(save, candidate, &conflicted, &known, timing)
+        let (merged, conflicted, files, known) =
+            match self.pending.lock().map_err(|_| poisoned())?.as_ref() {
+                Some(pending) => (
+                    FilesystemRootId(pending.local_root),
+                    pending.conflicted.clone(),
+                    pending.marked.clone(),
+                    pending.verdicts.clone(),
+                ),
+                None => return Ok(()),
+            };
+        let checked = crate::telemetry::timed("markers", |timing| {
+            files.check(save, merged, candidate, &conflicted, &known, timing)
         });
-        let scanned = scanned.map_err(content)?;
-        let mut verdicts: Vec<_> = scanned.iter().map(|&(_, root, m)| (root, m)).collect();
-        verdicts.sort_unstable();
-        verdicts.dedup();
+        let checked = checked.map_err(content)?;
         let mut pending = self.pending.lock().map_err(|_| poisoned())?;
         if let Some(pending) = pending.as_mut().filter(|p| p.conflicted == conflicted) {
-            pending.verdicts = verdicts;
+            pending.verdicts = checked.verdicts;
+            pending.marked = checked.files;
         }
-        let marked: Vec<_> = scanned.into_iter().filter(|s| s.2).map(|s| s.0).collect();
-        if marked.is_empty() {
+        if checked.marked.is_empty() {
             Ok(())
         } else {
-            Err(CommitError::Markers(marked))
+            Err(CommitError::Markers(checked.marked))
         }
     }
 
@@ -160,11 +190,12 @@ impl BoundWorkspace {
 
     /// The in-lane step (#355): the head moved from `merged_with` to
     /// `current` after the merge, so only the changes between those two heads
-    /// are merged into `result`, in memory and without merge records. More
-    /// than [`LANE_MERGE_PATHS`] changed serials to decide is refused `LaneMerge`;
-    /// a text file both sides changed past the lane's text bound but within
-    /// the merge's is refused `LaneText` (#1265): the next Commit decides it
-    /// before the lane.
+    /// are merged into `result`, in memory and without merge records; only
+    /// taking hidden paths out of a head from before their hide uses records
+    /// (`whiteout::derive_root`). More than [`LANE_MERGE_PATHS`] changed
+    /// serials to decide is refused `LaneMerge`; a text file both sides
+    /// changed past the lane's text bound but within the merge's is refused
+    /// `LaneText` (#1265): the next Commit decides it before the lane.
     /// `rules` are what the merge before the lane loaded: the step reuses
     /// them when every rule file still carries the same identity at the
     /// head, and loads again otherwise (#341).
@@ -382,10 +413,11 @@ impl BoundWorkspace {
             return Err(CommitError::History(error));
         }
         let untimed = std::mem::replace(&mut merged.root, stamped?);
-        let (written, written_truncated) = if merged.clean() || lane.is_some() {
-            (Vec::new(), false)
+        let written = if merged.clean() || lane.is_some() {
+            Written::default()
         } else {
-            written_paths(save, shown, merged.root)?
+            let (verdicts, conflicts) = (&merged.verdicts, &merged.conflicts);
+            written_paths(save, shown, merged.root, verdicts, conflicts)?
         };
         Ok((
             merged.root,
@@ -395,8 +427,9 @@ impl BoundWorkspace {
                 conflicts: merged.conflicts,
                 lww: merged.lww,
                 verdicts: merged.verdicts,
-                written,
-                written_truncated,
+                written: written.paths,
+                written_truncated: written.truncated,
+                marked: written.marked,
                 lane_paths: lane.map(|_| merged.decided),
                 untimed,
             },
@@ -483,7 +516,9 @@ impl BoundWorkspace {
     /// that the installed root changed: every inode whose value changed or
     /// vanished, and every rebound name of a directory present in both. An
     /// inode only the installed root has is not visited; nothing could have
-    /// cached it. The walk streams; it holds no list of the changes.
+    /// cached it. The walk streams: the names come after the inodes of their
+    /// window of [`DIRECTORY_WINDOW`] directories, whose listings are read
+    /// together, and no more of the changes than that window is held.
     pub fn stale_after_install(
         &self,
         shown: ObjectId,
@@ -499,42 +534,50 @@ impl BoundWorkspace {
             open(installed).map_err(StaleError::Content)?,
         );
         let mut visited = None;
+        let mut visit = |stale: Stale<'_>| {
+            visit(stale).map_err(|error| {
+                visited = Some(error);
+                ContentError::OutputRejected
+            })
+        };
+        let mut listings: Vec<ChangedDirectory> = Vec::new();
         let mut work = DifferenceWork::default();
         let walked = inode_changes(reader, &before, &after, &mut work, |serial, was, now| {
             let Some(was) = was else { return Ok(()) };
-            if let Err(error) = visit(Stale::Inode(serial)) {
-                visited = Some(error);
-                return Err(ContentError::OutputRejected);
-            }
-            let Some(now) = now
-                .filter(|now| now.kind == InodeKind::Directory && was.kind == InodeKind::Directory)
-            else {
-                return Ok(());
+            visit(Stale::Inode(serial))?;
+            let listing = |value: &InodeValue| {
+                (value.kind == InodeKind::Directory).then_some(value.content_root)
             };
-            let mut inner = DifferenceWork::default();
-            binding_changes(
-                reader,
-                Some(was.content_root),
-                Some(now.content_root),
-                &mut inner,
-                |name, _, _| {
-                    visit(Stale::Entry {
-                        parent: serial,
-                        name: name.as_str(),
-                    })
-                    .map_err(|error| {
-                        visited = Some(error);
-                        ContentError::OutputRejected
-                    })
-                },
-            )
-        });
+            match (listing(was), now.and_then(listing)) {
+                (Some(was), Some(now)) if was != now => listings.push((serial, Some(was), now)),
+                _ => return Ok(()),
+            }
+            if listings.len() == DIRECTORY_WINDOW {
+                stale_names(reader, &mut listings, &mut visit)?;
+            }
+            Ok(())
+        })
+        .and_then(|()| stale_names(reader, &mut listings, &mut visit));
         match (walked, visited) {
             (_, Some(error)) => Err(StaleError::Visit(error)),
             (Err(error), None) => Err(StaleError::Content(error)),
             (Ok(()), None) => Ok(()),
         }
     }
+}
+
+/// Visits the rebound names of one window of directories and empties it.
+fn stale_names(
+    reader: &dyn AuthenticatedObjects,
+    listings: &mut Vec<ChangedDirectory>,
+    visit: &mut impl FnMut(Stale<'_>) -> Result<(), ContentError>,
+) -> Result<(), ContentError> {
+    listing_changes(reader, listings, |parent, name, _, _| {
+        let name = name.as_str();
+        visit(Stale::Entry { parent, name })
+    })?;
+    listings.clear();
+    Ok(())
 }
 
 fn content(error: ContentError) -> CommitError {

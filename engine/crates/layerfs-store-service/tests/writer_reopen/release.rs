@@ -1,9 +1,10 @@
 //! A release that quarantines the writer before its delete is sent leaves
 //! its row an orphan the next reopen deletes (review round 2, V1).
 //!
-//! The writer here never prepared its release statements (the Store
-//! service prepares them at open; a full statement cache clears them the
-//! same way), so the release's flight starts with their prepare. The proxy
+//! The admission session here has not prepared its release statements (its
+//! open prepares them in one transaction, which a table that is away fails;
+//! a full statement cache clears them the same way), so the release's
+//! flight starts with their prepare. The proxy
 //! drops that prepare's reply: nothing of the release was sent, the writer
 //! is quarantined and its keys go with the connection. The release took the
 //! op from the session's held ops before the flight, so the row must be
@@ -27,8 +28,8 @@ use testerwr2::*;
 /// The first prepare reply of the release's flight (see the test).
 const PREPARE_REPLY: u64 = 3;
 
-/// [`rig2`] without the mount statements prepared at open: the release's
-/// statements are prepared inside its own flight.
+/// [`rig2`] without `prepare_mounts`: the first registration opens the
+/// admission session.
 fn cold(label: &str) -> Option<Rig2> {
     let store = TestStore::postgres(label, SEED)?;
     let (url, _) = store.postgres.clone().unwrap();
@@ -55,7 +56,15 @@ fn a_release_whose_prepare_reply_is_lost_leaves_an_orphan_the_reopen_deletes() {
     let _dog = Watchdog::arm("v1", Duration::from_secs(100));
     let branch = rig.store.fork("a");
     let intent = mount(&rig.store, branch, "a", 0xC1);
+    // One statement the open prepares reads this table; without it the
+    // server prepares none of them.
+    let rename = |from: &str, to: &str| {
+        let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+        rig.store.admin().batch_execute(&sql).unwrap();
+    };
+    rename("path_removed", "away");
     register_separately(&rig.handles.history, &intent).unwrap();
+    rename("away", "path_removed");
     assert_eq!(op_rows(&rig.store, &intent.op_id).len(), 1, "registered");
     let reopens_before = reopens(&rig);
     // The release's flight, unfaulted: its prepares in one read transaction

@@ -3,9 +3,11 @@
 //! [`TestStore`](super::adversary::TestStore)'s private PostgreSQL schema.
 //!
 //! A trigger installed here fires once (a sequence, which a rollback does
-//! not undo, gates it) and only inside a fused Commit's transaction: that
-//! transaction alone sets the transaction-local `layerfs.attempt` token, so
-//! every other write (the separate path, a fallback, a later Commit) passes.
+//! not undo, gates it) and only inside a fused Commit's transaction. That
+//! transaction sets the transaction-local `layerfs.attempt` token, so every
+//! other write (the separate path, a fallback, a later Commit) passes; a
+//! Save's reservation sets one too and is told apart by the counters of
+//! `store_policy`, which it raises and a fused Commit never does.
 use super::adversary::TestStore;
 
 /// A table a fused Commit writes, the event a trigger watches there, and the
@@ -107,6 +109,9 @@ pub fn arm(store: &TestStore, target: Target, code: &str) {
              CREATE OR REPLACE FUNCTION {s}.v768_fail() RETURNS trigger LANGUAGE plpgsql AS $f$ \
              BEGIN \
                IF coalesce(current_setting('layerfs.attempt', true), '') <> '' \
+                  AND (TG_TABLE_NAME <> 'store_policy' \
+                    OR (to_jsonb(NEW)->>'next_ordinal')::bigint <= (to_jsonb(OLD)->>'next_ordinal')::bigint \
+                     AND (to_jsonb(NEW)->>'next_pack_id')::bigint <= (to_jsonb(OLD)->>'next_pack_id')::bigint) \
                   AND nextval('{s}.v768_fire') = 1 THEN \
                  RAISE EXCEPTION 'v768 injected abort on %', TG_TABLE_NAME USING ERRCODE = TG_ARGV[0]; \
                END IF; \

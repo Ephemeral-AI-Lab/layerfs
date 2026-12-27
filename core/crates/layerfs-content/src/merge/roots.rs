@@ -3,10 +3,14 @@
 
 use layerfs_telemetry::timer::{Active, TimingScope};
 
+use super::pages::MergePages;
 use super::plan::spill::{Resident, Spill};
 use super::{
-    decide::entries, plan::build, serial::walk, ConflictKind, LoadedRules, MergeInput,
-    MergeOutcome, RuleFile, Rules, RulesFrom, Side, WalkSide,
+    decide::entries,
+    plan::build,
+    serial::{settle, walk},
+    ConflictKind, LoadedRules, MergeInput, MergeOutcome, RuleFile, Rules, RulesFrom, Side,
+    WalkSide,
 };
 use crate::compare::pages::LeafProbe;
 use crate::compare::DifferenceWork;
@@ -73,6 +77,8 @@ pub fn merge_roots(
         outcome.root = input.ours;
         return Ok(outcome);
     }
+    let pages = MergePages::new(reader);
+    let reader: &dyn AuthenticatedObjects = &pages;
     let mut resolver = entries::Resolver::new(reader, [input.base, input.ours, input.theirs])?;
     if resolver.trees[entries::OURS].root.scope() != resolver.trees[entries::THEIRS].root.scope() {
         return Err(ContentError::InvalidRecord("merge scope"));
@@ -237,6 +243,7 @@ impl Walk<'_, '_> {
             times: 0,
             bound: input.bound,
             rerun: false,
+            settling: settle::Settling::new(&spill),
         };
         if !ctx.run(timing)? {
             // The stopped walk's work is part of the merge's.
@@ -273,6 +280,9 @@ impl Walk<'_, '_> {
         decider
             .conflicts
             .sort_by(|x, y| (&x.path, order(x), &x.hunks).cmp(&(&y.path, order(y), &y.hunks)));
+        decider
+            .conflicts
+            .dedup_by(|y, x| (&x.path, x.kind, &x.hunks) == (&y.path, y.kind, &y.hunks));
         decider.lww.sort_by(|x, y| {
             (&x.path, &x.rule, x.kept_ours, x.deleted).cmp(&(
                 &y.path,
@@ -281,6 +291,8 @@ impl Walk<'_, '_> {
                 y.deleted,
             ))
         });
+        // A name and the file that was at it can both be given to one side.
+        decider.lww.dedup();
         outcome.conflicts = decider.conflicts;
         outcome.lww = decider.lww;
         decider.verdicts.sort_unstable();

@@ -1,10 +1,10 @@
 //! Group reads a page at a time (#758): what one page holds, the reads it
 //! plans, and a Save's page read with the one before it (#433).
-use super::super::Fetch;
+use super::{super::Fetch, units::Planned};
 use crate::{
     encoding::PackCache,
     error::{StorageError, StorageResult},
-    location::{ObjectLocation, PackInfo},
+    location::ObjectLocation,
     policy::DEPENDENCY_PACK_CACHE_BYTES,
     port::{GroupRead, GroupReadAnswer, PersistenceError},
     save::select::counters::PortWait,
@@ -15,19 +15,14 @@ use std::collections::{BTreeMap, BTreeSet};
 /// One pack's answer in a classified group read.
 pub(super) type Answer = Result<GroupReadAnswer, PersistenceError>;
 
-/// One pack a page plans: its uncached wanted groups, sorted, whether an
-/// authoritative row names it, and its request with its returned-byte cost.
-#[derive(Clone)]
-struct Planned {
-    info: PackInfo,
-    groups: Vec<usize>,
-    own: bool,
-    read: Option<(GroupRead, usize)>,
-}
-impl Planned {
-    fn cost(&self) -> usize {
-        self.read.as_ref().map_or(0, |read| read.1)
-    }
+/// What a page's call may read besides what its consumers need.
+pub(super) enum Beyond<'a> {
+    Nothing,
+    /// More of the packs in which the demand goes on ([`Fetch::read_on`]).
+    Packs,
+    /// The page after it, of these consumers, all of the slice
+    /// ([`Fetch::page_ahead`]).
+    Page(&'a [Vec<ObjectLocation>]),
 }
 
 impl Fetch {
@@ -41,7 +36,7 @@ impl Fetch {
         packs: &mut PackCache,
     ) -> StorageResult<()> {
         let compact = self.compact_inodes(locations);
-        self.fetch_page([locations], packs, true, compact, false, &[])
+        self.fetch_page([locations], packs, true, compact, false, Beyond::Nothing)
             .map(drop)
     }
     /// [`Self::page`] for a Save's read of `rows`, one consumer each (#272
@@ -61,7 +56,7 @@ impl Fetch {
         if self.compact_inodes(rows) {
             return Ok(0);
         }
-        self.fetch_page(rows.chunks(1), packs, false, false, true, &[])
+        self.fetch_page(rows.chunks(1), packs, false, false, true, Beyond::Nothing)
     }
     fn compact_inodes(&self, rows: &[ObjectLocation]) -> bool {
         self.compact_inode_packs.get()
@@ -77,13 +72,21 @@ impl Fetch {
     /// for the next page, so the pack cache still holds every group of it. A
     /// first consumer that does not fit alone has the packs that fit read and
     /// counts as covered. Returns 0, reading nothing, when the provider has no
-    /// chains to batch: the caller acquires as before.
+    /// chains to batch: the caller acquires as before. `onward` reads on in the
+    /// packs of the demand ([`Self::read_on`]): for the reads of a mount and
+    /// those with one result an object. A Save's own reads plan their packs
+    /// themselves.
     pub(crate) fn page<'a>(
         &self,
         consumers: impl IntoIterator<Item = &'a [ObjectLocation]>,
         packs: &mut PackCache,
+        onward: bool,
     ) -> StorageResult<usize> {
-        self.fetch_page(consumers, packs, false, false, false, &[])
+        let beyond = match onward {
+            true => Beyond::Packs,
+            false => Beyond::Nothing,
+        };
+        self.fetch_page(consumers, packs, false, false, false, beyond)
     }
     /// [`Self::page`] for a Save's slice of `consumers`, read in one trip
     /// with the page after it (#433): a provider whose every read is a round
@@ -97,7 +100,7 @@ impl Fetch {
         packs: &mut PackCache,
     ) -> StorageResult<usize> {
         let rows = consumers.iter().map(Vec::as_slice);
-        self.fetch_page(rows, packs, false, false, false, consumers)
+        self.fetch_page(rows, packs, false, false, false, Beyond::Page(consumers))
     }
     /// Drops what is left of the page kept ahead: its slice is admitted.
     pub(crate) fn drop_page_ahead(&self) {
@@ -133,7 +136,7 @@ impl Fetch {
         if asked > 0 {
             if !ahead.is_empty() {
                 let rows = ahead.iter().map(Vec::as_slice);
-                let (next, _, _) = self.plan_page(rows, packs, Some(page), false, false)?;
+                let (next, ..) = self.plan_page(rows, packs, Some(page), false, false)?;
                 both.extend(next.into_iter().filter_map(|p| p.read.map(|read| read.0)));
             }
             let mut answers = Vec::new();
@@ -160,67 +163,75 @@ impl Fetch {
     }
     /// [`Self::page`]; with `chained`, nothing is read unless a member or a
     /// local chain is involved; with `acquired`, packs are planned as
-    /// [`GroupPlan::new`] plans an acquisition; with `ahead`, all of the
-    /// consumers, the next page may be read too ([`Self::page_ahead`]).
+    /// [`GroupPlan::new`](super::units::GroupPlan::new) plans an acquisition;
+    /// `beyond` is what its call may read besides.
     ///
     /// A pack only members name is a hint: a member whose descriptor
     /// contradicts a known one is left out, and a failure of a read planned
     /// for members alone makes the hints stale (counted, not used again this
     /// demand) while the read goes on as before. A failure of a pack that
-    /// the rows themselves name stays hard.
-    fn fetch_page<'a>(
+    /// the rows themselves name stays hard. What [`Self::read_on`] added to a
+    /// read fails nothing: it is left out where the pack is cut.
+    pub(super) fn fetch_page<'a>(
         &self,
         consumers: impl IntoIterator<Item = &'a [ObjectLocation]>,
         packs: &mut PackCache,
         chained: bool,
         compact_inode_packs: bool,
         acquired: bool,
-        ahead: &[Vec<ObjectLocation>],
+        beyond: Beyond<'_>,
     ) -> StorageResult<usize> {
         let batched = self.metadata.batched_chain_reads();
         let per_object = self.refused.borrow().is_some();
         if !self.trust_hints.get() || !batched && self.hints.borrow().is_empty() {
             return Ok(0);
         }
-        let (page, covered, members) =
+        let (mut page, bytes, covered, members) =
             self.plan_page(consumers, packs, None, compact_inode_packs, acquired)?;
         if chained && !members {
             return Ok(covered);
         }
-        let (reads, planned): (Vec<GroupRead>, Vec<(Vec<usize>, bool)>) = page
+        if batched && matches!(beyond, Beyond::Packs) {
+            self.read_on(&mut page, bytes, packs);
+        }
+        let (reads, planned): (Vec<GroupRead>, Vec<&Planned>) = page
             .iter()
-            .filter_map(|p| {
-                p.read
-                    .clone()
-                    .map(|(read, _)| (read, (p.groups.clone(), p.own)))
-            })
+            .filter_map(|p| p.read.as_ref().map(|(read, _)| (read.clone(), p)))
             .unzip();
         if reads.is_empty() {
             return Ok(covered);
         }
         let mut answers = Vec::new();
+        let mut cut = BTreeMap::new();
         if compact_inode_packs || per_object {
             self.waited(PortWait::Group, || {
                 self.metadata.read_groups_classified(&reads, &mut answers)
             })?;
             self.note(|c| c.group_reads += 1);
         } else {
-            let hinted_only = planned.iter().any(|(_, own)| !own);
+            let hinted_only = planned.iter().any(|p| !p.own);
             // Where each read is a round trip, a slice's pages go in pairs.
-            let read = if batched && !ahead.is_empty() {
-                let rest = ahead.get(covered..).unwrap_or_default();
-                self.read_pair(&reads, &page, rest, packs)?
-            } else {
-                let mut ordinary = Vec::new();
-                let read = self.waited(PortWait::Group, || {
-                    self.metadata.read_groups(&reads, &mut ordinary)
-                });
-                self.note(|c| c.group_reads += 1);
-                read.map(|()| ordinary.into_iter().map(Ok).collect())
+            let read = match beyond {
+                Beyond::Page(slice) if batched => {
+                    let rest = slice.get(covered..).unwrap_or_default();
+                    self.read_pair(&reads, &page, rest, packs)?
+                }
+                _ => {
+                    let mut ordinary = Vec::new();
+                    let read = self.waited(PortWait::Group, || {
+                        self.metadata.read_groups(&reads, &mut ordinary)
+                    });
+                    self.note(|c| c.group_reads += 1);
+                    read.and_then(|()| {
+                        cut = self.cut_packs(&reads, &planned, &ordinary)?;
+                        Ok(ordinary.into_iter().map(Ok).collect())
+                    })
+                }
             };
             match read {
                 Err(PersistenceError::Missing | PersistenceError::Malformed) if hinted_only => {
-                    self.forget_hints();
+                    let hinted = planned.iter().filter(|p| !p.own);
+                    self.forget_hints(&hinted.map(|p| p.info.pack_id).collect::<Vec<_>>());
                     return self.stale().map(|()| covered);
                 }
                 read => answers = read?,
@@ -234,17 +245,19 @@ impl Fetch {
             c.group_read_packs += reads.len() as u64;
             c.group_read_ranges += ranges as u64;
         });
-        let mut stale = false;
-        for ((read, answer), (groups, own)) in reads.iter().zip(answers).zip(&planned) {
+        let mut stale = Vec::new();
+        for ((read, answer), p) in reads.iter().zip(answers).zip(planned) {
             let id = read.pack.pack_id;
             let answer = match answer {
-                Err(error @ (PersistenceError::Missing | PersistenceError::Malformed)) if !own => {
+                Err(error @ (PersistenceError::Missing | PersistenceError::Malformed))
+                    if !p.own =>
+                {
                     // An absent pack is absent whoever names it; a malformed
                     // reply to a member's ranges may be the hint's.
                     if error == PersistenceError::Missing {
                         self.refuse(id, error.into());
                     }
-                    stale = true;
+                    stale.push(id);
                     continue;
                 }
                 Err(error @ (PersistenceError::Missing | PersistenceError::Malformed))
@@ -255,12 +268,13 @@ impl Fetch {
                 }
                 answer => answer?,
             };
+            let groups = cut.get(&id).unwrap_or(&p.groups);
             let wanted = groups.iter().copied().collect();
             let admitted = self
                 .admit(read, answer, groups)
                 .and_then(|acquisition| packs.admit_groups(self, id, &wanted, groups, acquisition));
             match admitted {
-                Err(_) if !own => stale = true,
+                Err(_) if !p.own => stale.push(id),
                 Err(error) if per_object && !super::super::objects::call_failure(&error) => {
                     self.refuse(id, error);
                 }
@@ -269,16 +283,17 @@ impl Fetch {
                 }
             }
         }
-        if stale {
-            self.forget_hints();
+        if !stale.is_empty() {
+            self.forget_hints(&stale);
             return self.stale().map(|()| covered);
         }
         Ok(covered)
     }
     /// The page [`Self::fetch_page`] reads for the longest leading run of
-    /// `consumers` that fits it, that run's length, and whether a member or
-    /// a local chain is involved. With `first`, the page read just before
-    /// it: the page after that one, planned before it is admitted.
+    /// `consumers` that fits it, the bytes it reads and keeps cached, that
+    /// run's length, and whether a member or a local chain is involved. With
+    /// `first`, the page read just before it: the page after that one,
+    /// planned before it is admitted.
     fn plan_page<'a>(
         &self,
         consumers: impl IntoIterator<Item = &'a [ObjectLocation]>,
@@ -286,7 +301,7 @@ impl Fetch {
         first: Option<&[Planned]>,
         compact_inode_packs: bool,
         acquired: bool,
-    ) -> StorageResult<(Vec<Planned>, usize, bool)> {
+    ) -> StorageResult<(Vec<Planned>, usize, usize, bool)> {
         let batched = self.metadata.batched_chain_reads();
         let (mut page, mut bytes, mut covered, mut members) = (Vec::<Planned>::new(), 0, 0, false);
         // Cached entries the page keeps resident, counted in its bytes.
@@ -332,7 +347,14 @@ impl Fetch {
                                 && (whole || p.groups.binary_search(&group).is_ok())
                         })),
                 };
-                if cached(packs)? {
+                let held = match cached(packs) {
+                    // A member that names a group its held pack lacks is a
+                    // stale position, as when the pack is not held: the page
+                    // leaves it out, and the walk that meets it decides.
+                    Err(_) if !own => continue,
+                    held => held?,
+                };
+                if held {
                     keep.extend(
                         packs
                             .held(info.pack_id, group)
@@ -349,6 +371,7 @@ impl Fetch {
                             groups: Vec::new(),
                             own: false,
                             read: None,
+                            extra: Vec::new(),
                         }));
                         trial.len() - 1
                     }
@@ -395,6 +418,6 @@ impl Fetch {
                 break;
             }
         }
-        Ok((page, covered, members))
+        Ok((page, bytes, covered, members))
     }
 }

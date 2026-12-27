@@ -3,7 +3,7 @@ use layerfs_home::disk;
 use layerfs_home::record::token::random;
 use layerfs_machine::route::{
     host_check_peer, read_host_frame, write_host_frame, HostHello, HostPaths, ATTACHED,
-    HOST_MAX_REQUEST, MAX_HELLO,
+    CALL_HELLO_WAIT, HOST_MAX_REQUEST, MAX_HELLO, READY_WAIT, STREAM_KEEPALIVE, STREAM_WAIT,
 };
 use layerfs_protocol::sdk::{hex, SdkValue};
 use std::fs;
@@ -33,6 +33,15 @@ impl Fixture {
     fn paths(&self) -> HostPaths {
         HostPaths::new(&self.0).unwrap()
     }
+}
+
+/// The waits that tests elsewhere shorten, as they are shipped. A call
+/// waits for its hello three times as long as a start does.
+#[test]
+fn the_shipped_waits_of_the_host_route() {
+    let seconds = [READY_WAIT, CALL_HELLO_WAIT, STREAM_WAIT, STREAM_KEEPALIVE].map(|w| w.as_secs());
+    assert_eq!(seconds, [10, 30, 30, 10]);
+    assert_eq!(CALL_HELLO_WAIT, READY_WAIT * 3);
 }
 
 impl Drop for Fixture {

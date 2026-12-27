@@ -1,5 +1,5 @@
 //! Authenticated canonical acquisition and exact immutable cache keys.
-use crate::base::streams::{Binding, SIBLING_PREFETCH_MIN_CACHE};
+use crate::base::streams::{batch, is_small, Binding, SIBLING_PREFETCH_MIN_CACHE};
 pub(super) use crate::cache::CANONICAL_BYTES;
 use crate::cache::{check_verified, owned, CanonicalCache};
 use layerfs_content::file::mapping::CHUNK_MAGIC;
@@ -10,6 +10,7 @@ use layerfs_content::object::inode_leaf::{InodeKind, InodeMetadata};
 use layerfs_content::{
     AuthenticatedObjects, ContentError, ContentResult, ObjectId, SharedSlice, VerifiedObject,
 };
+use std::ops::Range;
 use std::sync::{atomic::AtomicBool, Arc};
 
 pub(super) const DEMAND_IDS: usize = 4096;
@@ -224,39 +225,79 @@ impl CanonicalClient {
         guessing.unwrap_or_else(|| self.clone())
     }
 
-    /// When a sequential sibling batch owns the requested root, its exact
-    /// result belongs to the read. Only successful siblings enter probation.
-    pub(crate) fn sibling_file_root(
+    /// The objects one demand fetches for a read of the file `root` that goes
+    /// through small files in order, `root` first: with it those after it in
+    /// its folder or, where their names are not remembered, in its run, which
+    /// `numbered` lists by their inode numbers. The second answer tells whether
+    /// that run is a long one ([`Runs::ahead`]). None when the file is cached or
+    /// read alone.
+    ///
+    /// [`Runs::ahead`]: super::runs::Runs::ahead
+    fn plan_small_files(
         &self,
-        binding: Binding,
+        file: Binding,
         root: ObjectId,
-    ) -> ContentResult<Option<Arc<Vec<u8>>>> {
-        if self.resident || (self.sibling_reads.is_none() && !self.source.reads_each_at_once()) {
-            return Ok(None);
-        }
-        let batch = {
+        numbered: impl FnOnce(Range<u64>) -> Vec<(u64, ObjectId)>,
+    ) -> ContentResult<Option<(Vec<ObjectId>, bool)>> {
+        let ahead = {
             let mut state = self.state()?;
+            let state = &mut *state;
             if state.cache.capacity() < SIBLING_PREFETCH_MIN_CACHE {
                 return Ok(None);
             }
             if state.cache.within(root, usize::MAX) {
-                state.streams.note_small_file_read(binding);
+                state.streams.note_small_file_read(file);
                 return Ok(None);
             }
-            let state = &mut *state;
-            let cache = &state.cache;
-            let ids =
-                state
-                    .streams
-                    .plan_sibling_batch(binding, cache.probation_limit() as u64, |id| {
-                        cache.within(id, usize::MAX)
-                    });
-            if ids.len() < 2 || ids[0] != root {
+            let limit = state.cache.probation_limit() as u64;
+            let cached = |id| state.cache.hold(id);
+            if let Some(ids) = state.streams.plan_sibling_batch(file, limit, cached) {
+                return Ok(state.demanded(root, ids).map(|ids| (ids, false)));
+            }
+            if !state.cache.length(root).is_none_or(is_small) {
                 return Ok(None);
             }
-            state.work.cache_misses = state.work.cache_misses.saturating_add(ids.len() as u64);
-            state.work.upstream_batches = state.work.upstream_batches.saturating_add(1);
-            ids
+            state.streams.runs.ahead(file)
+        };
+        let Some((numbers, long)) = ahead else {
+            return Ok(None);
+        };
+        let files = numbered(numbers);
+
+        let mut state = self.state()?;
+        let state = &mut *state;
+        let small: Vec<(u64, ObjectId, Option<u64>)> = (files.into_iter())
+            .map(|(serial, id)| (serial, id, state.cache.length(id)))
+            .filter(|(_, _, length)| length.is_none_or(is_small))
+            .collect();
+        let first = small.first().map(|(serial, ..)| *serial);
+        let ids = if first == Some(file.1) {
+            let known = |(_, id, length): &(_, _, Option<u64>)| Some((*id, (*length)?));
+            let limit = state.cache.probation_limit() as u64;
+            let cached = |id| state.cache.hold(id);
+            batch(small.iter().filter_map(known), limit, cached)
+        } else {
+            Vec::new()
+        };
+        let fetched = ids.len().saturating_sub(1);
+        state.streams.runs.looked(file, first, fetched);
+        Ok(state.demanded(root, ids).map(|ids| (ids, long)))
+    }
+
+    /// When a batch of small files read in order owns the requested root, its
+    /// exact result belongs to the read. Only successful siblings are kept.
+    /// `numbered` is [`Self::plan_small_files`]'s.
+    pub(crate) fn sibling_file_root(
+        &self,
+        binding: Binding,
+        root: ObjectId,
+        numbered: impl FnOnce(Range<u64>) -> Vec<(u64, ObjectId)>,
+    ) -> ContentResult<Option<Arc<Vec<u8>>>> {
+        if self.resident || (self.sibling_reads.is_none() && !self.source.reads_each_at_once()) {
+            return Ok(None);
+        }
+        let Some((batch, long)) = self.plan_small_files(binding, root, numbered)? else {
+            return Ok(None);
         };
         // One attempt, outside the cache lock. A demand-wide failure cannot
         // be attributed to a sibling and is returned without resending.
@@ -301,15 +342,17 @@ impl CanonicalClient {
         let mut observed = Acquired::default();
         let canonical = Arc::new(canonical.into_bytes());
         observed.add(&canonical);
-        if whole {
-            retain_probation(&mut state, root, Arc::clone(&canonical), true);
-        } else {
-            let evictions = state.cache.insert(root, Arc::clone(&canonical));
-            state.work.evictions = state.work.evictions.saturating_add(evictions);
-        }
+        let kept = Arc::clone(&canonical);
+        let evictions = match whole {
+            true => state.cache.insert_ahead(root, kept, long, true),
+            false => state.cache.insert(root, kept),
+        };
+        state.work.evictions = state.work.evictions.saturating_add(evictions);
         for (id, value) in siblings {
             observed.add(value.as_bytes());
-            retain_probation(&mut state, id, Arc::new(value.into_bytes()), false);
+            let value = Arc::new(value.into_bytes());
+            let evictions = state.cache.insert_ahead(id, value, long, false);
+            state.work.evictions = state.work.evictions.saturating_add(evictions);
         }
         observed.default_verified_fallbacks = fallbacks;
         observed.record(&mut state.work);
@@ -651,16 +694,6 @@ impl CanonicalClient {
         observed.record(&mut state.work);
         Ok(result)
     }
-}
-
-fn retain_probation(
-    state: &mut crate::cache::State,
-    id: ObjectId,
-    value: Arc<Vec<u8>>,
-    used: bool,
-) {
-    let evicted = state.cache.insert_probation(id, value, used);
-    state.work.evictions = state.work.evictions.saturating_add(evicted);
 }
 
 pub(super) fn is_canonical_metadata(bytes: &[u8]) -> bool {

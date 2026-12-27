@@ -2,6 +2,7 @@
 
 use crate::support;
 
+use layerfs_content::file::mapping::{emit_file_state, ExtentBuilder};
 use layerfs_content::filesystem::name::symlink::SymlinkTarget;
 use layerfs_content::filesystem::root::{
     profile_id, scope_for_seed, FilesystemRoot, FilesystemRootId,
@@ -11,11 +12,15 @@ use layerfs_content::filesystem::tree::directory::read::{
     lookup_directories, lookup_many, DirectoryReadWork,
 };
 use layerfs_content::filesystem::tree::inode::codec::{encode_inode_page, InodePage};
+use layerfs_content::filesystem::tree::pages::decoded::DecodedPages;
 use layerfs_content::filesystem::{
-    DirectoryRoot, DirectoryUpdate, InodeUpdate, LogicalPath, PathName,
+    DirectoryRoot, DirectoryUpdate, FilesystemRead, InodeUpdate, LogicalPath, PathName,
 };
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
-use layerfs_content::{AuthenticatedObjects, ContentError, ContentResult, ObjectId, ObjectRole};
+use layerfs_content::{
+    read_range, AuthenticatedObjects, ConstructionPolicy, ContentError, ContentResult, ObjectId,
+    ObjectRole,
+};
 use std::cell::Cell;
 use support::filesystem::{synthetic, value, Session, TreeStore};
 
@@ -507,4 +512,57 @@ fn a_symlink_reads_back_its_exact_stored_target() {
     assert!(SymlinkTarget::new(vec![0]).is_err());
     assert!(SymlinkTarget::new(vec![b'x'; 4097]).is_err());
     let _ = ObjectId::for_bytes(b"unused");
+}
+
+/// Decoded folder and inode pages fill what the pages of file mappings leave
+/// of one budget, and release their own oldest, never a mapping page (#412).
+#[test]
+fn tree_pages_leave_the_mapping_pages_their_share() {
+    struct Keeping<'a>(&'a TreeStore, DecodedPages);
+    impl AuthenticatedObjects for Keeping<'_> {
+        fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
+            self.0.read_canonical_batch(ids)
+        }
+        fn decoded_pages(&self) -> Option<&DecodedPages> {
+            Some(&self.1)
+        }
+    }
+    let (mut session, _, serials) = wide(3_000);
+    let policy = ConstructionPolicy::frozen_default();
+    let mut builder = ExtentBuilder::new(&policy.capacities());
+    let bytes: Vec<u8> = (0..200_u32).flat_map(u32::to_be_bytes).collect();
+    for chunk in bytes.chunks(4) {
+        builder.push_chunk(chunk, None, &mut session.store).unwrap();
+    }
+    let mapping = builder.finish(&mut session.store).unwrap().root.unwrap();
+    let file = emit_file_state(&mut session.store, mapping).unwrap();
+
+    const BUDGET: usize = 192_000;
+    let reader = Keeping(&session.store, DecodedPages::new(BUDGET));
+    // The mapping pages one read of the whole file asks the store for.
+    let read_file = || {
+        let mut out = Vec::new();
+        let read = support::disabled_scope(|scope| {
+            read_range(&reader, file, 0..800, &mut out, scope.child("file"))
+        });
+        assert_eq!(out, bytes);
+        read.unwrap().nodes_read
+    };
+    let mut tree = FilesystemRead::new(&reader, FilesystemRootId(session.root)).unwrap();
+    let mut stat_all = || {
+        for (index, serial) in serials.iter().enumerate() {
+            let path = LogicalPath::new(&format!("d/e{index:04}")).unwrap();
+            assert_eq!(tree.resolve(&path).unwrap().serial, *serial);
+            let work = reader.1.work();
+            assert!(work.charged <= BUDGET && work.mapping_bytes <= BUDGET / 8);
+        }
+        reader.1.work()
+    };
+    // The trees' pages alone fill the budget, then make room for the file's.
+    let alone = stat_all();
+    assert!(alone.evictions > 0 && alone.mapping_bytes == 0, "{alone:?}");
+    assert_eq!((read_file(), read_file()), (3, 0));
+    let both = stat_all();
+    assert!(both.evictions > alone.evictions && both.mapping_bytes > 0);
+    assert_eq!(read_file(), 0);
 }

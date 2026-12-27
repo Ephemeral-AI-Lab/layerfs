@@ -1,7 +1,6 @@
 //! `workspace.cancel`: end the commands running in a Workspace, or one of
 //! them (was `workspace.exec_cancel`).
-use crate::dispatch::guard::scope::Rule;
-use crate::dispatch::guard::scope::IN_PROJECT;
+use crate::dispatch::guard::scope::{bound_workspaces, Rule};
 use crate::dispatch::table::Kind::Text;
 use crate::dispatch::table::{a, call, opt, Call};
 use crate::dispatch::{Context, Form};
@@ -36,7 +35,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let request = CancelRequest {
         ws: args.get_text("workspace").unwrap_or("").to_owned(),
         exec: args.get_text("exec").map(str::to_owned),
-        scope: args.get_text(IN_PROJECT).map(str::to_owned),
+        scope: bound_workspaces(args),
     };
     let (home, events) = context.parts();
     cancel_call(home, events, &request)

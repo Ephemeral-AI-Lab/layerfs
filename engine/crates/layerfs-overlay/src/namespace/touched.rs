@@ -82,6 +82,16 @@ impl Touched {
     pub fn mark_predecessor(&mut self, serial: i64) {
         self.mark(|touched| &mut touched.predecessors, serial);
     }
+    /// Marks a directory that a changed name binds elsewhere now. Nothing below
+    /// it changed; but then every directory that such a name binds and that has
+    /// a change somewhere below it is marked (`Overlay::changed_folders`).
+    pub fn mark_moved(&mut self, directory: i64) {
+        self.mark(|touched| &mut touched.parents, directory);
+    }
+    /// False once the bitmaps are used up: the marks tell nothing then.
+    pub fn exact(&self) -> bool {
+        !self.all
+    }
     pub fn mark_inode(&mut self, serial: i64) {
         self.mark(|touched| &mut touched.inodes, serial);
     }

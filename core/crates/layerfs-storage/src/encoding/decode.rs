@@ -94,7 +94,24 @@ impl GroupCache {
             }
             return Ok(());
         }
-        while self.retained + body.len() > limit {
+        self.shrink(limit - body.len())?;
+        let next = self.clock.get().saturating_add(1);
+        self.clock.set(next);
+        self.retained += body.len();
+        self.bodies.insert(
+            (pack_id, group_number),
+            DecodedEntry {
+                body,
+                touched: std::cell::Cell::new(next),
+            },
+        );
+        Ok(())
+    }
+
+    /// Releases the least recently used bodies until at most `limit` bytes
+    /// are retained.
+    pub(crate) fn shrink(&mut self, limit: usize) -> StorageResult<()> {
+        while self.retained > limit {
             let victim = self
                 .bodies
                 .iter()
@@ -107,16 +124,6 @@ impl GroupCache {
                 .ok_or(StorageError::Integrity("decoded group cache victim"))?;
             self.retained -= entry.body.len();
         }
-        let next = self.clock.get().saturating_add(1);
-        self.clock.set(next);
-        self.retained += body.len();
-        self.bodies.insert(
-            (pack_id, group_number),
-            DecodedEntry {
-                body,
-                touched: std::cell::Cell::new(next),
-            },
-        );
         Ok(())
     }
 

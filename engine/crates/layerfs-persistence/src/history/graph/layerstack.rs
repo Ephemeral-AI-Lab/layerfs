@@ -11,7 +11,8 @@
 //! stack may legitimately have advanced since the first successful publication.
 
 use super::super::params;
-use super::super::statement::transaction::Transaction;
+use super::super::statement::transaction::{Asked, Transaction};
+use crate::backend::seam::{Param, Record as Row};
 use layerfs_content::ObjectId;
 use layerfs_history::error::{
     HistoryError, HistoryResult, HolderKind, HolderState, Missing, MovedState, NameHolder,
@@ -20,10 +21,10 @@ use layerfs_history::error::{
 use layerfs_history::identity::{CatalogId, HistoryName, LayerId, LayerStackId};
 use layerfs_history::records::{
     AddLayerOutcome, AddLayerRequest, LayerHistoryRequest, LayerRecord, LayerStackRecord, Page,
-    PageResult, StackInitialization,
+    PageResult, Publication, StackInitialization,
 };
 
-use super::super::statement::rows::{cell, layer_row, many, one, sql, stack_row};
+use super::super::statement::rows::{cell, layer_column, layer_row, many, one, sql, stack_row};
 use layerfs_history::catalog::query::{self, Context, Cursor, Range};
 
 const STACK_BY_ID: &str = "layerstack_stack_by_id";
@@ -37,6 +38,8 @@ const STACK_NEXT_PAGE: &str = "layerstack_stack_next_page";
 const LAYER_BY_ID: &str = "layerstack_layer_by_id";
 
 const LAYER_ROOT: &str = "layerstack_layer_root";
+
+const PUBLICATIONS: &str = "layerstack_publications";
 
 const INSERT_STACK: &str = "layerstack_insert_stack";
 
@@ -131,12 +134,68 @@ pub(crate) fn layer_stack(
     one(tx, STACK_BY_ID, [id.as_slice()], stack_row)
 }
 
+/// [`layer_stack`]'s read, for [`Transaction::ahead`].
+pub(crate) fn ask_stack(id: LayerStackId) -> Asked {
+    (STACK_BY_ID, params![id.as_slice()])
+}
+
+/// [`layer`]'s read, for [`Transaction::ahead`].
+pub(crate) fn ask_layer(id: LayerId) -> Asked {
+    (LAYER_BY_ID, params![id.as_slice()])
+}
+
 /// Reads one stack by its name, through the unique name index.
 pub(crate) fn layer_stack_named(
     tx: &Transaction<'_>,
     name: &HistoryName,
 ) -> HistoryResult<Option<LayerStackRecord>> {
-    one(tx, STACK_BY_NAME, params![name.as_str()], stack_row)
+    let (key, params) = named_statement(name);
+    one(tx, key, params, stack_row)
+}
+
+/// The statement [`layer_stack_named`] sends, and its parameters.
+pub(crate) fn named_statement(name: &HistoryName) -> (&'static str, Vec<Param>) {
+    (STACK_BY_NAME, params![name.as_str()])
+}
+
+/// Up to `count` publications from `head` along parents, in one statement:
+/// PostgreSQL's [`layerfs_history::HistoryCatalog::publications`]. Main is
+/// one line of Layers, each one higher than its parent. The rows carry their
+/// height, so the order is checked here, not trusted to the fenced wrapper.
+/// The window ends, with no error, at the first row that is not the Layer the
+/// walk would read next: the caller reads that one itself. A row that is the
+/// next one but fails to decode is that row's error.
+pub(crate) fn publications(
+    tx: &Transaction<'_>,
+    head: LayerId,
+    count: usize,
+) -> HistoryResult<Vec<HistoryResult<Publication>>> {
+    let count = i64::try_from(count).unwrap_or(i64::MAX);
+    let mut rows = Vec::new();
+    for row in tx.query(PUBLICATIONS, params![head.as_slice(), count])? {
+        rows.push((cell::<i64>(&row, 10)?, row));
+    }
+    rows.sort_by_key(|(height, _)| std::cmp::Reverse(*height));
+    let decode = |row: &Row| {
+        let branch: Option<String> = cell(row, 8)?;
+        let branch = branch.map(|name| HistoryName::new(&name)).transpose();
+        Ok(Publication {
+            record: layer_row(row)?,
+            branch: branch.map_err(|_| HistoryError::Integrity("history name"))?,
+            message: cell(row, 9)?,
+        })
+    };
+    let (mut window, mut next) = (Vec::new(), Some(head));
+    for (_, row) in &rows {
+        match next {
+            Some(id) if matches!(layer_column(row, 0), Ok(Some(found)) if found == id) => {}
+            _ => break,
+        }
+        let publication: HistoryResult<Publication> = decode(row);
+        next = publication.as_ref().ok().and_then(|p| p.record.parent);
+        window.push(publication);
+    }
+    Ok(window)
 }
 
 /// Records a project.delete marker in one write transaction: the project's
@@ -335,6 +394,45 @@ pub(crate) fn layer_history(
     })
 }
 
+/// What [`add_layer`] reads when its request holds: the Commit is its
+/// Branch's head and covers the expected head of the stack. Another case
+/// asks something else after some of these, and reads on alone from there.
+fn publish_reads(request: &AddLayerRequest, prepared_root: Option<ObjectId>) -> Vec<Asked> {
+    use super::super::lineage::records;
+    let head = request.expected_stack_head;
+    let mut reads = vec![
+        ask_stack(request.stack),
+        crate::gc::fence::ask_open(request.stack),
+        ask_stack(request.stack),
+        super::branch::ask_branch(request.branch),
+        super::commit::ask_commit(request.commit),
+        (
+            LAYER_BY_SOURCE,
+            params![request.branch.as_slice(), request.commit.as_slice()],
+        ),
+        (LAYER_ROOT, params![head.as_slice()]),
+        records::ask_layer_line(head),
+        records::ask_commit_line(request.commit),
+    ];
+    match prepared_root {
+        Some(root) => {
+            let id = LayerId::derive(request.stack, Some(head), root);
+            reads.extend(publish_checks(request, id));
+        }
+        None => reads.push(super::super::counters::position::ask_node_serial(
+            request.commit.as_slice(),
+        )),
+    }
+    reads
+}
+
+/// The last reads before Layer `id` is written: the serial of its source
+/// Commit, and that no such Layer exists.
+fn publish_checks(request: &AddLayerRequest, id: LayerId) -> Vec<Asked> {
+    let serial = super::super::counters::position::ask_node_serial(request.commit.as_slice());
+    vec![serial, ask_layer(id)]
+}
+
 /// Publishes a saved root as a new Layer against the expected stack head.
 pub(crate) fn add_layer(
     tx: &Transaction<'_>,
@@ -345,7 +443,9 @@ pub(crate) fn add_layer(
     // is read once to refuse a missing project with `Missing`, then the
     // fence, then the stack is read again so a removal that committed in the
     // window is visible (its row is filtered) instead of the stale head
-    // being extended.
+    // being extended. The reads run in this order on the server, in one
+    // message or in one each.
+    tx.ahead(|| publish_reads(request, prepared_root))?;
     let _ = layer_stack(tx, request.stack)?.ok_or(HistoryError::Missing(Missing::LayerStack))?;
     let fence = crate::gc::fence::open(tx, request.stack)?;
     let stack =
@@ -430,49 +530,49 @@ pub(crate) fn add_layer(
         source_commit: Some(request.commit),
         logical: commit.meta.statistics.logical,
     };
+    // What a Commit that covers the head has read already ([`publish_reads`]).
+    if source.newest < head {
+        tx.ahead(|| publish_checks(request, layer.id))?;
+    }
     // A Layer that republishes a Commit carries that Commit's serial.
     let serial = super::super::counters::position::node_serial(
         tx,
         layerfs_history::NodeId::Commit(commit.id),
     )?
     .unwrap_or(0);
+    let advance = params![
+        layer.id.as_slice(),
+        request.stack.as_slice(),
+        request.expected_stack_head.as_slice(),
+    ];
     if !verify_layer(tx, &layer)? {
-        tx.execute(
-            INSERT_LAYER,
-            params![
-                layer.id.as_slice(),
-                layer.stack.as_slice(),
-                layer.parent.map(|parent| parent.to_bytes().to_vec()),
-                layer.root.as_bytes().as_slice(),
-                layer.source_branch.map(|id| id.to_bytes().to_vec()),
-                layer.source_commit.map(|id| id.to_bytes().to_vec()),
-                layer.logical as i64,
-                // Overwritten Layers are addressed by height (`overwritten`);
-                // only Layers published before #353 list them here.
-                Vec::<u8>::new(),
-                i64::try_from(serial).map_err(|_| HistoryError::Capacity("history serials"))?,
-            ],
-        )
-        .map_err(sql)?;
-        super::super::lineage::records::record_layer(
-            tx,
-            layer.id,
-            request.stack,
-            head + 1,
-            head - covered,
-        )?;
-        super::super::lineage::records::absorb(tx, request.stack, &source, head + 1)?;
+        use super::super::lineage::records;
+        let row = params![
+            layer.id.as_slice(),
+            layer.stack.as_slice(),
+            layer.parent.map(|parent| parent.to_bytes().to_vec()),
+            layer.root.as_bytes().as_slice(),
+            layer.source_branch.map(|id| id.to_bytes().to_vec()),
+            layer.source_commit.map(|id| id.to_bytes().to_vec()),
+            layer.logical as i64,
+            // Overwritten Layers are addressed by height (`overwritten`);
+            // only Layers published before #353 list them here.
+            Vec::<u8>::new(),
+            i64::try_from(serial).map_err(|_| HistoryError::Capacity("history serials"))?,
+        ];
+        let (height, overwrote) = (head + 1, head - covered);
+        tx.ahead(|| {
+            let line = records::ask_record_layer(layer.id, request.stack, height, overwrote);
+            let mut asked = vec![(INSERT_LAYER, row.clone()), line];
+            asked.extend(records::ask_absorb(&source));
+            asked
+        })?;
+        tx.execute(INSERT_LAYER, row).map_err(sql)?;
+        records::record_layer(tx, layer.id, request.stack, height, overwrote)?;
+        let then = || vec![(ADVANCE_STACK, advance.clone()), fence.ask_confirm()];
+        records::absorb(tx, request.stack, &source, height, then)?;
     }
-    let advanced = tx
-        .execute(
-            ADVANCE_STACK,
-            params![
-                layer.id.as_slice(),
-                request.stack.as_slice(),
-                request.expected_stack_head.as_slice(),
-            ],
-        )
-        .map_err(sql)?;
+    let advanced = tx.execute(ADVANCE_STACK, advance).map_err(sql)?;
     if advanced == 0 {
         let actual = one(tx, STACK_HEAD, [request.stack.as_slice()], |row| {
             cell::<Vec<u8>>(row, 0)

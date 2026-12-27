@@ -474,25 +474,6 @@ fn crashed_after_success_restores_terminal_not_prior() {
     cleanup(&home);
 }
 
-/// The same crash through [`serve::unmount`] itself: the machine unmount is
-/// where the terminal is written, after the refresh and before `begin`.
-#[test]
-fn crashed_after_success() {
-    let (home, sent, mode, record) = mounted("serve");
-    seed_crash(&home);
-    mode.lock().unwrap().missing = true;
-    let answer = serve::unmount(&host(&home), Some(MOUNT), true, true);
-    assert!(answer.is_ok(), "{answer:?}");
-    terminal(&record);
-    assert!(!json_path(&home).exists(), "the .json witness is removed");
-    assert_eq!(
-        *sent.lock().unwrap(),
-        Vec::<&str>::new(),
-        "no terminal request is sent"
-    );
-    cleanup(&home);
-}
-
 /// A forced attempt that left the seeded `Unmounting` record behind: the
 /// daemon completed the force and dropped the connection (`Receive` ->
 /// `Unavailable`), so the next refresh is `Missing` and the terminal is

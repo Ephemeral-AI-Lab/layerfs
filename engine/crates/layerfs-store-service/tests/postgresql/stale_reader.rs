@@ -22,10 +22,10 @@
 //! * an idle writer terminated: the next mount sees the closed connection
 //!   before it sends anything and reopens the writer once
 //!   (`session/reopen.rs`); both mounts and their reads work and no key
-//!   stays (before the reopen existed both were refused);
-//! * an idle reader aged past the threshold whose peer went silent: the
-//!   mount's check gives up after its 5 s cap and opens a fresh reader, so
-//!   the first read does not stall.
+//!   stays (before the reopen existed both were refused).
+//!
+//! An idle reader aged past the threshold whose peer went silent is
+//! `reader_idle.rs`'s: the client sees the same whether its backend lives.
 //!
 //! `container_restart` restarts the private test container
 //! (`LFS768_RESTART_CONTAINER` names it, `lfs-768c-pg` for the tester's
@@ -123,23 +123,9 @@ struct Proxied {
 }
 
 fn open_proxied(store: &TestStore) -> Proxied {
-    open_proxied_with(store, layerfs_persistence::READER_IDLE_CHECK_MS)
-}
-
-/// [`open_proxied`] with readers checked by query once idle `idle_check_ms`.
-fn open_proxied_with(store: &TestStore, idle_check_ms: u32) -> Proxied {
     let (url, _) = store.postgres.clone().unwrap();
     let (proxy, proxied) = FaultProxy::start(&url);
-    let layerfs_persistence::StoreSelection::Postgres(mut selection) =
-        store.selection_via(&proxied)
-    else {
-        unreachable!("a PostgreSQL Store");
-    };
-    selection.reader_idle_check_ms = idle_check_ms;
-    let service = Service::open(
-        store,
-        layerfs_persistence::StoreSelection::Postgres(selection),
-    );
+    let service = Service::open(store, store.selection_via(&proxied));
     let writer = proxy.pids()[0].expect("the writer's pid");
     let before_prepare = proxy.pids().len();
     service.service.opened.prepare_mounts().unwrap();
@@ -436,110 +422,4 @@ fn container_restart() {
     );
     service.abandon();
     fresh_mounts_and_reads(&store, branch, 4);
-}
-
-/// An idle reader whose peer goes silent (no FIN, no reply: a half-open
-/// connection, as a NAT timeout or a lost server host leaves it), emulated
-/// by the proxy holding that connection's replies for `HOLD` before it
-/// delivers them. Readers are checked by query once idle `IDLE_MS`, and the
-/// reader is aged past it before each mount: the clean run finds where the
-/// check's reply falls, the faulted run holds it there. The mount's check
-/// gives up after its 5 s cap and opens a fresh reader, so the first read
-/// answers at once instead of waiting for the held reply.
-#[test]
-fn an_idle_reader_whose_peer_went_silent() {
-    use fault_proxy::Fault;
-    use layerfs_persistence::READER_CHECK_TIMEOUT;
-    const HOLD: Duration = Duration::from_secs(8);
-    const IDLE_MS: u32 = 200;
-    let age = || std::thread::sleep(Duration::from_millis(u64::from(IDLE_MS) + 100));
-    let Some(store) = store("t768-stale-silent") else {
-        return;
-    };
-    let branch = store.fork("work");
-    let mut admin = store.admin();
-    let p = open_proxied_with(&store, IDLE_MS);
-    let warm = p.service.bind(branch);
-    p.service.unmount(warm);
-    let readers = p.readers(&mut admin);
-    assert_eq!(readers.len(), 1, "one idle reader: {readers:?}");
-    let pids = p.proxy.pids();
-    let reader = pids
-        .iter()
-        .position(|pid| *pid == Some(readers[0]))
-        .unwrap();
-    // A clean aged mount: where the aged reader's first reply (the check's)
-    // falls once a cold read borrows it.
-    age();
-    p.proxy.arm(None);
-    let clean = p.service.bind(branch);
-    read(&clean, 0).unwrap();
-    let window = p.proxy.disarm();
-    p.service.unmount(clean);
-    let target = window
-        .log
-        .iter()
-        .position(|(c, _)| *c == reader)
-        .expect("the aged reader is checked at the first cold read") as u64;
-    age();
-    let connects = reader_connects(&p.service);
-    p.proxy.arm(Some((target, Fault::Pause)));
-    let (bound, mount_ms, checkout_ms, first) = std::thread::scope(|scope| {
-        // The peer speaks again after HOLD (the proxy delivers what it held).
-        scope.spawn(|| {
-            std::thread::sleep(HOLD);
-            p.proxy.release();
-        });
-        let started = Instant::now();
-        let bound = p.service.try_bind(branch);
-        let mount_ms = started.elapsed().as_millis();
-        let first = bound
-            .as_ref()
-            .map(|w| read(w, 1))
-            .unwrap_or(Err("-".into()));
-        let checkout_ms = started.elapsed().as_millis();
-        (bound, mount_ms, checkout_ms, first)
-    });
-    let fired = p.proxy.disarm().fired;
-    let opened = reader_connects(&p.service) - connects;
-    let second = bound
-        .as_ref()
-        .map(|w| read(w, 2))
-        .unwrap_or(Err("-".into()));
-    let started = Instant::now();
-    let later_read = bound
-        .as_ref()
-        .map(|w| read(w, 5))
-        .unwrap_or(Err("-".into()));
-    let read_ms = started.elapsed().as_millis();
-    println!(
-        "T768_STALE_SILENT {{\"target\":{target},\"fired\":{:?},\"mount\":\"{}\",\"mount_ms\":{mount_ms},\"checkout_ms\":{checkout_ms},\"read1\":\"{}\",\"later_read_ms\":{read_ms},\"read2\":\"{}\",\"reader_connects_at_mount\":{opened}}}",
-        fired.as_ref().map(|f| (f.at, f.connection)),
-        short(&bound.as_ref().map(|_| ())),
-        short(&first),
-        short(&second)
-    );
-    if let Ok(workspace) = bound {
-        let _ = p.service.try_unmount(workspace);
-    }
-    p.service.abandon();
-    assert_eq!(
-        fired.map(|f| f.connection),
-        Some(reader),
-        "the check's reply was held"
-    );
-    let cap = READER_CHECK_TIMEOUT.as_millis();
-    assert!(
-        checkout_ms >= cap && checkout_ms < HOLD.as_millis(),
-        "try_bind + first cold read waited the check's cap, not the silent peer: {checkout_ms} ms (mount {mount_ms} ms)"
-    );
-    assert_eq!(opened, 1, "a fresh reader serves the mount");
-    assert!(
-        first.is_ok() && second.is_ok() && later_read.is_ok(),
-        "{first:?} {second:?} {later_read:?}"
-    );
-    assert!(
-        read_ms < 2_000,
-        "the subsequent read does not stall: {read_ms} ms"
-    );
 }

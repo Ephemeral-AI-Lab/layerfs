@@ -22,7 +22,7 @@ use layerfs_content::{
 use layerfs_history::{
     AddLayerOutcome, AddLayerRequest, BranchId, BranchMergeRequest, CommitHistoryRequest, CommitId,
     CommitMeta, CommitRecord, CommitVia, ForkRequest, ForkSource, HistoryError, LayerId,
-    LayerStackRecord, MergeCommit, MergeHead, MergeSide, NodeId, MAXIMUM_PAGE_RECORDS,
+    LayerStackRecord, MergeCommit, MergeHead, MergeSide, NodeId, Relation, MAXIMUM_PAGE_RECORDS,
 };
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_vfs::InodeSerials;
@@ -306,12 +306,11 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
         ]),
     ]);
     let catalog = store.history();
-    let newer = if catalog.is_ancestor(rn, ln).map_err(history)? {
-        Some((ln, rn))
-    } else if catalog.is_ancestor(ln, rn).map_err(history)? {
-        Some((rn, ln))
-    } else {
-        None
+    let related = catalog.relation(ln, rn).map_err(history)?;
+    let newer = match related {
+        Relation::LeftHolds => Some((ln, rn)),
+        Relation::RightHolds => Some((rn, ln)),
+        Relation::Diverged(_) => None,
     };
     let branch = match (&left_branch, existing) {
         (Some(branch), true) => branch.id,
@@ -362,16 +361,17 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
     if let Some((node, base)) = newer.filter(|(node, _)| *node == ln) {
         return reuse(node, base, existing);
     }
-    let base_node = if let Some((_, base)) = newer {
-        base
-    } else {
-        catalog
-            .merge_base(ln, rn)
-            .map_err(history)?
-            .ok_or_else(|| refuse("NoMergeBase", "the sides share no history", SdkValue::Null))?
+    let shared = match related {
+        Relation::Diverged(base) => base,
+        _ => newer.map(|(_, base)| base),
     };
-    let storage = store.producer().map_err(args::failed)?;
+    let no_base = || refuse("NoMergeBase", "the sides share no history", SdkValue::Null);
+    let base_node = shared.ok_or_else(no_base)?;
+    let storage = store.lend_producer().map_err(args::failed)?;
+    // The count and the bindings below read pages this Save writes or read.
+    let _pages = storage.carrying_pages();
     let save = storage.begin_save().map_err(args::failed)?;
+    let save = save.publishing_in_flights();
     let ports = store.ports(stack.scope);
     let mut range = (0u64, 0u64);
     let mut fresh = || {
@@ -573,7 +573,7 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
     let saved = save.finish().map_err(args::failed)?;
     store.note_save(&saved);
     // Counted over finished, reference-closed objects, as a Commit counts.
-    let reader = storage.reader().map_err(args::failed)?;
+    let reader = storage.reader_after_save().map_err(args::failed)?;
     // File lengths from the Store catalogue a window at a time, as a Commit
     // counts them, never from each changed file's root (#364).
     let mut refused = None;
@@ -600,6 +600,7 @@ fn merge_inner(store: &Arc<Store>, stack: &LayerStackRecord, merge: &Merge<'_>) 
             error => args::failed(format!("{error:?}")),
         },
     )?;
+    reader.leave();
     let base = match (left_side, right_side, rn) {
         (MergeSide::Main, _, _) => match ln {
             NodeId::Layer(layer) => layer,
@@ -787,9 +788,12 @@ pub fn publish(
     })?;
     Ok(match outcome {
         AddLayerOutcome::Added { layer } => {
-            // The overwritten Layers are read after the publication, one
-            // page; operator `store.overwritten` pages the rest.
-            let (overwrote, more) = overwritten(store, layer.id, 0, 50)?;
+            // The overwritten Layers, when there are any, are read after the
+            // publication, one page; `store.overwritten` pages the rest.
+            let (overwrote, more) = match layer.overwrote_count {
+                0 => (Vec::new(), false),
+                _ => overwritten(store, layer.id, 0, 50)?,
+            };
             SdkValue::map([
                 ("kind", SdkValue::text("Added")),
                 (
@@ -841,8 +845,9 @@ fn publication_root(
     if before == after {
         return Ok(after);
     }
-    let storage = store.producer().map_err(args::failed)?;
+    let storage = store.lend_producer().map_err(args::failed)?;
     let save = storage.begin_save().map_err(args::failed)?;
+    let save = save.publishing_in_flights();
     let reader = store.ports(stack.scope);
     let before = super::whiteout::derive_root(store, stack.id, &*reader, &save, previous, before)
         .map_err(super::whiteout::refusal)?;

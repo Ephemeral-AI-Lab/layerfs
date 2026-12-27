@@ -1,17 +1,17 @@
 //! Indexed FIFO and namespace-depth frames with guarded cursor acknowledgement.
-use super::reduce::{IndexedReducer, RELEASE_ROWS};
-use super::{super::reference_count::meaning, rows::RowCursor, wire};
-use crate::filesystem::construction::reference_count::record::Row;
+use super::reduce::{IndexedReducer, PASS_ROWS, RELEASE_ROWS};
+use super::{rows::RowCursor, wire};
 use crate::filesystem::construction::reference_count::release::ReleaseWork;
+use crate::filesystem::construction::serial_state::REBUILT_ROOT;
 use crate::filesystem::objects::FilesystemObjects;
 use crate::filesystem::tree::directory::read::{list_after, DirectoryReadWork};
 use crate::filesystem::tree::inode::read::{lookup_many, InodeReadWork, InodeTable};
-use crate::filesystem::tree::pages::finish::DirectoryRoot;
+use crate::filesystem::tree::pages::finish::{empty_directory_root, DirectoryRoot};
 use crate::object::inode_leaf::{InodeKind, InodeValue};
-use crate::{ConstructionRecordChange, ContentError, ContentResult};
+use crate::{ConstructionRecordChange, ContentError, ContentResult, ObjectId};
 
-/// Zero rows of a seed wave one job queues: a work item and a node each,
-/// inside the 64 changes of one guarded job.
+/// Zero rows one seed job queues: a work item and a node each, inside the 64
+/// changes of one guarded job.
 const QUEUE_ROWS: usize = 32;
 /// Most seed rows sharing one base-inode lookup. Each level needs at most one
 /// page per serial, so at most 256 canonical pages are read at a time.
@@ -21,6 +21,8 @@ struct Frontier {
     tail: u64,
     head: u64,
     depth: u64,
+    /// The root of a directory without names, which has nothing to walk.
+    empty: ObjectId,
     work: ReleaseWork,
 }
 
@@ -28,18 +30,21 @@ pub(crate) fn release(
     objects: &FilesystemObjects<'_>,
     table: InodeTable,
     reducer: &mut IndexedReducer<'_, '_>,
-    batch: usize,
     root: u64,
 ) -> ContentResult<(ReleaseWork, u64)> {
-    // The seed pass reads stored rows: every held meaning is written first.
+    // The seed pass reads stored rows: every held effect is written first.
     reducer.flush()?;
+    if !reducer.lowered {
+        return Ok((ReleaseWork::default(), 0));
+    }
     let mut frontier = Frontier {
         tail: 0,
         head: 0,
         depth: 0,
+        empty: empty_directory_root()?.0,
         work: ReleaseWork::default(),
     };
-    let reads = seed(objects, table, reducer, batch, root, &mut frontier)?;
+    let reads = seed(objects, table, reducer, root, &mut frontier)?;
     // Membership was sealed for the complete seed pass. New rows, including
     // lower serials, are now allowed; the later final pass starts from None.
     loop {
@@ -67,26 +72,35 @@ pub(crate) fn release(
     Ok((frontier.work, reads))
 }
 
+/// Queues every directory the operation left without a name. A file or a
+/// symlink holds no names: its count alone takes it out of the result.
 fn seed(
     objects: &FilesystemObjects<'_>,
     table: InodeTable,
     reducer: &mut IndexedReducer<'_, '_>,
-    batch: usize,
     root: u64,
     frontier: &mut Frontier,
 ) -> ContentResult<u64> {
-    let mut cursor = RowCursor::new();
+    let mut cursor = RowCursor::new(reducer);
     let mut reads = 0u64;
-    let batch = batch.clamp(1, 64);
     loop {
-        let rows = cursor.window(reducer, batch, SEED_READ_ROWS)?;
+        let rows = cursor.window(reducer, SEED_READ_ROWS)?;
         if rows.is_empty() {
             break;
         }
-        let serials = rows
+        reducer.work.serials_scanned = reducer
+            .work
+            .serials_scanned
+            .saturating_add(rows.len() as u64);
+        // Only an inode that lost more bindings than it gained can be left
+        // without one: no other needs its base's count here.
+        let lowered = rows
+            .into_iter()
+            .filter(|(_, tally)| tally.lost > tally.gained)
+            .collect::<Vec<_>>();
+        let serials = lowered
             .iter()
-            .filter(|row| matches!(row, Row::Effect { .. }))
-            .map(|row| row.serial())
+            .map(|(serial, _)| *serial)
             .collect::<Vec<_>>();
         let bases = lookup_many(
             objects.base_reader(),
@@ -95,45 +109,55 @@ fn seed(
             &mut InodeReadWork::default(),
         )?;
         reads = reads.saturating_add(serials.len() as u64);
-        let mut bases = bases.into_iter();
-        for wave in rows.chunks(batch) {
-            // Keep the guarded jobs and FIFO order of each backing wave.
-            let mut queued = Vec::new();
-            let mut tail = frontier.tail;
-            for &row in wave {
-                let base = if matches!(row, Row::Effect { .. }) {
-                    bases.next().flatten()
-                } else {
-                    None
-                };
-                let count = meaning::count(row, base)?;
-                if count == 0 && row.serial() != root {
-                    if queued.len() == 2 * QUEUE_ROWS {
-                        frontier.queue(reducer, &mut queued, tail)?;
-                    }
-                    tail = tail.checked_add(1).ok_or(ContentError::LengthOverflow)?;
-                    let item = wire::Item {
-                        serial: row.serial(),
-                        base,
-                    };
-                    queued.push(wire::change(wire::WORK, tail, None, Some(item.encode())));
-                    queued.push(wire::change(
-                        wire::NODE,
-                        row.serial(),
-                        None,
-                        Some(vec![1, 0]),
-                    ));
-                }
-                reducer.work.serials_scanned = reducer.work.serials_scanned.saturating_add(1);
+        let mut ended = Vec::with_capacity(lowered.len());
+        for ((serial, tally), base) in lowered.into_iter().zip(bases) {
+            let base = base.ok_or(ContentError::InvalidRecord("effect inode record"))?;
+            if tally.count(base.namespace_ref_count)? == 0 && serial != root {
+                ended.push((serial, base));
             }
-            frontier.queue(reducer, &mut queued, tail)?;
         }
+        let mut queued = Vec::new();
+        let mut tail = frontier.tail;
+        for (serial, base) in directories(reducer, ended)? {
+            if queued.len() == 2 * QUEUE_ROWS {
+                frontier.queue(reducer, &mut queued, tail)?;
+            }
+            tail = tail.checked_add(1).ok_or(ContentError::LengthOverflow)?;
+            let item = wire::Item {
+                serial,
+                base: Some(base),
+            };
+            queued.push(wire::change(wire::WORK, tail, None, Some(item.encode())));
+            queued.push(wire::change(wire::NODE, serial, None, Some(vec![1, 0])));
+        }
+        frontier.queue(reducer, &mut queued, tail)?;
     }
     Ok(reads)
 }
 
+/// Those of the inodes without a name that end as directories: a supplied
+/// value decides over the base's.
+fn directories(
+    reducer: &IndexedReducer<'_, '_>,
+    mut ended: Vec<(u64, InodeValue)>,
+) -> ContentResult<Vec<(u64, InodeValue)>> {
+    let serials = ended.iter().map(|(serial, _)| *serial).collect::<Vec<_>>();
+    let mut supplied = Vec::with_capacity(serials.len());
+    for serials in serials.chunks(PASS_ROWS) {
+        supplied.extend(reducer.input.values_for(serials)?);
+    }
+    if supplied.len() != ended.len() {
+        return Err(ContentError::InvalidRecord("released inode values"));
+    }
+    let mut supplied = supplied.into_iter();
+    ended.retain(|(_, base)| {
+        supplied.next().flatten().unwrap_or(*base).kind == InodeKind::Directory
+    });
+    Ok(ended)
+}
+
 impl Frontier {
-    /// Publishes the queued work items and nodes of a seed wave as one job.
+    /// Publishes the queued work items and nodes of the seed as one job.
     fn queue(
         &mut self,
         reducer: &IndexedReducer<'_, '_>,
@@ -150,9 +174,9 @@ impl Frontier {
         Ok(())
     }
     /// Moves at most [`RELEASE_ROWS`] queued items, in FIFO order, to the
-    /// released state: their work records are one read job, their rows and
-    /// nodes a second, and every deletion, node step and new frame one guarded
-    /// job. The first refusal in item order is the one returned, and a
+    /// released state: their work records are one read job, their nodes and
+    /// rebuilt roots a second, and every deletion, node step and new frame one
+    /// guarded job. The first refusal in item order is the one returned, and a
     /// refusal applies nothing of the job.
     fn transfer(
         &mut self,
@@ -186,7 +210,7 @@ impl Frontier {
                     ))
                     .and_then(|old| Ok((wire::Item::decode(&old)?, old)));
                 match item {
-                    Ok((item, old)) => items.push((*ordinal, item, Some(old))),
+                    Ok((item, old)) => items.push((*ordinal, item, old)),
                     Err(error) => {
                         later = Some(error);
                         break;
@@ -194,29 +218,32 @@ impl Frontier {
                 }
             }
         }
-        let serials = items
+        let keys = items
             .iter()
-            .map(|(_, item, _)| item.serial)
+            .flat_map(|(_, item, _)| {
+                [wire::NODE, REBUILT_ROOT].map(|kind| wire::key(kind, item.serial))
+            })
             .collect::<Vec<_>>();
+        let mut states = reducer.state.read_keys(&keys)?.into_iter();
         let mut changes = Vec::with_capacity(3 * items.len());
         let mut depth = self.depth;
-        reducer.read_rows(&serials, Some(wire::NODE), |index, row, node| {
-            let (ordinal, item, old) = &mut items[index];
-            let merged = meaning::with_base(row?, item.base)?;
-            let value = merged
-                .value()
+        for (ordinal, item, old) in items {
+            let mut next = || states.next().ok_or(ContentError::UnexpectedEof);
+            let (node, rebuilt) = (next()?, next()?);
+            let base = item
+                .base
                 .ok_or(ContentError::InvalidRecord("released new inode"))?;
+            let value = reducer.last_value(item.serial, base, rebuilt)?;
             let node = node.ok_or(ContentError::InvalidRecord(
                 "filesystem release node missing",
             ))?;
             if node != [1, 0] {
                 return Err(ContentError::InvalidRecord("filesystem release node state"));
             }
-            changes.push(wire::change(wire::WORK, *ordinal, old.take(), None));
-            let state = if value.kind == InodeKind::Directory {
-                let accepted = item
-                    .base
-                    .is_none_or(|base| base.content_root != value.content_root);
+            changes.push(wire::change(wire::WORK, ordinal, Some(old), None));
+            let named = value.kind == InodeKind::Directory && value.content_root != self.empty;
+            let state = if named {
+                let accepted = value.content_root != base.content_root;
                 if accepted {
                     objects.accepted_reader()?;
                 }
@@ -239,8 +266,7 @@ impl Frontier {
                 Some(node),
                 Some(vec![1, state]),
             ));
-            Ok(())
-        })?;
+        }
         if let Some(error) = later {
             return Err(error);
         }
@@ -334,12 +360,8 @@ impl Frontier {
             }
             let base = bases[index].ok_or(ContentError::InvalidRecord("released child"))?;
             let transition = reducer.prepare_removed(serial)?;
-            let row = meaning::with_base(transition.row, Some(base))?;
-            let value = row
-                .value()
-                .ok_or(ContentError::InvalidRecord("released child"))?;
-            let count = meaning::count(transition.row, Some(base))?;
-            let before_count = meaning::count(transition.before, Some(base))?;
+            let count = transition.after.count(base.namespace_ref_count)?;
+            let before_count = transition.before.count(base.namespace_ref_count)?;
             frame.after = Some(name);
             frame.finished = index == last && page.continuation.is_none();
             let after = frame.encode();
@@ -349,16 +371,9 @@ impl Frontier {
                 Some(old),
                 Some(after.clone()),
             )];
-            let tail = self.child(
-                reducer,
-                serial,
-                base,
-                value.kind,
-                (before_count, count),
-                &mut extra,
-            )?;
-            // Row decrement, touched guard, child work publication and exact name
-            // progress are one all-guards-before-effects job. No consumed input
+            let tail = self.child(reducer, serial, base, (before_count, count), &mut extra)?;
+            // Row decrement, child work publication and exact name progress are
+            // one all-guards-before-effects job. No consumed input
             // is deleted first and a refusal is never replayed.
             reducer.apply_transition(transition, extra)?;
             self.tail = tail;
@@ -373,11 +388,10 @@ impl Frontier {
         reducer: &IndexedReducer<'_, '_>,
         serial: u64,
         base: InodeValue,
-        kind: InodeKind,
         counts: (u64, u64),
         changes: &mut Vec<ConstructionRecordChange>,
     ) -> ContentResult<u64> {
-        if counts.1 != 0 || kind != InodeKind::Directory {
+        if counts.1 != 0 || reducer.last_value(serial, base, None)?.kind != InodeKind::Directory {
             return Ok(self.tail);
         }
         if let Some(node) = reducer.state.read(wire::NODE, serial)? {

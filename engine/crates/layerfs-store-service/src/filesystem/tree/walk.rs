@@ -4,18 +4,26 @@ use super::super::root;
 use crate::lookup as args;
 use crate::store::StorePorts;
 use layerfs_content::{
-    compare::{memo::Memo, EntryFacts},
+    compare::{
+        memo::{Ahead, Memo},
+        EntryFacts,
+    },
     filesystem::{
         name::path::PathName,
         tree::{
-            directory::read::{list_after, DirectoryReadWork},
+            directory::{
+                decode_directory_page,
+                read::{list_after, DirectoryReadWork, ListingPage},
+                DirectoryPage,
+            },
             pages::DirectoryRoot,
         },
     },
     object::inode_leaf::{InodeKind, InodeValue},
-    AuthenticatedObjects,
+    AuthenticatedObjects, ContentResult, ObjectId,
 };
 use layerfs_protocol::sdk::SdkRefusal;
+use std::collections::HashMap;
 
 /// Names and inode demands acquired together, bounded independently of the tree.
 const DIRECTORY_WINDOW: usize = 64;
@@ -24,7 +32,34 @@ pub(crate) const DIRECTORY_BYTES: usize = 8192;
 /// per demand (PostgreSQL), `file.grep` and `file.glob` let the page's byte
 /// bound decide, up to this many names; `DIRECTORY_BYTES` is unchanged.
 pub const WIDE_DIRECTORY_WINDOW: usize = 256;
+
+/// How many folders the walk of a wide search reads together (#412), the one
+/// it needs and those it comes to next, in its order: as many as it has come
+/// to, at least and at most these. The first below the folder it starts from
+/// it reads alone, so a search that ends there asks for no other; one that
+/// ends early has read few folders it did not come to. Any other walk reads a
+/// folder when it comes to it: the calls of a host worker share one reader of
+/// a SQLite Store, and the small reads beside a search wait for each of its
+/// demands.
+const REACH: std::ops::RangeInclusive<usize> = 16..=64;
+/// Leaf pages a folder's first window lies on at most, with the name behind
+/// it: a page below a root page is filled to two fifths at least.
+const WINDOW_LEAVES: usize = 3;
+/// Names one read ahead lists at most. Each is on one inode page, so a demand
+/// stays within 8 MiB of pages, as [`Level`](super::level::Level)'s does.
+const AHEAD_NAMES: usize = 1_024;
+/// Names of folders read ahead and not reached yet, past which the walk
+/// reads one folder at a time.
+const HELD_NAMES: usize = 4_096;
 type Child = (PathName, u64, Option<InodeValue>);
+
+/// One window of a folder: its entries, and the name the next one starts
+/// after; none at the folder's end.
+#[derive(Default)]
+struct Page {
+    entries: Vec<Child>,
+    after: Option<PathName>,
+}
 
 /// One directory frame retains one bounded window and its next-name boundary.
 struct Frame {
@@ -83,6 +118,14 @@ pub struct Walker<'a> {
     within: Option<String>,
     /// Names a directory page takes at most.
     window: usize,
+    /// How it reads ahead; `None` for a walk that does not.
+    reach: Option<std::ops::RangeInclusive<usize>>,
+    /// Folders the walk has come to.
+    came: usize,
+    /// First pages read before the walk reached their folders, by the
+    /// folder's serial, and the names they hold.
+    ahead: HashMap<u64, Page>,
+    held: usize,
 }
 impl<'a> Walker<'a> {
     pub fn new(
@@ -195,6 +238,10 @@ impl<'a> Walker<'a> {
             top,
             within,
             window: DIRECTORY_WINDOW,
+            reach: None,
+            came: 0,
+            ahead: HashMap::new(),
+            held: 0,
         }
     }
 
@@ -279,39 +326,31 @@ impl<'a> Walker<'a> {
 
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<(String, EntryFacts)>, SdkRefusal> {
+        self.next_leaving(&|_| false)
+    }
+
+    /// [`Self::next`] of a caller that skips the folders `excluded` names,
+    /// so none of them is read ahead.
+    fn next_leaving(
+        &mut self,
+        excluded: &dyn Fn(&str) -> bool,
+    ) -> Result<Option<(String, EntryFacts)>, SdkRefusal> {
         if let Some(top) = self.top.take() {
             return Ok(Some(top));
         }
-        while let Some(frame) = self.stack.last_mut() {
-            if frame.pending.len() == 0 && !frame.exhausted {
-                let page = list_after(
-                    &self.memo,
-                    DirectoryRoot(frame.entry.value.content_root),
-                    frame.after.as_ref(),
-                    self.window,
-                    DIRECTORY_BYTES,
-                    &mut DirectoryReadWork::default(),
-                )
-                .map_err(args::content)?;
-                frame.exhausted = page.continuation.is_none();
-                frame.after = page.continuation;
-                let serials = page
-                    .entries
-                    .iter()
-                    .map(|(_, serial)| *serial)
-                    .collect::<Vec<_>>();
-                let values = self
-                    .snap
-                    .tree
-                    .values(&self.memo, &serials)
-                    .map_err(args::content)?;
-                frame.pending = page
-                    .entries
-                    .into_iter()
-                    .zip(values)
-                    .map(|((name, serial), value)| (name, serial, value))
-                    .collect::<Vec<_>>()
-                    .into_iter();
+        loop {
+            let unread = |frame: &Frame| frame.pending.len() == 0 && !frame.exhausted;
+            let page = match self.stack.last() {
+                Some(frame) if unread(frame) => Some(self.page(excluded)?),
+                _ => None,
+            };
+            let Some(frame) = self.stack.last_mut() else {
+                return Ok(None);
+            };
+            if let Some(page) = page {
+                frame.exhausted = page.after.is_none();
+                frame.after = page.after;
+                frame.pending = page.entries.into_iter();
             }
             let Some((name, serial, value)) = frame.pending.next() else {
                 self.stack.pop();
@@ -327,7 +366,172 @@ impl<'a> Walker<'a> {
             }
             return Ok(Some((path, entry)));
         }
-        Ok(None)
+    }
+
+    /// The next page of the folder on top of the stack: read ahead, or read
+    /// now, its first one together with those of the folders after it.
+    fn page(&mut self, excluded: &dyn Fn(&str) -> bool) -> Result<Page, SdkRefusal> {
+        let Some(frame) = self.stack.last() else {
+            return Ok(Page::default());
+        };
+        let (serial, folder) = (frame.entry.serial, frame.entry.value.content_root);
+        if frame.after.is_none() {
+            self.came += 1;
+            if !self.ahead.contains_key(&serial) {
+                self.together((serial, folder), excluded);
+            }
+            if let Some(page) = self.ahead.remove(&serial) {
+                self.held -= page.entries.len();
+                return Ok(page);
+            }
+        }
+        let after = self.stack.last().and_then(|frame| frame.after.as_ref());
+        let mut pages = (self.list(&self.memo, folder, after))
+            .and_then(|window| self.bound(&self.memo, vec![(serial, window)]))
+            .map_err(args::content)?;
+        Ok(pages.pop().unwrap_or_default().1)
+    }
+
+    /// Reads and holds the first page of `folder`, by its serial and root,
+    /// and those of the folders after it, unless the walk is to read `folder`
+    /// alone. A failure is met where the walk reaches the folder that failed:
+    /// from here on it reads each alone, and what failed is not read again
+    /// ([`Ahead`] over the call's caches).
+    fn together(&mut self, folder: (u64, ObjectId), excluded: &dyn Fn(&str) -> bool) {
+        let Some(reach) = &self.reach else { return };
+        let more = self.came.clamp(*reach.start(), *reach.end()) - 1;
+        // It has come to the folder it starts from and to this one.
+        let first = self.came == 2;
+        if first || self.held >= HELD_NAMES {
+            return;
+        }
+        let mut folders = self.upcoming(more, excluded);
+        if folders.is_empty() {
+            return;
+        }
+        folders.insert(0, folder);
+        let ahead = Ahead(&self.memo);
+        let windows = self.windows(&ahead, &folders);
+        match windows.and_then(|windows| self.bound(&ahead, windows)) {
+            Ok(pages) => {
+                let names = pages.iter().map(|(_, page)| page.entries.len());
+                self.held += names.sum::<usize>();
+                self.ahead.extend(pages);
+            }
+            Err(_) => self.reach = None,
+        }
+    }
+
+    /// One window of the names in `folder` after the name `after`.
+    fn list(
+        &self,
+        reader: &dyn AuthenticatedObjects,
+        folder: ObjectId,
+        after: Option<&PathName>,
+    ) -> ContentResult<ListingPage> {
+        list_after(
+            reader,
+            DirectoryRoot(folder),
+            after,
+            self.window,
+            DIRECTORY_BYTES,
+            &mut DirectoryReadWork::default(),
+        )
+    }
+
+    /// The first windows of `folders`: the root pages in one demand and, only
+    /// if the first folder has more pages, the leaves of its window in a
+    /// second one, with those of the others. None if it has pages between
+    /// these: any demand here would be for the others alone. A folder that
+    /// needs more than was read is left out, and so are those past
+    /// [`AHEAD_NAMES`], where one of several pages counts as a full window.
+    fn windows(
+        &self,
+        reader: &dyn AuthenticatedObjects,
+        folders: &[(u64, ObjectId)],
+    ) -> ContentResult<Vec<(u64, ListingPage)>> {
+        let roots: Vec<ObjectId> = folders.iter().map(|(_, root)| *root).collect();
+        let pages = reader.read_canonical_batch(&roots)?;
+        let mut pages = (pages.iter())
+            .map(|page| decode_directory_page(page))
+            .peekable();
+        let levels = match pages.peek() {
+            Some(Ok(first)) => first.level(),
+            _ => 0,
+        };
+        if levels > 1 {
+            return Ok(Vec::new());
+        }
+        let (mut read, mut leaves, mut names) = (Vec::new(), Vec::new(), 0);
+        for (folder, page) in folders.iter().zip(pages) {
+            let (count, below) = match page? {
+                DirectoryPage::Leaf { entries } => (entries.len().min(self.window), Vec::new()),
+                DirectoryPage::Branch {
+                    level: 1, children, ..
+                } if levels == 1 => (self.window, children),
+                DirectoryPage::Branch { .. } => continue,
+            };
+            names += count;
+            if names > AHEAD_NAMES {
+                break;
+            }
+            read.push(*folder);
+            leaves.extend(below.iter().take(WINDOW_LEAVES).map(|(_, leaf)| *leaf));
+        }
+        // The caller's memo holds them for the listings.
+        reader.read_canonical_batch(&leaves)?;
+        let list = |(serial, root)| Ok((serial, self.list(reader, root, None)?));
+        read.into_iter().map(list).collect()
+    }
+
+    /// `windows` with the inode values of their names, read together.
+    fn bound(
+        &self,
+        reader: &dyn AuthenticatedObjects,
+        windows: Vec<(u64, ListingPage)>,
+    ) -> ContentResult<Vec<(u64, Page)>> {
+        let names = windows.iter().flat_map(|(_, window)| &window.entries);
+        let serials: Vec<u64> = names.map(|(_, serial)| *serial).collect();
+        let mut values = self.snap.tree.values(reader, &serials)?.into_iter();
+        let pages = windows.into_iter().map(|(folder, window)| {
+            let entries = (window.entries.into_iter())
+                .zip(values.by_ref())
+                .map(|((name, serial), value)| (name, serial, value))
+                .collect();
+            let after = window.continuation;
+            (folder, Page { entries, after })
+        });
+        Ok(pages.collect())
+    }
+
+    /// The folders the walk comes to after the one on top of the stack, in
+    /// its order, whose first pages are not held: `count` at most.
+    fn upcoming(&self, count: usize, excluded: &dyn Fn(&str) -> bool) -> Vec<(u64, ObjectId)> {
+        let mut folders = Vec::new();
+        for frame in self.stack.iter().rev() {
+            let mut open = vec![(frame.path.clone(), frame.pending.as_slice().iter())];
+            while let Some((path, children)) = open.last_mut() {
+                if folders.len() == count {
+                    return folders;
+                }
+                let Some((name, serial, value)) = children.next() else {
+                    open.pop();
+                    continue;
+                };
+                let Some(value) = value.filter(|value| value.kind == InodeKind::Directory) else {
+                    continue;
+                };
+                let path = layerfs_content::compare::tree::join(path, name);
+                if self.within.as_deref().is_some_and(|w| !agrees(w, &path)) || excluded(&path) {
+                    continue;
+                }
+                match self.ahead.get(serial) {
+                    Some(page) => open.push((path, page.entries.iter())),
+                    None => folders.push((*serial, value.content_root)),
+                }
+            }
+        }
+        folders
     }
 }
 
@@ -343,7 +547,8 @@ pub fn walk(
 /// [`walk_within`] from `path`'s entry, looked up through `memo`
 /// ([`Walker::from_entry`]), leaving out every path `excluded` says, and
 /// not descending into an excluded folder; its directory pages take at most
-/// [`WIDE_DIRECTORY_WINDOW`] names when `wide` (#818 R6).
+/// [`WIDE_DIRECTORY_WINDOW`] names when `wide` (#818 R6), and it then reads
+/// the folders it comes to next together ([`REACH`]).
 #[allow(clippy::too_many_arguments)]
 pub fn walk_excluding<'a>(
     memo: Memo<'a>,
@@ -378,6 +583,7 @@ pub fn walk_excluding_after<'a>(
     let mut walker = Walker::from_entry_after(memo, snap, path, entry, within, after, inclusive)?;
     if wide {
         walker.window = WIDE_DIRECTORY_WINDOW;
+        walker.reach = Some(REACH);
     }
     if walker
         .stack
@@ -386,7 +592,7 @@ pub fn walk_excluding_after<'a>(
     {
         walker.stack.pop();
     }
-    while let Some((path, entry)) = walker.next()? {
+    while let Some((path, entry)) = walker.next_leaving(&excluded)? {
         if excluded(&path) {
             walker.skip(&path);
             continue;

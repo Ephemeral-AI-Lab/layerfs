@@ -13,6 +13,7 @@ use super::super::statement::transaction::Transaction;
 use super::records::{self, CommitLine, Segment};
 use layerfs_history::error::HistoryResult;
 use layerfs_history::identity::{CommitId, LayerStackId, NodeId};
+use layerfs_history::records::Relation;
 use std::collections::HashMap;
 
 enum Line {
@@ -66,6 +67,13 @@ fn contains(tx: &Transaction<'_>, a: &Line, d: &Line) -> HistoryResult<bool> {
     let Line::Commit(commit) = a else {
         return Ok(a.newest() <= d.newest());
     };
+    if commit.newest > d.newest() {
+        return Ok(false);
+    }
+    // A run is one first-parent path.
+    if matches!(d, Line::Commit(d) if d.run == commit.run && commit.depth <= d.depth) {
+        return Ok(true);
+    }
     let absorbed = records::absorbed_height(tx, commit)?;
     if absorbed <= d.newest() {
         return Ok(true);
@@ -73,11 +81,10 @@ fn contains(tx: &Transaction<'_>, a: &Line, d: &Line) -> HistoryResult<bool> {
     let Line::Commit(descendant) = d else {
         return Ok(false);
     };
-    if commit.newest > descendant.newest {
-        return Ok(false);
-    }
     // Regions absorbed below `absorbed` lie in Layers that do not hold `a`.
-    records::explore(tx, descendant, absorbed, |segment| {
+    // At the second height [`merge_base`] explores `d`, when both are asked.
+    let below = [absorbed, descendant.newest + 1];
+    records::explore(tx, descendant, &below, |segment| {
         Ok(segment.run == commit.run && segment.lo < commit.depth && commit.depth <= segment.hi)
     })
 }
@@ -98,6 +105,37 @@ pub(crate) fn is_ancestor(
     contains(tx, &a, &d)
 }
 
+/// How `left` and `right` stand to each other. Whether one holds the other
+/// is asked first, both ways: that walk ends where it finds it. Only for two
+/// sides that grew apart their [`merge_base`] is looked for, which goes
+/// through all that each reached since its newest Layer. One read
+/// transaction reads what these ask in common once.
+pub(crate) fn relation(
+    tx: &Transaction<'_>,
+    left: NodeId,
+    right: NodeId,
+) -> HistoryResult<Relation> {
+    if left == right {
+        return Ok(Relation::LeftHolds);
+    }
+    let line = |node| match node {
+        NodeId::Layer(id) => records::ask_layer_line(id),
+        NodeId::Commit(id) => records::ask_commit_line(id),
+    };
+    let tx = &tx.remembering();
+    tx.ahead(|| vec![line(right), line(left)])?;
+    let (r, l) = (Line::read(tx, right)?, Line::read(tx, left)?);
+    if l.stack() == r.stack() {
+        if contains(tx, &r, &l)? {
+            return Ok(Relation::LeftHolds);
+        }
+        if contains(tx, &l, &r)? {
+            return Ok(Relation::RightHolds);
+        }
+    }
+    Ok(Relation::Diverged(merge_base(tx, left, right)?))
+}
+
 /// Each run's deepest explored segment of `start`'s local Commits not
 /// absorbed below `below`.
 fn segments(
@@ -107,7 +145,7 @@ fn segments(
 ) -> HistoryResult<HashMap<CommitId, Segment>> {
     let mut out = HashMap::new();
     if let Line::Commit(line) = start {
-        records::explore(tx, line, below, |segment| {
+        records::explore(tx, line, &[below], |segment| {
             out.insert(segment.run, segment);
             Ok(false)
         })?;

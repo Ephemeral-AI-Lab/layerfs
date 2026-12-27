@@ -27,8 +27,8 @@ use crate::store::{BoundWorkspace, CommitError, PortError, Store};
 use layerfs_content::compare::tree::join;
 use layerfs_content::compare::{list_directory, same_value, EntryFacts, TreeTable};
 use layerfs_content::filesystem::{
-    update_filesystem, DirectoryUpdate, FilesystemInput, FilesystemObjects, FilesystemResources,
-    FilesystemRootId, PathName,
+    update_filesystem_backed, DirectoryUpdate, FilesystemInput, FilesystemObjects,
+    FilesystemResources, FilesystemRootId, PathName,
 };
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_content::{AuthenticatedObjects, ContentError};
@@ -36,6 +36,7 @@ use layerfs_history::catalog::path::governs;
 use layerfs_history::error::{RemovedPath, RemovedState};
 use layerfs_history::{BranchSnapshot, HistoryError, LayerStackId, NodeId, PathRemovalRecord};
 use layerfs_protocol::sdk::SdkRefusal;
+use layerfs_storage::port::PersistenceError;
 use layerfs_storage::Save;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -49,6 +50,8 @@ pub enum RemovalError {
     Ports(Arc<PortError>),
     /// The tree update was refused.
     Content(ContentError),
+    /// The tree update's records failed (`Store::merge_records`).
+    Records(PersistenceError),
     /// The marker names an entry this tree cannot whiteout: a path that is
     /// not a valid tree path, or one the derivation left in place. A merge
     /// refuses with `Removed` and the full elements (§4.3).
@@ -67,6 +70,7 @@ pub fn refusal(error: RemovalError) -> SdkRefusal {
         RemovalError::History(error) => crate::lookup::history(error),
         RemovalError::Ports(error) => crate::lookup::failed(error),
         RemovalError::Content(error) => crate::lookup::content(error),
+        RemovalError::Records(error) => crate::lookup::merge_failure(error),
         RemovalError::Unmaterializable(paths) => {
             crate::lookup::history(HistoryError::Removed(Box::new(RemovedState::new(paths))))
         }
@@ -87,6 +91,7 @@ pub fn commit_error(error: RemovalError) -> CommitError {
             error,
             provider: None,
         },
+        RemovalError::Records(error) => CommitError::Storage(error.into()),
         RemovalError::Unmaterializable(paths) => {
             CommitError::History(HistoryError::Removed(Box::new(RemovedState::new(paths))))
         }
@@ -339,7 +344,14 @@ fn updates(
 }
 
 /// One immutable root with `paths` removed, or `root` when there is none.
+///
+/// A hidden folder releases every entry below it, so the update keeps its
+/// state in the operation's records (`Store::merge_records`): in memory up to
+/// their resident bound, then in this process's private spill file. They open
+/// nothing of the Store, so this also runs inside the publication lane
+/// (`merge_in_lane`), whose holder has already started a SQLite writer.
 fn derived(
+    store: &Store,
     reader: &dyn AuthenticatedObjects,
     save: &Save<'_>,
     root: FilesystemRootId,
@@ -364,7 +376,14 @@ fn derived(
     };
     let mut sink = save.sink();
     let mut objects = FilesystemObjects::new(reader, &mut sink);
-    Ok(update_filesystem(&mut objects, &input, None)?.root)
+    let (updated, failure) = store
+        .merge_records(|records| update_filesystem_backed(&mut objects, &input, records))
+        .map_err(RemovalError::Records)?;
+    match (updated, failure) {
+        (Ok(updated), _) => Ok(updated.root),
+        (Err(_), Some(failure)) => Err(RemovalError::Records(failure)),
+        (Err(error), None) => Err(RemovalError::Content(error)),
+    }
 }
 
 /// The root of `node` with every entry the markers hide there removed.
@@ -385,7 +404,7 @@ pub fn derive_root(
     if paths.is_empty() {
         return Ok(root);
     }
-    let derived_root = derived(reader, save, root, &paths)?;
+    let derived_root = derived(store, reader, save, root, &paths)?;
     Ok(derived_root)
 }
 
@@ -395,6 +414,7 @@ pub fn derive_root(
 /// is the bound node's position and markers
 /// ([`BoundWorkspace::commit_removals`]).
 pub(crate) fn materialize_commit(
+    store: &Store,
     save: &Save<'_>,
     base: FilesystemRootId,
     found: NodeRemovals,
@@ -416,7 +436,7 @@ pub(crate) fn materialize_commit(
         .into_iter()
         .map(|path| RemovedPath::new(path, 0))
         .collect();
-    derived(save, save, candidate, &selected)
+    derived(store, save, save, candidate, &selected)
 }
 
 /// Collects the entries of `path` that `next` inherited unchanged from

@@ -17,6 +17,7 @@ mod encoder_reuse;
 mod exact_reuse_trust;
 mod files_counted_short;
 mod kept_ids_pooled_chains;
+mod kept_reads;
 mod leaves_counted_short;
 mod memo_lookup;
 #[path = "../support/memory_metadata.rs"]
@@ -39,6 +40,10 @@ mod settle_faults;
 mod support;
 mod trials_ahead;
 mod trials_and_waiting_records;
+#[allow(dead_code)]
+#[path = "../support/turn.rs"]
+mod turn;
+mod turns;
 mod unsettled_bases;
 mod unsettled_pages;
 mod unsettled_points;

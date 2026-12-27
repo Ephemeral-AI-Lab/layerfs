@@ -109,11 +109,21 @@ pub(crate) fn qualified(key: &str) -> Option<&'static str> {
         "commit_commit_by_id" => Some(include_str!(
             "../../../../sql/postgresql/history/node/commit_by_id.sql"
         )),
+        "commit_identity_range" => Some(include_str!(
+            "../../../../sql/postgresql/history/node/commit_identity_range.sql"
+        )),
+        "layerstack_identity_range" => Some(include_str!(
+            "../../../../sql/postgresql/history/layerstack/layer_identity_range.sql"
+        )),
         "layerstack_layer_by_id" => Some(include_str!(
             "../../../../sql/postgresql/history/layerstack/layer_by_id.sql"
         )),
         "layerstack_layer_by_source" => Some(include_str!(
             "../../../../sql/postgresql/history/layerstack/layer_by_source.sql"
+        )),
+        // A list of main's publications in windows; PostgreSQL only.
+        "layerstack_publications" => Some(include_str!(
+            "../../../../sql/postgresql/history/layerstack/publications.sql"
         )),
         "layerstack_stack_by_id" => Some(include_str!(
             "../../../../sql/postgresql/history/layerstack/stack_by_id.sql"
@@ -216,6 +226,9 @@ pub(crate) fn arrays(key: &str) -> Option<&'static str> {
         )),
         "hint_blocks_of_groups" => Some(include_str!(
             "../../../../sql/postgresql/history/index/hint_blocks_of_groups.sql"
+        )),
+        "hint_blocks_recent" => Some(include_str!(
+            "../../../../sql/postgresql/history/index/hint_blocks_recent.sql"
         )),
         _ => None,
     }

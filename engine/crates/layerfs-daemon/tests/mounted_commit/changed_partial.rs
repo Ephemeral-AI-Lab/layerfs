@@ -1,11 +1,10 @@
 //! Real kernel mount: `list_changed` never answers a list that lacks what a
 //! Commit holds and calls it complete.
 //!
-//! A Commit seals the changed rows, and the read lists the active ones only.
-//! So the sealed changes are in no list while the Commit runs, nor, when it is
-//! refused, until they have folded back; a merge that conflicted keeps them in
-//! its unpublished base. They are uncommitted all along. The read says
-//! `partial` then, whichever way it was asked.
+//! A Commit seals the changed rows. They stay uncommitted while it runs and,
+//! when it is refused, until they have folded back: the read lists them all
+//! along, whichever way it was asked. A merge that conflicted keeps them in its
+//! unpublished base, in no row: the read says `partial` then.
 //!
 //! Each order between a read and a Commit is fixed by a gate, and nothing is
 //! timed: the Commit stops
@@ -205,7 +204,7 @@ fn each(paths: &[&str], partial: bool) -> Vec<(&'static str, Vec<String>, bool)>
 }
 
 #[test]
-fn changes_a_running_commit_holds_are_not_a_complete_empty_list() {
+fn changes_a_running_commit_holds_are_listed() {
     let scene = Scene::new("changed-in-flight", true);
     let hold = scene.hold.as_ref().unwrap();
     std::fs::create_dir(Path::new(&scene.ready.directory).join("new")).unwrap();
@@ -218,7 +217,7 @@ fn changes_a_running_commit_holds_are_not_a_complete_empty_list() {
         let during = answers(&scene);
         hold.release();
         commit.join().unwrap().unwrap();
-        assert_eq!(during, each(&[], true));
+        assert_eq!(during, each(&["/new", "/new/file"], false));
     });
     assert!(!hold.expired());
     // Published and installed: nothing is uncommitted, and the list says so.
@@ -227,7 +226,7 @@ fn changes_a_running_commit_holds_are_not_a_complete_empty_list() {
 }
 
 #[test]
-fn changes_a_refused_commit_gives_back_are_not_a_complete_empty_list() {
+fn changes_a_refused_commit_gives_back_are_listed() {
     let scene = Scene::new("changed-folding", false);
     scene.commit_and_settle();
     std::fs::create_dir(Path::new(&scene.ready.directory).join("new")).unwrap();
@@ -240,7 +239,7 @@ fn changes_a_refused_commit_gives_back_are_not_a_complete_empty_list() {
     let during = answers(&scene);
     drop(unfolded);
     drop(operation);
-    assert_eq!(during, each(&[], true));
+    assert_eq!(during, each(&["/new", "/new/file"], false));
     until("the changes are listed again", || {
         answers(&scene) == each(&["/new", "/new/file"], false)
     });
@@ -283,7 +282,7 @@ fn a_merge_that_conflicted_is_not_a_complete_empty_list() {
 }
 
 #[test]
-fn a_commit_during_the_read_leaves_the_list_partial() {
+fn a_refused_commit_during_the_read_hides_nothing() {
     let scene = Scene::new("changed-between", false);
     scene.commit_and_settle();
     // An edit of a base file adds no name, so the Commit reads nothing
@@ -295,7 +294,7 @@ fn a_commit_during_the_read_leaves_the_list_partial() {
     for (way, asked) in ways().into_iter().take(2) {
         until("the edit is listed", || scene.listed(&asked) == whole);
         scene.gate.arm();
-        let (_, partial) = std::thread::scope(|scope| {
+        let answer = std::thread::scope(|scope| {
             let read = scope.spawn(|| scene.listed(&asked));
             until("the read is in the Store", || {
                 scene.gate.observe().holding == 1
@@ -304,9 +303,12 @@ fn a_commit_during_the_read_leaves_the_list_partial() {
             scene.gate.release();
             read.join().unwrap()
         });
-        during.push((way, partial));
+        during.push((way, answer));
     }
-    assert_eq!(during, [("bounded", true), ("page", true)]);
+    assert_eq!(
+        during,
+        [("bounded", whole.clone()), ("page", whole.clone())]
+    );
     until("the edit is listed again", || {
         scene.listed(&Vec::new()) == whole
     });

@@ -1,6 +1,7 @@
 //! `backup.restore`: a backup as a sqlite Store on the machine whose calls
 //! run in this process (`native` on macOS and Linux).
 use super::progress::Shown;
+use super::restore_lost;
 use super::staging::Staging;
 use crate::admin::host_worker::handoff;
 use crate::admin::record::identity::{Identity, Kind};
@@ -36,7 +37,8 @@ pub type BackupRestore = super::create::BackupCreate;
 /// the machine whose calls run in this process ([`here`]): a new Store when
 /// `store` does not exist (outcome `created`), else it replaces an idle
 /// Store on that machine unchanged since its last
-/// backup or restore (outcome `replaced`; `Conflict` otherwise; `InUse`
+/// backup or restore, by a file that holds all the Store does (outcome
+/// `replaced`; `Conflict` otherwise; `InUse`
 /// while a process holds it or a Sandbox of its projects runs). A replace
 /// is the Store's `op` (`restore`) from its check to its end, uncertain
 /// from just before the install's one rename. The download, its checks and
@@ -163,7 +165,14 @@ pub fn restore(
                         format!("Store {store} changed meanwhile"),
                     ));
                 }
-                replaceable(&home, store, bucket, &current, related)?;
+                replaceable(&home, store, bucket, &current, related).map_err(|refusal| {
+                    match refusal.code == "Conflict" {
+                        true => {
+                            restore_lost::under_a_new_name(&home, store, bucket, &file, refusal)
+                        }
+                        false => refusal,
+                    }
+                })?;
                 existing = Some(current);
             }
             Ok(lease)
@@ -361,6 +370,12 @@ fn run(
                         hex(&loaded.binding)
                     ),
                 ));
+            }
+            // the Store is as its link recorded it (`replaceable`): a file
+            // with the same heads holds the same history
+            let linked = record.link(bucket).and_then(|link| link.heads());
+            if linked.is_none() || loaded.heads.map(|heads| hex(&heads)) != linked {
+                restore_lost::covered(home, store, bucket, file, &staged)?;
             }
             record.clone()
         }
@@ -676,7 +691,7 @@ fn replaceable(
     if linked.is_none() || now != linked {
         return Err(refused(
             "Conflict",
-            format!("Store {store} changed since its last backup or restore through {bucket}; back it up first or restore under a new name"),
+            format!("Store {store} changed since its last backup or restore through {bucket}; restore the file under a new name"),
         ));
     }
     // every opener (a daemon, a mounted Workspace, an SDK process) holds

@@ -21,6 +21,8 @@ use std::{
 /// Runtime command identity: every inode's owner, never the mount owner.
 pub const COMMAND: u32 = 65534;
 pub const READ_HANDLES: usize = 4;
+/// How long a teardown waits for its loops and requests to end.
+pub const DRAIN_WAIT: Duration = Duration::from_secs(3);
 /// F-046: a process forked by any thread of the test process copies the
 /// whole descriptor table and, until its exec closes the copies, holds every
 /// mount file another thread had open at that moment. A plain unmount in that
@@ -128,6 +130,24 @@ impl Harness {
             mounting,
         )
     }
+    /// [`Self::new`] whose drain and Join waits end after `drain_wait`, for a
+    /// test that stages a teardown which cannot drain.
+    pub fn with_drain_wait(
+        store: Arc<Store>,
+        directory: &Path,
+        branch: BranchId,
+        drain_wait: Duration,
+    ) -> Self {
+        Self::built(
+            store,
+            directory,
+            branch,
+            layerfs_overlay::ProfileConfig::default(),
+            (COMMAND, COMMAND),
+            drain_wait,
+            layerfs_fuse::mount::Mounting::Direct,
+        )
+    }
     fn with_profile_command(
         store: Arc<Store>,
         directory: &Path,
@@ -149,7 +169,20 @@ impl Harness {
         directory: &Path,
         branch: BranchId,
         profile: layerfs_overlay::ProfileConfig,
+        command: (u32, u32),
+        mounting: layerfs_fuse::mount::Mounting,
+    ) -> Self {
+        Self::built(
+            store, directory, branch, profile, command, DRAIN_WAIT, mounting,
+        )
+    }
+    fn built(
+        store: Arc<Store>,
+        directory: &Path,
+        branch: BranchId,
+        profile: layerfs_overlay::ProfileConfig,
         (command_uid, command_gid): (u32, u32),
+        drain_wait: Duration,
         mounting: layerfs_fuse::mount::Mounting,
     ) -> Self {
         let serial = Serial::take();
@@ -170,7 +203,7 @@ impl Harness {
                 command_uid,
                 command_gid,
                 ready_wait: Duration::from_secs(3),
-                drain_wait: Duration::from_secs(3),
+                drain_wait,
                 control: layerfs_fuse::mount::CONTROL.into(),
                 mounting,
             })

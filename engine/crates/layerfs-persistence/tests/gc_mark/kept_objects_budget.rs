@@ -14,25 +14,28 @@ use layerfs_persistence::CompactPath;
 use support::doctor::Fixture;
 use support::marks::{leaf, publish_files, retain, same_under_both_budgets, small_file};
 
-/// Payload objects one extent page of this Store names: few, so that the
-/// pages are more than the keys a sealed list remembers under the least
-/// budget, and its stride doubles.
-const EXTENTS: usize = 20;
+/// Payload objects one extent page of this Store names: few, so that there are
+/// more pages than a sealed list has keys for under the least budget, and its
+/// stride doubles ([`SEALED`]).
+const EXTENTS: usize = 14;
+/// The items a sealed list remembers a key of every 128th of under the least
+/// budget: it has 16 keys (`src/gc/spill/sort.rs`, `MARKS` and `STRIDE`).
+const SEALED: usize = 16 * 128;
 
-/// 96,000 payload objects in 24 packs. Three in four of the first sixteen
+/// 68,000 payload objects in 17 packs. Three in four of the first eleven
 /// packs' objects are named by a retained extent page, so those packs are
-/// partly dead and are written again; the last eight packs are wholly dead,
+/// partly dead and are written again; the last six packs are wholly dead,
 /// so the compaction rebuilds. With the pages the Store locates more
 /// objects than one page of block identities (65,536) or one page of the
 /// reached bits (16,384) covers.
 #[test]
 fn a_rebuild_finds_the_same_under_the_least_and_a_wide_budget() {
-    const FILES: u64 = 96_000;
-    const LIVE_PACKS: usize = 16;
+    const FILES: u64 = 68_000;
+    const LIVE_PACKS: usize = 11;
     let f = Fixture::new();
     let files: Vec<_> = (0..FILES).map(small_file).collect();
     let packs = publish_files(&f, &files);
-    assert_eq!(packs.len(), 24);
+    assert_eq!(packs.len(), 17);
     let live: Vec<ObjectId> = files[..LIVE_PACKS * 4_000]
         .iter()
         .enumerate()
@@ -40,6 +43,7 @@ fn a_rebuild_finds_the_same_under_the_least_and_a_wide_budget() {
         .map(|(_, file)| file.id())
         .collect();
     let leaves: Vec<ObjectId> = live.chunks(EXTENTS).map(|group| leaf(&f, group)).collect();
+    assert!(leaves.len() > SEALED, "the stride doubles");
     retain(&f.handles, &leaves);
     let kept = live.len() + leaves.len();
     let store = f.temp.join("store.sqlite");

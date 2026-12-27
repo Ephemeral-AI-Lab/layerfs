@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::backed::{Placement, TopologyRecords};
+use super::backed::{Placement, TopologyRecords, RECORD_WINDOW};
 use super::checked::{
     charge_directory, FilesystemTopology, ValidationState, ValidationWork, BACKED_MEMO_RECORDS,
     CLASSIFICATION_WINDOW_ROWS,
@@ -56,6 +56,9 @@ pub(super) struct Classifier<'c, 's, 'b> {
     work: &'c mut ValidationWork,
     window: Vec<WindowRow>,
     parent_bases: BTreeMap<u64, Option<InodeValue>>,
+    /// Kinds the input gives the window's children whose base record was not at
+    /// hand when it was asked.
+    kinds: BTreeMap<u64, InodeKind>,
     parent: Option<(u64, Listing)>,
     /// Inode pages the grouped window demands read, for the site split.
     pub prefetched_pages: u64,
@@ -81,6 +84,7 @@ impl<'c, 's, 'b> Classifier<'c, 's, 'b> {
             work,
             window: Vec::new(),
             parent_bases: BTreeMap::new(),
+            kinds: BTreeMap::new(),
             parent: None,
             prefetched_pages: 0,
             rows: 0,
@@ -172,6 +176,7 @@ impl<'c, 's, 'b> Classifier<'c, 's, 'b> {
         self.rows = self.rows.saturating_add(window.len() as u64);
         self.work.peak_window_rows = self.work.peak_window_rows.max(window.len() as u64);
         self.demand(&window)?;
+        self.demand_kinds(&window)?;
         let mut restated: BTreeMap<u64, Restated> = BTreeMap::new();
         let mut placed: BTreeMap<u64, Placement> = BTreeMap::new();
         for row in window {
@@ -208,10 +213,8 @@ impl<'c, 's, 'b> Classifier<'c, 's, 'b> {
                 }
             }
         }
-        for child in placed.keys() {
-            if self.records.placed(*child)?.is_some() {
-                return Err(ContentError::InvalidRecord("multiple parents"));
-            }
+        if self.records.placed_before(&placed)? {
+            return Err(ContentError::InvalidRecord("multiple parents"));
         }
         self.work.placements = self.work.placements.saturating_add(placed.len() as u64);
         self.records.place(placed, self.input.root_serial())
@@ -255,6 +258,31 @@ impl<'c, 's, 'b> Classifier<'c, 's, 'b> {
         Ok(())
     }
 
+    /// The kinds of the window's children with no base record at hand, asked of
+    /// the input in serial order. The names' own order says nothing of it. The
+    /// memo of a small ordering budget may not keep a whole window: a child it
+    /// has no answer for is asked too, as the base may not hold it.
+    fn demand_kinds(&mut self, window: &[WindowRow]) -> ContentResult<()> {
+        let mut children = window
+            .iter()
+            .filter_map(|row| row.bound.as_ref().map(|(_, child)| *child))
+            .filter(|child| !self.state.holds(*child))
+            .collect::<Vec<_>>();
+        children.sort_unstable();
+        children.dedup();
+        self.kinds.clear();
+        for asked in children.chunks(RECORD_WINDOW) {
+            let values = self.input.values_for(asked)?;
+            if values.len() != asked.len() {
+                return Err(ContentError::InvalidRecord("inode value answers"));
+            }
+            let kinds = asked.iter().zip(values);
+            self.kinds
+                .extend(kinds.filter_map(|(child, value)| Some((*child, value?.kind))));
+        }
+        Ok(())
+    }
+
     /// Checks that the directory a header names can hold bindings.
     fn header(&mut self, parent: u64) -> ContentResult<()> {
         let listing = if parent == self.input.root_serial() {
@@ -271,6 +299,7 @@ impl<'c, 's, 'b> Classifier<'c, 's, 'b> {
             if value.kind != InodeKind::Directory {
                 return Err(ContentError::InvalidRecord("directory parent kind"));
             }
+            self.records.note_new_parent(false);
             Listing::Fresh
         } else {
             let table = self.topology.table.expect("base inode table");
@@ -333,18 +362,19 @@ impl<'c, 's, 'b> Classifier<'c, 's, 'b> {
         };
         let kind = match stored {
             Some(record) => record.kind,
-            None => {
-                self.input
-                    .value_for(child)?
-                    .ok_or(ContentError::InvalidRecord("binding kind"))?
-                    .kind
-            }
+            None => *self
+                .kinds
+                .get(&child)
+                .ok_or(ContentError::InvalidRecord("binding kind"))?,
         };
         // Regular files and symlinks may carry several bindings; the reducer
         // derives their exact counts. Only a directory can close a cycle, so
         // only a directory's bindings are topology evidence.
         if kind != InodeKind::Directory {
             return Ok(());
+        }
+        if stored.is_none() && self.input.directory_for(child)?.is_some() {
+            self.records.note_new_parent(true);
         }
         match (stored, self.listing(parent)?) {
             (Some(_), Some(listing)) => {

@@ -17,9 +17,10 @@ impl OwnerClient {
         route: Route,
         reader: CapturedReader,
         after: u64,
+        limit: usize,
     ) -> Result<Vec<layerfs_overlay::Inode>, OwnerError> {
         self.call(route, ServiceClass::General, None, move |db| {
-            db.reader_inodes(reader, after)
+            db.reader_inodes(reader, after, limit)
         })
     }
     pub fn reader_directory_entries(
@@ -27,9 +28,11 @@ impl OwnerClient {
         route: Route,
         reader: CapturedReader,
         after: Option<(u64, Vec<u8>)>,
+        limit: usize,
     ) -> Result<Vec<layerfs_overlay::DirectoryEntry>, OwnerError> {
         self.call(route, ServiceClass::General, None, move |db| {
-            db.reader_directory_entries(reader, after.as_ref().map(|(p, n)| (*p, n.as_slice())))
+            let after = after.as_ref().map(|(p, n)| (*p, n.as_slice()));
+            db.reader_directory_entries(reader, after, limit)
         })
     }
     pub fn reader_parent_directory_entries(
@@ -38,9 +41,10 @@ impl OwnerClient {
         reader: CapturedReader,
         parent: u64,
         after: Option<Vec<u8>>,
+        limit: usize,
     ) -> Result<Vec<layerfs_overlay::DirectoryEntry>, OwnerError> {
         self.call(route, ServiceClass::General, None, move |db| {
-            db.reader_parent_directory_entries(reader, parent, after.as_deref())
+            db.reader_parent_directory_entries(reader, parent, after.as_deref(), limit)
         })
     }
     pub fn reader_directory_entry(

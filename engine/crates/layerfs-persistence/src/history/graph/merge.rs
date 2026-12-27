@@ -9,7 +9,7 @@
 //! moves that Branch, the left side, and nothing else.
 
 use super::super::params;
-use super::super::statement::transaction::Transaction;
+use super::super::statement::transaction::{Asked, Transaction};
 use layerfs_history::error::{HistoryError, HistoryResult, Missing, MovedState};
 use layerfs_history::identity::NodeId;
 use layerfs_history::records::{BranchMergeRequest, BranchSnapshot, MergeHead, MergeSide};
@@ -54,6 +54,28 @@ fn side_node(
     }
 }
 
+/// What [`merge_branch`] reads when both sides are at their expected nodes,
+/// in its order; with a new Commit, the serial it takes comes last.
+fn merge_reads(request: &BranchMergeRequest, into: Into) -> Vec<Asked> {
+    let mut asked = vec![
+        super::layerstack::ask_stack(request.stack),
+        crate::gc::fence::ask_open(request.stack),
+    ];
+    asked.extend(request.sides.map(|(side, _)| match side {
+        MergeSide::Main => super::layerstack::ask_stack(request.stack),
+        MergeSide::Branch(id) => super::branch::ask_branch(id),
+    }));
+    if into == Into::New {
+        let free = super::branch::ask_free(request.stack, request.branch, &request.name);
+        asked.extend(free);
+    }
+    if let MergeHead::Commit(merge) = &request.head {
+        asked.push(super::layerstack::ask_layer(merge.base));
+        asked.push(super::super::counters::position::ask_next_serial());
+    }
+    asked
+}
+
 pub(crate) fn merge_branch(
     tx: &Transaction<'_>,
     request: &BranchMergeRequest,
@@ -66,7 +88,9 @@ pub(crate) fn merge_branch(
     // Every read below is filtered (a retired stack or Branch is missing), so
     // a removal that committed before this line is visible, and one that
     // commits after it changes the epoch `confirm` re-checks; a removal in
-    // between is never invisible.
+    // between is never invisible. The reads run in this order on the
+    // server, in one message or in one each.
+    tx.ahead(|| merge_reads(request, into))?;
     if super::layerstack::layer_stack(tx, request.stack)?.is_none() {
         return Err(HistoryError::Missing(Missing::LayerStack));
     }
@@ -156,38 +180,37 @@ pub(crate) fn merge_branch(
         )?;
         head_commit = Some(record.id);
     }
-    match into {
-        Into::New => {
-            tx.execute(
-                INSERT_BRANCH,
-                params![
-                    request.branch.as_slice(),
-                    request.stack.as_slice(),
-                    request.name.as_str(),
-                    base.as_slice(),
-                    head_commit.map(|id| id.to_bytes().to_vec()),
-                    request.sides[0].1.as_slice().to_vec(),
-                ],
-            )
-            .map_err(sql)?;
-        }
-        Into::Existing => {
-            // The sides check above read this Branch at the node the caller
-            // merged, in this transaction: the move replaces exactly that.
-            let moved = tx
-                .execute(
-                    MOVE_BRANCH,
-                    params![
-                        base.as_slice(),
-                        head_commit.map(|id| id.to_bytes().to_vec()),
-                        request.branch.as_slice(),
-                    ],
-                )
-                .map_err(sql)?;
-            if moved != 1 {
-                return Err(HistoryError::Integrity("Branch move"));
-            }
-        }
+    let (key, row) = match into {
+        Into::New => (
+            INSERT_BRANCH,
+            params![
+                request.branch.as_slice(),
+                request.stack.as_slice(),
+                request.name.as_str(),
+                base.as_slice(),
+                head_commit.map(|id| id.to_bytes().to_vec()),
+                request.sides[0].1.as_slice().to_vec(),
+            ],
+        ),
+        // The sides check above read this Branch at the node the caller
+        // merged, in this transaction: the move replaces exactly that.
+        Into::Existing => (
+            MOVE_BRANCH,
+            params![
+                base.as_slice(),
+                head_commit.map(|id| id.to_bytes().to_vec()),
+                request.branch.as_slice(),
+            ],
+        ),
+    };
+    tx.ahead(|| {
+        let mut asked = vec![(key, row.clone())];
+        asked.extend(super::branch::ask_written(request.branch, &fence));
+        asked
+    })?;
+    let written = tx.execute(key, row).map_err(sql)?;
+    if into == Into::Existing && written != 1 {
+        return Err(HistoryError::Integrity("Branch move"));
     }
     let snapshot = super::branch::branch_snapshot(tx, request.branch)?
         .ok_or(HistoryError::Integrity("Branch insertion"))?;

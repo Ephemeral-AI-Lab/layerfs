@@ -95,14 +95,25 @@ impl Settings {
     /// bodies are sent, with [`Self::lane_row`]. A mount's GC registration
     /// (`Mode::Admit`) begins the same way and never takes the lane row.
     ///
+    /// Its statements run by one plan for any values, made once per
+    /// connection: the rows statement took 6 to 8 ms to plan at each Commit
+    /// and under 1 ms to run. Each id in it reaches its table by one probe of
+    /// a key (`OFFSET 0`), so that plan suits every size of a request. It
+    /// must suit every size of the Store too: a connection that made it while
+    /// a table had few rows would scan that table for each id once it has
+    /// grown, so sequential scans are off. A join of the ids could still read
+    /// the whole table through its index, so one that is sent here carries
+    /// the condition of the reads ([`super::prepare`]).
+    ///
     /// The server's JIT compiler is off for this transaction, as for the
-    /// mark: the rows statement's custom plans (a connection's first
-    /// executions) are estimated above `jit_above_cost`, and compiling took
-    /// ~200 ms for a statement that runs in a few (#342: 13 of a relink's
-    /// 53 registrations, 2.6 s).
+    /// mark: the rows statement's plans were estimated above
+    /// `jit_above_cost`, and compiling took ~200 ms for a statement that runs
+    /// in a few (#342: 13 of a relink's 53 registrations, 2.6 s).
     pub(crate) fn publish_begin(&self) -> String {
         format!(
-            "{}; SET LOCAL lock_timeout TO {}; SET LOCAL jit TO off",
+            "{}; SET LOCAL lock_timeout TO {}; SET LOCAL jit TO off; \
+             SET LOCAL plan_cache_mode TO force_generic_plan; \
+             SET LOCAL enable_seqscan TO off",
             self.write_begin(false),
             self.lock_timeout_ms
         )

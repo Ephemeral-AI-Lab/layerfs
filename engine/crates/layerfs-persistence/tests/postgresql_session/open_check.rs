@@ -1,9 +1,10 @@
 //! #63: what each PostgreSQL open check refuses (`PostgresCheck`). Both
 //! refuse a wrong binding, incarnation, identity format or schema version;
-//! only the full check reads `information_schema`, so only it refuses a
-//! column changed by hand. Each open costs one round trip after connecting.
+//! only the full check reads the columns, so only it refuses one changed by
+//! hand. Each open costs one round trip after connecting.
 //! Needs `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it.
 use layerfs_history::HistoryCatalogConfig;
+use layerfs_persistence::internals::postgresql_open_texts;
 use layerfs_persistence::{PostgresCheck, PostgresHandles, PostgresSelection};
 use layerfs_storage::{port::PersistenceError, StoragePolicy};
 
@@ -234,4 +235,62 @@ fn open_and_create_count_connect_wall_probe_connects_and_returned_bytes() {
     drop(writable);
 
     let _ = admin.batch_execute(&format!("DROP SCHEMA IF EXISTS {name} CASCADE"));
+}
+
+/// The rows the full check reads are those of the information schema, for
+/// every kind of table and column type and for a role that may use few.
+#[test]
+fn the_full_check_reads_the_rows_of_the_information_schema() {
+    const VIEWS: [&str; 2] = [
+        "SELECT table_name::text FROM information_schema.tables \
+         WHERE table_schema=current_schema() AND table_type='BASE TABLE' ORDER BY table_name",
+        "SELECT table_name::text,column_name::text,data_type::text,is_nullable::text \
+         FROM information_schema.columns WHERE table_schema=current_schema() \
+         ORDER BY table_name,ordinal_position",
+    ];
+    let Some(url) = url() else { return };
+    let schema = Schema::new(url, "rows");
+    let (s, role) = (&schema.selection.schema, "lfs63_rows_reader");
+    let compare = |what: &str, role: &str| {
+        let mut client = postgres::Client::connect(&schema.url, postgres::NoTls).unwrap();
+        let search = format!("SET search_path TO {s}; SET ROLE {role}");
+        client.batch_execute(&search).unwrap();
+        let mut read = |sql: &str| -> Vec<Vec<String>> {
+            let rows = client.query(sql, &[]).unwrap();
+            let cells = |row: &postgres::Row| (0..row.len()).map(|at| row.get(at)).collect();
+            rows.iter().map(cells).collect()
+        };
+        let [tables, columns] = VIEWS.map(&mut read);
+        let ours = postgresql_open_texts().map(&mut read);
+        assert_eq!(ours, [tables.clone(), columns.clone()], "{what}");
+        (tables.len(), columns.len())
+    };
+    let (tables, columns) = compare("a new Store", "NONE");
+    assert!(tables == 30 && columns > 200, "{tables} {columns}");
+    schema.sql(&format!(
+        "SET search_path TO {s}; \
+         CREATE DOMAIN short AS smallint; CREATE DOMAIN given AS text NOT NULL; \
+         CREATE DOMAIN list AS bigint[]; CREATE TYPE kind AS ENUM ('a'); \
+         CREATE TYPE pair AS (a int, b text); CREATE TABLE empty (); \
+         CREATE TABLE \"Odd Name\" (gone text, a short, b given, c list, d kind, e kind[], \
+           f pair, g numeric(10,2), h varchar(3) NOT NULL, i timestamptz, \
+           j int GENERATED ALWAYS AS IDENTITY, k int[], l name, m \"char\", n short[], o bit(3)); \
+         ALTER TABLE \"Odd Name\" DROP COLUMN gone; \
+         CREATE VIEW seen AS SELECT * FROM \"Odd Name\"; \
+         CREATE MATERIALIZED VIEW kept AS SELECT 1 AS a; \
+         CREATE TABLE parted (a int, b int) PARTITION BY LIST (a); \
+         CREATE TABLE part PARTITION OF parted DEFAULT; CREATE UNLOGGED TABLE quick (a int); \
+         CREATE SEQUENCE counted; CREATE INDEX ON \"Odd Name\" (a)"
+    ));
+    let all = compare("tables of every kind", "NONE");
+    assert_eq!(all, (tables + 5, columns + 2 * 15 + 2 + 2 + 1));
+    schema.sql(&format!(
+        "SET search_path TO {s}; DROP ROLE IF EXISTS {role}; CREATE ROLE {role}; \
+         GRANT USAGE ON SCHEMA {s} TO {role}; GRANT SELECT (a,c) ON \"Odd Name\" TO {role}; \
+         GRANT INSERT ON parted TO {role}; GRANT DELETE ON quick TO {role}; \
+         GRANT UPDATE ON seen TO {role}; GRANT SELECT ON branch TO {role}"
+    ));
+    let few = compare("a role that may use few", role);
+    schema.sql(&format!("DROP OWNED BY {role}; DROP ROLE {role}"));
+    assert!(few.0 == 4 && few.1 < all.1, "{few:?}");
 }

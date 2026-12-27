@@ -86,7 +86,7 @@ fn a_finished_save_hands_what_it_resolved_to_its_reader_and_the_next_save() {
             save.finish().unwrap();
         });
         assert_eq!(next == 0, carried, "the next Save acquired {next} packs");
-        // The Commit ends: nothing stays with the handle.
+        // The Commit ends: no page stays with the handle.
         drop(guard);
         let after = acquired(&metadata, || {
             let save = storage.begin_save().unwrap();

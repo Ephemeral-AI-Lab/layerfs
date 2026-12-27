@@ -346,6 +346,9 @@ struct Staged {
 }
 impl Staged {
     fn new(label: &str, mode: &str) -> Self {
+        Self::with_drain_wait(label, mode, mounted::DRAIN_WAIT)
+    }
+    fn with_drain_wait(label: &str, mode: &str, drain_wait: Duration) -> Self {
         fusectl::mount();
         let fixture = installed::Fixture::built(label, |source| {
             fs::create_dir(source.join("cold")).unwrap();
@@ -389,7 +392,12 @@ impl Staged {
             )
             .unwrap(),
         );
-        let harness = Harness::new(store.clone(), &fixture.directory, fixture.branch);
+        let harness = Harness::with_drain_wait(
+            store.clone(),
+            &fixture.directory,
+            fixture.branch,
+            drain_wait,
+        );
         let client = harness.owner.client();
         let helper = harness.bind(1);
         let empty = harness.engine(helper);
@@ -765,7 +773,9 @@ fn a_detached_unmount_drains_behind_a_read_inside_its_store_read_before_it_revok
 fn force_beside_a_read_inside_its_store_read_stops_at_requests_and_revokes_nothing() {
     let name = "STORE-READ force";
     let mut checks = Checks::default();
-    let mut staged = Staged::new("store-read-force", "direct");
+    // The drain window is waited out here, so it is short.
+    let window = Duration::from_millis(400);
+    let mut staged = Staged::with_drain_wait("store-read-force", "direct", window);
     let token = staged.ready.token;
     let held = staged.hold(name, &mut checks);
     let grants = staged.store.read_work().requests;

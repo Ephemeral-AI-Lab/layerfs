@@ -2,19 +2,20 @@
 use layerfs_content::{
     ConstructionRecordApply, ConstructionRecordChange, ConstructionRecordExpected,
     ConstructionRecordKey, ContentError, ContentResult, IndexedConstructionBacking,
+    IndexedRecordPage,
 };
 use std::{cell::Cell, collections::BTreeMap, rc::Rc};
 pub const CONTEXT: u32 = 0x4653_0000;
-pub const FRESH: u32 = CONTEXT + 4;
+pub const PARENT: u32 = CONTEXT + 1;
+pub const ROOT: u32 = CONTEXT + 2;
 pub const ROW: u32 = CONTEXT + 5;
-pub const TOUCH: u32 = CONTEXT + 6;
 pub const WORK: u32 = CONTEXT + 7;
 pub const FRAME: u32 = CONTEXT + 8;
 pub const NODE: u32 = CONTEXT + 9;
 /// Validation topology evidence; the reserved range ends at `CONTEXT + 0x2F`.
 pub const PLACED: u32 = CONTEXT + 0x20;
 pub const TERRITORY: u32 = CONTEXT + 0x21;
-pub const ROOTED: u32 = CONTEXT + 0x22;
+pub const WALKED: u32 = CONTEXT + 0x22;
 pub const QUEUE: u32 = CONTEXT + 0x23;
 pub const SCANNED: u32 = CONTEXT + 0x24;
 pub fn topology(kind: u32) -> bool {
@@ -29,12 +30,13 @@ pub fn key(kind: u32, serial: u64) -> ConstructionRecordKey {
 pub struct Records {
     pub values: BTreeMap<ConstructionRecordKey, Vec<u8>>,
     pub calls: usize,
-    /// Read jobs of two serials or more, and the most keys one read job asked.
+    /// Read jobs of a list of keys, and the most keys one of them asked.
     pub wide_reads: usize,
     pub maximum_read_keys: usize,
-    /// Guarded jobs that write a reference row, and that write a work item.
+    /// Guarded jobs that write a reference row, a work item, a rebuilt root.
     pub row_jobs: usize,
     pub work_jobs: usize,
+    pub root_jobs: usize,
     pub after_failure: usize,
     pub terminal: bool,
     pub original: Option<Vec<ConstructionRecordChange>>,
@@ -44,19 +46,23 @@ pub struct Records {
     pub fault: Rc<Cell<bool>>,
     pub refuse_child_progress: bool,
     pub refuse_kind: Option<u32>,
+    pub refuse_key: Option<ConstructionRecordKey>,
     pub corrupt_kind: Option<u32>,
     pub missing_kind: Option<u32>,
-    pub corrupt_row_tag: bool,
     pub missing_queued: bool,
     /// Answers given in place of the stored ones once release work is queued.
     pub queued_answers: BTreeMap<ConstructionRecordKey, Option<Vec<u8>>>,
     pub malformed_key: bool,
     pub duplicate_key: bool,
+    /// Answer no pages: a pass reads the keys, then their values.
+    pub without_pages: bool,
     pub maximum_job: usize,
     pub maximum_keys: usize,
     pub maximum_changes: usize,
+    /// Pages of reference rows, or of their keys, a pass asked for.
     pub enumerations: usize,
-    /// Point reads, guarded batches and enumerations of topology kinds.
+    /// Keys read by themselves or in a list, guarded batches and pages of
+    /// topology kinds.
     pub topology_reads: usize,
     pub topology_batches: usize,
     pub topology_enumerations: usize,
@@ -100,18 +106,35 @@ impl Records {
                 return Ok(answer.clone());
             }
         }
-        let mut result = self.values.get(&key).cloned();
+        let result = self.values.get(&key).cloned();
         if self.corrupt_kind == Some(key.kind) && result.is_some() {
             self.terminal = true;
             return Ok(Some(vec![255]));
         }
-        if self.corrupt_row_tag && key.kind == ROW {
-            if let Some(row) = &mut result {
-                row[9] = 1;
-                self.terminal = true;
-            }
-        }
         Ok(result)
+    }
+}
+impl Records {
+    /// The keys of one page. A page of rows is counted, and so is a pass where
+    /// it is the first of one; so is a page of placements.
+    fn page_keys(&mut self, kind: u32, after: Option<[u8; 32]>) -> Vec<[u8; 32]> {
+        match kind {
+            ROW => {
+                self.scan_starts += usize::from(after.is_none());
+                self.enumerations += 1;
+            }
+            PLACED => self.topology_enumerations += 1,
+            _ => assert_eq!(kind, ROOT, "rows, rebuilt roots and placements only"),
+        }
+        let keys = self
+            .values
+            .keys()
+            .filter(|key| key.kind == kind && after.is_none_or(|after| key.key > after))
+            .take(64)
+            .map(|key| key.key)
+            .collect::<Vec<_>>();
+        self.maximum_keys = self.maximum_keys.max(keys.len());
+        keys
     }
 }
 impl IndexedConstructionBacking for Records {
@@ -127,7 +150,7 @@ impl IndexedConstructionBacking for Records {
     fn get_many(&mut self, keys: &[ConstructionRecordKey]) -> ContentResult<Vec<Option<Vec<u8>>>> {
         self.enter()?;
         assert!(keys.len() <= 64, "one read job asks at most 64 keys");
-        self.wide_reads += usize::from(keys.len() > 3);
+        self.wide_reads += 1;
         self.maximum_read_keys = self.maximum_read_keys.max(keys.len());
         keys.iter().map(|key| self.value(*key)).collect()
     }
@@ -153,6 +176,7 @@ impl IndexedConstructionBacking for Records {
         self.maximum_changes = self.maximum_changes.max(changes.len());
         self.row_jobs += usize::from(changes.iter().any(|change| change.key.kind == ROW));
         self.work_jobs += usize::from(changes.iter().any(|change| change.key.kind == WORK));
+        self.root_jobs += usize::from(changes.iter().any(|change| change.key.kind == ROOT));
         if changes.iter().any(|change| topology(change.key.kind)) {
             assert!(changes.iter().all(|change| topology(change.key.kind)));
             assert!(changes.len() <= 64, "one topology batch is one key window");
@@ -180,7 +204,11 @@ impl IndexedConstructionBacking for Records {
                     c.key.kind == FRAME
                         && matches!(&c.expected, ConstructionRecordExpected::ExactBytes(_))
                 });
-            if !valid || self.refuse_kind == Some(change.key.kind) || child_progress {
+            if !valid
+                || self.refuse_kind == Some(change.key.kind)
+                || self.refuse_key == Some(change.key)
+                || child_progress
+            {
                 let result = ConstructionRecordApply::NotApplied {
                     index,
                     key: change.key,
@@ -228,43 +256,49 @@ impl IndexedConstructionBacking for Records {
         self.maximum_keys = self.maximum_keys.max(keys.len());
         Ok(keys)
     }
+    /// One page of reference rows, rebuilt roots or placements with their
+    /// values, as the records of a Workspace answer; a lost one is absent.
+    fn entries_after(
+        &mut self,
+        kind: u32,
+        after: Option<[u8; 32]>,
+    ) -> ContentResult<Option<IndexedRecordPage>> {
+        if !matches!(kind, ROW | ROOT | PLACED) || self.without_pages {
+            return Ok(None);
+        }
+        self.enter()?;
+        let reads = self.topology_reads;
+        let keys = self.page_keys(kind, after);
+        let last = keys.len() < 64;
+        let mut page = Vec::with_capacity(keys.len() + 1);
+        for key in keys {
+            if let Some(value) = self.value(ConstructionRecordKey { kind, key })? {
+                page.push((key, value));
+            }
+        }
+        // A page is one job, whatever it holds.
+        self.topology_reads = reads;
+        if kind == ROW && !page.is_empty() && self.malformed_key {
+            page.last_mut().unwrap().0[0] = 1;
+            self.terminal = true;
+        }
+        if kind == ROW && !page.is_empty() && self.duplicate_key {
+            page.insert(1, page[0].clone());
+            self.terminal = true;
+        }
+        Ok(Some((page, last)))
+    }
     fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {
         self.enter()?;
-        if kind == PLACED {
-            // The placement pass is a plain sealed enumeration: it shares the
-            // window bound and none of the touched-membership fault machinery.
-            self.topology_enumerations += 1;
-            let keys = self
-                .values
-                .keys()
-                .filter(|key| key.kind == kind && after.is_none_or(|after| key.key > after))
-                .take(64)
-                .map(|key| key.key)
-                .collect::<Vec<_>>();
-            self.maximum_keys = self.maximum_keys.max(keys.len());
-            return Ok(keys);
-        }
-        assert_eq!(kind, TOUCH);
-        if after.is_none() {
-            self.scan_starts += 1;
-        }
-        self.enumerations += 1;
-        let mut keys = self
-            .values
-            .keys()
-            .filter(|key| key.kind == kind && after.is_none_or(|after| key.key > after))
-            .take(64)
-            .map(|key| key.key)
-            .collect::<Vec<_>>();
-        if !keys.is_empty() && self.malformed_key {
+        let mut keys = self.page_keys(kind, after);
+        if kind == ROW && !keys.is_empty() && self.malformed_key {
             keys.last_mut().unwrap()[0] = 1;
             self.terminal = true;
         }
-        if !keys.is_empty() && self.duplicate_key {
+        if kind == ROW && !keys.is_empty() && self.duplicate_key {
             keys.insert(1, keys[0]);
             self.terminal = true;
         }
-        self.maximum_keys = self.maximum_keys.max(keys.len());
         Ok(keys)
     }
 }

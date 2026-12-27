@@ -52,12 +52,14 @@ impl Overlay {
             let Some(orphan) = self.orphan(serial)? else {
                 continue;
             };
-            let Some(cells) = self.known_cells(serial, &orphan)? else {
+            // The files that wait fill less than a page, but one that was cut
+            // may still hold the rows its shrink hid: it takes the page, and
+            // the files after it are queued.
+            let known = self.known_cells(serial, &orphan)?;
+            let Some(cells) = known.filter(|cells| page.take(*cells)) else {
                 self.finish_release(serial, orphan, &mut page)?;
                 continue;
             };
-            // The files that wait fill less than a page.
-            page.take(cells);
             match &mut run {
                 _ if cells == 0 => {}
                 Some((_, to)) if *to + 1 == serial => *to = serial,

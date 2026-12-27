@@ -1,8 +1,9 @@
 //! Topology evidence of one validation: one small type with two containers.
 //!
-//! With serial state backed, every record is a short point job in the caller's
-//! filesystem scope and nothing here is resident beyond two queue ordinals and
-//! three counters. Without a backing the same records are resident maps, each
+//! With serial state backed, records are read and written by the window, in
+//! short jobs in the caller's filesystem scope, and nothing here is resident
+//! beyond one window of walk marks, two queue ordinals and a few counters.
+//! Without a backing the same records are resident maps, each
 //! held under the caller's ordering budget at the rate every other resident
 //! container of this module is charged; exceeding it refuses on the container's
 //! size, never on the work a walk examined.
@@ -12,8 +13,8 @@ use std::ops::Bound;
 
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::construction::serial_state::{
-    change, key, serial, SerialState, TOPOLOGY_PLACED, TOPOLOGY_QUEUE, TOPOLOGY_ROOTED,
-    TOPOLOGY_SCANNED, TOPOLOGY_TERRITORY,
+    change, key, RecordPass, SerialState, TOPOLOGY_PLACED, TOPOLOGY_QUEUE, TOPOLOGY_SCANNED,
+    TOPOLOGY_TERRITORY, TOPOLOGY_WALKED,
 };
 use crate::object::ObjectId;
 use crate::ConstructionRecordChange;
@@ -78,19 +79,30 @@ fn versioned(serial: u64) -> Vec<u8> {
     bytes
 }
 
-/// Placements, territory marks, rooted marks, the territory queue and the
+/// One pass over the recorded placements in serial order.
+pub(super) struct PlacementPass {
+    records: RecordPass,
+    after: Option<u64>,
+}
+
+/// Placements, territory marks, walk marks, the territory queue and the
 /// parents whose changed names were already resolved.
 pub(super) struct TopologyRecords<'s, 'b> {
     state: &'s SerialState<'b>,
     limit: usize,
     placed: BTreeMap<u64, Placement>,
     territory: BTreeMap<u64, u64>,
-    rooted: BTreeSet<u64>,
+    /// The walk that left each marked directory, by the walk's start. With
+    /// records only the marks not written yet: less than one window.
+    walked: BTreeMap<u64, u64>,
+    walks_written: bool,
     queue: VecDeque<(u64, ObjectId)>,
     head: u64,
     tail: u64,
     scanned: BTreeSet<u64>,
     placements: u64,
+    /// The highest serial placed so far.
+    highest: u64,
     stored: u64,
     in_place: u64,
     anchored: bool,
@@ -104,12 +116,14 @@ impl<'s, 'b> TopologyRecords<'s, 'b> {
             limit,
             placed: BTreeMap::new(),
             territory: BTreeMap::new(),
-            rooted: BTreeSet::new(),
+            walked: BTreeMap::new(),
+            walks_written: false,
             queue: VecDeque::new(),
             head: 0,
             tail: 0,
             scanned: BTreeSet::new(),
             placements: 0,
+            highest: 0,
             stored: 0,
             in_place: 0,
             anchored: false,
@@ -124,6 +138,11 @@ impl<'s, 'b> TopologyRecords<'s, 'b> {
             });
         }
         Ok(())
+    }
+
+    /// Notes one new directory's header, or the name that binds it.
+    pub fn note_new_parent(&self, bound: bool) {
+        self.state.note_new_parent(bound);
     }
 
     /// Placements recorded so far.
@@ -159,6 +178,40 @@ impl<'s, 'b> TopologyRecords<'s, 'b> {
         }
     }
 
+    /// The same for at most one window of directories, in the order asked.
+    pub fn placed_window(&self, directories: &[u64]) -> ContentResult<Vec<Option<Placement>>> {
+        if !self.state.backed() {
+            return directories.iter().map(|at| self.placed(*at)).collect();
+        }
+        if directories.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keys = directories
+            .iter()
+            .map(|directory| key(TOPOLOGY_PLACED, *directory))
+            .collect::<Vec<_>>();
+        self.state
+            .read_keys(&keys)?
+            .iter()
+            .map(|placement| placement.as_deref().map(Placement::decode).transpose())
+            .collect()
+    }
+
+    /// Whether an earlier window placed one of these directories. None past
+    /// the highest serial placed so far can have been.
+    pub fn placed_before(&self, window: &BTreeMap<u64, Placement>) -> ContentResult<bool> {
+        let known = window
+            .range(..=self.highest)
+            .map(|(directory, _)| *directory)
+            .collect::<Vec<_>>();
+        for directories in known.chunks(RECORD_WINDOW) {
+            if self.placed_window(directories)?.iter().any(Option::is_some) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Records one window's placements, each guarded on its own absence.
     pub fn place(&mut self, window: BTreeMap<u64, Placement>, root: u64) -> ContentResult<()> {
         if window.is_empty() {
@@ -168,6 +221,9 @@ impl<'s, 'b> TopologyRecords<'s, 'b> {
             .placements
             .checked_add(window.len() as u64)
             .ok_or(ContentError::LengthOverflow)?;
+        let highest = window
+            .last_key_value()
+            .map_or(0, |(directory, _)| *directory);
         let stored = window.values().filter(|placement| placement.stored).count() as u64;
         let anchored = window
             .values()
@@ -184,6 +240,7 @@ impl<'s, 'b> TopologyRecords<'s, 'b> {
             self.held(self.placed.len())?;
         }
         self.placements = placements;
+        self.highest = self.highest.max(highest);
         self.stored = self.stored.saturating_add(stored);
         self.anchored |= anchored;
         Ok(())
@@ -259,29 +316,39 @@ impl<'s, 'b> TopologyRecords<'s, 'b> {
         self.state.apply(window)
     }
 
-    /// At most one window of placements strictly after `after`, in serial order.
-    pub fn placements_after(&self, after: Option<u64>) -> ContentResult<Vec<(u64, Placement)>> {
-        if !self.state.backed() {
-            let from = after.map_or(Bound::Unbounded, Bound::Excluded);
-            return Ok(self
-                .placed
-                .range((from, Bound::Unbounded))
-                .take(RECORD_WINDOW)
-                .map(|(directory, placement)| (*directory, *placement))
-                .collect());
+    /// A pass over every placement recorded so far.
+    pub fn placements_pass(&self) -> PlacementPass {
+        PlacementPass {
+            records: RecordPass::new(
+                TOPOLOGY_PLACED,
+                self.placements,
+                "filesystem placement missing",
+            ),
+            after: None,
         }
-        let keys = self.state.keys_after(
-            TOPOLOGY_PLACED,
-            after.map(|after| key(TOPOLOGY_PLACED, after).key),
-        )?;
-        let mut window = Vec::with_capacity(keys.len());
-        for key in keys {
-            let directory = serial(key)?;
-            let placement = self
-                .placed(directory)?
-                .ok_or(ContentError::InvalidRecord("filesystem placement missing"))?;
-            window.push((directory, placement));
+    }
+
+    /// The next placements of a pass: every one between the first and the last
+    /// serial of the window, at most [`RECORD_WINDOW`], none once it has ended.
+    pub fn next_placements(
+        &self,
+        pass: &mut PlacementPass,
+    ) -> ContentResult<Vec<(u64, Placement)>> {
+        if self.state.backed() {
+            let window = pass.records.next(self.state, RECORD_WINDOW)?;
+            return window
+                .into_iter()
+                .map(|(directory, bytes)| Ok((directory, Placement::decode(&bytes)?)))
+                .collect();
         }
+        let from = pass.after.map_or(Bound::Unbounded, Bound::Excluded);
+        let window = self
+            .placed
+            .range((from, Bound::Unbounded))
+            .take(RECORD_WINDOW)
+            .map(|(directory, placement)| (*directory, *placement))
+            .collect::<Vec<_>>();
+        pass.after = window.last().map(|(directory, _)| *directory);
         Ok(window)
     }
 
@@ -314,35 +381,41 @@ impl<'s, 'b> TopologyRecords<'s, 'b> {
         }
     }
 
-    /// True when an earlier walk proved this directory reaches the root.
-    pub fn rooted(&self, directory: u64) -> ContentResult<bool> {
-        if !self.state.backed() {
-            return Ok(self.rooted.contains(&directory));
+    /// The start of the walk that marked this directory, when one did.
+    pub fn walked(&self, directory: u64) -> ContentResult<Option<u64>> {
+        if let Some(start) = self.walked.get(&directory) {
+            return Ok(Some(*start));
         }
-        match self.state.read(TOPOLOGY_ROOTED, directory)?.as_deref() {
-            None => Ok(false),
-            Some([VERSION]) => Ok(true),
-            Some(_) => Err(ContentError::InvalidRecord("filesystem rooted state")),
+        if !self.walks_written {
+            return Ok(None);
+        }
+        match self.state.read(TOPOLOGY_WALKED, directory)?.as_deref() {
+            None => Ok(None),
+            Some([VERSION, start @ ..]) if start.len() == 8 => Ok(word(start)),
+            Some(_) => Err(ContentError::InvalidRecord("filesystem walk state")),
         }
     }
 
-    /// Marks the distinct directories of one proven walk as rooted.
-    pub fn mark_rooted(&mut self, mut directories: Vec<u64>) -> ContentResult<()> {
-        if directories.is_empty() {
+    /// Marks a directory the walk from `start` went up from. With records the
+    /// marks leave a full window at a time; until then they are answered from
+    /// memory, so an operation with few of them writes none.
+    pub fn mark_walked(&mut self, directory: u64, start: u64) -> ContentResult<()> {
+        self.walked.insert(directory, start);
+        if !self.state.backed() {
+            return self.held(self.walked.len());
+        }
+        if self.walked.len() < RECORD_WINDOW {
             return Ok(());
         }
-        if self.state.backed() {
-            directories.sort_unstable();
-            self.state.apply(
-                directories
-                    .into_iter()
-                    .map(|directory| change(TOPOLOGY_ROOTED, directory, None, vec![VERSION]))
-                    .collect(),
-            )
-        } else {
-            self.rooted.extend(directories);
-            self.held(self.rooted.len())
-        }
+        self.walks_written = true;
+        self.state.apply(
+            std::mem::take(&mut self.walked)
+                .into_iter()
+                .map(|(directory, start)| {
+                    change(TOPOLOGY_WALKED, directory, None, versioned(start))
+                })
+                .collect(),
+        )
     }
 
     /// Appends directories still to list, with their base listing roots.

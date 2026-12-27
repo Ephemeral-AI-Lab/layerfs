@@ -9,7 +9,7 @@ use crate::support;
 
 use layerfs_history::CommitOutcome;
 use layerfs_store_service::store::{
-    BoundWorkspace, CommitError, CommitFailure, CommitOptions, CommitSuccess,
+    BoundWorkspace, CommitError, CommitFailure, CommitOptions, CommitSuccess, Stale, StaleError,
 };
 use layerfs_store_service::telemetry::{mark_phases, Recording};
 use std::{cell::Cell, rc::Rc, sync::Once};
@@ -336,6 +336,80 @@ fn a_held_workspace_delays_mutations_until_the_hold_ends() {
         writer.join().unwrap();
     });
     assert_eq!(text(&workspace, "/b.txt"), "BRAVO\n");
+    workspace.close().unwrap();
+    fixture.cleanup();
+}
+
+/// An install that merged changes of more directories than one window takes
+/// names each inode and each rebound name it made stale once, an inode before
+/// the names in it; a visitor that fails ends the walk with its own error.
+#[test]
+fn an_install_over_many_directories_names_all_it_made_stale() {
+    tmp();
+    const DIRECTORIES: usize = 140;
+    let fixture = support::Fixture::new("live-stale", |source| {
+        std::fs::write(source.join("a.txt"), b"alpha\n").unwrap();
+        for index in 0..DIRECTORIES {
+            let directory = source.join(format!("d{index:03}"));
+            std::fs::create_dir(&directory).unwrap();
+            std::fs::write(directory.join("old"), b"old\n").unwrap();
+        }
+        1 + 2 * DIRECTORIES
+    });
+    fixture.fork("lane");
+    let workspace = live::bind(&fixture, 95, "lane");
+    live::change(&workspace, &[Change::Write("/a.txt", b"ALPHA\n")]);
+    let names = |name: &str| {
+        (0..DIRECTORIES)
+            .map(|index| format!("/d{index:03}/{name}"))
+            .collect::<Vec<_>>()
+    };
+    let (old, new) = (names("old"), names("new"));
+    let changes = old.iter().zip(&new).flat_map(|(old, new)| {
+        let create = Change::Create(new.as_str(), b"new\n");
+        [Change::Unlink(old.as_str()), create]
+    });
+    fixture.workspace_commit("lane", &changes.collect::<Vec<_>>(), 96, || {});
+    let committed = workspace
+        .commit_captured(&options())
+        .unwrap_or_else(|failure| panic!("{failure:?}"));
+    let (shown, installed) = committed.replaced.expect("a merged root");
+    let (mut inodes, mut entries) = (Vec::new(), Vec::new());
+    workspace
+        .stale_after_install(shown, installed, |stale| {
+            match stale {
+                Stale::Inode(serial) => inodes.push(serial),
+                Stale::Entry { parent, name } => {
+                    assert!(inodes.contains(&parent), "{name} before its directory");
+                    entries.push((parent, name.to_owned()));
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    // Every directory and every removed file; nobody can have cached the new
+    // files. In each directory the old name is gone and the new one there.
+    assert_eq!(inodes.len(), 2 * DIRECTORIES);
+    assert!(inodes.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(entries.len(), 2 * DIRECTORIES);
+    for pair in entries.chunks(2) {
+        assert_eq!(pair[0].0, pair[1].0);
+        assert_eq!([&pair[0].1, &pair[1].1], ["new", "old"]);
+    }
+    assert!(entries.windows(2).all(|pair| pair[0] < pair[1]));
+    let mut calls = 0;
+    let failed = workspace.stale_after_install(shown, installed, |stale| {
+        calls += 1;
+        match stale {
+            Stale::Inode(_) => Ok(()),
+            Stale::Entry { .. } => Err(std::io::Error::other("closed")),
+        }
+    });
+    let Err(StaleError::Visit(error)) = failed else {
+        panic!("{failed:?}");
+    };
+    assert_eq!(error.to_string(), "closed");
+    assert!(calls <= 2 * DIRECTORIES + 1);
     workspace.close().unwrap();
     fixture.cleanup();
 }

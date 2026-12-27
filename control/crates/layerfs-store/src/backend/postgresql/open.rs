@@ -10,7 +10,7 @@ use crate::admin::open::args::{OpenArgs, PgSelection};
 use crate::admin::record::identity as stores;
 use crate::admin::record::identity::{Identity, Kind};
 use layerfs_home::reply::outcome::{refused, Outcome};
-use layerfs_protocol::sdk::SdkRefusal;
+use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store_service::{OpenRefusal, StoreService};
 use std::path::Path;
 
@@ -346,11 +346,16 @@ pub(crate) fn open_postgres_held(
 pub(crate) fn open_read_only(
     postgresql: Option<&PgSelection>,
     identity: &Identity,
+    next: Option<(&str, &SdkValue)>,
 ) -> Result<StoreService, SdkRefusal> {
     let (url, schema, sync) = resolve_postgres(postgresql, identity)?;
     let mut chosen = selection(url, schema, sync);
-    let opened =
-        StoreService::open_postgres_read_only(&chosen, &identity.binding, identity.cursor_key);
+    let opened = StoreService::open_postgres_read_only(
+        &chosen,
+        &identity.binding,
+        identity.cursor_key,
+        next,
+    );
     // this copy of the URL may hold the login (#819 P-B)
     layerfs_home::secret::wipe::text(std::mem::take(&mut chosen.url));
     opened.map_err(open_refusal)

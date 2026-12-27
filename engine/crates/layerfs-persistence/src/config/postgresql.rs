@@ -11,9 +11,14 @@
 use crate::backend::{
     error::BackendError,
     postgresql::{
+        history::mount,
         objects::provider,
         schema,
-        session::{connection::Session, transaction::Mode},
+        session::{
+            connection::Session,
+            first::{Ahead, FirstRead},
+            transaction::Mode,
+        },
     },
     Engine,
 };
@@ -68,8 +73,8 @@ impl PostgresHandles {
             PostgresCheck::Full,
             Some(&history.binding_key),
             history.cursor_key,
-            false,
-            false,
+            (false, false),
+            Ahead::default(),
         )
         .map(|(_, handles)| handles)
     }
@@ -80,7 +85,7 @@ impl PostgresHandles {
         binding: &[u8],
         cursor_key: [u8; 32],
     ) -> Result<Self, PersistenceError> {
-        Self::open(selection, binding, cursor_key, true)
+        Self::open(selection, binding, cursor_key, true, Ahead::default())
     }
 
     /// Opens one read-only session; every transaction is `READ ONLY`.
@@ -89,7 +94,32 @@ impl PostgresHandles {
         binding: &[u8],
         cursor_key: [u8; 32],
     ) -> Result<Self, PersistenceError> {
-        Self::open(selection, binding, cursor_key, false)
+        Self::open(selection, binding, cursor_key, false, Ahead::default())
+    }
+
+    /// [`Self::open_read_only`] for a session that reads objects next: the
+    /// statements such a read sends are prepared in the message of the open's
+    /// check. With `first` it is a call's own session, and what the call
+    /// reads before its objects comes with it; a call that reads its project
+    /// first asks for few objects or none, and those statements are left to
+    /// their first use. Without, it is a mount's reader, whose locates also
+    /// take chunk groups.
+    pub fn open_reader(
+        selection: &PostgresSelection,
+        binding: &[u8],
+        cursor_key: [u8; 32],
+        first: Option<&FirstRead>,
+    ) -> Result<Self, PersistenceError> {
+        let schema = &selection.schema;
+        let mut ahead = match first {
+            Some(FirstRead::Project(_)) => Ahead::default(),
+            Some(FirstRead::Context(..)) => Ahead::prepares(mount::call_texts(schema)),
+            None => Ahead::prepares(mount::reader_texts(schema)),
+        };
+        if let Some(first) = first {
+            ahead = ahead.reading(schema, first.statement());
+        }
+        Self::open(selection, binding, cursor_key, false, ahead)
     }
 
     /// Opens an independently owned observational connection whose DNS,
@@ -143,8 +173,8 @@ impl PostgresHandles {
                 PostgresCheck::Full,
                 Some(binding),
                 cursor_key,
-                false,
-                false,
+                (false, false),
+                Ahead::default(),
             )
         })??;
         session
@@ -165,7 +195,15 @@ impl PostgresHandles {
         cursor_key: [u8; 32],
     ) -> Result<(Vec<u8>, Self), PersistenceError> {
         let session = Arc::new(Session::connect(selection, false)?);
-        Self::validated(session, selection.check, None, cursor_key, false, false)
+        let ahead = Ahead::default();
+        Self::validated(
+            session,
+            selection.check,
+            None,
+            cursor_key,
+            (false, false),
+            ahead,
+        )
     }
 
     /// The binding key recorded in the schema `selection.schema`, read in one
@@ -181,6 +219,7 @@ impl PostgresHandles {
         binding: &[u8],
         cursor_key: [u8; 32],
         writable: bool,
+        ahead: Ahead,
     ) -> Result<Self, PersistenceError> {
         if cursor_key == [0; 32] {
             return Err(PersistenceError::Malformed);
@@ -192,27 +231,28 @@ impl PostgresHandles {
             selection.check,
             Some(binding),
             cursor_key,
-            writable,
-            writable && selection.mounts,
+            (writable, writable && selection.mounts),
+            ahead,
         )
         .map(|(_, handles)| handles)
     }
 
     /// Handles over `session` once `check` passed; the session keeps the
     /// policy and server version it read. With `binding` the recorded one
-    /// must equal it; without, the recorded one is returned.
+    /// must equal it; without, the recorded one is returned. `ahead` goes
+    /// in the check's message.
     fn validated(
         session: Arc<Session>,
         check: PostgresCheck,
         binding: Option<&[u8]>,
         cursor_key: [u8; 32],
-        probe_pooler: bool,
-        defer_pooler_probe: bool,
+        (probe_pooler, defer_pooler_probe): (bool, bool),
+        ahead: Ahead,
     ) -> Result<(Vec<u8>, Self), PersistenceError> {
         if cursor_key == [0; 32] {
             return Err(PersistenceError::Malformed);
         }
-        let checked = schema::check(&session, check, binding)?;
+        let checked = schema::check(&session, check, binding, ahead)?;
         let catalog_id =
             CatalogId::derive(&checked.binding).map_err(|_| PersistenceError::Malformed)?;
         let digest_floor = checked.policy.small_file_threshold_bytes();

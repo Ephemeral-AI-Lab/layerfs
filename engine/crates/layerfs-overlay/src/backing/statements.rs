@@ -35,6 +35,12 @@ pub(crate) const INODE_CAPTURE: &str =
     FROM fs_inode INDEXED BY fs_inode_capture WHERE generation=?1 AND inode>?2 ORDER BY inode LIMIT ",
     page_limit!()
 );
+/// The same inodes, at most ?3 of them. The limit is an expression here and in
+/// the two below: for a bare parameter SQLite plans the statement again each
+/// time that it is bound.
+pub(crate) const SEALED_INODES: &str =
+    "SELECT inode,kind,mode,mtime_seconds,mtime_nanoseconds,nlink,size,inherited_cutoff,born,entries,subdirs
+    FROM fs_inode INDEXED BY fs_inode_capture WHERE generation=?1 AND inode>?2 ORDER BY inode LIMIT ?3+0";
 /// The last row at or before cell ?4 in its slot, which starts at ?3. A row
 /// of one cell at ?4 returns its mask, and its bytes when it has one or ends
 /// before byte ?5 of the cell; any other row only its shape, so a wide row is
@@ -96,6 +102,20 @@ pub(crate) const CAPTURED_CELL_METADATA: &str =
     "SELECT cell_offset,epoch,length(data),length(validity) FROM fs_data
     WHERE inode=?1 AND generation=?2 AND cell_offset>=?3 AND cell_offset<?4
     AND cell_offset+length(data)>?5 ORDER BY cell_offset LIMIT 64";
+/// The first 64 inodes (`RECORD_ROWS`) from ?2 to ?3 one generation has a row
+/// of, each with whether that row's content is not all inherited.
+pub(crate) const CAPTURED_WRITTEN_FILES: &str =
+    "SELECT i.inode,i.referenced<>0 OR i.inherited_cutoff<i.size OR
+        EXISTS(SELECT 1 FROM fs_data d WHERE d.inode=i.inode AND d.generation=?1)
+    FROM fs_inode i INDEXED BY fs_inode_capture
+    WHERE i.generation=?1 AND i.inode>=?2 AND i.inode<=?3 ORDER BY i.inode LIMIT 64";
+/// The rows of one generation for the inodes from ?2 to ?3, in file order, each
+/// with the facts of its inode that say whether it is live.
+pub(crate) const CAPTURED_SMALL_FILES: &str =
+    "SELECT d.inode,d.cell_offset,d.epoch,d.data,d.validity,i.epoch,i.kind,i.nlink,i.size,i.referenced
+    FROM fs_data d INDEXED BY fs_data_generation CROSS JOIN fs_inode i
+    WHERE d.generation=?1 AND d.inode>=?2 AND d.inode<=?3 AND i.inode=d.inode AND i.generation=?1
+    ORDER BY d.inode,d.cell_offset";
 /// The last piece of one layer that starts at or before byte ?3.
 pub(crate) const PIECE_COVER: &str =
     "SELECT file_offset,length,epoch,source,source_offset FROM fs_data_ref
@@ -172,6 +192,30 @@ pub(crate) const DIRECTORY_ENTRY_CAPTURE: &str = concat!(
     AND (parent,name)>(?2,?3) ORDER BY parent,name LIMIT ",
     page_limit!()
 );
+/// The same names, at most ?4 of them.
+pub(crate) const SEALED_NAMES: &str = "SELECT parent,name,inode,inherited
+    FROM fs_entry INDEXED BY fs_entry_capture WHERE generation=?1
+    AND (parent,name)>(?2,?3) ORDER BY parent,name LIMIT ?4+0";
+/// The names of one directory among them, at most ?4.
+pub(crate) const SEALED_NAMES_OF: &str = "SELECT parent,name,inode,inherited
+    FROM fs_entry INDEXED BY fs_entry_capture WHERE generation=?1
+    AND parent=?2 AND name>?3 ORDER BY name LIMIT ?4+0";
+/// The window of [`DIRECTORY_ENTRY_CAPTURE`] with the kind of each bound inode
+/// that has a row in the same generation.
+pub(crate) const CHANGED_NAMES: &str = concat!(
+    "SELECT e.parent,e.name,e.inode,e.inherited,i.kind
+    FROM fs_entry e INDEXED BY fs_entry_capture
+    LEFT JOIN fs_inode i ON i.inode=e.inode AND i.generation=?1 WHERE e.generation=?1
+    AND (e.parent,e.name)>(?2,?3) ORDER BY e.parent,e.name LIMIT ",
+    page_limit!()
+);
+/// Every changed name in the order of the table itself, whatever generation
+/// holds it: a row takes one step, and no index and no second table.
+pub(crate) const NAMES_UP: &str = "SELECT parent,name,generation,inode FROM fs_entry
+    WHERE (parent,name,generation)>(?1,?2,?3) ORDER BY parent,name,generation";
+/// The same from the other end.
+pub(crate) const NAMES_DOWN: &str = "SELECT parent,name,generation,inode FROM fs_entry
+    WHERE (parent,name,generation)<(?1,?2,?3) ORDER BY parent DESC,name DESC,generation DESC";
 /// Whether one serial has an inode row in a generation: one index seek.
 pub(crate) const INODE_IN_GENERATION: &str =
     "SELECT 1 FROM fs_inode INDEXED BY fs_inode_capture WHERE generation=?1 AND inode=?2";

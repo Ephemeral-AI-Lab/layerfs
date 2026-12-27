@@ -394,7 +394,10 @@ An export is a read and records no `op`.
   regular files and bytes) against the caller's walk before the worker
   adds it; a short copy is refused `Failed` and removed whole, with
   nothing added to the Store or the home. A missing folder, or one with a
-  socket, FIFO or device file, is refused before anything is sent. The
+  socket, FIFO or device file or with a name LayerFS cannot store (over
+  255 bytes in UTF-8, with a backslash, or not UTF-8), is refused before
+  anything is sent, naming the entry. A file or folder that cannot be
+  read is `Failed`, naming it, and leaves no project. The
   project's entry is claimed first (a name the home already holds is
   `Exists`), so the project is listed `busy` while Init runs; a refusal
   removes the entry, and an outcome that is not known (a lost reply) keeps
@@ -1363,10 +1366,11 @@ path form of the handle is gone: `<sandbox>:/path` is refused
   plus the signal.
 - `commit` answers `{commit}` (the Branch's new head) with `unchanged`,
   `merged`, `overwritten` (paths a newer-write-wins rule decided, the
-  first 20) and `overwritten_count` past those; long: `outcome`, `branch`,
+  first 20), `overwritten_count` past those and `displaced` (the head a
+  `--force` replaced, which is then not in this Branch's history); long: `outcome`, `branch`,
   `parent` (the Commit before it, or for a Branch's first Commit the
   Layer it was forked at; null when unchanged), `root`, `message`,
-  `created_at`, `merged_from`, `displaced` and `timings`: where the
+  `created_at`, `merged_from` and `timings`: where the
   Commit's time went, in microseconds (`total_us`; `phases`, one after
   another; `producer`, `save` and `background`, at the same time).
   A change to a modification
@@ -1404,7 +1408,8 @@ path form of the handle is gone: `<sandbox>:/path` is refused
   `publish` (capture, construction, Save, publication and install) or
   `invalidate`, `unmount` in `close`, and when the daemon admitted it. `--path` filters within
   the same read. The long form's `writeback` says whether the Workspace was
-  mounted with `--writeback`; such a Workspace's status writes out the
+  mounted with `--writeback`; such a Workspace's status, and that of one
+  served over NFS (a mount on a Mac host), writes out the
   kernel's cached writes first, so `changes` is what a Commit would take.
   A refused write-out (`Busy`, an open file renamed or removed; `Failed`, a
   write the Workspace refused) does not fail the status: its message is the
@@ -1420,11 +1425,17 @@ path form of the handle is gone: `<sandbox>:/path` is refused
   default 100), changed names first and then changed inodes, in the
   overlay's order rather than path order, so a page can hold fewer
   entries than rows, or none under `--path`, while `next_cursor` leads
-  on. `partial: true` when a row's path was not found or a Commit holds
-  changes the page cannot list. A name whose
-  folder was made or renamed on another page still has its path; a base
-  file changed and then removed can be listed twice (`removed`, then
-  `modified` on a later page), and the first listed is the change. The
+  on. `partial: true` when a row's path was not found, a Commit was saved
+  during the read, which then lists nothing, or a Commit's merge conflicted:
+  no page lists that merge until a Commit saves it. A path is that of the
+  Workspace's tree now, also for a name whose folder was made or renamed on
+  another page, and no path is listed twice; a base file changed and then
+  removed is one entry, `removed`, and a path that exists is never
+  `removed`: a folder that was removed and made again lists what is there
+  as `added` and only what is missing as `removed`. A name that was taken
+  away and given back is no change: `unmount` then passes, and a Commit
+  would keep only the new times of the folders. While a Commit
+  runs, `status` and `changes` list its changes until they are saved. The
   cursor carries the Workspace and `--path`. It is routed as `status` is,
   and starts no machine.
 - On `lima`, `mount`, `commit`, `unmount`, `status` and `changes` go from the caller
@@ -2393,7 +2404,7 @@ $ layerfs sandbox remove tests
 | `InUse` | held: running Sandboxes, mounted Workspaces, processes with the Store open, Stores on a machine |
 | `Busy` | an operation runs on the entity: a Store being moved, compacted, backed up, restored or removed, a machine being made, started, stopped or removed, a Sandbox being created or removed, a command running where a call needs none; the message names it (`op` id and phase) and its process (#536 §7.1), and the refusal carries `op` (`{name, phase, started_at}`) where the row says so; the long form's `detail` is `{entity: {kind, name}, phase, op}`. Also: another project is being added to the same Store; a Store's writable open met SQLite's busy lock before any effect (the open wrote nothing) |
 | `Unresolved` | an earlier operation on the entity ended with its outcome not known; its process is gone and its `op` stays. The message names the call that shows it (`store get`, `machine get`, `sandbox get`) and the one that clears it (`store remove`, `machine remove`, `sandbox remove`; a compaction's is `store compact`, with that `fix`); `detail` as for `Busy` |
-| `Conflict` | a merge or Commit conflict, or a head that moved; for `backup.restore`, the Store changed since its last backup or restore |
+| `Conflict` | a merge or Commit conflict, or a head that moved; for `backup.restore`, the Store changed since its last backup or restore, or (builds after 2.0.1) the file lacks what the Store holds |
 | `Dirty` | uncommitted changes stand in the way |
 | `Capacity` | a Sandbox's Workspace limit (a seventeenth Workspace); a `store move` target without room for the Store (the long form's `detail.needed`, `detail.free`); copying an image to a machine without room for it (`needed_bytes`, `free_bytes`, `path`, with `fix: layerfs machine prune <m> --unused`); no space left |
 | `InvalidInput` | the request is wrong for this name or kind (a file where a folder is needed, a reserved name, a write to `main`, a Commit prefix several Commits start with (`matches`), an edit text found more than once (`matches`), a cursor of another call or of other filters); nothing happened |

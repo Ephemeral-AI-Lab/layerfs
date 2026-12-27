@@ -13,6 +13,10 @@ pub struct Diagnostics {
     pub joined_packs: u64,
     /// Bytes of whole metadata packs returned with a chain locator call.
     pub joined_pack_bytes: u64,
+    /// Chunk packs whose groups came with a read's locate.
+    pub located_group_packs: u64,
+    /// Bytes of those groups.
+    pub located_group_bytes: u64,
     /// Batched physical-body calls.
     pub read_packs: u64,
     /// Whole/selected acquisition calls through the backend-neutral read port.

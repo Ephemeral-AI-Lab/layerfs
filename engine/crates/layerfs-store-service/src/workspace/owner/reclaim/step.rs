@@ -1,6 +1,7 @@
 //! One bounded maintenance step under a held Workspace lock: the overlay's
-//! own turn (at most one page of 64 KiB of payload or 64 rows) in its own
-//! transaction, counted only in the maintenance totals.
+//! own turn (at most one page of 64 KiB of payload or 64 rows, or one table of
+//! at most 2 MiB that goes whole) in its own transaction, counted only in the
+//! maintenance totals.
 use super::super::{
     jobs::retain_panic,
     state::{HandBack, Shared, State},

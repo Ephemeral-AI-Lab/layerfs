@@ -49,6 +49,9 @@ use std::{
 
 /// Every bounded readiness or completion observation of the test.
 const WAIT: Duration = Duration::from_secs(5);
+/// The bounded waits of a teardown that is staged so that it cannot drain:
+/// long enough for the loops that do end, short because each is waited out.
+const DRAIN_WAIT: Duration = Duration::from_millis(400);
 
 /// Runs in its own private copy of the mount namespace, so it holds a copy of
 /// the Workspace mount without touching it. It answers one line for each line
@@ -171,7 +174,7 @@ fn a_normal_unmount_retires_a_copied_mount_before_join_without_abort() {
 
 fn rejected_abort(errno: Option<u32>, disposition: AbortDisposition, detail: &str) {
     fusectl::mount();
-    let rig = Rig::new("stalled-abort-error");
+    let rig = Rig::with_drain_wait("stalled-abort-error", DRAIN_WAIT);
     let ready = rig.mount(1);
     let token = ready.token;
     let descriptor = abort_write::descriptor(&ready);
@@ -252,7 +255,7 @@ fn stalled_short_abort_preserves_count_and_custody() {
 
 fn later_failure(stage: TeardownStage) {
     fusectl::mount();
-    let rig = Rig::new("stalled-later-failure");
+    let rig = Rig::with_drain_wait("stalled-later-failure", DRAIN_WAIT);
     let ready = rig.mount(1);
     let token = ready.token;
     let mut copy = Copy::spawn(root(&ready));
@@ -338,7 +341,7 @@ fn stalled_abort_facts_survive_a_second_drain_stop() {
 #[test]
 fn a_failed_directory_removal_survives_the_successful_abort_fallback() {
     fusectl::mount();
-    let rig = Rig::new("stalled-removal-error");
+    let rig = Rig::with_drain_wait("stalled-removal-error", DRAIN_WAIT);
     let ready = rig.mount(1);
     let token = ready.token;
     let connection = fusectl::own(&ready);

@@ -43,7 +43,9 @@
 //!    it, for a later reopen without failing this one (#862). The
 //!    delete names one op and is a no-op once the row is gone, so sending
 //!    it at a later reopen never touches another op's row.
-//! 5. The mount statements prepared at open are prepared again.
+//! 5. What the writer or the mount admission peer had prepared ahead of its
+//!    use is prepared again: a daemon's Commit statements, those of a change
+//!    of files, those of a mount. A reader's are prepared at their next use.
 //!
 //! Every change to `held_ops` and `orphans` happens inside a writer turn,
 //! with the statement that changes what the connection holds, and a reopen
@@ -60,7 +62,7 @@
 //! new connection in turn. A call inside a held lane never reopens: its lane
 //! relies on the closed connection.
 use super::connection::{LostBackend, Session, SessionKey, State};
-use super::driver::Driver;
+use super::{driver::Driver, first::Ahead};
 use crate::backend::error::BackendError;
 use crate::backend::postgresql::history::{mount, release, statements};
 use postgres::SimpleQueryMessage;
@@ -310,15 +312,17 @@ impl Session {
 
     /// Step 2: the new backend and the Store's generation, in one statement.
     pub(crate) fn read_backend(&self, state: &mut State) -> Result<(), BackendError> {
-        self.read_backend_checked(state, None)
+        self.read_backend_checked(state, None, Ahead::default())
     }
 
     /// [`Self::read_backend`] with an optional piggybacked #813 transaction-pooler
-    /// check (`opened_pid`, `nonce`) for `open_mount_peer` (#274 WS5C).
+    /// check (`opened_pid`, `nonce`) for `open_mount_peer` (#274 WS5C), and
+    /// `ahead` in the same message.
     pub(crate) fn read_backend_checked(
         &self,
         state: &mut State,
         pooler_probe: Option<(i64, &str)>,
+        ahead: Ahead,
     ) -> Result<(), BackendError> {
         let sql = if pooler_probe.is_some() {
             format!(
@@ -341,8 +345,7 @@ impl Session {
         state.work.round_trips += 1;
         state.work.statements += 1;
         let messages = state
-            .client
-            .simple_query(&sql)
+            .opening(&sql, ahead, &self.settings.bounded_read_begin())
             .map_err(|error| error.backend())?;
         state.work.read_snapshots += 1;
         let row = (messages.iter())
@@ -452,11 +455,11 @@ impl Session {
         Ok(())
     }
 
-    /// Step 5: the mount and create statements the open prepared, prepared
-    /// again, in one flight. Parsing a statement locks the tables it names,
-    /// so the flight is bounded by `lock_timeout` (#862): under an operator
-    /// lock (on `gc_intent`, say) it is refused like any other refused
-    /// prepare instead of holding the reopen until the lock goes.
+    /// Step 5: what the writer or the mount admission peer had prepared ahead
+    /// of its use, prepared again in one flight. Parsing a statement locks the
+    /// tables it names, so the flight is bounded by `lock_timeout` (#862):
+    /// under an operator lock (on `gc_intent`, say) it is refused like any
+    /// other refused prepare instead of holding the reopen until the lock goes.
     fn prepare_again(&self, state: &mut State) -> Result<(), BackendError> {
         let mut texts = Vec::new();
         if self.commit_reads.load(Ordering::SeqCst) {
@@ -466,7 +469,7 @@ impl Session {
             texts.extend(mount::writer_texts(&self.settings.schema)?);
         }
         if self.sdk_writes.load(Ordering::SeqCst) {
-            texts.extend(mount::create_texts(&self.settings.schema)?);
+            texts.extend(mount::change_texts(&self.settings.schema)?);
         }
         if texts.is_empty() {
             return Ok(());

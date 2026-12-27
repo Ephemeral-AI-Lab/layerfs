@@ -658,9 +658,12 @@ fn a_remove_waiting_for_a_step_holds_no_home_lock() {
     let steps = paths::store_steps_lock(&home, "shop");
     let step = layerfs_home::lock::entity::take(&steps, Duration::from_secs(5), "the test's step")
         .unwrap();
+    // the step is held until `store.create` has answered, at most 10 s
+    let (answered, ends) = std::sync::mpsc::channel::<()>();
     let holder = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(3));
+        let answered = ends.recv_timeout(Duration::from_secs(10)).is_ok();
         drop(step);
+        answered
     });
     let remover = {
         let home = home.clone();
@@ -668,15 +671,16 @@ fn a_remove_waiting_for_a_step_holds_no_home_lock() {
     };
     // the remove reaches its wait for the step
     std::thread::sleep(Duration::from_millis(500));
-    let started = Instant::now();
     let created = call(&home, "store.create", &[("name", t("other"))]);
-    let waited = started.elapsed();
-    holder.join().unwrap();
+    let waits = !remover.is_finished();
+    let _ = answered.send(());
+    let while_held = holder.join().unwrap();
     let removed = remover.join().unwrap();
     assert!(
-        waited < Duration::from_secs(1),
-        "store.create waited {waited:?} for the home lock while the remove waited for the step"
+        while_held,
+        "store.create waited for the home lock while the remove waited for the step"
     );
+    assert!(waits, "the remove did not wait for the step");
     created.unwrap();
     removed.unwrap();
     assert!(!paths::store_dir(&home, "shop").exists());

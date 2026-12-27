@@ -651,7 +651,8 @@ pub fn workspace_token(
 ///   one still in this kernel's mount table refuses it `Busy`, or with
 ///   `force` is forced off as `reclaim_daemon` does; on a namespaces
 ///   Sandbox, whose mounts this process cannot see, it is detached inside
-///   the environment, as `reclaim_daemon` does;
+///   the environment, as `reclaim_daemon` does; one a newer Workspace uses
+///   ([`used_since`]) is left alone;
 /// - then, under the Sandbox lock, its commands' output files go, the
 ///   overlay the gone daemon left of it (`overlay/<namespace>.sqlite` in
 ///   its run folder: discarded whatever it holds, no daemon can commit it),
@@ -672,16 +673,17 @@ pub fn forget_orphan(host: &Host, path: &str, force: bool) -> Result<bool> {
     if daemon_runs(&directory, &host.store)? {
         return Ok(false);
     }
-    let found = workspaces(&directory)?.into_iter().find(|(_, record)| {
+    let records = workspaces(&directory)?;
+    let found = records.iter().find(|(_, record)| {
         record.store() == Some(host.store.as_str())
             && (record.path() == Some(path) || record.name() == Some(path))
     });
     let Some((json, record)) = found else {
         return Ok(false);
     };
-    forget_settled((id, &directory), (&json, &record), force)?;
-    let overlay = overlay_file(&directory, &host.store, &record)?;
-    if let Some(point) = record.path() {
+    forget_settled((id, &directory), (json, record), force)?;
+    let overlay = overlay_file(&directory, &host.store, record)?;
+    if let Some(point) = record.path().filter(|_| !used_since(&records, record)) {
         let name = record.name().or(record.id()).unwrap_or(point);
         clear_point(host, (id, &directory), (name, Path::new(point)), force)?;
     }
@@ -695,7 +697,7 @@ pub fn forget_orphan(host: &Host, path: &str, force: bool) -> Result<bool> {
         if let Some(overlay) = &overlay {
             remove_overlay(overlay)?;
         }
-        forget_records(&json)?;
+        forget_records(json)?;
     }
     drop(turn);
     // its commands' group is removed after the Sandbox folder's guard and its
@@ -787,10 +789,10 @@ pub(crate) fn forget_settled(
 /// `reclaim_daemon` uses) stays in this kernel's mount table until taken
 /// off: one still there refuses `Busy` (a process may still use its
 /// folder), or with `force` is taken off ([`crate::Daemon::clear_mounts`]:
-/// forced off on macOS, detached lazily on Linux). A namespaces Sandbox's
-/// is in its own mount namespace, where this process cannot look: it is
-/// detached there, as `reclaim_daemon` does (its commands were settled
-/// first).
+/// forced off on macOS, its connection ended and detached lazily on Linux).
+/// A namespaces Sandbox's is in its own mount namespace, where this process
+/// cannot look: it is forced off there, as `reclaim_daemon` does (its
+/// commands were settled first).
 fn clear_point(
     host: &Host,
     (sandbox, directory): (&str, &Path),
@@ -881,6 +883,15 @@ pub fn workspaces(directory: &Path) -> Result<Vec<(PathBuf, WorkspaceRecord)>> {
         }
     }
     Ok(found)
+}
+/// Whether a newer one of `records` names the folder `record` names: that
+/// one was mounted there after this one's mount was gone (a host `--path`
+/// folder of two Stores), so what is mounted there now is not this one's.
+/// Newer is by the machine's clock when each was mounted: one set back in
+/// between makes the order wrong.
+pub(crate) fn used_since(records: &[(PathBuf, WorkspaceRecord)], record: &WorkspaceRecord) -> bool {
+    (records.iter())
+        .any(|(_, other)| other.path() == record.path() && other.created() > record.created())
 }
 /// A Workspace record's token: its id (64 hex digits) and namespace.
 fn token_of(value: &WorkspaceRecord) -> Result<layerfs_protocol::daemon::WorkspaceToken> {

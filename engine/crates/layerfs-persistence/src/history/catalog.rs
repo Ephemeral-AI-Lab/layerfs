@@ -48,7 +48,20 @@ impl HistoryCatalog for HistoryProvider {
         if children.is_empty() {
             return Ok(std::collections::BTreeMap::new());
         }
-        self.read_statement(|tx| hints::of_many(tx, children))
+        let mut read = hints::Many::of(children);
+        while read.left() {
+            self.read_statement(|tx| hints::of_many(tx, &mut read))?;
+        }
+        Ok(read.found())
+    }
+    fn recent_bindings(
+        &self,
+        children: &[u64],
+        read: &mut RecentBindings,
+    ) -> HistoryResult<RecordedBindings> {
+        let part = hints::Recent::of(children, read);
+        let rows = self.read_statement(|tx| hints::recent(tx, &part))?;
+        part.take(&rows, read)
     }
     fn node_roots(
         &self,
@@ -296,7 +309,8 @@ impl HistoryCatalog for HistoryProvider {
         low: &[u8; 33],
         high: &[u8; 33],
     ) -> HistoryResult<(Option<NodeId>, u64)> {
-        self.read(|tx| super::index::identity_range::nodes_between(tx, stack, low, high))
+        use super::index::identity_range::nodes_between;
+        self.read_statement_once(|tx| nodes_between(tx, stack, low, high))
     }
 
     // One statement each (#95): a Commit's `logical.known` reads one row.
@@ -372,6 +386,14 @@ impl HistoryCatalog for HistoryProvider {
 
     fn is_ancestor(&self, ancestor: NodeId, descendant: NodeId) -> HistoryResult<bool> {
         self.read(|tx| ancestry::is_ancestor(tx, ancestor, descendant))
+    }
+
+    fn relation(
+        &self,
+        left: NodeId,
+        right: NodeId,
+    ) -> HistoryResult<layerfs_history::records::Relation> {
+        self.read(|tx| ancestry::relation(tx, left, right))
     }
 
     fn initialize_layerstack(
@@ -509,6 +531,20 @@ impl HistoryCatalog for HistoryProvider {
 
     fn node_history_serial(&self, node: NodeId) -> HistoryResult<Option<u64>> {
         self.read_statement(|tx| super::counters::position::node_serial(tx, node))
+    }
+
+    // One fenced statement; SQLite's caller reads the Layers one by one.
+    fn publications(
+        &self,
+        head: LayerId,
+        count: usize,
+    ) -> HistoryResult<Vec<HistoryResult<Publication>>> {
+        match &self.engine {
+            crate::backend::Engine::Postgres(_) => {
+                self.read_statement_once(|tx| layerstack::publications(tx, head, count))
+            }
+            crate::backend::Engine::Sqlite(_) => Ok(Vec::new()),
+        }
     }
 
     fn first_parent_window(

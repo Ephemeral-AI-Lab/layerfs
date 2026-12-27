@@ -19,7 +19,10 @@
 //! Commit asks only for a file created since the installed base, and such a
 //! file has an inode row. So a moved file with no row records nothing, and
 //! `Overlay::drop_inode` removes the record with the file's last row.
-use crate::{db::integer, CapturedReader, Overlay, OverlayResult, StatementKind};
+use crate::{
+    db::{integer, unsigned},
+    CapturedReader, Overlay, OverlayResult, StatementKind,
+};
 use rusqlite::ToSql;
 
 const RECORD: &str = "INSERT OR REPLACE INTO fs_predecessor VALUES(?1,?2)";
@@ -32,7 +35,9 @@ const INHERIT: &str = "INSERT OR REPLACE INTO fs_predecessor(inode,predecessor)
     SELECT ?1,p FROM (SELECT coalesce((SELECT predecessor FROM fs_predecessor
     WHERE inode=?2),?2) AS p) WHERE p<>?1";
 const RELEASE: &str = "DELETE FROM fs_predecessor WHERE inode=?1";
-const READ: &str = "SELECT predecessor FROM fs_predecessor WHERE inode=?1";
+/// The records from ?1 to ?2, at most `PAGE_ROWS` of them.
+const READ: &str = "SELECT inode,predecessor FROM fs_predecessor
+    WHERE inode>=?1 AND inode<=?2 ORDER BY inode LIMIT 1024";
 
 impl Overlay {
     /// Inside a rename's job: `moved` now stands where `replaced` stood;
@@ -70,31 +75,37 @@ impl Overlay {
     }
 
     /// The recorded predecessor of each serial, at most one captured page of
-    /// serials per call. A serial no rename put in place has none.
+    /// them per call, in ascending order. A serial no rename put in place has
+    /// none. The rows from the first to the last serial are read a page at a
+    /// time, and there are few: one for each file a rename put in place.
     pub fn captured_predecessors(
         &self,
         reader: CapturedReader,
         serials: &[u64],
     ) -> OverlayResult<Vec<Option<u64>>> {
         self.check_captured_reader(reader)?;
-        if serials.len() > crate::PAGE_ROWS {
+        if serials.len() > crate::PAGE_ROWS || !serials.windows(2).all(|two| two[0] < two[1]) {
             return Err(crate::OverlayError::Invalid("captured predecessor window"));
         }
-        serials
-            .iter()
-            .map(|serial| {
-                let rows = self.query(
-                    StatementKind::Capture,
-                    READ,
-                    &[&integer(*serial)?],
-                    8,
-                    |row| row.get::<_, i64>(0),
-                )?;
-                Ok(rows
-                    .into_iter()
-                    .next()
-                    .and_then(|predecessor| u64::try_from(predecessor).ok()))
-            })
-            .collect()
+        let mut found = vec![None; serials.len()];
+        let mut next = 0;
+        while let (Some(first), Some(last)) = (serials.get(next), serials.last()) {
+            let (first, last) = (integer(*first)?, integer(*last)?);
+            let rows = self.query(StatementKind::Capture, READ, &[&first, &last], 16, |row| {
+                Ok((unsigned(row, 0)?, unsigned(row, 1)?))
+            })?;
+            for (serial, predecessor) in &rows {
+                if let Ok(at) = serials.binary_search(serial) {
+                    found[at] = Some(*predecessor);
+                }
+            }
+            match rows.last() {
+                Some((reached, _)) if rows.len() == crate::PAGE_ROWS => {
+                    next = serials.partition_point(|serial| serial <= reached);
+                }
+                _ => break,
+            }
+        }
+        Ok(found)
     }
 }

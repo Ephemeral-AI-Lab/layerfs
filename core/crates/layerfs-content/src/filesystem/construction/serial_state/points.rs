@@ -14,6 +14,9 @@ pub(crate) struct SerialState<'a> {
     parents: RefCell<BTreeMap<u64, bool>>,
     counts: RefCell<Option<Vec<u64>>>,
     dropped: Cell<usize>,
+    /// New directories with a header, and those of them a name binds, as the
+    /// validation of a backed operation met them.
+    new_parents: Cell<(u64, u64)>,
 }
 impl<'a> SerialState<'a> {
     pub fn new(backing: Option<&'a mut dyn IndexedConstructionBacking>) -> Self {
@@ -22,7 +25,19 @@ impl<'a> SerialState<'a> {
             parents: RefCell::new(BTreeMap::new()),
             counts: RefCell::new(None),
             dropped: Cell::new(0),
+            new_parents: Cell::new((0, 0)),
         }
+    }
+    /// Notes one new directory's header, or the name that binds it.
+    pub fn note_new_parent(&self, bound: bool) {
+        let (headers, names) = self.new_parents.get();
+        self.new_parents
+            .set((headers + u64::from(!bound), names + u64::from(bound)));
+    }
+    /// Whether some new directory with a header is bound by no name.
+    pub fn parent_left_out(&self) -> bool {
+        let (headers, names) = self.new_parents.get();
+        names < headers
     }
     pub fn backed(&self) -> bool {
         self.backing.is_some()
@@ -56,16 +71,6 @@ impl<'a> SerialState<'a> {
             .as_ref()
             .ok_or(ContentError::InvalidRecord("filesystem backing mode"))?;
         backing.borrow_mut().get(codec::key(kind, serial))
-    }
-    /// The raw values of several kinds of one serial, as one backing job.
-    pub(crate) fn read_kinds<const N: usize>(
-        &self,
-        kinds: [u32; N],
-        serial: u64,
-    ) -> ContentResult<[Option<Vec<u8>>; N]> {
-        self.read_keys(&kinds.map(|kind| codec::key(kind, serial)))?
-            .try_into()
-            .map_err(|_| ContentError::InvalidRecord("filesystem backing value window"))
     }
     /// The raw values of at most 64 keys, in the order asked, as one backing
     /// job. Every key is answered and every value is inside the value window.
@@ -215,17 +220,13 @@ impl<'a> SerialState<'a> {
             Ok(self.parents.borrow().get(&serial).copied())
         }
     }
-    fn tracked(&self, input: &dyn OperationInput, serial: u64) -> ContentResult<bool> {
-        Ok(serial != input.root_serial()
-            && input.is_new(serial)?
-            && input.directory_for(serial)?.is_some())
-    }
     pub fn dropped_view<'s>(&'s self, input: &'s dyn OperationInput) -> DroppedView<'s, 'a> {
         DroppedView { state: self, input }
     }
     pub fn dropped(&self, input: &dyn OperationInput, serial: u64) -> ContentResult<bool> {
         if self.backed() {
-            if !self.tracked(input, serial)? {
+            // While nothing is dropped the count answers for every serial.
+            if self.dropped.get() == 0 || !tracked(input, serial)? {
                 return Ok(false);
             }
             Ok(!self
@@ -238,7 +239,7 @@ impl<'a> SerialState<'a> {
     pub fn hold_parent(&self, input: &dyn OperationInput, serial: u64) -> ContentResult<()> {
         let next;
         if self.backed() {
-            if !self.tracked(input, serial)? {
+            if !tracked(input, serial)? {
                 return Ok(());
             }
             let old = self
@@ -355,13 +356,11 @@ impl<'a> SerialState<'a> {
                 .ok_or(ContentError::InvalidRecord("new inode position"))
         }
     }
-    pub fn put_root(&self, serial: u64, root: ObjectId) -> ContentResult<()> {
-        self.apply(vec![codec::change(
-            codec::ROOT,
-            serial,
-            None,
-            codec::encode_root(root),
-        )])
+    /// Writes one window of rebuilt roots, each guarded on its own absence.
+    pub fn put_roots(&self, roots: BTreeMap<u64, ObjectId>) -> ContentResult<()> {
+        let root =
+            |(serial, root)| codec::change(codec::ROOT, serial, None, codec::encode_root(root));
+        self.apply(roots.into_iter().map(root).collect())
     }
     pub fn root(&self, serial: u64) -> ContentResult<Option<ObjectId>> {
         self.read(codec::ROOT, serial)?
@@ -369,6 +368,12 @@ impl<'a> SerialState<'a> {
             .map(codec::root)
             .transpose()
     }
+}
+/// Whether a serial is a new directory with a header, which some name must bind.
+fn tracked(input: &dyn OperationInput, serial: u64) -> ContentResult<bool> {
+    Ok(serial != input.root_serial()
+        && input.is_new(serial)?
+        && input.directory_for(serial)?.is_some())
 }
 pub(crate) struct DroppedView<'s, 'b> {
     state: &'s SerialState<'b>,

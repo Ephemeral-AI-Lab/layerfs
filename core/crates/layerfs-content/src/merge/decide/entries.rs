@@ -19,7 +19,7 @@ use crate::filesystem::root::FilesystemRootId;
 use crate::filesystem::tree::attribute::{read_portable, AttributeReadWork};
 use crate::filesystem::tree::directory::read::lookup;
 use crate::filesystem::tree::pages::DirectoryRoot;
-use crate::merge::rule::lww::Rules;
+use crate::merge::rule::lww::{Rule, Rules};
 use crate::merge::{Conflict, ConflictKind, LwwDecision};
 use crate::object::inode_leaf::{InodeKind, InodeValue};
 use crate::object::{AuthenticatedObjects, ObjectId};
@@ -153,11 +153,11 @@ fn text_head(head: &[u8]) -> bool {
         && std::str::from_utf8(head).map_or_else(|error| error.error_len().is_none(), |_| true)
 }
 
-impl Decider<'_> {
+impl<'a> Decider<'a> {
     /// Same entry: both absent, or same kind and, below a directory, same
     /// content. A regular file's content is its bytes, whatever its root
     /// (#352 F-073): two sides that wrote the same bytes did not both change it.
-    fn same(
+    pub(crate) fn same(
         &self,
         reader: &dyn AuthenticatedObjects,
         x: Option<EntryFacts>,
@@ -294,27 +294,78 @@ impl Decider<'_> {
         Ok(Ok(texts))
     }
 
-    /// Modification time of the path's entry on one side; a deletion takes
-    /// the time of the nearest surviving parent directory.
+    /// Modification time of one side's entry, as that side holds it, which can
+    /// be at another path; a deletion takes the time of the nearest surviving
+    /// parent directory.
     fn time(
         &self,
         resolver: &mut Resolver<'_>,
         side: usize,
         path: &str,
+        entry: Option<EntryFacts>,
     ) -> ContentResult<(i64, u32)> {
+        let mut held = match entry {
+            Some(entry) => resolver.value(side, entry.serial)?,
+            None => None,
+        };
         let mut path = path.to_owned();
         loop {
-            if let Some(entry) = resolver.entry(side, &path)? {
+            if let Some(value) = held {
                 let metadata = read_portable(
                     resolver.reader,
-                    entry.value.metadata_root,
-                    entry.value.kind,
+                    value.metadata_root,
+                    value.kind,
                     &mut AttributeReadWork::default(),
                 )?;
                 return Ok((metadata.mtime_seconds, metadata.mtime_nanoseconds));
             }
+            held = resolver.entry(side, &path)?.map(|entry| entry.value);
             path = split(&path).0.to_owned();
         }
+    }
+
+    /// Whether [`Self::decide`] keeps the file or symlink `kept`, which the
+    /// side `holder` holds at `path` and the other side deleted: that
+    /// decision, with nothing reported and nothing written.
+    pub(crate) fn keeps(
+        &self,
+        resolver: &mut Resolver<'_>,
+        path: &str,
+        b: Option<EntryFacts>,
+        kept: EntryFacts,
+        holder: usize,
+    ) -> ContentResult<bool> {
+        let kept = Some(kept);
+        let entries = [
+            b,
+            kept.filter(|_| holder == OURS),
+            kept.filter(|_| holder == THEIRS),
+        ];
+        let gets = self.gets(resolver, path, entries)?;
+        Ok(gets.is_none_or(|(side, _)| side == holder))
+    }
+
+    /// The side whose entry [`Self::decide`] gives `path` without a conflict,
+    /// with the rule that does when both sides changed it.
+    pub(crate) fn gets(
+        &self,
+        resolver: &mut Resolver<'_>,
+        path: &str,
+        [b, o, t]: [Option<EntryFacts>; 3],
+    ) -> ContentResult<Option<(usize, Option<&'a Rule>)>> {
+        let reader = resolver.reader;
+        if self.same(reader, o, t)? || self.same(reader, b, o)? {
+            return Ok(Some((THEIRS, None)));
+        }
+        if self.same(reader, b, t)? {
+            return Ok(Some((OURS, None)));
+        }
+        let rules: &'a Rules = self.rules;
+        let Some(rule) = rules.matching(path) else {
+            return Ok(None);
+        };
+        let ours = self.time(resolver, OURS, path, o)? >= self.time(resolver, THEIRS, path, t)?;
+        Ok(Some((if ours { OURS } else { THEIRS }, Some(rule))))
     }
 
     /// The pick between the base, ours and theirs entries `[b, o, t]`
@@ -327,24 +378,21 @@ impl Decider<'_> {
         [b, o, t]: [Option<EntryFacts>; 3],
         write: &mut dyn FnMut(Vec<u8>) -> ContentResult<u64>,
     ) -> ContentResult<Pick> {
-        let ours = || o.map_or(Pick::Absent, Pick::Take);
         let reader = resolver.reader;
-        if self.same(reader, o, t)? || self.same(reader, b, o)? {
-            return Ok(Pick::Keep);
-        }
-        if self.same(reader, b, t)? {
-            return Ok(ours());
-        }
-        if let Some(rule) = self.rules.matching(path) {
-            let kept_ours =
-                self.time(resolver, OURS, path)? >= self.time(resolver, THEIRS, path)?;
-            self.lww.push(LwwDecision {
-                path: path.to_owned(),
-                kept_ours,
-                deleted: if kept_ours { o.is_none() } else { t.is_none() },
-                rule: rule.pattern.clone(),
+        if let Some((side, rule)) = self.gets(resolver, path, [b, o, t])? {
+            let kept_ours = side == OURS;
+            if let Some(rule) = rule {
+                self.lww.push(LwwDecision {
+                    path: path.to_owned(),
+                    kept_ours,
+                    deleted: if kept_ours { o.is_none() } else { t.is_none() },
+                    rule: rule.pattern.clone(),
+                });
+            }
+            return Ok(match kept_ours {
+                true => o.map_or(Pick::Absent, Pick::Take),
+                false => Pick::Keep,
             });
-            return Ok(if kept_ours { ours() } else { Pick::Keep });
         }
         let conflict = |kind, hunks: Vec<Hunk>| Conflict {
             path: path.to_owned(),

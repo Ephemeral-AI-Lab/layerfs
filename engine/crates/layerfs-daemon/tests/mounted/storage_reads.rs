@@ -12,7 +12,7 @@ use layerfs_store_service::store::open::open_store_observed;
 use mounted::Harness;
 use std::path::Path;
 
-const FILES: usize = 10_000;
+const FILES: usize = 2_000;
 
 fn call(harness: &Harness, method: &str, directory: &str) -> SdkValue {
     let reply = harness

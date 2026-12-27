@@ -189,6 +189,9 @@ impl Mutation<'_> {
                 };
                 let source = join(&frame.path, &name)?;
                 let target = format!("{to}{}", &source[from.len()..]);
+                if kind == InodeKind::RegularFile {
+                    mutation.provide(serial, frame.rows.as_slice())?;
+                }
                 mutation.copy_one(serial, &target, scope)?;
                 if kind == InodeKind::Directory {
                     stack.push(Frame::new(source, serial));
@@ -196,6 +199,27 @@ impl Mutation<'_> {
             }
             Ok(())
         })
+    }
+    /// Brings what the copy of the file `serial` reads, together with that
+    /// of the files after it in its page, `rows`, where each demand costs a
+    /// round trip (PostgreSQL).
+    fn provide(&self, serial: u64, rows: &[Row]) -> Result<()> {
+        let store = &self.workspace.store;
+        if !store.batched_reads() {
+            return Ok(());
+        }
+        let after = (rows.iter())
+            .filter(|(_, _, kind)| *kind == InodeKind::RegularFile)
+            .map(|(_, serial, _)| *serial);
+        let files = std::iter::once(serial).chain(after);
+        let whole = store
+            .policy()
+            .construction()
+            .capacities()
+            .whole_file_raw_limit;
+        (self.view.base())
+            .provide_next(files, whole)
+            .map_err(read_failure)
     }
     /// Runs `copy` change `index` with its hardlink map: the operation
     /// records under `scope` that map each source file's serial to its

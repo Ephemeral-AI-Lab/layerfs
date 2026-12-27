@@ -50,8 +50,11 @@ record with no name is named by its id, 64 lowercase hex digits
 Sandbox holds at most 16 Workspaces
 ([`serve.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/serve.rs)).
 Under a folder scope, `mount` takes only `main`, mounted as the Branch
-`<namespace>.main`; `exec` starts the command in the scope's folder (a
-prefix, not confinement); and the Sandbox must belong to the scope's project
+`<namespace>.main`, and no `force` (`out of scope: force`): it would close
+Workspaces outside the scope; `exec` starts the command in the scope's folder (a
+prefix, not confinement); and every call but `mount` needs a Workspace of the
+scope's project, mounted on a Branch `<namespace>.<name>` when the scope has a
+Branch namespace, else it is refused `out of scope: workspace`
 ([`guard/scope.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/scope.rs)).
 
 On `lima`, `mount`, `commit`, `unmount` and `status` go from the caller
@@ -211,14 +214,15 @@ with no `sandbox create`, in the built-in environment `host`: handles
 ([`lifecycle::ensure_host`](../../../../control/crates/layerfs-sandbox/src/lifecycle/create.rs))
 and never removed (`sandbox remove host` is refused `InvalidInput`;
 `sandbox create host` too). Its daemons are this user's processes (the
-`process` backend), commands running as the caller: loopback NFS on macOS;
+`process` backend), commands running as the caller: loopback NFS on macOS
+([who can reach it](../../engine/kernel-routes/nfs.md#who-can-reach-an-export));
 on Linux FUSE as this user through the setuid `fusermount3` (the daemon's
 `fuse-user` route; `--writeback` allowed), the daemon in a session of its
 own (`--new-session`) with the namespaces daemon's allocator limits
 (`GLIBC_TUNABLES`) on its process alone, and a dead daemon's mounts taken
-off with `fusermount3 -uz`. A host mount always runs in the caller's process
-(`Executor::Local`) on this host's machine, whose `--workspaces` (`machine
-update <host machine> --workspaces K`) sets the daemons' K. It mounts at
+off with `fusermount3 -uz` once their FUSE connections are ended. A host
+mount always runs in the caller's process (`Executor::Local`) on this host's
+machine, whose `--workspaces` (`machine update <host machine> --workspaces K`) sets the daemons' K. It mounts at
 `<home>/sandbox/host/workspaces/<name>`, or at `--path P`, which must be an
 existing empty directory the caller owns: checked (and resolved to its real
 path) before any effect and sent as `Request::AttachWith`'s `target`; the
@@ -544,7 +548,7 @@ Node    await layerfs.workspace.commit(workspace, { message, expected, force })
 
 | Answer | Keys |
 | --- | --- |
-| short | `commit`; when set: `unchanged`, `merged`, `overwritten`, `overwritten_count` |
+| short | `commit`; when set: `unchanged`, `merged`, `overwritten`, `overwritten_count`, `displaced` |
 | long | `commit, unchanged, merged, overwritten, overwritten_count, outcome, branch, parent, root, message, created_at, merged_from, displaced, timings` |
 | `overwritten[]` short | each a `path` |
 | call | writes one call-log line; MCP `work` |
@@ -560,8 +564,11 @@ The Workspace stays mounted.
 When the Branch moved since the mount the changes are merged first
 (`merged: true`; `overwritten` lists the paths a newer-write-wins rule
 decided, the first 20, then `overwritten_count`); `--force` commits over the
-moved head instead, and the long form's `displaced` is the head it
-replaced. A file whose content that merge changed in this Workspace gets the
+moved head instead, and `displaced`, in both forms, is the head it replaced.
+Keep that id: the displaced Commit is no longer in this Branch's history, so
+the Branch's lists do not show it and `branch fork` from this Branch refuses it
+(`NotFound`). `commit get`, `commit diff` and `file read --at` still read it, by
+its full id (`--json`) or a prefix of 8 or more characters. A file whose content that merge changed in this Workspace gets the
 time of the merge, in the mount and in the Commit, so a build tool that
 compares times builds it again; every other file keeps its time. Do not
 commit a Workspace while it is building: a build that runs during the Commit
@@ -649,7 +656,11 @@ Node    await layerfs.workspace.unmount(workspace, { discard, force })
 Ends a Workspace: the daemon drains its requests, detaches the mount,
 closes its overlay connection and deletes its overlay file; the Branch's
 history stays. `--discard` drops uncommitted changes instead of refusing
-`Dirty`. `--force` cancels each running command first, then one abort write
+`Dirty`. A write a program finished before the call is an uncommitted change
+even while its file is open; one made while the unmount runs can be lost.
+A change through a memory map counts once the program syncs or unmaps it, or
+ends: while it is mapped the unmount is refused `Busy`, but one unmapped at the
+moment the unmount runs can be lost. `--force` cancels each running command first, then one abort write
 ends the connection (also after a normal unmount stalled); on the `macos-host` NFS
 route one forced client unmount takes its place. A forced unmount drops
 uncommitted changes as `--discard` does, with no `Dirty` refusal, whether
@@ -675,7 +686,7 @@ after a macOS kernel refusal (`Operation not permitted`) where its cause is
 logged ([NFS](../../engine/kernel-routes/nfs.md), #1243).
 These refusals, made before anything was torn down, are
 not recorded, so the next call is sent to the daemon again: `Busy`, `Dirty`,
-`unmount:drain`, `unmount:writeback`, and a refusal for retained Commit
+`unmount:drain`, `unmount:flush`, `unmount:writeback`, and a refusal for retained Commit
 custody (`Unknown`, `detail.phase` `admission`, or `force:custody` with
 `--force`), which `workspace commit` can resolve. Other refusals are still
 recorded and answered again, some made before any teardown among them. A
@@ -703,12 +714,14 @@ table still holds it (matched by its path, or its folder's real path and
 its name; the point itself is never resolved), refuses it `Busy`, naming
 the point (`mounted`), with the `fix` `layerfs workspace unmount
 <sandbox>:<name> --force`, and with `--force` is taken off as the next
-placement would take it off (`umount -f` on macOS, `fusermount3 -uz` on
-Linux); on a namespaces Sandbox, whose mounts this process cannot see, the
-point is detached inside the environment, as that placement does. Then,
-under the Sandbox lock, its commands' output files, its overlay, the unmount record and lease beside its record
-(`workspace/<id>.unmount`, `.unmount-lock`), its folder `workspace/<id>/`
-with any command record, and last its record go, and it answers
+placement would take it off (`umount -f` on macOS; on Linux its FUSE
+connection is ended, then `fusermount3 -uz`). A `--path` folder that a newer
+Workspace record names too is left alone: what is mounted there is that
+one's. On a namespaces Sandbox, whose mounts this process cannot see, the
+point is forced off inside the environment, as that placement does. Then,
+under the Sandbox lock, its commands' output files, its overlay, the unmount
+record and lease beside its record (`workspace/<id>.unmount`,
+`.unmount-lock`), its folder `workspace/<id>/` with any command record, and last its record go, and it answers
 `unmounted`. The mount folder itself stays (a host `--path` folder is the
 caller's), and so does the gone daemon's own record: the next placement of
 its Store closes it with its other Workspaces, and in the host environment
@@ -727,7 +740,7 @@ either side (`store upgrade` is not needed first;
 | --- | --- |
 | `Dirty` | uncommitted changes and no `--discard`: `changes` (the first 20 entries, as `status` lists them), `changes_count`, `pending_merge`, and a `fix` naming `workspace commit`; while a Commit runs or its merge is pending, what it holds is not listed: the message says `or more`, or that the changes could not be listed, with no `changes_count`; never for a Workspace whose daemon is gone (it is closed with its overlay) |
 | `Busy` | without `--force`, commands run (foreground or detached background descendants; `running`, the exec ids; for a named Workspace a `fix` of `layerfs workspace cancel <sandbox>:<name>`); another unmount is in progress; a process holds the mount (`detail.phase` `unmount:kernel`; the message keeps what the operating system said, without the advice macOS `umount` adds to use `diskutil`): what follows depends on the Sandbox's recorded route ([`send.rs`](../../../../control/crates/layerfs-workspace/src/route/send.rs) `held_fix`). Over NFS (`macos-host`) one forced client unmount ends the Workspace and leaves the holder running: the message says so and that it drops every uncommitted change, including any written after the refusal, and the `fix` is `layerfs workspace commit <workspace> && layerfs workspace unmount <workspace> --discard --force`, which keeps the changes made until the Commit (only the forced unmount when the call had `--discard`). Over FUSE the kernel refuses a forced detach while the holder lives (`Failed`, the Workspace stays mounted), and one forced attempt on a connection with no abort control (fusectl not mounted, `force:capability`) leaves the Workspace `Retained`, refusing every later unmount; so the message says to stop the holder and unmount again, and the `fix` names no `--force`: `layerfs workspace commit <workspace> # keeps the changes; once that process has stopped: layerfs workspace unmount <workspace>` (`layerfs workspace unmount <workspace> --discard # once that process has stopped` when the call had `--discard`) |
-| `Failed` | a `--writeback` Workspace without `--discard`: writing out failed (`phase: unmount:drain`), or a write refused at write-out has not yet refused a Commit (`phase: unmount:writeback`; its `fix` names `workspace commit`, which reports it once so that the unmount can follow, and `unmount --discard`, which drops it). The Workspace stays mounted and the next call is sent again |
+| `Failed` | a `--writeback` Workspace without `--discard`: writing out failed (`phase: unmount:drain`), or a write refused at write-out has not yet refused a Commit (`phase: unmount:writeback`; its `fix` names `workspace commit`, which reports it once so that the unmount can follow, and `unmount --discard`, which drops it). A Workspace on a Mac host without `--discard`: the Mac's client did not write back what it holds, given up after 60 s (`phase: unmount:flush`; its `fix` names the same unmount once no program writes there, and `workspace commit` followed by `unmount --discard` when that is refused too). The Workspace stays mounted and the next call is sent again |
 | `Unknown` | the worker's answer was lost, or with `--force` a command's cancel was not confirmed (`running`): call `unmount` again, a recorded outcome is answered as it was. Or an earlier Commit's custody is unresolved (`detail.phase` `admission` or `force:custody`): nothing was unmounted; `workspace commit` runs its resolution |
 
 ```console
@@ -763,9 +776,9 @@ What a Commit would capture now, from one bounded read of the overlay (256
 rows). `changes` is the first 20 entries read, each `{path, change}`
 (`added`, `modified`, `removed`) with `type: "dir"` for a folder; an entry is
 not a file count: a renamed or removed folder is one entry.
-`partial: true` is given when the bound was hit, or when a Commit held changes
-the read cannot list: one that runs, was refused a moment ago, left a merge
-conflict, or whose outcome is not known yet ([Status](../../engine/daemon/control-calls.md#status)).
+`partial: true` is given when the bound was hit, when a Commit was saved during
+the read, which then lists nothing, or when a Commit's merge conflicted: no list
+has that merge until a later Commit saves it ([Status](../../engine/daemon/control-calls.md#status)).
 `changes_count`, the number read, is given when more than the 20 shown were
 read or beside a `partial` list that holds any.
 `branch_moved: true` when the Branch
@@ -790,11 +803,22 @@ one is read from the Ready receipt (`selected` bit `1 << 16`) the Sandbox
 state holds. A Drain the daemon refuses (phase `drain`: `Busy` for an open
 file renamed or removed, `Failed` for a failed write-out) does not fail the
 status: the Status is still read,
-and the long form's `drain` carries the refusal's message (null otherwise)
+and the long form's `drain` carries the refusal's message (null otherwise).
+A Workspace served over NFS (a mount on a Mac host) is drained the same way:
+the Mac's client holds a finished write until its file is closed, and the
+Drain has it sent first (not a change through a memory map that is not
+synced). A program that rewrites one file without a pause can draw that out; after
+60 s it is given up and `drain` says so. While a Commit or an unmount runs
+nothing is sent first: the answer says what runs
 ([`observe`](../../../../control/crates/layerfs-sandbox/src/route/daemon/workspace/status.rs)). `--path` narrows the answer within the same read. An inode change uses one
 visible name within the selection. Binding additions, removals and replacements
-are reported by the changed name. `partial` also marks incomplete path searches. It changes nothing, is answered while a `sandbox create` or `remove`
-holds the Sandbox, and is the read after an uncertain `exec` or `commit`.
+are reported by the changed name; one that was taken away and given back is no
+change. So after a folder was moved away and back nothing is listed, an unmount
+passes without `--discard`, and a Commit made there would keep nothing but the
+new modification times of the folders. `partial` also marks a path that was not
+found. While a Commit runs, its changes are listed until they are saved. The call
+changes nothing, is answered while a `sandbox create` or `remove` holds the
+Sandbox, and is the read after an uncertain `exec` or `commit`.
 
 Run on macOS (`macos-host`) with a debug build:
 
@@ -847,20 +871,40 @@ a ceiling and long paths give shorter pages; when even one row's entries do
 not fit, the call is refused `InvalidInput` (raised `TooLarge`: list a
 narrower `--path`); `workspace status`'s bounded read keeps the first
 entries that fit and says `partial`
-([`list_changed.rs`](../../../../engine/crates/layerfs-daemon/src/operator/list_changed.rs)). A page that
-holds only some bindings streams the rest of them (at most 262,144),
-keeping only which inode each binds, so a name whose folder was made or
-renamed on another page still has its path, and a changed inode a binding
-names is listed once, by that binding when it is in scope. A changed inode
-without an in-scope binding row is reported by one visible name under `--path`,
-including when another hard link to that inode lies outside the selected path.
-A completed search with no visible name yields no row. `partial: true` reports
-an incomplete path search, unread bindings, or changes a Commit held while the
-page was read. A base file changed and then removed can be listed twice,
-`removed` on its whiteout's page and `modified` on a later one; the first
-listed is the change. Like `status`, it is answered while a `sandbox
-create` or `remove` holds the Sandbox and starts no machine; a worker of an
-older build answers one status read with no `next_cursor`.
+([`list_changed.rs`](../../../../engine/crates/layerfs-daemon/src/operator/list_changed.rs)).
+
+Every path is that of the Workspace's tree as it is now, and a whole listing has
+none twice. What changed or was removed below a renamed folder is listed below
+its new name. What was removed with its folder is listed where that folder was,
+and only when nothing has that path now: a path that exists is never `removed`.
+So a folder that was removed and made again, or unpacked again from an archive,
+lists as `added` what is there and as `removed` what is missing; one that another
+folder was moved to the place of lists as `removed` what that one has not
+([`gone.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/gone.rs)).
+
+Neither the overlay nor the committed tree says where an inode is bound, so the
+daemon asks those who know a name and lists one only when the tree of now holds
+it
+([`places.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/status/places.rs)):
+
+| Names from | Say | Can be out of date after | So |
+| --- | --- | --- | --- |
+| The changed names | where a new or renamed file or folder is | never: they are the tree of now | they count as they are; those of other pages are gone through once at most, and only when the kernel has forgotten a new or moved folder; beyond 32,768 changed folders again for those left out |
+| The kernel's own links | the folders above a change, with no statement | a removal, or a merge that brought another Branch's rename | a changed name must bind the folder there, or else the committed tree |
+| The names recorded in the Store | where a file was bound in some saved tree, of any project: one statement for the newest, and at most two more for older ones, each of at most 2 MiB | a rename, a merge, another Branch; a compaction of the Store drops them all, and a damaged block counts as missing | the committed tree must hold each, and as many as the file's link count; a changed name may have taken it since |
+| A walk of the committed tree | every name it holds | never | only for what the others left open: about 256 folders after the first statement, as many as it takes after the last |
+
+A changed inode that a changed name binds is listed once, by that name when it
+is in scope. Any other is reported by one visible name, under `--path` one in
+the selection, also when another hard link to it lies outside. A base file
+changed and then removed is one entry, `removed`. While a Commit runs, its
+changes are listed with those made since, until they are saved. When it is saved
+during the read, the page is empty and `partial: true`, since what was read are
+changes no more; a path that was not found gives `partial: true` as well. So does
+a Commit whose merge conflicted: until the next one saves that merge, it is
+uncommitted and in no page. Like `status`, the call is answered while a
+`sandbox create` or `remove` holds the Sandbox and starts no machine; a worker
+of an older build answers one status read with no `next_cursor`.
 
 ### workspace.doctor
 

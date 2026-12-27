@@ -11,7 +11,7 @@ use layerfs_history::HistoryCatalogConfig;
 use layerfs_home::disk;
 use layerfs_home::names::ProjectRef;
 use layerfs_persistence::{PostgresHandles, PostgresSelection};
-use layerfs_protocol::sdk::SdkValue;
+use layerfs_protocol::sdk::{SdkCall, SdkValue};
 use layerfs_storage::StoragePolicy;
 use layerfs_store::admin::open::args::OpenArgs;
 use layerfs_store::admin::record::store::StoreRecord;
@@ -432,6 +432,35 @@ fn read_at(home: &std::path::Path, revision: &str) -> layerfs_home::reply::outco
     layerfs_store::admin::host_worker::postgresql::serve(home, &request)
 }
 
+/// The check of a held session brings the call's first read, which may take
+/// longer than the check itself may: the session answers it, and neither a
+/// second session nor a second read is made of it.
+#[test]
+fn a_first_read_slower_than_the_check_keeps_its_session() {
+    let Some(source) = url() else { return };
+    let _serial = serial();
+    pool::close_idle(Duration::ZERO);
+    let (database, home, _open) = connected(&source);
+    // the first call opens the session and prepares the statement
+    let answer = read_at(&home, "r1").unwrap();
+    assert_eq!(read_at(&home, "r1").unwrap(), answer);
+    let before = database.pids();
+    let limit = layerfs_persistence::READER_CHECK_TIMEOUT;
+    let mut holder = postgres::Client::connect(&database.url(), postgres::NoTls).unwrap();
+    let lock = "BEGIN; LOCK TABLE layerfs.layer_stack IN ACCESS EXCLUSIVE MODE";
+    holder.batch_execute(lock).unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(limit + Duration::from_millis(1500));
+        drop(holder);
+    });
+    let started = std::time::Instant::now();
+    assert_eq!(read_at(&home, "r1").unwrap(), answer);
+    assert!(started.elapsed() > limit, "the read had to wait");
+    release.join().unwrap();
+    assert_eq!(database.pids(), before, "the same session, and no other");
+    pool::close_idle(Duration::ZERO);
+}
+
 #[test]
 fn an_upgrade_renews_the_login_revision() {
     let Some(source) = url() else { return };
@@ -640,4 +669,71 @@ fn held_sessions_run_at_most_one_pooler_probe_and_reuse_without_reconnecting() {
         "reused held sessions keep the exact server backends"
     );
     pool::close_idle(Duration::ZERO);
+}
+
+const LIMITED: &str = "LAYERFS_TEST_LIMITED_WRITES";
+
+/// The child of [`a_write_session_whose_overlay_broke_serves_no_later_write`],
+/// under a file size limit with `SIGXFSZ` ignored: a large change breaks the
+/// session's overlay, and the next write is served by a new session.
+#[test]
+fn limited_writes_child() {
+    if std::env::var_os(LIMITED).is_none() {
+        return;
+    }
+    let _serial = serial();
+    let (_database, home, open) = connected(&url().unwrap());
+    let call = |method: &str, fields: SdkValue| {
+        let call = SdkCall {
+            method: method.to_owned(),
+            args: fields,
+        };
+        pool::run_write(&home, "pgs", "r1", &open, |service| {
+            layerfs_store_service::methods::call(service, &call)
+        })
+    };
+    let fork = [
+        ("project", SdkValue::text("app")),
+        ("name", SdkValue::text("work")),
+        ("from", SdkValue::text("main")),
+    ];
+    call("branch.fork", SdkValue::map(fork)).unwrap();
+    let write = |bytes: Vec<u8>| {
+        let fields = [
+            ("project", SdkValue::text("app")),
+            ("branch", SdkValue::text("work")),
+            ("path", SdkValue::text("/n")),
+            ("bytes", SdkValue::Bytes(bytes)),
+        ];
+        call("file.write", SdkValue::map(fields))
+    };
+    write(b"one".to_vec()).unwrap();
+    let broken = write(vec![7; 16 << 20]).unwrap_err();
+    println!("BROKEN {} {}", broken.code, broken.message);
+    write(b"two".to_vec()).unwrap();
+    println!("SERVED");
+}
+
+#[test]
+fn a_write_session_whose_overlay_broke_serves_no_later_write() {
+    if url().is_none() {
+        return;
+    }
+    // `ulimit -f` counts blocks of 512 bytes. An ignored SIGXFSZ stays
+    // ignored after exec: the write is refused and the child lives.
+    let child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("ulimit -f 8192 && trap '' XFSZ && exec \"$0\" \"$@\"")
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "held_sessions::limited_writes_child"])
+        .arg("--nocapture")
+        .env(LIMITED, "1")
+        .output()
+        .unwrap();
+    let output = [child.stdout, child.stderr].concat();
+    let output = String::from_utf8_lossy(&output);
+    assert!(
+        child.status.success() && output.contains("BROKEN Failed") && output.contains("SERVED"),
+        "{output}"
+    );
 }

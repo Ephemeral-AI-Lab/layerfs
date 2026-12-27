@@ -15,7 +15,7 @@ use crate::lookup::{self as args, hex, invalid, node_text, refuse, Answer};
 use crate::store::Store;
 use layerfs_history::{
     BranchId, BranchRecord, CommitRecord, CommitVia, LayerRecord, LayerStackRecord, NodeId,
-    MAXIMUM_PAGE_RECORDS,
+    ReadContext, MAXIMUM_PAGE_RECORDS,
 };
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::collections::BTreeMap;
@@ -148,20 +148,28 @@ fn branch_item_with_root(
 /// read directly: `args::branch` names `main` as the line and never a Branch,
 /// refusing it (spec 4.4).
 fn main_item(store: &Arc<Store>, stack: &LayerStackRecord) -> Result<SdkValue> {
+    let recorded = recorded_main(store, stack).map(|branch| branch.id);
+    main_item_with(store, stack, recorded, None)
+}
+
+/// [`main_item`] of the Branch `recorded` for it and the tree its head
+/// Layer stands at, read here when the caller has not.
+fn main_item_with(
+    store: &Arc<Store>,
+    stack: &LayerStackRecord,
+    recorded: Option<BranchId>,
+    root: Option<layerfs_content::ObjectId>,
+) -> Result<SdkValue> {
     let head = NodeId::Layer(stack.head_layer);
-    let id = recorded_main(store, stack).map_or(SdkValue::Null, |branch| {
-        SdkValue::text(hex(branch.id.as_slice()))
-    });
+    let root = root.map_or_else(|| args::root(store, head), Ok)?;
+    let id = recorded.map(|id| hex(id.as_slice()));
     Ok(SdkValue::map([
         ("branch", SdkValue::text(MAIN)),
         ("commit", SdkValue::text(node_text(head))),
         ("forkedFrom", SdkValue::Null),
-        ("id", id),
+        ("id", SdkValue::opt_text(id)),
         ("base", SdkValue::text(node_text(head))),
-        (
-            "root",
-            SdkValue::text(hex(args::root(store, head)?.as_bytes())),
-        ),
+        ("root", SdkValue::text(hex(root.as_bytes()))),
         ("head", SdkValue::Null),
     ]))
 }
@@ -188,10 +196,28 @@ pub fn branch(store: &Arc<Store>, stack: &LayerStackRecord, name: &str) -> Answe
             Err(refusal) => return Err(refusal),
         }
     };
-    Ok(SdkValue::map([
+    Ok(one(found))
+}
+
+/// [`branch`] of a Branch that its project's history context names, read in
+/// one call ([`args::context`](crate::families::args::context)).
+pub fn branch_read(store: &Arc<Store>, context: ReadContext) -> Answer {
+    let item = |branch: BranchRecord| match &context.node {
+        Some(node) => {
+            let at = args::branch_node(&branch);
+            Ok(branch_item_with_root(&branch, at, node.root()))
+        }
+        None => branch_item(store, &branch),
+    };
+    context.branch.clone().map(item).transpose().map(one)
+}
+
+/// A list of one item, or of none.
+fn one(found: Option<SdkValue>) -> SdkValue {
+    SdkValue::map([
         ("items", SdkValue::List(found.into_iter().collect())),
         ("next", SdkValue::Null),
-    ]))
+    ])
 }
 
 /// One page of the project's Branches, main among them, in name order.
@@ -202,8 +228,11 @@ pub fn branches(
     limit: usize,
 ) -> Answer {
     let mut page = Page::new(limit);
-    // main is no Branch row: it takes its place in name order
+    // main is no Branch row: it takes its place in name order. The Branch
+    // the project records for it comes before that place, being named so.
     let mut main = names.lists(MAIN);
+    let mut recorded = None;
+    let mut main_root;
     // where the name index is read from: after the page before, and never
     // before the prefix
     let (mut from, mut inclusive) = match (names.after, names.prefix) {
@@ -220,7 +249,7 @@ pub fn branches(
         let last = found.len() < usize::from(MAXIMUM_PAGE_RECORDS);
         // #274 WS3A: resolve tree roots for the whole page batch in one query
         // instead of one `args::root()` round trip per Branch.
-        let batch_nodes: Vec<NodeId> = found
+        let mut batch_nodes: Vec<NodeId> = found
             .iter()
             .filter(|r| {
                 let name = r.name.as_str();
@@ -230,6 +259,10 @@ pub fn branches(
             })
             .map(args::branch_node)
             .collect();
+        let head = NodeId::Layer(stack.head_layer);
+        if main && (last || found.last().is_some_and(|row| row.name.as_str() > MAIN)) {
+            batch_nodes.push(head);
+        }
         let roots = if batch_nodes.is_empty() {
             BTreeMap::new()
         } else {
@@ -237,10 +270,12 @@ pub fn branches(
                 .published(|history| history.node_roots(&batch_nodes))
                 .map_err(args::published)?
         };
+        main_root = roots.get(&head).copied();
         for record in found {
             let name = record.name.as_str();
             (from, inclusive) = (name.to_owned(), false);
             if name == MAIN {
+                recorded = Some(record.id);
                 continue;
             }
             if names.prefix.is_some_and(|prefix| !name.starts_with(prefix)) {
@@ -249,7 +284,7 @@ pub fn branches(
             }
             if main && name > MAIN {
                 main = false;
-                if !page.add(main_item(store, stack)?) {
+                if !page.add(main_item_with(store, stack, recorded, main_root)?) {
                     break 'read;
                 }
             }
@@ -272,7 +307,7 @@ pub fn branches(
         }
     }
     if main && !page.more {
-        page.add(main_item(store, stack)?);
+        page.add(main_item_with(store, stack, recorded, main_root)?);
     }
     crate::filesystem::root::answer(page.answer("branch"))
 }
@@ -521,6 +556,11 @@ fn not_in_history(what: &str, branch: &str) -> SdkRefusal {
     )
 }
 
+fn not_of_project() -> SdkRefusal {
+    let text = "Commit is not in this project";
+    refuse("NoSuchCommit", text, SdkValue::Null)
+}
+
 /// The newest node of `branch`: main's head Layer, else the Branch's head
 /// Commit or the Layer it was forked at.
 fn head(store: &Arc<Store>, stack: &LayerStackRecord, branch: &str) -> Result<NodeId> {
@@ -611,26 +651,22 @@ pub fn commits(
     };
     let mut page = Page::new(limit);
     let mut names = BranchNames::default();
+    if let Some(record) = &record {
+        (names.0).insert(record.id, Some(record.name.as_str().to_owned()));
+    }
+    let want = |page: &Page| (limit.saturating_sub(page.items.len()) + 1).clamp(1, 128);
     'walk: while let Some(node) = current {
         // #274 WS3B: fetch Commit first-parent chains in one lineage_chain_window
         // query per window instead of one `resolve::saved()` round trip per Commit.
         if let NodeId::Commit(head_id) = node {
-            let want = limit
-                .saturating_sub(page.items.len())
-                .saturating_add(1)
-                .clamp(1, 128);
             let window = store
-                .published(|history| history.first_parent_window(head_id, want))
+                .published(|history| history.first_parent_window(head_id, want(&page)))
                 .map_err(args::published)?;
             if !window.is_empty() {
                 for entry in window {
                     let record = entry.map_err(args::history)?.record;
                     if record.stack != stack.id {
-                        return Err(refuse(
-                            "NoSuchCommit",
-                            "Commit is not in this project",
-                            SdkValue::Null,
-                        ));
+                        return Err(not_of_project());
                     }
                     if fork == Some(NodeId::Commit(record.id)) {
                         break 'walk;
@@ -641,6 +677,32 @@ pub fn commits(
                         break 'walk;
                     }
                 }
+                continue;
+            }
+        }
+        // Main's publications the same way, each with its Branch's name and
+        // its Commit's message instead of three reads.
+        if let NodeId::Layer(newest) = node {
+            let window = store
+                .published(|history| history.publications(newest, want(&page)))
+                .map_err(args::published)?;
+            let read = !window.is_empty();
+            for publication in window {
+                let publication = publication.map_err(args::history)?;
+                let record = &publication.record;
+                if record.stack != stack.id {
+                    return Err(not_of_project());
+                }
+                current = record.parent.map(NodeId::Layer).and_then(chain);
+                let source = Source {
+                    branch: publication.branch.as_ref().map(|name| name.as_str()),
+                    message: publication.message.as_deref(),
+                };
+                if !page.add(layer_row(record, source, Use::List)) {
+                    break 'walk;
+                }
+            }
+            if read {
                 continue;
             }
         }

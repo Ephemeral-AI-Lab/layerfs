@@ -9,7 +9,9 @@
 //! The tests `…_backstop_alone_…` and `…_kept_…` run with selection's own
 //! checks off (`Storage::set_save_settles`).
 use crate::chains::{noise, storage, url, whole, Store};
-use crate::unsettled_bases::{self, is_kept, kept, Race, Raced, UNREADABLE, UNSTORED};
+use crate::unsettled_bases::{
+    self, is_kept, kept, unlike_files, Race, Raced, LATER, UNREADABLE, UNSTORED,
+};
 use layerfs_content::{
     inode_leaf::{encode_inode_value, InodeKind, InodeLeaf, InodeLeafRow, InodeValue},
     object::inode_leaf::{InodeMetadata, LEAF_ROW_BYTES},
@@ -20,7 +22,10 @@ use layerfs_persistence::{
     PersistenceConfig, SqliteAcquisitionSchema, SqliteHandles, SqlitePersistenceProfile,
 };
 use layerfs_storage::{policy::StoragePolicy, port::PackPersistence, Storage, StorageError};
-use std::sync::{atomic::Ordering, Arc};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 
 /// The `nth` leaf of 64 rows, each value named by `named`.
 fn leaf(nth: u64, named: impl Fn(u64) -> String) -> FinalizedObject {
@@ -132,16 +137,17 @@ fn on_postgresql(tag: &str, checks: bool) {
     }))
     .unwrap();
     unsettled_bases::checks(&mine, checks);
-    let unlike = |seeds: std::ops::Range<u64>| {
-        seeds
-            .map(|seed| whole(&noise(seed + 31, 128 * 1024 - 1)))
-            .collect::<Vec<_>>()
-    };
-    let objects = [first(200), unlike(0..160), late(), unlike(160..400)].concat();
+    let unlike = |seeds| unlike_files(seeds).collect::<Vec<_>>();
+    let second = LATER as u64;
+    let objects = [first(200), unlike(0..second), late(), unlike(second..100)].concat();
+    // The last of the late leaves.
+    let later = objects.len() - unlike(second..100).len() - 1;
+    race.until(later);
     let save = mine.begin_save().unwrap();
     let mut sink = save.captured_sink();
     let mut failed = None;
     for object in &objects {
+        race.gives();
         if sink.accept(object.clone()).is_err() {
             failed = Some(save.take_failure().expect("the failure of the Save"));
             break;
@@ -153,6 +159,7 @@ fn on_postgresql(tag: &str, checks: bool) {
     };
     let sent = race.sent_at_release.load(Ordering::SeqCst);
     eprintln!("RACED {{\"case\":\"{tag}\",\"sent_at_release\":{sent}}}");
+    race.assert_reached(later);
     match (ended, checks) {
         (Ok(outcome), true) => {
             race.assert_all_lost(&outcome);
@@ -187,10 +194,10 @@ fn on_sqlite(checks: bool) {
 
 /// Whether the Save was refused, with `more` leaves after the base in it.
 fn on_sqlite_after(more: u64, checks: bool) -> bool {
-    let dir = std::env::temp_dir().join(format!(
-        "lfs414-leaf-{checks}-{more}-{}",
-        std::process::id()
-    ));
+    // Two of the tests here have the same `checks`, and run side by side.
+    static NTH: AtomicUsize = AtomicUsize::new(0);
+    let nth = NTH.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("lfs414-leaf-{}-{nth}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let config = PersistenceConfig::sqlite(dir.join("store.sqlite"))
         .with_sqlite_profile(SqlitePersistenceProfile::Normal)

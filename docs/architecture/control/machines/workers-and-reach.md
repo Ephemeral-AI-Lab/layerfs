@@ -52,7 +52,7 @@ The `docker` machine does steps 2 and 3 in its own container start (bundle
 mounted read-only, entry script makes the folders and the log and writes
 `/layerfs/state/worker.pid`; its one sysctl write is `ip_forward` on Docker
 Desktop, never on a Linux Engine, whose namespace is the host's);
-step 4 is shared ([Platforms](platforms.md#docker-platformsdocker)).
+step 4 is shared ([Platforms](platforms.md#docker-platformdocker)).
 
 ### Where the bundle and the host daemon come from
 
@@ -62,6 +62,11 @@ and `bundle/linux-<arch>/` (the sealed Linux bundle: `layerfs`,
 `bundle.json`). LayerFS reads both from beside the program it runs as, and
 from nowhere else: no cache folder, no record and no call chooses them
 ([`setup/bundle.rs`](../../../../control/crates/layerfs-machine/src/setup/bundle.rs)).
+
+The [release workflow](../../../../.github/workflows/nightly.yml) builds host and
+bundle archives at one commit. [`install.sh`](../../../../install.sh) assembles
+them under one release and links `~/.local/bin/layerfs` through `current` to
+its `bin/layerfs`. Both lookups resolve the links before choosing the folder.
 
 | What | Where | When it is not there |
 | --- | --- | --- |
@@ -638,7 +643,9 @@ frame the worker decodes, `{"change": …}` included (one more level and
 it, fits too). A change larger than a 64
 KiB frame is sent spilled; the worker builds it from its data frames under
 that budget, holding one frame and the value, and refuses one past it
-`InvalidInput` before any effect. The caller checks before sending
+`InvalidInput` before any effect. The Store call of an apply on PostgreSQL
+takes changes ahead, up to 512 KiB of them and the last one whole
+([file changes](../../engine/store-calls/README.md#file-changes)). The caller checks before sending
 anything: it reads the list once (from its regular file or its spool),
 holding one element at a time and measuring it without printing it, and,
 if any change is past the budget, routes the whole call direct (a route,

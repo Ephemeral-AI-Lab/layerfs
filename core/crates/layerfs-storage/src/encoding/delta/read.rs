@@ -560,6 +560,29 @@ impl ChainRecords {
     }
 }
 
+/// Rebuilds the object at `location` from the bytes of its group alone, as
+/// [`Resolver::resolve_at`] rebuilds a chain of one: the same record checks
+/// and the one hash that authenticates it. `None` for what a resolver has to
+/// follow or refuse: a record that names a base, and a row whose role belongs
+/// in another lane than its pack's.
+pub(crate) fn rebuild_full(
+    group: crate::encoding::GroupSlice<'_>,
+    location: &ObjectLocation,
+    capacities: &StorageCapacities,
+    workspace: &mut DecompressionWorkspace,
+    groups: &mut GroupCache,
+) -> StorageResult<Option<VerifiedObject>> {
+    let lane = group.header.lane;
+    if lane != PackLane::for_role(location.role)
+        || record_base(lane, group.bytes, location)?.is_some()
+    {
+        return Ok(None);
+    }
+    rebuild(std::iter::once(location), |_, location, base| {
+        decode_selected_group(group, location, capacities, base, workspace, groups, &mut 0)
+    })
+}
+
 /// A resolved object as its bytes and the identity they were hashed to.
 fn bytes_and_identity(object: VerifiedObject) -> StorageResult<(Vec<u8>, ObjectId)> {
     let id = object.id();

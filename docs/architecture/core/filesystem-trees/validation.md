@@ -18,8 +18,8 @@ every named limit of a tree, within [Filesystem trees](README.md).
    +--> FilesystemTopology::load: root decodes, scope and root serial match
    +--> new serials absent from base, 64 per read wave
    +--> classification, 64 rows per window:
-   |      each binding is the base's own, or a placement
-   +--> root: a Directory, never bound, never declared new
+   |      each binding is the base's own, or a placement; none is the root's
+   +--> root: a Directory, never declared new
    +--> build only: every Directory value has a binding list
    +--> effective tree: territory pass + rooted walks
           --> no cycle, no directory left unreachable
@@ -31,7 +31,7 @@ every named limit of a tree, within [Filesystem trees](README.md).
 | --- | --- | --- |
 | Base profile, scope, root serial | `UnsupportedProfile`, `ScopeMismatch`, `InvalidRecord("filesystem root serial")` | [`checked.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/validate/checked.rs) |
 | Declared new serial already in the base | `InvalidRecord("reused inode serial")` | `check_new_identities` |
-| Root not a directory, bound by a name, or declared new on update | `InvalidRecord("root inode kind" / "root directory binding" / "root inode allocation")` | `check_root_invariants` |
+| Root not a directory, bound by a name, or declared new on update | `InvalidRecord("root inode kind" / "root directory binding" / "root inode allocation")` | `check_root_invariants`; the binding in classification, [`incremental.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/validate/incremental.rs) |
 | A directory placed twice in one batch | refused before any object is offered | [`checked.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/validate/checked.rs) |
 | A cycle, or a walk ending at an allocated unbound directory | refused | [`validate/cycles.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/validate/cycles.rs) |
 | A non-root directory whose derived count is not 1 | refused by the reducer | [`reference_count/reduce.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/reference_count/reduce.rs) |
@@ -44,7 +44,8 @@ keeps its ancestry and is not walked
 The territory pass lists a moved directory's subtree only when another
 placement could land inside it. Without a backing the evidence lives in
 resident maps charged to `ordering_bytes`; with backed serial state it lives in
-the caller's records and only two windows of base records are resident
+the caller's records, read and written at most 64 to a job, and only two windows
+of base records and one of the marks of proven directories are resident
 ([`validate/backed.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/validate/backed.rs)).
 Validation checks topology, not bytes: authentication is the provider's job.
 

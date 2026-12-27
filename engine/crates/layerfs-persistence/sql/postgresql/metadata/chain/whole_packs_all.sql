@@ -4,13 +4,13 @@ SELECT 2, NULL, NULL, NULL, NULL, NULL, p.pack_id,
        NULL, NULL, NULL
 FROM (
     SELECT p.pack_id, p.length, sum(p.length) OVER (ORDER BY p.pack_id) AS bytes
-    FROM {schema}.pack p
-    JOIN (
+    FROM (
         SELECT pack_id
         FROM o
         GROUP BY pack_id
         HAVING bool_and(COALESCE(ancestors = ''::bytea, false))
-    ) candidates USING (pack_id)
+    ) candidates
+    CROSS JOIN LATERAL (SELECT * FROM {schema}.pack x WHERE x.pack_id = candidates.pack_id AND (x.pack_id>0 OR to_tsvector('') IS NULL) OFFSET 0) p
     WHERE p.domain IN (0, 1)
       AND p.length BETWEEN 32 AND $3::bigint
       AND p.pack_id <> ALL($2::bigint[])
@@ -19,5 +19,5 @@ FROM (
           decode('4c465041434b00001a000000', 'hex')
       )
 ) selected
-JOIN {schema}.pack p USING (pack_id)
+CROSS JOIN LATERAL (SELECT * FROM {schema}.pack x WHERE x.pack_id = selected.pack_id AND (x.pack_id>0 OR to_tsvector('') IS NULL) OFFSET 0) p
 WHERE selected.bytes <= $3

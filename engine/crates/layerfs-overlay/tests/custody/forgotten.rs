@@ -185,6 +185,37 @@ fn a_page_counts_the_cells_of_the_files_that_wait() {
     db.close().unwrap();
 }
 
+/// A file cut by more than a page may be forgotten before the rows the shrink
+/// hid are cleaned up. Its release fills the job's page: the files that wait
+/// behind it are queued, and no job drops more than a page.
+#[test]
+fn a_release_that_fills_the_page_queues_the_files_behind_it() {
+    let temp = Temp::new();
+    let (db, mount, source) = workspace(&temp, 196);
+    let size = 4 * RUN_BYTES;
+    let bytes = vec![7; size];
+    put(&db, source, plain(100, size as u64, 1), Some((0, bytes))).unwrap();
+    put(&db, source, plain(100, 5, 1), None).unwrap();
+    kernel_lookup_file(&db, mount, 100, 5);
+    unlink_with_lookup(&db, source, 100, 5);
+    for serial in 101..113 {
+        unlinked(&db, mount, source, serial, CELL_BYTES);
+    }
+    for serial in 100..113 {
+        assert_eq!(forget(&db, mount, serial), 0);
+    }
+    let stored = || db.resources().unwrap().counts.payload_bytes;
+    let (mut before, mut cursor) = (stored(), MaintenanceCursor::default());
+    while let Some(step) = db.maintain(cursor).unwrap() {
+        let now = stored();
+        assert!(before - now <= 65_536, "{} bytes in one job", before - now);
+        (before, cursor) = (now, step.cursor);
+    }
+    assert_eq!(left(&db), (0, 0, 0));
+    db.release_base_source(source).unwrap();
+    db.close().unwrap();
+}
+
 #[test]
 fn a_file_that_waits_cannot_be_looked_up_again() {
     let temp = Temp::new();

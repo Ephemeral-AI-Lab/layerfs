@@ -16,8 +16,8 @@
 //! The next call, a Commit on another Workspace, reopens; one fault is
 //! injected at server message `N` of that call's whole flight (the new
 //! connection's startup, every settle step, then the Commit's own
-//! messages), for every `N` (each test covers one half of the flight, to
-//! stay inside the 2-minute ceiling on a loaded host). After every step,
+//! messages); a run takes its turn of the `N` (`LAYERFS_TEST_TURN`), five
+//! runs every one. After every step,
 //! from an independent admin connection:
 //!
 //! * the call opened at most two connections, and reopened at most twice;
@@ -47,7 +47,7 @@ mod fault_proxy;
 mod testerwr;
 
 use adversary::{assert_linear, commit, verdict, write, Node, Verdict};
-use fault_proxy::Fault;
+use fault_proxy::{this_turn, Fault};
 use layerfs_history::{BranchId, CommitId, CommitOutcome};
 use layerfs_store_service::store::BoundWorkspace;
 use testerwr::*;
@@ -131,7 +131,7 @@ fn resolve_lost(
     record.id
 }
 
-fn sweep(tag: &str, fault: Fault, half: usize) {
+fn sweep(tag: &str, fault: Fault) {
     let Some(rig) = rig(tag) else {
         return;
     };
@@ -189,13 +189,8 @@ fn sweep(tag: &str, fault: Fault, half: usize) {
 
     let mut states = std::collections::BTreeMap::<String, u64>::new();
     let mut early = 0;
-    // One half of the flight per test, so each stays well inside the
-    // 2-minute ceiling on a loaded host.
-    let steps = match half {
-        0 => 0..n / 2,
-        _ => n / 2..n,
-    };
-    for step in steps.clone() {
+    let steps = this_turn(tag, 0..n);
+    for &step in &steps {
         let label = format!("{tag} step {step}");
         let (old, _, backend) = lose_commit_backend(&rig, &lost, lost_branch, &format!("/l{step}"));
         let head = rig.store.chain(commit_branch)[0].id;
@@ -337,21 +332,11 @@ fn sweep(tag: &str, fault: Fault, half: usize) {
 }
 
 #[test]
-fn a_drop_at_every_message_of_a_reopen_and_its_commit_first_half() {
-    sweep("wr_sweep_drop_a", Fault::Drop, 0);
+fn a_drop_at_every_message_of_a_reopen_and_its_commit() {
+    sweep("wr_sweep_drop", Fault::Drop);
 }
 
 #[test]
-fn a_drop_at_every_message_of_a_reopen_and_its_commit_second_half() {
-    sweep("wr_sweep_drop_b", Fault::Drop, 1);
-}
-
-#[test]
-fn a_kill_at_every_message_of_a_reopen_and_its_commit_first_half() {
-    sweep("wr_sweep_kill_a", Fault::HoldKill, 0);
-}
-
-#[test]
-fn a_kill_at_every_message_of_a_reopen_and_its_commit_second_half() {
-    sweep("wr_sweep_kill_b", Fault::HoldKill, 1);
+fn a_kill_at_every_message_of_a_reopen_and_its_commit() {
+    sweep("wr_sweep_kill", Fault::HoldKill);
 }

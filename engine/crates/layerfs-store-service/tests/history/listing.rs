@@ -89,6 +89,23 @@ fn branches_page_by_name_with_a_prefix_and_an_excluded_prefix() {
     // an excluded prefix in the middle of the names is jumped over
     let (rest, _) = branch_page(&fixture, vec![("excludePrefix", t("dsh."))]);
     assert_eq!(rest, ["main", "other"]);
+    // a page's rows are those each name alone answers, main's wherever its
+    // place is: between others, last, or alone in the page
+    for fields in [
+        vec![],
+        vec![("prefix", t("m"))],
+        vec![("prefix", t("main"))],
+        vec![("excludePrefix", t("o"))],
+        vec![("after", t("dsh.b")), ("limit", SdkValue::Int(3))],
+    ] {
+        let page = fixture.call("branch.list", fields.clone());
+        assert!(texts(&page, "branch").contains(&"main"), "{fields:?}");
+        for row in items(&page) {
+            let name = row.get_text("branch").unwrap();
+            let alone = fixture.call("branch.list", vec![("name", t(name))]);
+            assert_eq!(items(&alone), std::slice::from_ref(row), "{fields:?}");
+        }
+    }
     for limit in [0, 1001] {
         let refusal = refused(
             &fixture,

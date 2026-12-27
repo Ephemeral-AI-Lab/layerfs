@@ -1,7 +1,7 @@
 blank_issues_enabled: false
 contact_links:
   - name: How to file an issue
-    url: https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/skills/contribute-to-layerfs/references/issue.md
+    url: https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/skills/contribute-to-layerfs/contribute/issue.md
     about: Every issue follows contribute-to-layerfs; the triage check labels the ones that do not.
   - name: Maintainer planning (team access)
     url: https://github.com/Ephemeral-AI-Lab/layerfs-project/issues/new/choose

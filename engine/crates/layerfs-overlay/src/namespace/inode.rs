@@ -8,7 +8,7 @@ use crate::{
     OverlayResult, Publication, StatementKind, WorkspaceState,
 };
 
-fn kind(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<InodeKind> {
+pub(crate) fn kind(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<InodeKind> {
     match row.get::<_, i64>(column)? {
         1 => Ok(InodeKind::File),
         2 => Ok(InodeKind::Directory),

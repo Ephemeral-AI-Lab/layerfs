@@ -157,9 +157,15 @@ struct Fixture {
 }
 
 fn fixture(label: &str) -> Fixture {
+    fixture_with(label, |_| 0)
+}
+
+/// [`fixture`] over a project that also holds what `build` writes, which
+/// returns its entry count.
+fn fixture_with(label: &str, build: impl FnOnce(&std::path::Path) -> usize) -> Fixture {
     let sdk = support::Fixture::new(label, |source| {
         fs::write(source.join("seed.txt"), b"seed\n").unwrap();
-        1
+        1 + build(source)
     });
     sdk.fork(LANE);
     let config = sdk.host.config.clone();
@@ -464,6 +470,42 @@ fn a_commit_landing_before_the_lane_is_merged_in_the_lane() {
     fixture.sdk.cleanup();
 }
 
+/// The first Commits after a folder is hidden start from a head that still
+/// holds it, so the lane step takes the folder out of its base. The folder is
+/// one row more than the reference rows a tree update holds in memory.
+#[test]
+fn a_large_hidden_folder_leaves_the_lane_step_its_base() {
+    let files = layerfs_content::filesystem::FilesystemResources::default().maximum_pending_records;
+    let fixture = fixture_with("lane-merge-hidden", |source| {
+        fs::create_dir(source.join("big")).unwrap();
+        for file in 0..files - 1 {
+            fs::write(source.join(format!("big/f{file}")), format!("{file}\n")).unwrap();
+        }
+        files
+    });
+    let hide = vec![("path", SdkValue::text("/big"))];
+    fixture.sdk.call("project.hide_path", hide);
+    let token = mounted_write(&fixture, 88, "a.txt", b"a\n");
+    let before = fixture.store.save_counters().merge;
+    let held = commit_held(&fixture, token, || write(&fixture, "/b.txt", "b\n"));
+    assert!(published(&held.reply), "{:?}", held.reply);
+    let after = fixture.store.save_counters().merge;
+    assert_eq!(after.lane_steps - before.lane_steps, 1);
+    for (path, text) in [
+        ("/a.txt", "a\n"),
+        ("/b.txt", "b\n"),
+        ("/seed.txt", "seed\n"),
+    ] {
+        assert_eq!(read(&fixture, path).as_deref(), Some(text), "{path}");
+    }
+    assert_eq!(read(&fixture, "/big/f0"), None);
+    println!(
+        "LANE_MERGE hidden lane_hold_ms={:.1}",
+        fixture.last_hold().0
+    );
+    fixture.sdk.cleanup();
+}
+
 /// The lane's work follows what landed in between, not the Commit: a
 /// Workspace Commit of 1,000 files with one file landing before its lane
 /// holds the lane for about as many statements as a one-file Commit.
@@ -546,14 +588,16 @@ fn more_than_the_lane_bound_is_refused_and_counted() {
 
 /// #352 F-073: in the lane, a file's bytes are compared only up to the text
 /// bound, so the hold does not grow with a file's size. Worst case: the
-/// Workspace and the Commit that landed hold 64 MiB files of the same length
+/// Workspace and the Commit that landed hold 9 MiB files of the same length
 /// that differ only in their last bytes, and the base differs from both at
-/// the first byte. Above the bound the roots decide, as before F-073: a
+/// the first byte. 9 MiB is past the lane's 1 MiB and the merge's 8 MiB. Above
+/// the bound the roots decide, as before F-073: a
 /// conflict. The file holds NUL bytes, so since #1265 its first 8,000 bytes
 /// make it `binary`, and the lane does not refuse it.
 #[test]
 fn the_lane_does_not_compare_a_large_file_byte_by_byte() {
-    const LENGTH: usize = 64 * 1024 * 1024;
+    const LENGTH: usize = 9 * 1024 * 1024;
+    const { assert!(LENGTH as u64 > layerfs_content::compare::text::MAXIMUM_MERGE_TEXT_BYTES) };
     let fixture = fixture("lane-merge-large");
     let ours: Vec<u8> = (0..LENGTH).map(|n| (n % 251) as u8).collect();
     let mut base = ours.clone();

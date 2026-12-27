@@ -9,8 +9,8 @@
 //!   rolling the whole unit back; and stale owners.
 //! - **Flights.** A warm independent window is two round trips and one
 //!   transaction.
-//! - **Sweeps.** A drop or a kill at every server message of each unit kind
-//!   (prepared by the setup's unit) leaves it atomic: the rows are exactly as
+//! - **Sweeps.** A drop or a kill at every reply of each unit kind (prepared
+//!   by the setup's unit; [`steps`]) leaves it atomic: the rows are exactly as
 //!   before or exactly as the clean unit left them; a dropped reply is never
 //!   a success; a success matches the clean answer; never replayed.
 //!
@@ -27,7 +27,7 @@ use layerfs_storage::{
     StoragePolicy,
 };
 use std::time::{Duration, Instant};
-use support::pg::fault_proxy::{Fault, FaultProxy};
+use support::pg::fault_proxy::{assert_reached, flight, steps, this_turn, Fault, FaultProxy};
 use support::{pg, Temp};
 
 const BINDING: &[u8] = b"acquisition-units-818";
@@ -336,8 +336,16 @@ fn unit(port: &dyn Acquisition, owner: Owner, kind: usize) -> (&'static str, Str
     (name, format!("{:?}", port.put_entries(owner, &entries)))
 }
 
+/// Empties the working tables, as a new Store has them: the points of a sweep
+/// share one Store, and `before` shows that each starts from the same rows.
+fn clear(admin: &mut postgres::Client) {
+    admin
+        .batch_execute("TRUNCATE init_operation, init_entry, init_host_file RESTART IDENTITY")
+        .unwrap();
+}
+
 struct Sample {
-    seen: u64,
+    log: Vec<(usize, char)>,
     answer: String,
     before: Vec<String>,
     after: Vec<String>,
@@ -351,8 +359,8 @@ fn sample(
     damage: Option<(u64, Fault)>,
     clean: Option<&Sample>,
 ) -> Sample {
-    schema.drop_schema();
-    drop(schema.create(BINDING, CURSOR));
+    let mut admin = schema.admin();
+    clear(&mut admin);
     let writer = PostgresHandles::open_writable(
         &PostgresSelection::new(proxied_url, &schema.name),
         BINDING,
@@ -371,7 +379,6 @@ fn sample(
         ],
     )
     .unwrap();
-    let mut admin = schema.admin();
     let before = state(&mut admin);
     let connections = proxy.pids().len();
     let before_work = writer.diagnostics().unwrap();
@@ -394,6 +401,7 @@ fn sample(
             let fired = messages.fired.as_ref().expect("the armed fault fired");
             let clean = clean.unwrap();
             assert_eq!(fired.at, at);
+            assert_reached(&clean.log, &messages.log, at, name);
             if fault == Fault::HoldKill {
                 assert_eq!(fired.killed, Some(true), "the target backend died");
             }
@@ -423,13 +431,14 @@ fn sample(
             } else {
                 assert_eq!(after, before, "{name}: a refusal changed nothing: {at}");
             }
-            eprintln!("unit_fault {name} {fault:?} at {at} {answer}");
+            let stored = after != before;
+            eprintln!("unit_fault {name} {fault:?} at {at} {answer}, stored {stored}");
         }
     }
     drop(writer);
     let after = state(&mut admin);
     Sample {
-        seen: messages.seen,
+        log: messages.log,
         answer,
         before,
         after,
@@ -440,11 +449,16 @@ fn sweep(tag: &str, fault: Fault) {
     let Some(url) = pg::url() else { return };
     let (proxy, proxied_url) = FaultProxy::start(&url);
     let schema = pg::Schema::new(url, tag);
+    drop(schema.create(BINDING, CURSOR));
     for kind in 0..KINDS {
         let clean = sample(&schema, &proxy, &proxied_url, kind, None, None);
-        assert!(clean.seen > 0);
-        eprintln!("unit_clean {kind} messages {} {}", clean.seen, clean.answer);
-        for at in 0..clean.seen {
+        assert!(!clean.log.is_empty());
+        eprintln!(
+            "unit_clean {kind} messages {} {}",
+            flight(&clean.log),
+            clean.answer
+        );
+        for at in this_turn(tag, steps(&clean.log, fault)) {
             sample(
                 &schema,
                 &proxy,

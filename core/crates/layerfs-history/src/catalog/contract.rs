@@ -16,6 +16,7 @@
 //! - a refusal is explicit. Contention is [`HistoryError::Busy`], not a
 //!   semantic conflict and not a silent retry.
 
+use super::batch::{RecentBindings, RecordedBindings};
 use crate::error::HistoryResult;
 use crate::identity::{BranchId, CatalogId, CommitId, HistoryName, LayerId, LayerStackId, NodeId};
 use crate::records::{
@@ -23,7 +24,8 @@ use crate::records::{
     CommitHistoryRequest, CommitOutcome, CommitRecord, CommitRequest, ForkRequest, GcAuditAfter,
     GcAuditPage, GcBranchAuditPage, GcDeletion, GcIntent, GcReconcile, GcScopeKind,
     LayerHistoryRequest, LayerRecord, LayerStackRecord, Page, PageResult, PathRemovalOutcome,
-    PathRemovalRecord, PathRemovalRequest, Reservation, ReserveRequest, StackInitialization,
+    PathRemovalRecord, PathRemovalRequest, Publication, Relation, Reservation, ReserveRequest,
+    StackInitialization,
 };
 /// Checked inputs that establish one catalog binding.
 #[derive(Clone, Eq, PartialEq)]
@@ -188,45 +190,6 @@ pub struct ChainRow {
     pub serial: u64,
 }
 
-/// [`HistoryCatalog::first_parent_window`]'s default: from `head`, each
-/// Commit's record and then its serial, then its first parent, until
-/// `count` rows, a Commit without a row, or a Commit whose parent is its
-/// base Layer. A row that fails ends the window with its error, so a caller
-/// meets the failure only on reaching that row (#818 H4).
-pub fn first_parent_window_serial<C: HistoryCatalog + ?Sized>(
-    catalog: &C,
-    head: CommitId,
-    count: usize,
-) -> HistoryResult<Vec<HistoryResult<ChainRow>>> {
-    let mut rows = Vec::new();
-    let mut next = Some(head);
-    while let Some(id) = next.filter(|_| rows.len() < count) {
-        let row = catalog.commit(id).and_then(|record| {
-            let Some(record) = record else {
-                return Ok(None);
-            };
-            let serial = match catalog.node_history_serial(NodeId::Commit(id)) {
-                Ok(serial) => serial.unwrap_or(0),
-                Err(crate::error::HistoryError::Unsupported(_)) => 0,
-                Err(error) => return Err(error),
-            };
-            Ok(Some(ChainRow { record, serial }))
-        });
-        match row {
-            Ok(None) => break,
-            Ok(Some(row)) => {
-                next = row.record.parent;
-                rows.push(Ok(row));
-            }
-            Err(error) => {
-                rows.push(Err(error));
-                break;
-            }
-        }
-    }
-    Ok(rows)
-}
-
 /// What a mount's registration read beside its intent
 /// ([`HistoryCatalog::gc_register_mount`]).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -352,13 +315,27 @@ pub trait HistoryCatalog: Send + Sync {
     /// base Layer or has no row. Each row is its own result: a row that
     /// fails ends the window, and an error is the caller's only where its
     /// walk reaches that row. A provider answers in one statement; this
-    /// default is [`first_parent_window_serial`] (#818 H4).
+    /// default is [`super::first_parent_window_serial`] (#818 H4).
     fn first_parent_window(
         &self,
         head: CommitId,
         count: usize,
     ) -> HistoryResult<Vec<HistoryResult<ChainRow>>> {
-        first_parent_window_serial(self, head, count)
+        super::batch::first_parent_window_serial(self, head, count)
+    }
+
+    /// Up to `count` publications of main, newest first, from the Layer
+    /// `head` along parents, each with what a list shows beside its record.
+    /// Each row is its own result, as in [`Self::first_parent_window`]. A
+    /// provider answers in one statement; this default answers none, and the
+    /// caller reads the Layers one by one.
+    fn publications(
+        &self,
+        head: LayerId,
+        count: usize,
+    ) -> HistoryResult<Vec<HistoryResult<Publication>>> {
+        let _ = (head, count);
+        Ok(Vec::new())
     }
 
     /// [`Self::branch_snapshot`] with the name of the Branch's stack. A
@@ -457,6 +434,11 @@ pub trait HistoryCatalog: Send + Sync {
     /// True when `ancestor` equals `descendant` or is reachable from it over
     /// the same edges as [`HistoryCatalog::merge_base`].
     fn is_ancestor(&self, ancestor: NodeId, descendant: NodeId) -> HistoryResult<bool>;
+
+    /// How `left` and `right` stand to each other, as [`Relation::of`] says.
+    fn relation(&self, left: NodeId, right: NodeId) -> HistoryResult<Relation> {
+        Relation::of(self, left, right)
+    }
 
     /// The Layers a publication overwrote, newest first: up to `limit` of
     /// them after skipping `position`. Each page is one bounded read,
@@ -944,11 +926,18 @@ pub trait HistoryCatalog: Send + Sync {
 
     /// Every recorded binding of each inode serial in `children`, batched into
     /// one group-block lookup when the backend supports array queries (#274 WS3C).
-    fn bindings_of_many(
+    fn bindings_of_many(&self, children: &[u64]) -> HistoryResult<RecordedBindings> {
+        super::batch::bindings_one_by_one(self, children)
+    }
+
+    /// The next part of these bindings, the newest first, for an inode set
+    /// that may only shrink from part to part.
+    fn recent_bindings(
         &self,
         children: &[u64],
-    ) -> HistoryResult<std::collections::BTreeMap<u64, Vec<crate::records::BindingHint>>> {
-        super::batch::bindings_one_by_one(self, children)
+        read: &mut RecentBindings,
+    ) -> HistoryResult<RecordedBindings> {
+        super::batch::bindings_at_once(self, children, read)
     }
 
     /// Tree roots of `nodes` in one batched lookup per node kind when the

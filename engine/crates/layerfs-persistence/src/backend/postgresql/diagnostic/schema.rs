@@ -251,7 +251,7 @@ pub(super) fn row(session: &Session) -> Result<(SimpleQueryRow, bool), BackendEr
         session.settings.schema,
         projection()
     );
-    let mut groups = session.simple(&sql, true)?;
+    let mut groups = session.simple(&sql, true, Default::default())?;
     if groups.len() != 4 {
         return Err(BackendError::Integrity);
     }

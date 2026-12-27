@@ -1,10 +1,11 @@
 //! One PostgreSQL connection per session, with TLS and counted work.
 use super::{
+    first::Ahead,
     profile::Settings,
     rows,
     tls::{self, Tls},
 };
-use crate::backend::postgresql::server::status::PostgresStatusError;
+use crate::backend::postgresql::{history::mount, server::status::PostgresStatusError};
 use crate::backend::{admission::Admission, error::BackendError};
 use crate::{PostgresSelection, SqlWork};
 use layerfs_storage::StoragePolicy;
@@ -29,7 +30,7 @@ const STATEMENT_CACHE: usize = 256;
 
 pub(crate) struct State {
     pub(crate) client: super::driver::Driver,
-    statements: HashMap<String, Statement>,
+    pub(super) statements: HashMap<String, Statement>,
     pub(crate) quarantined: bool,
     pub(crate) work: SqlWork,
     /// The backend of the current connection as the open's check (or a
@@ -456,15 +457,17 @@ pub(crate) struct Session {
     /// top-level call (`Session::reopen`); the Store service enables it on
     /// its writer and readers.
     pub(crate) reopens: AtomicBool,
-    /// Whether the mount admission peer's mount statements were prepared
-    /// (`prepare_mount_writes`), so a reopen prepares them again.
+    /// Set on the mount admission peer: the check of its open prepared what a
+    /// mount and an owner release send (`mount::writer_texts`), and a reopen
+    /// prepares it again.
     pub(crate) mount_writes: AtomicBool,
-    /// Whether the writer's Commit head read was prepared
+    /// Set on a daemon's writer once it prepared what its Commits send
     /// (`prepare_mount_writes`, `mount::commit_texts`), so a reopen prepares
     /// it again.
     pub(crate) commit_reads: AtomicBool,
-    /// Whether the writer's create statements were prepared
-    /// (`prepare_sdk_writes`, #818 W4), so a reopen prepares them again.
+    /// Set on a writer once its first file-changing call prepared what such a
+    /// call sends (`prepare_sdk_writes`, `mount::change_texts`, #818 W4), so a
+    /// reopen prepares it again.
     pub(crate) sdk_writes: AtomicBool,
     /// Mount intents whose admission ended with an unknown outcome: the
     /// next reopen deletes each one's row once, by its op id.
@@ -658,15 +661,16 @@ impl Session {
     /// the session serves anything; a failure leaves the session unusable
     /// (it is dropped), so nothing here rolls back. Counted as one statement,
     /// as a script is (`Transaction::batch`); `transaction` says whether it
-    /// was one.
+    /// was one. `ahead` goes in the same message.
     pub(crate) fn simple(
         &self,
         sql: &str,
         transaction: bool,
+        ahead: Ahead,
     ) -> Result<Vec<Vec<SimpleQueryRow>>, BackendError> {
         let start = Instant::now();
         let mut state = self.state.lock().map_err(|_| BackendError::Unknown)?;
-        let result = state.client.simple_query(sql);
+        let result = state.opening(sql, ahead, &self.settings.read_begin());
         let elapsed = start.elapsed().as_nanos() as u64;
         let work = &mut state.work;
         work.statements += 1;
@@ -744,7 +748,7 @@ impl Session {
         let sql = format!(
             "SELECT pg_backend_pid()::bigint, set_config('layerfs.session_probe','{nonce}',false)"
         );
-        let groups = self.simple(&sql, false)?;
+        let groups = self.simple(&sql, false, Ahead::default())?;
         let opened_pid: i64 = groups
             .first()
             .and_then(|rows| rows.first())
@@ -833,6 +837,8 @@ impl Session {
             return Ok(peer);
         }
         let opened = self.open_peer(true)?;
+        // A reopened admission session prepares its texts again.
+        opened.mount_writes.store(true, Ordering::SeqCst);
         let mut guard = self
             .admission_peer
             .lock()
@@ -854,8 +860,9 @@ impl Session {
     }
 
     /// One new writable peer: its connection and its backend read. Only the
-    /// mount peer takes a pending pooler probe (`pooler_probe`).
-    pub(super) fn open_peer(&self, pooler_probe: bool) -> Result<Arc<Session>, BackendError> {
+    /// one that `mounts` takes a pending pooler probe, and prepares what a
+    /// mount and its release send, both in the message of that read.
+    pub(super) fn open_peer(&self, mounts: bool) -> Result<Arc<Session>, BackendError> {
         let started = Instant::now();
         let client = self.connector.connect_ordinary()?;
         let connect_ns = started.elapsed().as_nanos() as u64;
@@ -902,7 +909,11 @@ impl Session {
             publication_reaper: AtomicBool::new(false),
             closed: Arc::new(AtomicBool::new(false)),
         });
-        let probe = match pooler_probe {
+        let ahead = match mounts {
+            true => Ahead::prepares(mount::writer_texts(&self.settings.schema)?),
+            false => Ahead::default(),
+        };
+        let probe = match mounts {
             true => self
                 .pending_pooler_probe
                 .lock()
@@ -918,6 +929,7 @@ impl Session {
             let checked = peer.read_backend_checked(
                 &mut state,
                 probe.as_ref().map(|(pid, nonce)| (*pid, nonce.as_str())),
+                ahead,
             );
             if let Err(err) = checked {
                 if let Some(p) = probe {
