@@ -286,6 +286,9 @@ pub fn mount_intent(
     .authorized(authority)
 }
 
+/// How a Workspace's close releases its intent.
+pub(crate) type Release = fn(&dyn HistoryCatalog, &[u8; 16]) -> HistoryResult<()>;
+
 /// Releases one intent. When the Store refuses the delete, the owner has gone
 /// (a failed unmount or a lost bind): the row is marked uncertain instead of
 /// staying `live`, so a later call reports `Unresolved` and the owning call
@@ -307,10 +310,13 @@ pub fn release_or_mark(
 
 /// Deletes the row of a call that is over. When PostgreSQL did not answer,
 /// one more try deletes it once the lost backend is proven gone; the error is
-/// returned all the same. If that fails too, the row usually stays live. A
-/// row whose delete is refused is marked uncertain, so a later call reports
-/// `Unresolved` instead of a permanent `Busy`.
-fn release_or_give_up(catalog: &dyn HistoryCatalog, op_id: &[u8; 16]) -> HistoryResult<()> {
+/// returned all the same. If that fails too, or the delete is refused, the
+/// row is marked uncertain, so a later call reports `Unresolved` instead of a
+/// permanent `Busy`. It stays live where the mark cannot be sent either.
+pub(crate) fn release_or_give_up(
+    catalog: &dyn HistoryCatalog,
+    op_id: &[u8; 16],
+) -> HistoryResult<()> {
     let released = catalog.gc_release(op_id);
     if let Err(error) = &released {
         if !error.unknown() || catalog.gc_release_lost(op_id).is_err() {
