@@ -61,8 +61,10 @@ On `lima`, `mount`, `commit`, `unmount` and `status` go from the caller
 straight to the Sandbox's daemon; `exec` and `cancel` go through the
 machine's worker. On `docker` every call goes through its worker. A call
 routed to a machine that is not ready is refused `Unavailable` with
-`fix: layerfs machine start <machine>` (a worker of another build too:
-that start replaces it and keeps its Sandboxes); no other call starts a
+`fix: layerfs machine start <machine>`. One routed to a worker of another
+build is refused `Unavailable` with no `fix`: its message names
+`layerfs machine start <machine>` with the CLI meant, which replaces the
+worker and closes the Sandboxes on the machine. No other call starts a
 machine.
 
 ### workspace.list
