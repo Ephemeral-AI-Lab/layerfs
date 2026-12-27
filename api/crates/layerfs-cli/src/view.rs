@@ -4,7 +4,7 @@
 //! page or window as the command line that reads it. Every other answer
 //! takes [`crate::output::readable`].
 use crate::output;
-use layerfs_api::Call;
+use layerfs_api::{Call, Kind};
 use layerfs_protocol::sdk::SdkValue;
 use std::io::{self, Write};
 
@@ -189,12 +189,12 @@ fn again(call: &Call, words: &[String], drop: &[&str], add: &[String]) -> String
         call.family.to_owned(),
         call.call.replace('_', "-"),
     ];
-    let (mut skip, mut literal, mut rest) = (false, false, false);
-    for word in words {
+    let (mut skip, mut expect_value, mut literal, mut rest) = (false, false, false, false);
+    for (idx, word) in words.iter().enumerate() {
         if std::mem::take(&mut skip) {
             continue;
         }
-        if rest || std::mem::take(&mut literal) {
+        if std::mem::take(&mut expect_value) || rest || std::mem::take(&mut literal) {
             line.push(quote(word));
         } else if word == "--" {
             rest = call.family != "file";
@@ -207,12 +207,63 @@ fn again(call: &Call, words: &[String], drop: &[&str], add: &[String]) -> String
             skip = true;
         } else if !word.split_once('=').is_some_and(|(word, _)| named(word)) {
             line.push(quote(word));
+            if takes_value(call, word, words.get(idx + 1).map(String::as_str)) {
+                expect_value = true;
+            }
         }
     }
     if !rest {
         line.extend_from_slice(add);
     }
     line.join(" ")
+}
+
+/// Whether an option `word` without an inline `=` consumes the next word as
+/// its value, matching [`crate::parse`].
+fn takes_value(call: &Call, word: &str, next: Option<&str>) -> bool {
+    if word.starts_with("--") && word.contains('=') {
+        return false;
+    }
+    if call.family == "file" && call.call == "grep" && matches!(word, "-A" | "-B" | "-C") {
+        return true;
+    }
+    match word {
+        "--caller" | "--with" | "--scope" | "--scope-branch" | "--scope-project" | "-m" => {
+            return true;
+        }
+        "--fail-on" if crate::parse::is_doctor(call) => return true,
+        "--from"
+            if call
+                .args
+                .iter()
+                .any(|a| matches!(a.kind, Kind::Content | Kind::Json)) =>
+        {
+            return true;
+        }
+        "--patch" if call.family == "file" && call.call == "apply" => {
+            return next.is_some_and(|w| w == "-" || !w.starts_with('-'));
+        }
+        "-h" | "--help" | "--text" | "--json" | "--detail" | "--progress" => return false,
+        _ => {}
+    }
+    if call.options.iter().any(|a| a.shell == Some(word)) {
+        return false;
+    }
+    let Some(name) = word.strip_prefix("--") else {
+        return false;
+    };
+    let name = name.replace('-', "_");
+    if let Some(base) = name.strip_suffix("_from") {
+        if matches!(call.arg(base), Some(a) if a.optional && a.kind == Kind::Text) {
+            return true;
+        }
+    }
+    call.options
+        .iter()
+        .find(|a| a.name == name)
+        .is_some_and(|a| {
+            a.shell.is_none() && !matches!(a.kind, Kind::Bool | Kind::Content | Kind::Function)
+        })
 }
 
 /// `word` as one shell word: as it is when it is plain, else in single

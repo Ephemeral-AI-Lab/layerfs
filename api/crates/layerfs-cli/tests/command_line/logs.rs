@@ -385,6 +385,79 @@ fn the_cli_reads_a_sandbox_s_files_and_logs_no_line() {
     );
     assert_eq!(err, more);
     assert_eq!(readable(&[&a]), ("alpha\n".into(), "".into()));
+    // an option's value that looks like `--` or a replaced option name stays
+    // its value rather than ending options or dropping the next word (#1645 B1)
+    let run_more = |err: &str| {
+        let rest = err
+            .trim_end()
+            .strip_prefix("more: layerfs ")
+            .unwrap_or_else(|| panic!("missing more line: {err:?}"));
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(format!("{} {rest}", quote(common::LAYERFS)))
+            .env("LAYERFS_ROOT", crate::root::root_of(&home))
+            .env_remove("LAYERFS_LOGS")
+            .env_remove("LAYERFS_LOGS_TAG")
+            .stdin(std::process::Stdio::null());
+        let out = run(&mut command);
+        (out.status.code(), text(&out.stdout), text(&out.stderr))
+    };
+    let (_, err) = readable(&[&home_path, "--limit", "2", "--caller", "--"]);
+    let prefix = format!(
+        "more: layerfs sandbox files s1 {} --limit 2 --caller -- --cursor ",
+        quote(&home_path)
+    );
+    assert!(err.starts_with(&prefix), "{err:?}");
+    let (code, page2, err2) = run_more(&err);
+    assert_eq!((code, err2.as_str()), (Some(0), ""), "{page2}");
+    assert!(page2.contains(&name("src")), "{page2}");
+    for (words, expected_first, expected_next, len) in [
+        (
+            &[big.as_str(), "--byte-length", "100", "--caller", "--"][..],
+            format!(
+                "more: layerfs sandbox files s1 {} --byte-length 100 --caller -- --byte-offset 100\n",
+                quote(&big)
+            ),
+            format!(
+                "more: layerfs sandbox files s1 {} --byte-length 100 --caller -- --byte-offset 200\n",
+                quote(&big)
+            ),
+            100usize,
+        ),
+        (
+            &[big.as_str(), "--byte-length", "100", "--caller", "--byte_offset"][..],
+            format!(
+                "more: layerfs sandbox files s1 {} --byte-length 100 --caller --byte_offset --byte-offset 100\n",
+                quote(&big)
+            ),
+            format!(
+                "more: layerfs sandbox files s1 {} --byte-length 100 --caller --byte_offset --byte-offset 200\n",
+                quote(&big)
+            ),
+            100usize,
+        ),
+        (
+            &[big.as_str(), "--caller", "--byte_offset", "--byte-length", "50"][..],
+            format!(
+                "more: layerfs sandbox files s1 {} --caller --byte_offset --byte-length 50 --byte-offset 50\n",
+                quote(&big)
+            ),
+            format!(
+                "more: layerfs sandbox files s1 {} --caller --byte_offset --byte-length 50 --byte-offset 100\n",
+                quote(&big)
+            ),
+            50usize,
+        ),
+    ] {
+        let (out, err) = readable(words);
+        assert_eq!(out.len(), len, "{words:?}");
+        assert_eq!(err, expected_first, "{words:?}");
+        let (code, next_out, next_err) = run_more(&err);
+        assert_eq!(code, Some(0), "{words:?}: {next_err}");
+        assert_eq!(next_out.len(), len, "{words:?}");
+        assert_eq!(next_err, expected_next, "{words:?}");
+    }
 
     // refusals are JSON on stderr, exit 125
     let log = folder.join("daemon.log").display().to_string();
