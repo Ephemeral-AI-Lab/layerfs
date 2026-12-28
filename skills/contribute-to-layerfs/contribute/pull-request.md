@@ -46,8 +46,8 @@ was merged in, is the **final checks**: the evidence lists every
 What the final checks run is the evidence your tier asks for
 ([review policy](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/policy/code-review.md#evidence-the-author-reports)),
 nothing more: formatting, the product boundary guard, the tests of a changed
-tool, and for a Rust change the Linux mount proof (write
-`NOT_RUN` with the reason if you cannot run it). For a Rust change it is also the repository's one build shape
+tool, and the Linux mount proof: always at P0 to P2, at P3 when Rust changed
+(write `NOT_RUN` with the reason if you cannot run it). For a Rust change it is also the repository's one build shape
 over the warm build of `main`
 ([Rust example](../../develop-in-layerfs/examples/rust-layerfs.md#a-task)):
 the clippy line on the whole workspace, never narrowed, then

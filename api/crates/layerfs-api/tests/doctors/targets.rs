@@ -240,9 +240,24 @@ fn a_silent_server_fails_its_connection_within_the_handshake_limit() {
     init(&home);
     let url = format!("postgresql://127.0.0.1:{port}/layerfs_db?sslmode=disable");
     postgresql_store(&home, "silent", &url);
-    let started = Instant::now();
-    let report = long(&home, "store.doctor", &[("store", t("silent"))]);
-    let took = started.elapsed();
+    // both reads wait out the limit, side by side
+    let (report, took, live, live_took) = std::thread::scope(|scope| {
+        let live = scope.spawn(|| {
+            let started = Instant::now();
+            let with = SdkValue::List(vec![t("live")]);
+            let live = long(
+                &home,
+                "store.get",
+                &[("store", t("silent")), ("with", with)],
+            );
+            (live, started.elapsed())
+        });
+        let started = Instant::now();
+        let report = long(&home, "store.doctor", &[("store", t("silent"))]);
+        let took = started.elapsed();
+        let (live, live_took) = live.join().unwrap();
+        (report, took, live, live_took)
+    });
     assert!(took < Duration::from_secs(9), "{took:?}");
     check_root("store.doctor", &report, "store:silent");
     assert_eq!(status(&report), "not_checked", "{report:?}");
@@ -253,17 +268,7 @@ fn a_silent_server_fails_its_connection_within_the_handshake_limit() {
     for project in list(&report, "projects") {
         assert_eq!(status(project), "not_checked", "{project:?}");
     }
-    let started = Instant::now();
-    let live = long(
-        &home,
-        "store.get",
-        &[
-            ("store", t("silent")),
-            ("with", SdkValue::List(vec![t("live")])),
-        ],
-    );
-    let took = started.elapsed();
-    assert!(took < Duration::from_secs(9), "{took:?}");
+    assert!(live_took < Duration::from_secs(9), "{live_took:?}");
     assert_eq!(live.get_text("state"), Some("broken"), "{live:?}");
     assert_eq!(live.get_text("reason"), Some("unreachable"), "{live:?}");
     let _ = std::fs::remove_dir_all(home);

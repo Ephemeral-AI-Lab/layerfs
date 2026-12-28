@@ -569,7 +569,9 @@ pub fn list(home: &Path, request: &ListRequest) -> Outcome {
         fields.extend(filters.by.map(|by| ("by".to_owned(), SdkValue::text(by))));
         let args = SdkValue::Map(fields);
         let answer = match executor::on_machine_read(home, &machine) {
-            Ok(Executor::Worker(mut worker)) => worker.read_observed(OP, args, executor::READ),
+            Ok(Executor::Worker(mut worker)) => {
+                worker.read_observed(OP, args, executor::read_budget())
+            }
             Ok(Executor::Local) => Err(executor::ReadFailure::route(refused(
                 "Failed",
                 "the machine runs here",

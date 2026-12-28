@@ -168,7 +168,8 @@ fn holds(handles: &layerfs_persistence::PostgresHandles, project: &str) -> Resul
 /// records another binding, `Ok(false)` when it holds no such project. A
 /// refusal says why no session was had. It asks on a session of its own,
 /// answered within the URL's dial limit
-/// and `READER_CHECK_TIMEOUT` (5 s) more, and closed with the answer. The
+/// and `READER_CHECK_TIMEOUT` (5 s; `LAYERFS_TEST_LOGIN_CHECK_MS`, hidden and
+/// for tests only, shortens it) more, and closed with the answer. The
 /// driver bounds only the dial, so a server that takes the login and then
 /// answers nothing would otherwise hold the caller, and the lock it holds,
 /// for good: here its connection closes at the limit, which ends the wait.
@@ -180,7 +181,10 @@ pub fn reach_in_time(
     project: &str,
 ) -> Result<std::result::Result<bool, OtherStore>> {
     let limit = layerfs_persistence::postgresql_dial_limit(postgresql.url()?)
-        + layerfs_persistence::READER_CHECK_TIMEOUT;
+        + layerfs_machine::test_wait(
+            "LAYERFS_TEST_LOGIN_CHECK_MS",
+            layerfs_persistence::READER_CHECK_TIMEOUT,
+        );
     let asked = std::time::Instant::now();
     let reached = match held::open(record, postgresql, Some(limit)) {
         Ok(Some(handles)) => holds(&handles, project).map(Ok),

@@ -616,7 +616,7 @@ fn an_unmount_whose_reopen_is_refused_leaves_no_live_mount_behind() {
 /// keeps its keys; another Branch can still be removed.
 #[test]
 fn a_lost_unmount_reply_is_exactly_the_documented_limit() {
-    let Some(rig) = rig("wr_unmount_lost") else {
+    let Some(rig) = rig_with("wr_unmount_lost", WAITED_OUT_MS) else {
         return;
     };
     let (a, b, c, d) = (

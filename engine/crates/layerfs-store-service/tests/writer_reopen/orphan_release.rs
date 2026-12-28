@@ -102,7 +102,7 @@ fn an_orphan_whose_release_was_never_executed_is_still_released() {
 /// `Busy`, so the lock never holds the session quarantined.
 #[test]
 fn an_orphan_delete_refused_by_lock_timeout_does_not_fail_the_reopen() {
-    let Some(rig) = rig("wr_orphan_busy") else {
+    let Some(rig) = rig_with("wr_orphan_busy", WAITED_OUT_MS) else {
         return;
     };
     let twin = rig.store.fork("twin");

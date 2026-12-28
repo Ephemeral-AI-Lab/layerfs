@@ -23,6 +23,9 @@ use std::time::Duration;
 pub const SEED: &[(&str, &[u8])] = &[("/seed", b"seed\n")];
 /// The lane wait (and the lost-backend termination bound) of the service.
 pub const LOCK_TIMEOUT_MS: u32 = 5_000;
+/// The same for a test that waits it out.
+#[allow(dead_code)]
+pub const WAITED_OUT_MS: u32 = 2_000;
 
 /// A TCP gate in front of the fault proxy: counts every connection attempt
 /// and, while refusing, closes each one at once.
@@ -100,12 +103,17 @@ pub struct Rig {
 }
 
 pub fn rig(label: &str) -> Option<Rig> {
+    rig_with(label, LOCK_TIMEOUT_MS)
+}
+
+/// [`rig`], its service with this `lock_timeout`.
+pub fn rig_with(label: &str, lock_timeout_ms: u32) -> Option<Rig> {
     let store = TestStore::postgres(label, SEED)?;
     let (url, _) = store.postgres.clone().unwrap();
     let (proxy, _) = FaultProxy::start(&url);
     let gate = FrontGate::start(proxy.port);
     let (gated, _) = proxied_url(&url, gate.port);
-    let selection = store.with_lock_timeout(&store.selection_via(&gated), LOCK_TIMEOUT_MS);
+    let selection = store.with_lock_timeout(&store.selection_via(&gated), lock_timeout_ms);
     let service = Service::open(&store, selection);
     let writer = rig_writer(&proxy);
     Some(Rig {

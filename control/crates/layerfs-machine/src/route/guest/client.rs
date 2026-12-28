@@ -63,12 +63,20 @@ impl Read for Until<'_> {
 }
 
 /// How long the caller waits for the worker to answer its secret.
+/// `LAYERFS_TEST_WORKER_HELLO_MS` (hidden, for tests only) shortens it, to
+/// 1 s at least: a start replaces a worker that does not answer in time.
 pub const HELLO_WAIT: Duration = Duration::from_secs(10);
 
 /// How long a ping waits for its answer. Other operations wait for theirs
 /// as long as they run (a command, a move): the worker has answered the
-/// secret by then, so it is serving.
+/// secret by then, so it is serving. `LAYERFS_TEST_WORKER_PING_MS` (hidden,
+/// for tests only) shortens it.
 pub const PING_WAIT: Duration = Duration::from_secs(10);
+
+/// [`HELLO_WAIT`], or what a test shortens it to.
+fn hello_wait() -> Duration {
+    crate::test_wait("LAYERFS_TEST_WORKER_HELLO_MS", HELLO_WAIT).max(Duration::from_secs(1))
+}
 
 /// Runs one host operation `op` in the worker. Events the worker sends
 /// (progress, command output) go to `events`. A request too large is
@@ -136,7 +144,7 @@ pub fn send(
     layerfs_home::log::trace::step("route");
     let waits = Waits {
         connect: CONNECT,
-        hello: HELLO_WAIT,
+        hello: hello_wait(),
         read: answer_within,
         answer: None,
     };
@@ -297,7 +305,7 @@ fn greet(
 /// closes with no request. `Unavailable` when it does not answer, its
 /// refusal (`Denied`) when it refuses the secret.
 pub fn hello(endpoint: &Endpoint) -> Result<Hello, SdkRefusal> {
-    hello_within(endpoint, HELLO_WAIT)
+    hello_within(endpoint, hello_wait())
 }
 
 /// [`hello`], its answer waited for at most `wait`: what a live read asks,
@@ -400,7 +408,7 @@ pub fn ping(endpoint: &Endpoint) -> Outcome {
         "worker.ping",
         &request,
         &mut |_| Ok(()),
-        Some(PING_WAIT),
+        Some(crate::test_wait("LAYERFS_TEST_WORKER_PING_MS", PING_WAIT)),
     )
     .unwrap_or_else(|Unreached(refusal)| Err(refusal))
 }
