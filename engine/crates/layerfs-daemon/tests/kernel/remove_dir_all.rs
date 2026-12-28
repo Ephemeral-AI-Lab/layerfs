@@ -149,6 +149,8 @@ fn brief(value: &impl Debug, max: usize) -> String {
 
 #[test]
 fn concurrent_remove_dir_all_of_a_hardlink_tree_keeps_the_mount_serving() {
+    // Reclaim by a test beside this one slows the import past its deadline.
+    let _kept = crate::reclaim::kept();
     let fixture = installed::Fixture::built("remove-dir-all", |source| {
         pnpm_tree(source);
         crate::model::Model::host(source).1

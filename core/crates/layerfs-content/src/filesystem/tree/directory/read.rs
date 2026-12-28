@@ -432,13 +432,13 @@ fn visit_after_bytes_ahead(
 ) -> ContentResult<()> {
     type Page = (ObjectId, Option<(u8, PathName)>);
     let leaf = |page: &Page| matches!(page, (_, Some((0, _))));
-    let can_ahead = reader.decoded_pages().is_some() && reader.reads_each_at_once();
+    let can_ahead = reader.decoded_pages().is_some() && reader.batches_read_ahead();
     let mut waiting: Vec<Page> = vec![(root.0, None)];
-    let mut failed: Vec<(ObjectId, ContentError)> = Vec::new();
+    let mut failed: Vec<(ObjectId, crate::object::DeferredError)> = Vec::new();
     while let Some((id, expected)) = waiting.pop() {
         let decoded = if matches!(expected, Some((0, _))) {
             if let Some(pos) = failed.iter().position(|(failed_id, _)| *failed_id == id) {
-                return Err(failed.swap_remove(pos).1);
+                return Err((failed.swap_remove(pos).1)());
             }
             if let Some(cached) = decoded::cached_page(reader, id, Role::Directory)? {
                 work.read_waves = work.read_waves.saturating_add(1);

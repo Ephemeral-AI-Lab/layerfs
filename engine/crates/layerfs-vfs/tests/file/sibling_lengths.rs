@@ -25,6 +25,14 @@ struct Counting {
     demands: Mutex<Vec<usize>>,
 }
 impl FileLengths for Counting {
+    fn sibling_lengths(
+        &self,
+        ids: &[ObjectId],
+        requested: ObjectId,
+    ) -> WorkspaceResult<Vec<Option<u64>>> {
+        self.demands.lock().unwrap().push(ids.len());
+        self.store.sibling_lengths(ids, requested)
+    }
     fn file_length(&self, id: ObjectId) -> WorkspaceResult<u64> {
         self.demands.lock().unwrap().push(1);
         self.store.file_length(id)
@@ -186,11 +194,15 @@ fn a_length_that_fails_fails_its_own_stat_and_no_other() {
     let root = base.inode(4).unwrap().value.content_root;
     store.lengths.lock().unwrap().remove(&root);
     stat(&base, 3).unwrap();
-    // The common demand, then the file's own.
+    // The grouped demand returns the healthy file without a second point read.
     let demands = lengths.demands.lock().unwrap().clone();
-    assert!(demands.len() == 2 && demands[1] == 1, "{demands:?}");
+    assert_eq!(demands.len(), 1, "{demands:?}");
+    assert!(demands[0] > 1);
+
     assert!(stat(&base, 4).is_err());
+    assert_eq!(lengths.demands.lock().unwrap().len(), 2);
     stat(&base, 5).unwrap();
+    assert_eq!(lengths.demands.lock().unwrap().len(), 2);
 }
 
 /// The memo of inode values keeps a file's length apart from the cache.

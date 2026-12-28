@@ -136,7 +136,7 @@ fn an_untouched_path_is_read_without_a_statement_and_has_parity() {
     assert_eq!(db.profile().cache_size, -4096);
 
     db.open_workspace([7; 32]).unwrap();
-    let mount = db.create_kernel_mount(1).unwrap();
+    let mount = db.create_kernel_mount_named(1, false).unwrap();
     let source = db.acquire_base_source(1).unwrap();
 
     // The hook detects autocommit writes as well as writes inside a job.
@@ -269,7 +269,8 @@ fn an_untouched_path_is_read_without_a_statement_and_has_parity() {
     );
     fail(&db, capture);
 
-    db.close_file(open_file).unwrap();
+    db.kernel_close_file(mount, open_file.serial(), open_file.owner_id())
+        .unwrap();
     db.close_kernel_directory(mount, 1, dir.owner_id()).unwrap();
     db.kernel_forget(mount, 2, 1).unwrap();
     db.release_base_source(source).unwrap();
@@ -291,7 +292,7 @@ fn rolled_back_first_write_restores_empty_overlay_hint() {
     )
     .unwrap();
     db.open_workspace([9; 32]).unwrap();
-    let mount = db.create_kernel_mount(1).unwrap();
+    let mount = db.create_kernel_mount_named(1, false).unwrap();
     let source = db.acquire_base_source(1).unwrap();
     let dir_obs = db.opendir_kernel_visit(mount, 100, 1, |_, _| {
         Ok(KernelDecision::Finished {
@@ -569,7 +570,7 @@ fn a_listing_shows_its_local_names_alone_and_beside_other_generations() {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([8; 32]).unwrap();
-    let mount = db.create_kernel_mount(1).unwrap();
+    let mount = db.create_kernel_mount_named(1, false).unwrap();
     let shows = |serials: &[u64], bound: u64| {
         let names = serials
             .iter()

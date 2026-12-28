@@ -1,10 +1,13 @@
 //! The upgrade's public types.
+use std::ops::RangeInclusive;
 use std::sync::atomic::AtomicBool;
 
 /// The SQLite format this build writes.
 pub const SQLITE_LATEST: i64 = 5;
 /// The PostgreSQL format this build writes.
 pub const POSTGRESQL_LATEST: i64 = 8;
+/// The PostgreSQL formats only builds before LayerFS 2.0.0 wrote.
+pub const POSTGRESQL_BEFORE_2_0: RangeInclusive<i64> = 3..=5;
 /// The words every refusal of a Store written by a newer build carries
 /// (never "outdated"); front ends tell a newer Store by them.
 pub const NEWER: &str = "newer than this build";

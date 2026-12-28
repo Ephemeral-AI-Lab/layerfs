@@ -270,16 +270,6 @@ impl KernelDirectoryWindow {
             // send. `facts` reads what the truncated reply does send.
             (_, Some(base)) => {
                 let listed = merge(base, &page)?;
-                if page.after.is_some()
-                    && !listed.entries.is_empty()
-                    && page
-                        .local
-                        .parent_inode
-                        .as_ref()
-                        .is_none_or(|row| row.born == 0)
-                {
-                    base.warm_directory_inodes(page.local.parent, page.after.as_deref());
-                }
                 listing(base, &page, listed, false)?
             }
             (_, None) => {
@@ -315,6 +305,20 @@ impl KernelDirectoryWindow {
         if attributes {
             if let Some(base) = base.as_deref() {
                 facts(base, &page, &mut entries)?;
+            }
+        }
+        // Finish all demanded inode reads first. A failed guess must never
+        // cause the same page to be requested again to complete this reply.
+        if let (Some(base), Some(cursor)) = (base.as_deref(), listing.continuation.as_ref()) {
+            if page.after.as_ref().is_some_and(|after| !after.is_empty())
+                && entries.len() >= 8
+                && page
+                    .local
+                    .parent_inode
+                    .as_ref()
+                    .is_none_or(|row| row.born == 0)
+            {
+                base.warm_directory_inodes(page.local.parent, Some(cursor));
             }
         }
         let attribute_scope = if attributes && !has_merged_names {

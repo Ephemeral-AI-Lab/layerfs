@@ -10,11 +10,11 @@
 //! schema made by [`create`] also has Init's acquisition tables (#533 step
 //! 10b, `acquisition.sql`), recorded in its schema source; one an earlier
 //! release imported from SQLite has none and refuses acquisition. An open
-//! migrates nothing: a schema version 2, 3, 4 or 5 Store is refused by name
-//! and any other schema mismatch is `Integrity` (2.0 has no backward
-//! compatibility; `store upgrade` converts versions 3, 4 and 5).
+//! migrates nothing: a schema version 2 to 7 Store is refused by name and any
+//! other schema mismatch is `Integrity` (`store upgrade` converts versions 6
+//! and 7).
 //! A merge's records never reach the server: they stay in the merging
-//! process and spill to a private local file (`storage/merge_spill.rs`).
+//! process and spill to a private local file (`storage/spill/merge_rows.rs`).
 use super::session::{connection::Session, first::Ahead, transaction::Transaction};
 use crate::backend::error::BackendError;
 use crate::backend::seam::Param;
@@ -468,13 +468,7 @@ fn int(row: &SimpleQueryRow, index: usize) -> Result<i64, BackendError> {
         .map_err(|_| BackendError::Integrity)
 }
 fn unhex(text: &str) -> Result<Vec<u8>, BackendError> {
-    if text.len() % 2 != 0 {
-        return Err(BackendError::Integrity);
-    }
-    (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).map_err(|_| BackendError::Integrity))
-        .collect()
+    layerfs_content::object::hex::unhex(text).ok_or(BackendError::Integrity)
 }
 
 /// Refuses a schema whose tables are not exactly a LayerFS Store's, with or

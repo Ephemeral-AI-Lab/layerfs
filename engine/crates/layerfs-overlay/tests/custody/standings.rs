@@ -65,7 +65,7 @@ fn a_binding_stands_until_a_changed_name_takes_it() {
     let db = temp.db();
     db.open_workspace([2; 32]).unwrap();
     let source = db.acquire_base_source(1).unwrap();
-    let mount = db.create_kernel_mount(1).unwrap();
+    let mount = db.create_kernel_mount_named(1, false).unwrap();
     let (a, b, c) = (link(2, 1, "a"), link(3, 2, "b"), link(4, 3, "c"));
     for known in [&a, &b, &c] {
         look_up(&db, mount, known);
@@ -142,7 +142,7 @@ fn a_long_climb_ends_at_the_bound_and_goes_on_from_there() {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([2; 32]).unwrap();
-    let mount = db.create_kernel_mount(1).unwrap();
+    let mount = db.create_kernel_mount_named(1, false).unwrap();
     let deep = 2 * STANDINGS as u64 + 50;
     for serial in 2..=deep {
         look_up(&db, mount, &link(serial, serial - 1, "down"));

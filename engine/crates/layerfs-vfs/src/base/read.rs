@@ -145,7 +145,7 @@ impl BaseView {
     }
     /// Remembers, with one length demand, the lengths of the regular file
     /// `first` and of the regular files listed after `name` in the base
-    /// directory `parent`, at most [`SIBLING_LENGTHS`] of them (#356 F-032).
+    /// directory `parent`, starting with [`SIBLING_LENGTHS`] siblings (#356 F-032).
     /// A tree walk looks names up in listing order, so their stats then come
     /// from memory instead of one Store demand per file. Bounded by the
     /// window and by the cache's own allowance; nothing is held otherwise.
@@ -158,9 +158,12 @@ impl BaseView {
         self.look_at_files(parent);
         let directory = self.inode(parent)?.value;
         let dir_root = DirectoryRoot(directory.content_root);
+        let guessing = self.client.guessing();
+        let only_first = || self.client.provide_lengths(&[first.value.content_root]);
         let multi_leaf = !self.client.is_resident()
             && self.client.cache_capacity() >= SIBLING_PREFETCH_MIN_CACHE
-            && root_shape(self.client.as_ref(), dir_root).is_ok_and(|(level, _)| level > 0);
+            && root_shape(self.in_memory().client().as_ref(), dir_root)
+                .is_ok_and(|(level, _)| level > 0);
         let dir_key = (self.identity.0, parent);
         let scan = if multi_leaf {
             self.client
@@ -203,22 +206,37 @@ impl BaseView {
         };
         let page = if ahead {
             list_after_bytes_ahead(
-                self.client.as_ref(),
+                guessing.as_ref(),
                 dir_root,
                 Some(name.as_bytes()),
                 window_entries,
                 window_bytes,
                 &mut DirectoryReadWork::default(),
-            )?
+            )
         } else {
             list_after(
-                self.client.as_ref(),
+                guessing.as_ref(),
                 dir_root,
                 Some(name),
                 window_entries,
                 window_bytes,
                 &mut DirectoryReadWork::default(),
-            )?
+            )
+        };
+        // All names after the resolved file are guesses. Never reissue a
+        // failed window, even if it contained an inode we would warm next.
+        let Ok(page) = page else {
+            return only_first();
+        };
+        let serials: Vec<u64> = page.entries.iter().map(|(_, serial)| *serial).collect();
+        let table = self.table();
+        let Ok(values) = lookup_many(
+            guessing.as_ref(),
+            table,
+            &serials,
+            &mut InodeReadWork::default(),
+        ) else {
+            return only_first();
         };
         if ahead {
             let crossed = match (&prefetched_until, page.entries.last()) {
@@ -227,7 +245,10 @@ impl BaseView {
                 (Some(until), None) => name.as_bytes() > until.as_slice(),
             };
             if crossed {
-                let from = prefetched_until.as_deref().unwrap_or(name.as_bytes());
+                let from = page
+                    .entries
+                    .last()
+                    .map_or(name.as_bytes(), |(last, _)| last.as_bytes());
                 if let Some(until) = self.warm_directory_inodes(parent, Some(from)) {
                     prefetched_until = Some(until);
                 }
@@ -258,7 +279,6 @@ impl BaseView {
                 prefetched_until,
             );
         }
-        let serials: Vec<u64> = page.entries.iter().map(|(_, serial)| *serial).collect();
         let mut roots = vec![first.value.content_root];
         let mut siblings = Vec::new();
         if first.value.namespace_ref_count == 1 {
@@ -268,9 +288,6 @@ impl BaseView {
                 root: first.value.content_root,
             });
         }
-        let work = &mut InodeReadWork::default();
-        let table = self.table();
-        let values = lookup_many(self.client.as_ref(), table, &serials, work)?;
         for ((name, serial), value) in page.entries.iter().zip(values) {
             if let Some(value) = value {
                 self.client.remember_inode(table.root, *serial, value);
@@ -288,7 +305,9 @@ impl BaseView {
             }
         }
         self.client
-            .provide_lengths_in_directory((self.identity.0, parent), &roots, &siblings)
+            .load_lengths(&roots, Some(first.value.content_root))?;
+        self.client
+            .remember_siblings((self.identity.0, parent), &siblings)
     }
     /// [`Self::provide_sibling_lengths`] for one looked-up base child that is
     /// a regular file whose length is not remembered yet.
@@ -330,7 +349,7 @@ impl BaseView {
         let Resolved { serial, value } = found;
         let extent = match value.kind {
             InodeKind::RegularFile => {
-                self.lengths_from(serial, value.content_root);
+                self.lengths_from(serial, value.content_root)?;
                 Extent::Length(crate::FileLengths::file_length(
                     self.client.as_ref(),
                     value.content_root,
@@ -349,16 +368,16 @@ impl BaseView {
     /// inode number looks nothing up, so no directory window
     /// ([`Self::provide_sibling_lengths`]) covers the lengths that gave way to
     /// file bodies since; an import numbers files in listing order, so this
-    /// one does. What fails here fails again in the file's own demand, or
-    /// belongs to another file.
-    fn lengths_from(&self, serial: u64, root: ObjectId) {
+    /// one does. Only the requested length can fail this stat individually.
+    fn lengths_from(&self, serial: u64, root: ObjectId) -> WorkspaceResult<()> {
         if !self.client.asks_more_lengths_with(root) {
-            return;
+            return Ok(());
         }
         let work = &mut InodeReadWork::default();
         let before = serial.checked_sub(1);
-        let Ok(rows) = rows_after(self.client.as_ref(), self.table(), before, work) else {
-            return;
+        let Ok(rows) = rows_after(self.client.guessing().as_ref(), self.table(), before, work)
+        else {
+            return Ok(());
         };
         let roots: Vec<_> = rows
             .iter()
@@ -366,7 +385,7 @@ impl BaseView {
             .map(|(_, value)| value.content_root)
             .take(SIBLING_LENGTHS)
             .collect();
-        let _ = self.client.provide_lengths(&roots);
+        self.client.load_lengths(&roots, Some(root))
     }
     /// The regular files with these inode numbers, in order, their lengths
     /// remembered, asked for in one demand where they were not. Their rows are

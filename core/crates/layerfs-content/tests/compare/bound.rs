@@ -5,7 +5,8 @@ use crate::support::{
     filesystem::CountingProvider,
     topology::{listing, Shape, Tree, ROOT},
 };
-use layerfs_content::compare::{checked_bindings, walked_bindings, Bindings, TreeTable};
+use layerfs_content::compare::{checked_bindings, walked_bindings, Bindings};
+use layerfs_content::filesystem::tree::entries::TreeTable;
 use layerfs_content::filesystem::PathName;
 use layerfs_content::object::inode_leaf::InodeKind;
 use std::collections::BTreeSet;

@@ -312,6 +312,6 @@ PostgreSQL cases print `NOT_RUN` and only the SQLite suites run.
 | `path must be shorter than SUN_LEN` | a Unix-domain socket path exceeded the kernel limit, usually because `TMPDIR` was set long by hand | use the harness (it keeps `TMPDIR` short) or pass a short `LAYERFS_TEST_TMPDIR` |
 | `Store busy before effect` | another writer held the Store | not an environment failure; rerun the suite |
 
-Test selection and this harness are separate: `tools/ci_tests.py` selects the
-fast and the slow tests ([test speed](../../../develop/test-speed.md)), and this harness only gives the Store
+Test selection and this harness are separate: `tools/run_tests.py` picks and runs
+a tier of the tests ([test speed](../../../develop/test-speed.md)), and this harness only gives the Store
 suites the filesystem they need.

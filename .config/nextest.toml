@@ -1,4 +1,4 @@
-# nextest profiles. Selection lives in tools/ci_tests.py (`filter fast|nightly`);
+# nextest profiles. Selection lives in tools/ci_tests.py (`filter quick|default|load`);
 # this file only sets how a selected test runs. Every test is its own process,
 # and tests of different binaries run at once (docs/develop/test-speed.md).
 

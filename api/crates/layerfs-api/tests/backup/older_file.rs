@@ -361,42 +361,52 @@ fn a_newer_file_of_another_computer_replaces_and_a_diverged_one_does_not() {
     }
 }
 
-/// A Store of an older format, here one an old build wrote, cannot be
-/// compared: it is left as it is, and after the fix, its upgrade, the same
-/// restore works.
+/// A Store of an older format, here by what its header says, cannot be
+/// compared: it is left as it is, the message says how to upgrade it, and
+/// the fix restores the file under a new name.
 #[test]
-fn a_store_of_an_older_format_is_to_be_upgraded_first() {
+fn a_store_of_an_older_format_is_left_as_it_is() {
     let Some(bucket) = bucket("format") else {
         return;
     };
-    let Some(one) = crate::upgrade::sqlite_fixture_home_from("older-file", "sqlite/v4") else {
+    let Some(one) = crate::upgrade::sqlite_fixture_home("older-file") else {
         return;
     };
     connect(&one, &bucket);
     let file = paths::store_file(&one, "fx");
-    let old = one.join("old");
-    std::fs::copy(&file, &old).unwrap();
-    // its link is of the same history: an upgrade changes no head
-    ok(&one, "store.upgrade", &[("store", "fx")]);
     create(&one, "fx", "fx");
     let two = computer("format-two", &bucket);
     restore(&two, "fx", "fx").unwrap();
     fork(&two, "fx/lib", "later");
     create(&two, "fx", "newer");
 
-    std::fs::copy(&old, closed(&one, "fx")).unwrap();
+    // the Store's header says format 4, then format 5 again
+    let says = |user_version: u32| {
+        let file = closed(&one, "fx");
+        let mut bytes = std::fs::read(&file).unwrap();
+        bytes[60..64].copy_from_slice(&user_version.to_be_bytes());
+        std::fs::write(&file, &bytes).unwrap();
+        bytes
+    };
+    let old = says(82);
     let refusal = restore(&one, "newer", "fx").unwrap_err();
     assert_eq!(refusal.code, "Failed", "{refusal:?}");
-    assert!(refusal.message.contains("older format"), "{refusal:?}");
-    let fix = refusal.detail.get_text("fix");
-    assert_eq!(fix, Some("layerfs store upgrade fx"), "{refusal:?}");
-    assert_eq!(
-        std::fs::read(&file).unwrap(),
-        std::fs::read(&old).unwrap(),
+    assert!(refusal.message.contains("schema version 4"), "{refusal:?}");
+    assert!(
+        refusal
+            .message
+            .contains(layerfs_persistence::OLD_STORE_UPGRADER),
+        "{refusal:?}"
+    );
+    let fix = refusal.detail.get_text("fix").unwrap_or_default();
+    assert!(fix.contains("backup restore"), "{refusal:?}");
+    assert!(fix.contains("fx-restored"), "{refusal:?}");
+    assert!(
+        std::fs::read(&file).unwrap() == old,
         "the Store is as it was"
     );
 
-    ok(&one, "store.upgrade", &[("store", "fx")]);
+    says(102);
     restore(&one, "newer", "fx").unwrap();
     assert_eq!(branches(&one, "fx/lib"), branches(&two, "fx/lib"));
     std::fs::remove_dir_all(one.parent().unwrap()).unwrap();

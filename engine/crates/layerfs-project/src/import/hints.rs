@@ -1,6 +1,7 @@
 //! Name bindings a new saved tree adds, recorded as path hints for readers.
 use crate::{ProjectError, ProjectResult};
-use layerfs_content::compare::{new_bindings, TreeTable};
+use layerfs_content::compare::new_bindings;
+use layerfs_content::filesystem::tree::entries::TreeTable;
 use layerfs_content::filesystem::FilesystemRootId;
 use layerfs_content::{AuthenticatedObjects, ContentError};
 use layerfs_history::{BindingHint, HistoryCatalog};

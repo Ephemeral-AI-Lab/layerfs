@@ -7,6 +7,7 @@ use layerfs_content::filesystem::tree::attribute::{
     read_portable, AttributeReadWork, PortableMetadata,
 };
 use layerfs_content::object::inode_leaf::{InodeKind, InodeMetadata};
+use layerfs_content::object::{deferred, AheadBatch, AheadResult};
 use layerfs_content::{
     AuthenticatedObjects, ContentError, ContentResult, ObjectId, SharedSlice, VerifiedObject,
 };
@@ -105,6 +106,18 @@ pub trait SiblingReads: Send + Sync {
             .map(|(value, id)| {
                 value.and_then(|bytes| layerfs_content::object::verify_default_fallback(*id, bytes))
             })
+            .collect())
+    }
+
+    /// A tail error may later become a demand. Keep its original cause until then.
+    fn read_ahead_verified(
+        &self,
+        ids: &[ObjectId],
+    ) -> ContentResult<Vec<AheadResult<VerifiedObject>>> {
+        Ok(self
+            .read_siblings_verified(ids)?
+            .into_iter()
+            .map(|r| r.map_err(deferred))
             .collect())
     }
 
@@ -549,7 +562,7 @@ impl AuthenticatedObjects for CanonicalClient {
         })
     }
 
-    fn reads_each_at_once(&self) -> bool {
+    fn batches_read_ahead(&self) -> bool {
         !self.resident && (self.sibling_reads.is_some() || self.source.reads_each_at_once())
     }
 
@@ -557,7 +570,7 @@ impl AuthenticatedObjects for CanonicalClient {
         &self,
         demanded: ObjectId,
         ahead: &[ObjectId],
-    ) -> ContentResult<(Arc<Vec<u8>>, Vec<Option<ContentResult<Arc<Vec<u8>>>>>)> {
+    ) -> ContentResult<AheadBatch> {
         self.demand_ahead(demanded, ahead)
     }
 }
@@ -690,15 +703,11 @@ impl CanonicalClient {
 
     /// Reads `demanded` and warms missing `ahead` objects in one per-object
     /// demand when `demanded` misses the cache; `ahead` failures stay isolated.
-    fn demand_ahead(
-        &self,
-        demanded: ObjectId,
-        ahead: &[ObjectId],
-    ) -> ContentResult<(Arc<Vec<u8>>, Vec<Option<ContentResult<Arc<Vec<u8>>>>>)> {
-        if ahead.is_empty() || !self.reads_each_at_once() {
+    fn demand_ahead(&self, demanded: ObjectId, ahead: &[ObjectId]) -> ContentResult<AheadBatch> {
+        if ahead.is_empty() || !self.batches_read_ahead() {
             return Ok((
                 self.read_canonical_shared(demanded)?,
-                vec![None; ahead.len()],
+                (0..ahead.len()).map(|_| None).collect(),
             ));
         }
         let total = 1 + ahead.len();
@@ -709,7 +718,7 @@ impl CanonicalClient {
                 actual: total as u64,
             });
         }
-        let mut results: Vec<Option<ContentResult<Arc<Vec<u8>>>>> =
+        let mut results: Vec<Option<AheadResult<Arc<Vec<u8>>>>> =
             (0..ahead.len()).map(|_| None).collect();
         let mut misses: Vec<(Option<usize>, ObjectId)> = Vec::with_capacity(total);
         let mut cached_bytes = 0_usize;
@@ -745,8 +754,13 @@ impl CanonicalClient {
         let demand: Vec<ObjectId> = misses.iter().map(|(_, id)| *id).collect();
         let fallbacks_before = layerfs_content::object::default_verified_fallbacks();
         let fetched = match &self.sibling_reads {
-            Some(reads) => reads.read_siblings_verified(&demand)?,
-            None => self.source.read_verified_each(&demand)?,
+            Some(reads) => reads.read_ahead_verified(&demand)?,
+            None => self
+                .source
+                .read_verified_each(&demand)?
+                .into_iter()
+                .map(|r| r.map_err(deferred))
+                .collect(),
         };
         let fallbacks =
             layerfs_content::object::default_verified_fallbacks().saturating_sub(fallbacks_before);
@@ -758,7 +772,7 @@ impl CanonicalClient {
         }
         let mut items = misses.into_iter().zip(fetched);
         let (_, first_result) = items.next().ok_or(ContentError::MissingObject)?;
-        let first_verified = first_result?;
+        let first_verified = first_result.map_err(|raise| raise())?;
         check_verified(demanded, &first_verified)?;
         let first_bytes = Arc::new(first_verified.into_bytes());
         if first_bytes.len() > DEMAND_BYTES {
@@ -775,7 +789,7 @@ impl CanonicalClient {
                 continue;
             };
             let checked = result.and_then(|object| {
-                check_verified(id, &object)?;
+                check_verified(id, &object).map_err(deferred)?;
                 Ok(Arc::new(object.into_bytes()))
             });
             match checked {

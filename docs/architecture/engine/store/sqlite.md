@@ -43,7 +43,7 @@ UPDATE and DELETE on `pack` and `pack_unit`. Open checks `application_id`,
 | Open | Steps | Source |
 | --- | --- | --- |
 | `create` | platform check; policy and catalog config valid; `create_new` (an existing file refuses); schema scripts, `application_id`, `user_version`, `store_policy` and `history_meta` rows | [`sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs) |
-| `open_writable` | `user_version` 96–98 or 102–104, schema version 5 (#776 R1: `commit.attempt` and its partial unique index `commit_attempt`; #1104's Commit author renamed `commit.caller`); 76–78 and 82–84 (schema version 4) get `SchemaVersion4`, 56–58 and 62–64 (schema version 3, no Commit author) get `SchemaVersion3` and 36–38 and 42–44 (schema version 2, no Commit attempt) `SchemaVersion2`, each (naming `layerfs store upgrade <store>`, see [Format upgrade](#format-upgrade)), 16–18 and 22–24 `SchemaVersion1`, others `Integrity`; then one read (`needs_migration`): a Store that recorded this build's schema source and has `history_meta.next_history_serial` is current and runs no in-place migration and no write transaction for one (#776). Only a Store that recorded an older source (one whose first open was interrupted between steps) runs the additive steps `add_gc_columns`, `add_binding_hints`, `add_lineage` (with backfill), `add_merge_scratch`, `add_file_digests`, `add_gc_columns` again, `add_gc`, `add_kept_node`, `add_position_state`, each in its own write transaction and only when the recorded schema is exactly the one before; then sweep merge records of expired owners | [`sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs), [`connection.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/session/connection.rs) |
+| `open_writable` | `user_version` 96–98 or 102–104, schema version 5 (#776 R1: `commit.attempt` and its partial unique index `commit_attempt`; #1104's Commit author renamed `commit.caller`); 76–78 and 82–84 (schema version 4) get `SchemaVersion4`, 56–58 and 62–64 (schema version 3, no Commit author) get `SchemaVersion3` and 36–38 and 42–44 (schema version 2, no Commit attempt) `SchemaVersion2`, each naming an earlier release that upgrades it (see [Format upgrade](#format-upgrade)), 16–18 and 22–24 `SchemaVersion1`, others `Integrity`; then one read (`needs_migration`): a Store that recorded this build's schema source and has `history_meta.next_history_serial` is current and runs no in-place migration and no write transaction for one (#776). Only a Store that recorded an older source (one whose first open was interrupted between steps) runs the additive steps `add_gc_columns`, `add_binding_hints`, `add_lineage` (with backfill), `add_merge_scratch`, `add_file_digests`, `add_gc_columns` again, `add_gc`, `add_kept_node`, `add_position_state`, each in its own write transaction and only when the recorded schema is exactly the one before; then sweep merge records of expired owners | [`sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs), [`connection.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/session/connection.rs) |
 | `open_read_only` | same checks, no migrations; every write refused before `BEGIN` | same |
 | `open_diagnostic` | read-only, never changes journal or checkpoint settings; see [Diagnostics](diagnostics.md) | [`sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs) |
 
@@ -351,8 +351,8 @@ every buffer at a fraction of its size.
 | Block identities | 4 MiB of pages (the blocks of 67 million objects); the array is 32 bytes per 512 located objects, in a file | one page | [`table.rs`](../../../../engine/crates/layerfs-persistence/src/gc/mark/table.rs), [`paged.rs`](../../../../engine/crates/layerfs-persistence/src/gc/mark/paged.rs) |
 | Reached as a logical reference, reached as a delta base | 8 MiB of pages (33.5 million objects); the array is two bits an object, in a file | one page | same |
 | Read-ahead of locator blocks | 16 blocks of 512 rows | the same | [`table.rs`](../../../../engine/crates/layerfs-persistence/src/gc/mark/table.rs) |
-| Sorters | one buffer each, allocated once at its size, and as much again in windows while its runs are merged: reached identities awaiting their locator 8 MiB, the next wave's locators 8 MiB, reached records for kept waste 4 MiB, the non-payload inventory 4 MiB, located records per pack 4 MiB, group layouts 4 MiB, body reads 1 MiB, objects first reached as a delta base 1 MiB, retained packs 1 MiB, runs of inode value ordinals 1 MiB, history nodes still to follow 1 MiB twice, partly dead packs 256 KiB | 32 KiB each | [`sort.rs`](../../../../engine/crates/layerfs-persistence/src/gc/spill/sort.rs), [`records.rs`](../../../../engine/crates/layerfs-persistence/src/gc/spill/records.rs), [`lists.rs`](../../../../engine/crates/layerfs-persistence/src/gc/spill/lists.rs) |
-| A sorter's runs | 16 bytes a run, at most as many runs a level as the sorter merges at a time (128 for 8 MiB), one level for each such factor of items: three levels of an 8 MiB sorter are 16 TiB of items | two runs a level | [`sort.rs`](../../../../engine/crates/layerfs-persistence/src/gc/spill/sort.rs) |
+| Sorters | one buffer each, allocated once at its size, and as much again in windows while its runs are merged: reached identities awaiting their locator 8 MiB, the next wave's locators 8 MiB, reached records for kept waste 4 MiB, the non-payload inventory 4 MiB, located records per pack 4 MiB, group layouts 4 MiB, body reads 1 MiB, objects first reached as a delta base 1 MiB, retained packs 1 MiB, runs of inode value ordinals 1 MiB, history nodes still to follow 1 MiB twice, partly dead packs 256 KiB | 32 KiB each | [`sort.rs`](../../../../engine/crates/layerfs-persistence/src/storage/spill/sort.rs), [`records.rs`](../../../../engine/crates/layerfs-persistence/src/gc/spill/records.rs), [`lists.rs`](../../../../engine/crates/layerfs-persistence/src/gc/spill/lists.rs) |
+| A sorter's runs | 16 bytes a run, at most as many runs a level as the sorter merges at a time (128 for 8 MiB), one level for each such factor of items: three levels of an 8 MiB sorter are 16 TiB of items | two runs a level | [`sort.rs`](../../../../engine/crates/layerfs-persistence/src/storage/spill/sort.rs) |
 | The non-payload inventory, once sorted | one sealed run in pack order and at most 65,536 pack ids (512 KiB): the id of every 128th row, and of every 256th, 512th and so on once those are that many; a pack's rows are found by that index and read through one 64 KiB window | 16 ids | same |
 | The pack being walked | its non-payload objects' locators and the headers of at most 256 payload packs or 16,384 rows; bounded by the pack format (256 groups of 8,191 records), not by the Store | 64 rows | [`walk.rs`](../../../../engine/crates/layerfs-persistence/src/gc/mark/walk.rs) |
 | Kept-waste round | the reached records of at most 4,096 retained packs, 256 packs whose directory is still unread or 262,144 records | 16 packs, 1,024 records | [`waste.rs`](../../../../engine/crates/layerfs-persistence/src/gc/mark/waste.rs) |
@@ -678,7 +678,7 @@ step drops them, with this sweep, the doctor's check and compaction's checks.
 
 | Rule | Value | Source |
 | --- | --- | --- |
-| No writes | No merge writes `merge_operation` or `merge_record` | [`merge_records.rs`](../../../../engine/crates/layerfs-persistence/src/storage/merge_records.rs) |
+| No writes | No merge writes `merge_operation` or `merge_record` | [`merge_records.rs`](../../../../engine/crates/layerfs-persistence/src/storage/spill/merge_records.rs) |
 | Lease sweep | `MERGE_LEASE` 600 s; a writable open removes rows an older process's merge left, so they never block compaction | [`merge_records.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/merge_records.rs) |
 
 ## Related
@@ -691,16 +691,16 @@ step drops them, with this sweep, the doctor's check and compaction's checks.
 
 ## Format upgrade
 
-`upgrade_sqlite` (#804 §5.1) brings a schema-2, schema-3 or schema-4 Store
-to schema 5 (#1104: step 3 → 4 runs `ADD COLUMN author` with its 1 to 255
-byte CHECK and moves the versions and the recorded source on by 20, as
-step 2 → 3 does; it recognizes a fresh schema-3 Store, variant `3`, and one
-step 2 → 3 left, variant `3-upgraded`. Step 4 → 5 runs `RENAME COLUMN author
-TO caller`, which keeps the column's place and rewrites its CHECK with the
-new name, then the same version record, on by 20 to `user_version` 96–98 or
-102–104; it recognizes a fresh schema-4 Store, variant `4`, and one step
-3 → 4 left, variant `4-upgraded`) in place
-([`backend/sqlite/upgrade/`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/upgrade)).
+`upgrade_sqlite` (#804 §5.1) brings an older Store to the latest format in
+place ([`backend/sqlite/upgrade/`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/upgrade)).
+This release ships no SQLite step: schema 5 is the format LayerFS 2.0.0 wrote,
+so a Store of 2.0.0 or later answers `current`, unchanged. Schemas 2 to 4 were
+written before LayerFS 2.0.0: the run refuses them, with the words their open
+is refused with, which name [an earlier release that upgrades
+them](README.md#a-store-written-before-layerfs-200).
+The run below stays for the next step; the crate's tests take it through
+a small step of their own
+([`tests/support/small_step.rs`](../../../../engine/crates/layerfs-persistence/tests/support/small_step.rs)).
 It opens one raw connection (DEFENSIVE off, `busy_timeout=0`), sets
 `locking_mode=EXCLUSIVE` before the first read, then the Normal profile's
 `synchronous=NORMAL`, `checkpoint_fullfsync=1` and `wal_autocheckpoint=0`.
@@ -708,24 +708,23 @@ It opens one raw connection (DEFENSIVE off, `busy_timeout=0`), sets
 | Phase | What runs | Refusal |
 | --- | --- | --- |
 | (before) | the first read takes the exclusive file lock: every open WAL connection holds a SHARED lock, so any other opener refuses it; then `Writer::try_acquire`; then the cancel watcher thread is admitted, before the transaction it guards | `InUse`; `Busy`; a watcher thread the OS refused: `Failed` naming it, the Store not changed |
-| `check` | `BEGIN IMMEDIATE`; `application_id` and `user_version` classified (2 to 4 upgrade, 5 answers `current` with no write, anything else `Unsupported` by name, a newer one said as newer); every provably dead `gc_intent` row settled with the GC admission's judgment (another boot of this machine, or a vanished, ended or reused pid in this PID namespace, or this kernel on macOS; a pid this process may not read proves nothing; an uncertain row, or one this build cannot decode, is never settled and refuses `Busy` by its op), rolled back with a refusal (#300); the before values: compaction's Commit tuple, the live-heads digest, the Commit count, `page_count`, `freelist_count` | `Unsupported`, `Busy` |
-| `convert` | the chain: step 2 → 3 recognizes source (d) exactly (the recorded source equals the frozen one for its `user_version`, the recorded definition equals the live one, each live row is the frozen (d) row, variant `d`, or its position-migrated form, variant `d-appended`) and runs `ADD COLUMN attempt`, `CREATE UNIQUE INDEX commit_attempt`, `ignore_check_constraints=ON`, the two `writable_schema` CHECK rewrites, `writable_schema=RESET`, `user_version`, `store_policy`, `history_meta` (version, frozen schema-3 source, live definition), `ignore_check_constraints=OFF` | `Unsupported`, `Failed` |
-| `verify` | §7 on the same transaction: before values unchanged; the live rows equal the frozen target (the exact rows before with the attempt text after `history_serial`, the new CHECK versions and the index); the open-time checks (`schema::check`, the `history_meta` and `store_policy` comparison against this build's source); `quick_check` of `sqlite_schema`, `history_meta` and `store_policy`; no page freed | `Failed` naming the check |
+| `check` | `BEGIN IMMEDIATE`; `application_id` and `user_version` classified (a format with a step is upgraded, 5 answers `current` with no write, anything else `Unsupported` by name, a newer one said as newer); every provably dead `gc_intent` row settled with the GC admission's judgment (another boot of this machine, or a vanished, ended or reused pid in this PID namespace, or this kernel on macOS; a pid this process may not read proves nothing; an uncertain row, or one this build cannot decode, is never settled and refuses `Busy` by its op), rolled back with a refusal (#300); the before values: compaction's Commit tuple, the live-heads digest, the Commit count, `page_count`, `freelist_count` | `Unsupported`, `Busy` |
+| `convert` | the chain: each step recognizes the Store exactly (the recorded source and definition, and each live row) and applies its statements | `Unsupported`, `Failed` |
+| `verify` | §7 on the same transaction: before values unchanged; the live rows equal the rows the chain says its steps leave; the open-time checks (`schema::check`, the `history_meta` and `store_policy` comparison against this build's source); `quick_check` of `sqlite_schema`, `history_meta` and `store_policy`; no page freed | `Failed` naming the check |
 | `commit` | the cancel watcher stops (the commit path sets its stop flag under the lock the watcher holds around each `interrupt()`, and SQLite clears an earlier interrupt when the next statement starts, so `COMMIT` cannot be interrupted); `COMMIT` (refused with the transaction still open: rolled back, `Failed`; otherwise uncertain: `Unknown`); `wal_checkpoint(TRUNCATE)`; close; release the lane; a `-wal` left, or a `-shm` that was not there before the run (the exclusive connection keeps its WAL index in heap memory and never opens one, so a `-shm` a read-only session left is not the run's); `open_read_only` and `open_diagnostic` with this build | after COMMIT only warnings |
 
 Any failure or panic before COMMIT stops and joins the cancel watcher (via `Drop` guard inside the scope), rolls back, closes the connection (never reused after a `writable_schema` change) and releases the Writer lane in that order (`Cleanup` guard). A cancel flag set before `commit` interrupts the running statement through the connection's interrupt handle and answers `Cancelled`; from `commit` on it is not read.
 A test-only failpoint (`UpgradeRequest::failpoint`, statement `n` counted
-from `BEGIN` to `COMMIT`, 13 statements for step 2 → 3) stops the run, and
+from `BEGIN` to `COMMIT`) stops the run, and
 with `LAYERFS_UPGRADE_CRASH_GATE` naming a Unix socket reports there and
 blocks until the harness kills the process, as compaction's crash gate does.
 With the test-only `store-fault` feature the run also has four stage
 boundaries (`store.upgrade:AfterCheck`, `AfterConvert`, `AfterVerify`, the
 last stop check before `commit`, and `AfterCommit`;
 [`fault.rs`](../../../../engine/crates/layerfs-persistence/src/backend/fault.rs)
-`stage`), the same gate as `layerfs-store`'s `admin/stage.rs`, where
-[`stage_stop/upgrade_stages.rs`](../../../../api/crates/layerfs-cli/tests/stage_stop/upgrade_stages.rs)
-parks the real `layerfs store upgrade` and `SIGKILL`s it or sends `SIGINT`
-(`cargo +1.85.1 test --locked -p layerfs-cli --features store-fault --test stage_stop upgrade_`, Linux).
+`stage`), the same gate as `layerfs-store`'s `admin/stage.rs`. The `stage_stop`
+cases that parked `layerfs store upgrade` there needed a Store to convert and
+went with the last SQLite step; the next step brings them back.
 
 The doctor's evidence (`sqlite_format_evidence`) names the same variant:
 it reads the main file on an immutable connection when the WAL holds no

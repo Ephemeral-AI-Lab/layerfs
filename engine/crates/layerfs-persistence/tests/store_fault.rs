@@ -10,9 +10,7 @@ use layerfs_content::{construct_bytes, read_range};
 use layerfs_history::HistoryCatalogConfig;
 use layerfs_persistence::internals::checkpointer_failure;
 use layerfs_persistence::internals::fault::{arm, arm_error, FaultPoint};
-use layerfs_persistence::upgrade::{
-    upgrade_postgresql, upgrade_sqlite, UpgradeOutcome, UpgradeRequest,
-};
+use layerfs_persistence::upgrade::{upgrade_postgresql, UpgradeOutcome, UpgradeRequest};
 use layerfs_persistence::{PersistenceConfig, SqliteHandles, SqlitePersistenceProfile, StoreFile};
 use layerfs_storage::{Storage, StoragePolicy};
 use layerfs_telemetry::timer::Timing;
@@ -21,7 +19,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use support::pg::fixture::{FixtureDb, SCHEMA};
-use support::upgrade::sqlite_fixture_copy;
+use support::small_step;
+use support::upgrade::SQLITE_FIXTURES;
 use support::Temp;
 
 static FAULT_SERIAL: Mutex<()> = Mutex::new(());
@@ -87,7 +86,7 @@ fn wait_checkpointer_failure(handles: &SqliteHandles) -> String {
 fn sqlite_upgrade_panic_stops_watcher_and_releases_writer_lane() {
     let _serial = FAULT_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let temp = Temp::new("sqlite-upgrade-fault");
-    let path = sqlite_fixture_copy(temp.path(), "sqlite/v2");
+    let path = small_step::old_copy(temp.path(), SQLITE_FIXTURES[0]);
     let cancel = AtomicBool::new(false);
     let request = UpgradeRequest {
         cancel: &cancel,
@@ -98,7 +97,7 @@ fn sqlite_upgrade_panic_stops_watcher_and_releases_writer_lane() {
     let outcome = {
         let _guard = arm(FaultPoint::SqliteUpgrade);
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            upgrade_sqlite(&path, &request, &mut |_| {})
+            small_step::upgrade(&path, &request, &mut |_| {})
         }))
     };
     assert!(
@@ -109,7 +108,7 @@ fn sqlite_upgrade_panic_stops_watcher_and_releases_writer_lane() {
     // 2. Panic inside `transaction` (`phase("convert")`) after `BEGIN IMMEDIATE`
     //    and while the scoped cancel watcher is active.
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        upgrade_sqlite(&path, &request, &mut |phase| {
+        small_step::upgrade(&path, &request, &mut |phase| {
             if phase == "convert" {
                 panic!("simulated callback panic during convert");
             }
@@ -120,7 +119,7 @@ fn sqlite_upgrade_panic_stops_watcher_and_releases_writer_lane() {
     // Both watcher join and Cleanup Drop (ROLLBACK -> close -> Writer release)
     // must have completed cleanly so the next upgrade immediately succeeds.
     let mut phases = Vec::new();
-    let report = upgrade_sqlite(&path, &request, &mut |phase| phases.push(phase))
+    let report = small_step::upgrade(&path, &request, &mut |phase| phases.push(phase))
         .expect("Writer lane and Store connection must be released after panic");
     assert_eq!(report.outcome, UpgradeOutcome::Upgraded);
     assert_eq!(phases, ["check", "convert", "verify", "commit"]);

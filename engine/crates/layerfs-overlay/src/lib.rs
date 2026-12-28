@@ -34,7 +34,7 @@ pub use backing::physical::{AllocationState, AllocationWork, ClosedFile};
 pub use backing::startup::{Creation, CreationWork};
 pub use close::CleanupState;
 pub use compound::SourceRows;
-pub use contract::custody::{CapturedReader, FileRead, LookupOwner, OpenFile, OperationOwner};
+pub use contract::custody::{CapturedReader, OpenFile, OperationOwner};
 pub use contract::kernel::{
     KernelApplied, KernelDecision, KernelEffect, KernelLink, KernelMount, KernelMountState,
     KernelObservation,

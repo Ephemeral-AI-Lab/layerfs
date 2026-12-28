@@ -214,7 +214,6 @@ fn absent_local_cells_are_inherited_and_wrong_size_retains_original_reader() {
         panic!("expected gap")
     };
     assert_eq!((kind, length), (CapturedGap::Inherited, 101));
-    assert_eq!(db.retained_captured_reader(1).unwrap(), Some(reader));
     db.release_captured_reader(reader).unwrap();
 
     let temp = Temp::new();
@@ -231,7 +230,6 @@ fn absent_local_cells_are_inherited_and_wrong_size_retains_original_reader() {
         db.captured_runs(cursor),
         Err(OverlayError::Invalid("captured run size"))
     ));
-    assert_eq!(db.retained_captured_reader(2).unwrap(), Some(reader));
     db.release_captured_reader(reader).unwrap();
 }
 

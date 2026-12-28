@@ -298,15 +298,15 @@ impl BaseView {
         if client.is_resident() || client.cache_capacity() < SIBLING_PREFETCH_MIN_CACHE {
             return None;
         }
-        let directory = self.inode(parent).ok()?.value;
+        let in_memory = self.in_memory();
+        let directory = in_memory.inode(parent).ok()?.value;
         if directory.kind != InodeKind::Directory {
             return None;
         }
         let dir_root = DirectoryRoot(directory.content_root);
-        if !root_shape(client.as_ref(), dir_root).is_ok_and(|(level, _)| level > 0) {
+        if !root_shape(in_memory.client().as_ref(), dir_root).is_ok_and(|(level, _)| level > 0) {
             return None;
         }
-        let in_memory = self.in_memory();
         let mut serials = Vec::new();
         let mut spans = BTreeSet::new();
         let mut last_name: Option<Vec<u8>> = None;
@@ -332,14 +332,15 @@ impl BaseView {
             return None;
         }
         let guessing = client.guessing();
-        let _ = visit_many(
+        visit_many(
             guessing.as_ref(),
             self.table(),
             &serials,
             PREFETCH_INODE_PAGES,
             &mut InodeReadWork::default(),
             |_, _| {},
-        );
+        )
+        .ok()?;
         last_name
     }
 

@@ -72,7 +72,7 @@ use super::{
 };
 use crate::store::BoundWorkspace;
 use layerfs_content::{
-    compare::{locate, TreeTable},
+    filesystem::tree::entries::{locate, TreeTable},
     filesystem::FilesystemRootId,
     ObjectId,
 };

@@ -52,20 +52,13 @@ pub fn mount_table() -> io::Result<String> {
         }
     };
     let deadline = Instant::now() + TABLE_WAIT;
-    let ended = loop {
+    let ended = crate::process::wait(deadline, PAUSE, || {
         read(&mut text);
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(PAUSE),
-            Ok(None) => {
-                break Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "mount took too long",
-                ))
-            }
-            Err(error) => break Err(error),
-        }
-    };
+        child.try_wait()
+    })
+    .and_then(|result| {
+        result.ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "mount took too long"))
+    });
     match ended {
         Ok(status) if status.success() => {
             read(&mut text);
@@ -76,13 +69,9 @@ pub fn mount_table() -> io::Result<String> {
             let pid = child.id();
             let _ = child.kill();
             let deadline = Instant::now() + TABLE_REAP;
-            let reaped = loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => break Some(status),
-                    Ok(None) if Instant::now() < deadline => std::thread::sleep(PAUSE),
-                    Ok(None) | Err(_) => break None,
-                }
-            };
+            let reaped = crate::process::wait(deadline, PAUSE, || child.try_wait())
+                .ok()
+                .flatten();
             match reaped {
                 Some(status) => RETAINED.record(pid, status),
                 None => RETAINED.retain(child),

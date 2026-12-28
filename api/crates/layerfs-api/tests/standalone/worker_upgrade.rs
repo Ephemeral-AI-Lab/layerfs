@@ -235,6 +235,61 @@ fn a_dead_upgrade_reads_ready_and_settles_to_last_op() {
     assert!(op_of(&home).is_none(), "settled op stays cleared");
 }
 
+/// A dead upgrade at its commit point may have committed, so the Store's
+/// format decides (B4). A current Store is the upgraded one: its `op` ends
+/// with no `last_op`, and a retry answers `current`. An old one never got its
+/// COMMIT: `last_op` says `stopped` in `commit`, and a retry runs again, here
+/// refused, as this release has no step for it. Neither changes the file.
+#[test]
+fn a_dead_upgrade_at_commit_settles_by_the_store_s_format_and_a_retry_runs() {
+    for (user_version, committed) in [(None, true), (Some(82u32), false)] {
+        let Some(home) = home_with_shop(&format!("settle-commit-{committed}")) else {
+            return;
+        };
+        let file = paths::store_file(&home, "shop");
+        layerfs_store::admin::open::close::close(&file).unwrap();
+        if let Some(version) = user_version {
+            let mut bytes = std::fs::read(&file).unwrap();
+            bytes[60..64].copy_from_slice(&version.to_be_bytes());
+            std::fs::write(&file, bytes).unwrap();
+        }
+        let before = file_state(&home);
+        let dead = || {
+            let op = intent::begin(&home, "shop", intent::UPGRADE, "commit", SdkValue::Null);
+            intent::leave(&home, "shop", &op.unwrap(), "killed at the COMMIT").unwrap();
+        };
+        let last = || {
+            let record = StoreRecord::of(&home, "shop").unwrap();
+            assert!(record.op().is_none(), "{committed}: {:?}", record.op());
+            let last = record.field(layerfs_store::admin::record::store::LAST_OP);
+            last.map(|last| {
+                let word = |key| last.get_text(key).unwrap_or_default().to_owned();
+                [word("name"), word("phase"), word("outcome")]
+            })
+        };
+        let stopped = ["store.upgrade", "commit", "stopped"].map(str::to_owned);
+        // any call that takes the Store's record settles it
+        dead();
+        layerfs_store::admin::record::settle::settle_dead(&home, "shop").unwrap();
+        assert_eq!(last(), (!committed).then(|| stopped.clone()));
+        // so does the retry, which then does its own work
+        dead();
+        match upgrade(&home).0 {
+            Ok(answer) => {
+                assert!(committed, "{answer:?}");
+                assert_eq!(answer.get_text("outcome"), Some("current"), "{answer:?}");
+                assert_eq!(last(), None);
+            }
+            Err(refusal) => {
+                assert!(!committed, "{refusal:?}");
+                assert_eq!(refusal.code, "Unsupported", "{refusal:?}");
+                assert!(op_of(&home).is_none());
+            }
+        }
+        assert_eq!(file_state(&home), before, "{committed}: the file changed");
+    }
+}
+
 /// H: the worker's `store.cancel` sets the flag of the upgrade of that id
 /// running there, on a connection of its own, and an id with no running
 /// upgrade is `NotFound`; the flag goes when the run ends.

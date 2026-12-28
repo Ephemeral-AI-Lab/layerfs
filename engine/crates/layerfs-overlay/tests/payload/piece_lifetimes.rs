@@ -240,14 +240,21 @@ fn folds_and_installs_keep_a_reference_model_exact_under_random_claims() {
     }
 }
 
-/// The whole view of an unlinked file through its descriptor's read owner.
-fn held(db: &Overlay, file: &File, read: FileRead, size: usize) -> Vec<u8> {
+/// The whole view of an unlinked file through its open descriptor.
+fn held(db: &Overlay, file: &File, open: OpenFile, size: usize) -> Vec<u8> {
+    let mount = db.retained_kernel_mount().unwrap().unwrap();
     let mut data = Vec::new();
     while data.len() < size {
-        let local = db
-            .read_file(read, data.len() as u64, READ_WINDOW as u32)
-            .unwrap()
+        let (_, local) = db
+            .read_kernel_visit(
+                mount,
+                open.serial(),
+                Some(open.owner_id()),
+                data.len() as u64,
+                READ_WINDOW as u32,
+            )
             .unwrap();
+        let local = local.unwrap();
         assert_eq!(local.size, size as u64);
         let window = file.compose(&local, &file.base);
         assert!(!window.is_empty());
@@ -272,9 +279,7 @@ fn an_unlinked_open_file_keeps_its_pieces_until_its_last_owner() {
     );
     file.write(66 * CELL + 3, b"a cell above the piece");
     let size = file.expect.len();
-    let open = db
-        .open_file(source, 1, &file.inode(size as u64), true)
-        .unwrap();
+    let open = kernel_open_file(&db, 1, &file.inode(size as u64), true);
     let mut removed = file.inode(size as u64);
     removed.nlink = 0;
     let unlink = Changes {
@@ -285,9 +290,7 @@ fn an_unlinked_open_file_keeps_its_pieces_until_its_last_owner() {
     db.reply_attempted(publication).unwrap();
     let mut expect = file.expect.clone();
     for round in 0..6_u64 {
-        let read = db.acquire_file_read(source, open, 100 + round).unwrap();
-        assert!(held(&db, &file, read, size) == expect, "round {round}");
-        db.release_file_read(read).unwrap();
+        assert!(held(&db, &file, open, size) == expect, "round {round}");
         // A claimed write through the descriptor lands in the orphan's own
         // layer, above whatever has migrated into it so far.
         let at = (30 + round) * CELL;
@@ -317,15 +320,12 @@ fn an_unlinked_open_file_keeps_its_pieces_until_its_last_owner() {
         maintain(&db, || {});
         source = db.acquire_base_source(2 + round).unwrap();
     }
-    let read = db.acquire_file_read(source, open, 999).unwrap();
-    assert!(held(&db, &file, read, size) == expect);
+    assert!(held(&db, &file, open, size) == expect);
     // Every lower layer has migrated: the pieces are the orphan's own rows.
     // The six claimed cells are one run and took three of the scattered
     // pieces: 17 of those, the run and the long piece.
     assert_eq!(rows(&db, ()).0, 19);
-    db.close_file(open).unwrap();
-    assert!(held(&db, &file, read, size) == expect);
-    db.release_file_read(read).unwrap();
+    kernel_close_open_file(&db, open).unwrap();
     maintain(&db, || {});
     assert_eq!(rows(&db, ()), (0, 0));
     assert_eq!(db.resources().unwrap().open.orphan_files, 0);

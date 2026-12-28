@@ -237,4 +237,5 @@ pub mod doctor;
 pub mod marks;
 pub mod metrics;
 pub mod pg;
+pub mod small_step;
 pub mod upgrade;

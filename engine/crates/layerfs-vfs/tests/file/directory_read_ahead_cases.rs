@@ -295,3 +295,46 @@ fn directory_read_ahead_cases_sequential_stat_batches_siblings() {
     );
     assert!(cache.diagnostics().unwrap().charged_cache_bytes <= ALLOWANCE);
 }
+
+#[test]
+fn a_failed_sibling_page_does_not_fail_or_repeat_a_sequential_lookup() {
+    let flat = Flat::build();
+    // Discover a directory leaf and an inode leaf well past the original
+    // 128 siblings, but inside the second (516-file) window.
+    let (probe, log, _) = flat.view(ALLOWANCE);
+    let serial = probe.child(FLAT, &name(&file_name(500))).unwrap().serial;
+    let (dir, trace, _) = flat.view(ALLOWANCE);
+    dir.list(FLAT, Some(&name(&file_name(499))), 1, 4096)
+        .unwrap();
+    let directory_leaf = *trace.since(0).last().unwrap().last().unwrap();
+    let inode_leaf = *log.since(0).last().unwrap().last().unwrap();
+    assert_eq!(serial, 503);
+    assert_ne!(directory_leaf, inode_leaf);
+    for missing in [directory_leaf, inode_leaf] {
+        let (view, recording, _) = flat.view(ALLOWANCE);
+        let lookup = |n| {
+            VisitFacts::default()
+                .supply(&view, &[Need::Name(FLAT, name(&file_name(n)))], None)
+                .unwrap();
+            assert_eq!(
+                view.stat(3 + n).unwrap().logical_len,
+                content(n).len() as u64
+            );
+        };
+        lookup(0);
+        let bytes = flat.store.objects.lock().unwrap().remove(&missing).unwrap();
+        let mark = recording.mark();
+        lookup(129);
+        let requests = recording.since(mark);
+        assert_eq!(
+            requests
+                .iter()
+                .flatten()
+                .filter(|&&id| id == missing)
+                .count(),
+            1,
+            "{requests:?}"
+        );
+        flat.store.objects.lock().unwrap().insert(missing, bytes);
+    }
+}

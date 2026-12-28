@@ -18,25 +18,10 @@ use layerfs_content::ObjectId;
 use layerfs_history::error::HistoryError;
 use layerfs_history::error::HistoryResult;
 use std::sync::Arc;
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
 
-pub(crate) fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
-        })
-}
+pub(crate) use layerfs_os::clock::now_ms;
 
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
+pub(crate) use layerfs_content::object::hex::hex;
 
 /// The deterministic, length-safe scratch schema name of one Store: the
 /// catalog identity, never the caller's operation id, so a crash on another

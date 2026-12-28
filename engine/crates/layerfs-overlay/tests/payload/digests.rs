@@ -3,7 +3,7 @@
 //! its row and it is empty or long enough for a Store to look it up. Public engine API only: compound jobs, opens and capture.
 use crate::support::fixture as payload_support;
 use layerfs_overlay::*;
-use payload_support::Temp;
+use payload_support::{kernel_close_open_file, kernel_open_file, Temp};
 use std::sync::Arc;
 
 const DIRECTORY: u64 = 50;
@@ -231,12 +231,7 @@ fn a_size_change_without_bytes_has_no_digest() {
 }
 
 fn opened(db: &Overlay) -> OpenFile {
-    let source = db.acquire_base_source(2).unwrap();
-    let open = db
-        .open_file(source, 7, &node(FILE, InodeKind::File, 0), true)
-        .unwrap();
-    db.release_base_source(source).unwrap();
-    open
+    kernel_open_file(db, 7, &node(FILE, InodeKind::File, 0), true)
 }
 
 #[test]
@@ -253,7 +248,7 @@ fn a_descriptor_write_closed_before_capture_carries_its_digest() {
     let open = opened(&db);
     write(&db, Some(open), 0, b"hel", 3);
     write(&db, Some(open), 3, &long(b"lo")[3..], LONG + 2);
-    db.close_file(open).unwrap();
+    kernel_close_open_file(&db, open).unwrap();
     let mut whole = long(b"lo");
     whole[..3].copy_from_slice(b"hel");
     assert_eq!(captured(&db), digest(&whole));
@@ -265,7 +260,7 @@ fn a_finished_file_opened_again_during_the_commit_has_no_digest() {
     write(&db, None, 0, &long(b""), LONG);
     let open = opened(&db);
     assert_eq!(captured(&db), None);
-    db.close_file(open).unwrap();
+    kernel_close_open_file(&db, open).unwrap();
 }
 
 /// The fold of a failed Commit writes the file's row again with the sequence
@@ -282,10 +277,10 @@ fn a_file_closed_after_a_failed_commit_and_overwritten_has_no_digest() {
     while let Some(step) = db.maintain(cursor).unwrap() {
         cursor = step.cursor;
     }
-    db.close_file(open).unwrap();
+    kernel_close_open_file(&db, open).unwrap();
     let open = opened(&db);
     write(&db, Some(open), 0, b"j", LONG);
-    db.close_file(open).unwrap();
+    kernel_close_open_file(&db, open).unwrap();
     assert_eq!(captured(&db), None);
 }
 
@@ -297,7 +292,7 @@ fn a_small_file_is_closed_without_a_statement_and_has_no_digest() {
     let open = opened(&db);
     write(&db, Some(open), 0, &long(b"")[1..], LONG - 1);
     let before = db.diagnostics();
-    db.close_file(open).unwrap();
+    kernel_close_open_file(&db, open).unwrap();
     let ran = db.diagnostics().since(&before);
     let ran: u64 = ran.statements.iter().map(|family| family.executions).sum();
     assert_eq!(ran, 0);
@@ -311,7 +306,7 @@ fn an_empty_file_is_closed_without_a_statement_and_followed_from_its_first_write
     let (_temp, db) = created();
     let open = opened(&db);
     let before = db.diagnostics();
-    db.close_file(open).unwrap();
+    kernel_close_open_file(&db, open).unwrap();
     let ran = db.diagnostics().since(&before);
     let ran: u64 = ran.statements.iter().map(|family| family.executions).sum();
     assert_eq!(ran, 0);
@@ -327,7 +322,7 @@ fn an_empty_file_is_closed_without_a_statement_and_followed_from_its_first_write
     let open = opened(&db);
     write(&db, Some(open), 0, &long(b"")[..3], 3);
     write(&db, Some(open), 3, &long(b"")[3..], LONG);
-    db.close_file(open).unwrap();
+    kernel_close_open_file(&db, open).unwrap();
     assert_eq!(captured(&db), digest(&long(b"")));
 }
 
@@ -397,7 +392,7 @@ fn small_appends_are_hashed_once_a_digest_can_be_kept() {
             );
         }
         grow(&db, open, &whole, half + 9, whole.len());
-        db.close_file(open).unwrap();
+        kernel_close_open_file(&db, open).unwrap();
         let mut cursor = MaintenanceCursor::default();
         while let Some(step) = db.maintain(cursor).unwrap() {
             cursor = step.cursor;
@@ -435,7 +430,7 @@ fn a_file_that_grows_long_over_an_installed_part_has_no_digest() {
             },
         );
     }
-    db.close_file(open).unwrap();
+    kernel_close_open_file(&db, open).unwrap();
     assert_eq!(captured(&db), None);
 }
 
@@ -444,7 +439,7 @@ fn a_file_that_grows_long_over_an_installed_part_has_no_digest() {
 #[test]
 fn a_failed_append_ends_the_following() {
     let (_temp, db) = created();
-    let mount = db.create_kernel_mount(1).unwrap();
+    let mount = db.create_kernel_mount_named(1, false).unwrap();
     let open = opened(&db);
     write(&db, Some(open), 0, &long(b""), LONG);
     let failed = db.mutate_kernel_visit(mount, 1, 1, None, |_, _| {
@@ -473,6 +468,6 @@ fn a_failed_append_ends_the_following() {
             ..Changes::default()
         },
     );
-    db.close_file(open).unwrap();
+    kernel_close_open_file(&db, open).unwrap();
     assert_eq!(captured(&db), None);
 }

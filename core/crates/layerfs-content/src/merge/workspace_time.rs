@@ -18,16 +18,15 @@ use super::plan::{
 };
 use super::serial::walk::TIMES_PER_BOUND;
 use super::LoadedRules;
-use crate::compare::{
-    bytes::same_content, inode_differences, tree::TreeTable, BindingHints, DifferenceWork,
-};
+use crate::compare::{bytes::same_content, inode_differences, BindingHints, DifferenceWork};
 use crate::error::{ContentError, ContentResult};
 use crate::file::mapping::FILE_STATE_CANONICAL_BYTES;
 use crate::filesystem::construction::statistics::LENGTH_WINDOW;
+use crate::filesystem::tree::entries::TreeTable;
 use crate::filesystem::{FilesystemObjects, FilesystemRootId, PathName};
 use crate::object::inode_leaf::{InodeKind, InodeValue};
 use crate::object::{AuthenticatedObjects, FinalizedConsumer};
-use crate::IndexedConstructionBacking;
+use crate::IndexedEditBacking;
 
 /// Changed files decided together: two roots each make one length demand of
 /// at most [`LENGTH_WINDOW`] roots.
@@ -77,7 +76,7 @@ pub fn stamp_workspace_merge(
     reader: &dyn AuthenticatedObjects,
     consumer: &mut dyn FinalizedConsumer,
     input: &WorkspaceMergeTime<'_>,
-    records: Option<&mut dyn IndexedConstructionBacking>,
+    records: Option<&mut dyn IndexedEditBacking>,
     timing: &TimingScope<'_, Active>,
 ) -> ContentResult<FilesystemRootId> {
     let merged = input.merged;
@@ -94,7 +93,7 @@ pub fn stamp_workspace_merge(
         .map(|root| TreeTable::open(reader, root))
         .transpose()?;
     let mut resident = Resident::default();
-    let records: &mut dyn IndexedConstructionBacking = match records {
+    let records: &mut dyn IndexedEditBacking = match records {
         Some(records) => records,
         None => &mut resident,
     };

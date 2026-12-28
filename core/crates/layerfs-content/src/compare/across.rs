@@ -32,12 +32,13 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use super::tree::{EntryFacts, TreeTable, DIRECTORY_WINDOW};
+use super::tree::DIRECTORY_WINDOW;
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::limits::{MAXIMUM_PAGE_BYTES, MAXIMUM_TREE_LEVEL};
 use crate::filesystem::name::path::PathName;
 use crate::filesystem::root::{FilesystemRoot, FilesystemRootId};
 use crate::filesystem::tree::directory::read::DirectoryReadWork;
+use crate::filesystem::tree::entries::{EntryFacts, TreeTable};
 use crate::filesystem::tree::inode::read::{lookup_tables, InodeReadWork, InodeTable};
 use crate::filesystem::tree::pages::decoded::{self, Role};
 use crate::filesystem::tree::pages::format::{CompactDirectory, Format, Wire};

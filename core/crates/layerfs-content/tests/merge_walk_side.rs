@@ -23,12 +23,13 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use layerfs_content::compare::{locate, name_from_hints, BindingHints, NamingWork, TreeTable};
+use layerfs_content::compare::{name_from_hints, BindingHints, NamingWork};
 use layerfs_content::filesystem::tree::attribute::patch::visit_keys;
 use layerfs_content::filesystem::tree::attribute::{
     build_attribute_tree, decode_attribute_page, emit_value, read_portable, read_value,
     AttributeEntry, AttributeKey, AttributePage, AttributeReadWork, PortableMetadata,
 };
+use layerfs_content::filesystem::tree::entries::{locate, TreeTable};
 use layerfs_content::filesystem::{scope_for_seed, FilesystemRootId, SymlinkTarget};
 use layerfs_content::inode_leaf::{InodeKind, InodeMetadata, InodeValue};
 use layerfs_content::merge::{
@@ -37,11 +38,10 @@ use layerfs_content::merge::{
 };
 use layerfs_content::{
     build_filesystem, construct_bytes, read_all, update_filesystem, AuthenticatedObjects,
-    ConstructionPolicy, ConstructionRecordApply, ConstructionRecordChange,
-    ConstructionRecordExpected, ConstructionRecordKey, ContentError, ContentResult,
-    DirectoryUpdate, FilesystemInput, FilesystemObjects, FilesystemRead, FilesystemResources,
-    FinalizedConsumer, FinalizedObject, IndexedConstructionBacking, InodeUpdate, ObjectId,
-    PathName,
+    ConstructionPolicy, ContentError, ContentResult, DirectoryUpdate, EditRecordApply,
+    EditRecordChange, EditRecordExpected, EditRecordKey, FilesystemInput, FilesystemObjects,
+    FilesystemRead, FilesystemResources, FinalizedConsumer, FinalizedObject, IndexedEditBacking,
+    InodeUpdate, ObjectId, PathName,
 };
 use layerfs_telemetry::timer::Timing;
 
@@ -87,7 +87,7 @@ impl FinalizedConsumer for Pool {
 /// One operation's records in memory, counting the jobs a Store would run.
 #[derive(Default)]
 struct Records {
-    rows: BTreeMap<ConstructionRecordKey, Vec<u8>>,
+    rows: BTreeMap<EditRecordKey, Vec<u8>>,
     /// Jobs asked of the records: on PostgreSQL, one transaction each.
     jobs: u64,
     /// Records written, inserted or replaced.
@@ -111,7 +111,7 @@ impl Records {
     }
 
     fn window(&self, kind: u32, after: Option<[u8; 32]>) -> Vec<[u8; 32]> {
-        let start = ConstructionRecordKey {
+        let start = EditRecordKey {
             kind,
             key: after.unwrap_or([0; 32]),
         };
@@ -126,30 +126,27 @@ impl Records {
     }
 }
 
-impl IndexedConstructionBacking for Records {
-    fn get(&mut self, key: ConstructionRecordKey) -> ContentResult<Option<Vec<u8>>> {
+impl IndexedEditBacking for Records {
+    fn get(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
         self.jobs += 1;
         Ok(self.rows.get(&key).cloned())
     }
 
-    fn get_many(&mut self, keys: &[ConstructionRecordKey]) -> ContentResult<Vec<Option<Vec<u8>>>> {
+    fn get_many(&mut self, keys: &[EditRecordKey]) -> ContentResult<Vec<Option<Vec<u8>>>> {
         self.jobs += 1;
         Ok(keys.iter().map(|key| self.rows.get(key).cloned()).collect())
     }
 
-    fn apply(
-        &mut self,
-        changes: Vec<ConstructionRecordChange>,
-    ) -> ContentResult<ConstructionRecordApply> {
+    fn apply(&mut self, changes: Vec<EditRecordChange>) -> ContentResult<EditRecordApply> {
         self.jobs += 1;
         for (index, change) in changes.iter().enumerate() {
             let actual = self.rows.get(&change.key);
             let matches = match &change.expected {
-                ConstructionRecordExpected::Missing => actual.is_none(),
-                ConstructionRecordExpected::ExactBytes(bytes) => actual == Some(bytes),
+                EditRecordExpected::Missing => actual.is_none(),
+                EditRecordExpected::ExactBytes(bytes) => actual == Some(bytes),
             };
             if !matches {
-                return Ok(ConstructionRecordApply::NotApplied {
+                return Ok(EditRecordApply::NotApplied {
                     index,
                     key: change.key,
                     actual: actual.cloned(),
@@ -168,7 +165,7 @@ impl IndexedConstructionBacking for Records {
                 }
             }
         }
-        Ok(ConstructionRecordApply::Applied)
+        Ok(EditRecordApply::Applied)
     }
 
     fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {

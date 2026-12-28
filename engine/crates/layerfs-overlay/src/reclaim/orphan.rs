@@ -167,7 +167,7 @@ impl Overlay {
         }
         let mut left = false;
         if matches!(own, Next::Done) {
-            // An earlier descriptor or reader may have queued the orphan.
+            // An earlier descriptor may have queued the orphan.
             self.finish_item(&item(ORPHAN, DOMAIN))?;
         } else {
             self.mark_orphan_queued(serial);
