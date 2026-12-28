@@ -161,6 +161,7 @@ one short write through the Store's single writer and reads no tree.
 
 | Refusal | When | Next |
 | --- | --- | --- |
+| `Conflict` | `from`'s head or the project epoch changed across bounded off-lane DAG verification retries; no Branch was created | retry the same `branch fork` |
 | `Exists` | the name is taken (raised `NameTaken`), a removed Branch's name included until compaction | `fix`: the same fork with `<name>-2` |
 | `InvalidInput` | `name` is `main` (raised `ReservedName`); a prefix that more than one Commit starts with (`matches`) | |
 | `NotFound` | `from` names no Branch or Commit; `--at` is not in `from`'s history | |

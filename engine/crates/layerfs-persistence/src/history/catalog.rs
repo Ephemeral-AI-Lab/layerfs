@@ -389,7 +389,32 @@ impl HistoryCatalog for HistoryProvider {
     }
 
     fn fork(&self, request: &ForkRequest) -> HistoryResult<BranchSnapshot> {
-        self.write(|tx| branch::fork(tx, request))
+        let mut verified = None;
+        for attempt in 0..4 {
+            match self.write(|tx| branch::fork(tx, request, verified))? {
+                branch::ForkStep::Done(snapshot) => return Ok(*snapshot),
+                branch::ForkStep::VerifyDag { source_head, epoch } => {
+                    if attempt == 3 {
+                        return Err(HistoryError::Conflict("fork source"));
+                    }
+                    let ForkSource::Commit { commit, .. } = request.source else {
+                        return Err(HistoryError::Integrity("fork source"));
+                    };
+                    let held = self.read(|tx| {
+                        ancestry::is_ancestor(
+                            &tx.remembering(),
+                            NodeId::Commit(commit),
+                            NodeId::Commit(source_head),
+                        )
+                    })?;
+                    if !held {
+                        return Err(HistoryError::NotInHistory("Commit"));
+                    }
+                    verified = Some((source_head, epoch));
+                }
+            }
+        }
+        Err(HistoryError::Conflict("fork source"))
     }
 
     fn mark_stack_deleted(&self, stack: LayerStackId, deleted_ms: i64) -> HistoryResult<()> {

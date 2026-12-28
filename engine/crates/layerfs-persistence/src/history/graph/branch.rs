@@ -12,7 +12,7 @@ use layerfs_history::error::{
     NameTakenState,
 };
 use layerfs_history::identity::NodeId;
-use layerfs_history::identity::{BranchId, CatalogId, HistoryName, LayerStackId};
+use layerfs_history::identity::{BranchId, CatalogId, CommitId, HistoryName, LayerStackId};
 use layerfs_history::records::PathRemovalRecord;
 use layerfs_history::records::{
     BranchRecord, BranchSnapshot, ForkRequest, ForkSource, Page, PageResult,
@@ -537,8 +537,9 @@ pub(crate) fn ask_written(id: BranchId, fence: &crate::gc::fence::Fence) -> [Ask
     [(SNAPSHOT, params![id.as_slice()]), fence.ask_confirm()]
 }
 
-/// What [`fork`] reads, in its order. A Commit is announced as its source
-/// Branch's head, which it mostly is; another head's line is read alone.
+/// What [`fork`] reads, in its order. The selected Commit's lineage row is
+/// checked and cached for [`super::super::lineage::ancestry::is_ancestor`];
+/// when the Commit is its source Branch's head, no second lineage read runs.
 fn fork_reads(request: &ForkRequest) -> Vec<Asked> {
     use super::{commit::ask_commit, layerstack::ask_layer, layerstack::ask_stack};
     let line = super::super::lineage::records::ask_commit_line;
@@ -550,18 +551,30 @@ fn fork_reads(request: &ForkRequest) -> Vec<Asked> {
     reads.extend(ask_free(request.stack, request.branch, &request.name));
     match request.source {
         ForkSource::Layer(layer) => reads.push(ask_layer(layer)),
-        ForkSource::Commit { branch, commit } => reads.extend([
-            ask_branch(branch),
-            ask_commit(commit),
-            line(commit),
-            line(commit),
-        ]),
+        ForkSource::Commit { branch, commit } => {
+            reads.extend([ask_branch(branch), ask_commit(commit), line(commit)]);
+        }
     }
     reads
 }
 
+/// Result of one [`fork`] write attempt.
+pub(crate) enum ForkStep {
+    Done(Box<BranchSnapshot>),
+    /// Fast checks did not settle ancestry; verify full DAG reachability
+    /// outside the writer lane and revalidate this head and epoch.
+    VerifyDag {
+        source_head: CommitId,
+        epoch: i64,
+    },
+}
+
 /// Creates one Branch that shares the selected ancestry.
-pub(crate) fn fork(tx: &Transaction<'_>, request: &ForkRequest) -> HistoryResult<BranchSnapshot> {
+pub(crate) fn fork(
+    tx: &Transaction<'_>,
+    request: &ForkRequest,
+    verified: Option<(CommitId, i64)>,
+) -> HistoryResult<ForkStep> {
     // Spec 5: a fork is a write and takes the project epoch fence. The stack
     // is read once to refuse a missing project with `Missing`, the fence
     // opens, and the stack is read again so a removal that committed in the
@@ -608,7 +621,52 @@ pub(crate) fn fork(tx: &Transaction<'_>, request: &ForkRequest) -> HistoryResult
             if selected.stack != request.stack {
                 return Err(HistoryError::Integrity("Commit ownership"));
             }
-            if !super::commit::ancestry_contains(tx, source.head_commit, commit)? {
+            let read = tx.remembering();
+            let target = super::super::lineage::records::commit_line(&read, commit)?;
+            let held = if source.head_commit == Some(commit)
+                || source
+                    .head_commit
+                    .is_some_and(|head| verified == Some((head, fence.epoch())))
+            {
+                true
+            } else {
+                let (source_newest, same_run) = match source.head_commit {
+                    Some(head) => {
+                        let line = super::super::lineage::records::commit_line(&read, head)?;
+                        (
+                            line.newest,
+                            line.run == target.run && target.depth <= line.depth,
+                        )
+                    }
+                    None => (
+                        super::super::lineage::records::layer_line(&read, source.base_layer)?
+                            .height,
+                        false,
+                    ),
+                };
+                // Check newest/same-run/absorption before walking first-parent
+                // runs, and offload full DAG merge exploration off the writer lane.
+                if target.newest > source_newest {
+                    false
+                } else if same_run
+                    || super::super::lineage::records::absorbed_height(&read, &target)?
+                        <= source_newest
+                {
+                    true
+                } else if let Some(head) = source.head_commit {
+                    if super::commit::ancestry_contains(&read, Some(head), commit)? {
+                        true
+                    } else {
+                        return Ok(ForkStep::VerifyDag {
+                            source_head: head,
+                            epoch: fence.epoch(),
+                        });
+                    }
+                } else {
+                    false
+                }
+            };
+            if !held {
                 return Err(HistoryError::NotInHistory("Commit"));
             }
             (selected.base_layer, Some(commit))
@@ -634,5 +692,5 @@ pub(crate) fn fork(tx: &Transaction<'_>, request: &ForkRequest) -> HistoryResult
     let snapshot =
         branch_snapshot(tx, request.branch)?.ok_or(HistoryError::Integrity("Branch insertion"))?;
     fence.confirm(tx)?;
-    Ok(snapshot)
+    Ok(ForkStep::Done(Box::new(snapshot)))
 }
