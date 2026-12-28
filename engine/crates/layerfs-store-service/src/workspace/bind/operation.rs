@@ -96,7 +96,13 @@ impl BoundWorkspace {
         layerfs_persistence::one_call(|| self.close_once(true, release))
     }
     fn close_once(&self, private: bool, release: Release) -> Result<(), crate::store::CloseError> {
-        let overlay = self.owner.close(self.route());
+        let mut overlay = self.owner.close(self.route());
+        // A broken Workspace refuses its logical close, and nothing can use it
+        // again: it is given back as a private one is, and its file goes when
+        // the caller retires its namespace.
+        if overlay.is_err() && !private && self.broken().is_some() {
+            overlay = Ok(());
+        }
         let overlay = overlay.map_err(crate::store::CloseError::Owner);
         if overlay.is_err() {
             // A Workspace that stays bound keeps its idle producer handle,
@@ -160,6 +166,10 @@ impl BoundWorkspace {
     }
     pub fn route(&self) -> layerfs_vfs::Route {
         self.workspace.route()
+    }
+    /// Why this Workspace is broken, if it is (`OwnerClient::broken`).
+    pub fn broken(&self) -> Option<String> {
+        self.owner.broken(self.route())
     }
     /// One lookup in published history on a pooled reader borrowed for this
     /// lookup while this mount stays live (#394). It sees what is published

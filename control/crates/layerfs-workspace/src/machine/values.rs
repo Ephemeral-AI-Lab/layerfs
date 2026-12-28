@@ -52,13 +52,6 @@ pub fn status(status: &WorkspaceStatus, current_head: Option<Option<CommitId>>) 
     let kernel = status.kernel.as_ref();
     let ready = kernel.and_then(|kernel| kernel.ready.as_ref());
     let writeback = ready.is_some_and(|ready| ready.receipt.writeback());
-    // Only a FUSE mount negotiates a non-zero protocol ABI (`abi_major != 0`);
-    // NFS exports leave `abi_major == 0` and keep serving when `work.retained > 0`.
-    let fuse_mount = ready.is_some_and(|ready| ready.receipt.abi_major != 0);
-    let mount_stopped = fuse_mount
-        && kernel
-            .and_then(|kernel| kernel.work.as_ref())
-            .is_some_and(|work| work.retained > 0);
     SdkValue::map([
         ("kind", SdkValue::text("ok")),
         ("base", head(binding.branch.head_commit)),
@@ -74,7 +67,8 @@ pub fn status(status: &WorkspaceStatus, current_head: Option<Option<CommitId>>) 
             }),
         ),
         ("activity", SdkValue::text(format!("{:?}", status.activity))),
-        ("mountStopped", SdkValue::Bool(mount_stopped)),
+        ("broken", SdkValue::Bool(status.broken.is_some())),
+        ("brokenCause", SdkValue::opt_text(status.broken.clone())),
         ("writeback", SdkValue::Bool(writeback)),
         (
             "overlay",

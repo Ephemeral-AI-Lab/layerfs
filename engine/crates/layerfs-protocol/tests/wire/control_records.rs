@@ -319,6 +319,7 @@ fn replies_preserve_scoped_status_conflict_and_known_publication() {
                 base_readers: 1,
             }),
             local_failure: None,
+            broken: Some("database disk image is malformed".into()),
             kernel: None,
         })),
         Reply::Unmounted(token),
@@ -412,6 +413,7 @@ fn duplex_replies(binding: &BranchSnapshot, token: WorkspaceToken) -> Vec<Reply>
             published: None,
             detail: "y".repeat(2048),
         }),
+        broken: None,
         kernel,
     };
     let kernel = |phase, ready, detached, work| MountStatus {
@@ -489,6 +491,7 @@ fn duplex_block_is_additive_and_bounded_fields_are_refused_before_send() {
             base_readers: 0,
         }),
         local_failure: None,
+        broken: None,
         kernel: None,
     };
     let original = Answer {

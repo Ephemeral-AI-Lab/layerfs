@@ -30,7 +30,7 @@ by [Control: Machines](../../control/machines/workers-and-reach.md).
      record = u16 BE length | AEAD(plaintext <= 65 519) | 16-byte tag
 
  first record (InitialRecord::decode, by magic)
-   "LFSC\x01" Call { id, Request }  --> Answer { id, Reply }  "LFSA\x02"
+   "LFSC\x02" Call { id, Request }  --> Answer { id, Reply }  "LFSA\x03"
    "LFSI\x01" StoreManifest         --> InstallReply           "LFSR\x01"
               file bytes ... "LFSF\x01" INSTALL_FINISH
 
@@ -57,9 +57,20 @@ by [Control: Machines](../../control/machines/workers-and-reach.md).
 ### Control records
 
 ```text
-Call   = "LFSC\x01" | id u64 BE (nonzero) | [12|21, scope[32]] | tag | fields
-Answer = "LFSA\x02" | id u64 BE           | reply kind          | fields
+Call   = "LFSC\x02" | id u64 BE (nonzero) | [12|21, scope[32]] | tag | fields
+Answer = "LFSA\x03" | id u64 BE           | reply kind          | fields
 ```
+
+The versions moved from `LFSC\x01` / `LFSA\x02` when `WorkspaceStatus`
+gained `broken` and tag 13 (`Cleanup`) was removed (#469 steps 3–4): there
+is no compatibility period. A first record that is a control call of another
+version (`LFSC` with another version byte) is answered, before the
+connection closes, `Refused { Failed, phase: "hello:version" }` in this
+build's form (`version_refusal`); a client that cannot read its Hello answer
+reports a daemon of another build, with `layerfs home doctor` as the fix,
+before it sends anything else
+([`hello.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/hello.rs),
+[`pool.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/channel/pool.rs) `hello_failed`).
 
 | Tag | `Request` | Daemon answer on success |
 | --- | --- | --- |
@@ -69,7 +80,6 @@ Answer = "LFSA\x02" | id u64 BE           | reply kind          | fields
 | 2 | `Commit(CommitControl { token, force, message })` | `Committed`, `MergeCommitted` or `Conflict` |
 | 3 | `Status(token)` | `Status(WorkspaceStatus)` |
 | 10 | `Locate(workspace)` | `Located(WorkspaceStatus)` |
-| 13 | `Cleanup(token)` | `Cleanup { token, state }` |
 | 4 | `Unmount(UnmountControl { token, discard })` | `Unmounted` or `Dirty(DirtyReport)` |
 | 11 | `ForceUnmount { token, relinquish_unknown }` | `ForceUnmounted` |
 | 7 | `Hello(HelloRequest)` | `Hello(DaemonStatus)` |
@@ -88,7 +98,7 @@ effect, `Retained(TeardownCustody)`. Source:
 | --- | --- | --- |
 | `WorkspaceToken` | `WorkspaceId` + daemon-local `namespace`; a stale token is refused, never redirected | [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs) |
 | `ControlRefusal` | `ControlCode` (`Busy`, `HeadMoved`, `Missing`, `Capacity`, `Invalid`, `Failed`, `Unknown`), phase, `moved`, `published`, detail. The code decides; detail is never parsed | [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs) |
-| `WorkspaceStatus` | token, last acknowledged binding, `Activity` (`Idle`, `Committing`, `Closing`, `Uncertain`, `LocalFailure`, `Attaching`), epoch, `published`, `LocalObservation`, `local_failure`, `MountStatus` | [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs) |
+| `WorkspaceStatus` | token, last acknowledged binding, `Activity` (`Idle`, `Committing`, `Closing`, `Uncertain`, `LocalFailure`, `Attaching`), epoch, `published`, `LocalObservation`, `local_failure`, `broken` (the cause, when the Workspace is broken), `MountStatus` | [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs) |
 | `MountStatus`, `ReadyMount`, `MountReceipt` | `MountPhase` 1–7 (`Unattached`, `Attaching`, `Ready`, `Probing`, `Draining`, `Retained`, `Stopping`); mount directory at most `MOUNT_DIRECTORY_LIMIT` 1 024 bytes; negotiated kernel facts | [`mount.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/mount.rs) |
 | `TeardownCustody` | token, first `TeardownStage` not established (1–9), `detached`, `MountWork`, detail, `force_admitted` (the daemon admits a later forced unmount of it), optional `ForcedFacts` | [`mount.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/mount.rs) |
 | `ForceUnmounted` | `ForcedFacts { abort, detach, commit, fenced }`, `MountWork`, `ForcedCleanup` (`Held`, `Queued`, `Gone`, `Unobserved`) | [`forced.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/forced.rs) |

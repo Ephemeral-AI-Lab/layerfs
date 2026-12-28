@@ -54,7 +54,7 @@ fn size_limit_child() {
         matches!(refused, OverlayError::Uncertain { .. }) && !refused.is_no_space(),
         "{refused:?}"
     );
-    assert!(db.quarantined());
+    assert!(db.broken());
     println!("REFUSED at row {next}");
 }
 #[test]

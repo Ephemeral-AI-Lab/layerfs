@@ -6,13 +6,12 @@ use crate::{
         mount::{custody, mount, put_custody, put_mount, put_ready, ready},
     },
     daemon::{
-        Activity, Answer, CleanupObservation, ControlCode, ControlRefusal, LocalObservation, Reply,
-        WorkspaceStatus,
+        Activity, Answer, ControlCode, ControlRefusal, LocalObservation, Reply, WorkspaceStatus,
     },
     provision::install::ControlError,
     wire::{Reader, Writer},
 };
-const MAGIC: &[u8] = b"LFSA\x02";
+const MAGIC: &[u8] = b"LFSA\x03";
 impl Answer {
     /// Encodes one bounded original result; publication is independent of delivery.
     pub fn encode(&self) -> Result<Vec<u8>, ControlError> {
@@ -31,16 +30,6 @@ impl Answer {
         };
         match reply {
             Reply::Observed { .. } => return Err(ControlError("nested observed reply")),
-            Reply::Cleanup { token, state } => {
-                out.byte(16)?;
-                put_token(&mut out, *token)?;
-                out.byte(match state {
-                    CleanupObservation::Live => 1,
-                    CleanupObservation::Held => 2,
-                    CleanupObservation::Queued => 3,
-                    CleanupObservation::Gone => 4,
-                })?;
-            }
             Reply::SessionEnded => out.byte(9)?,
             Reply::Hello(value) => {
                 out.byte(8)?;
@@ -140,19 +129,9 @@ impl Answer {
         } else {
             None
         };
-        // 5, 6 and 17 belonged to replies removed in #1696; never use them again.
+        // 5, 6 and 17 belonged to replies removed in #1696; 16 belonged to
+        // Cleanup removed in #469; never use them again.
         let reply = match tag {
-            16 => {
-                let token = token(&mut input)?;
-                let state = match input.byte()? {
-                    1 => CleanupObservation::Live,
-                    2 => CleanupObservation::Held,
-                    3 => CleanupObservation::Queued,
-                    4 => CleanupObservation::Gone,
-                    _ => return Err(ControlError("cleanup observation")),
-                };
-                Reply::Cleanup { token, state }
-            }
             9 => Reply::SessionEnded,
             8 => Reply::Hello(crate::daemon::hello::status(&mut input)?),
             1 => Reply::Bound {
@@ -287,6 +266,10 @@ fn put_status(out: &mut Writer, value: &WorkspaceStatus) -> Result<(), ControlEr
         (None, Some(failure)) => put_refusal(out, failure)?,
         (None, None) => unreachable!("checked engine observation disposition"),
     }
+    out.byte(u8::from(value.broken.is_some()))?;
+    if let Some(cause) = &value.broken {
+        out.blob(cause.as_bytes())?;
+    }
     Ok(())
 }
 fn status(input: &mut Reader<'_>) -> Result<WorkspaceStatus, ControlError> {
@@ -322,6 +305,10 @@ fn status(input: &mut Reader<'_>) -> Result<WorkspaceStatus, ControlError> {
     } else {
         (None, Some(refusal(input)?))
     };
+    let broken = match boolean(input)? {
+        true => Some(input.text(2048)?),
+        false => None,
+    };
     Ok(WorkspaceStatus {
         token,
         binding,
@@ -331,6 +318,7 @@ fn status(input: &mut Reader<'_>) -> Result<WorkspaceStatus, ControlError> {
         published,
         local,
         local_failure,
+        broken,
         kernel: None,
     })
 }

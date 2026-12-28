@@ -207,12 +207,6 @@ fn matches_reply(request: &Request, reply: &Reply) -> bool {
     };
     match (request, reply) {
         (_, Reply::Refused(_)) => true,
-        (
-            Request::Cleanup(token),
-            Reply::Cleanup {
-                token: observed, ..
-            },
-        ) => token == observed,
         (Request::EndSession, Reply::SessionEnded) => true,
         (Request::Sdk(_), Reply::Sdk(_) | Reply::SdkRefused(_)) => true,
         (Request::Hello(request), Reply::Hello(status)) => request

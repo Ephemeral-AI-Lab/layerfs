@@ -274,7 +274,7 @@ fn an_original_local_unknown_blocks_another_commit_and_normal_unmount() {
         let original = serve::serve_one(&service, connection, |_, _, _| {
             Err(layerfs_store_service::store::CommitError::Workspace(
                 layerfs_vfs::WorkspaceError::Overlay(layerfs_overlay::OverlayError::Uncertain {
-                    cause: Box::new(layerfs_overlay::OverlayError::Quarantined),
+                    cause: Box::new(layerfs_overlay::OverlayError::Broken),
                     completion: None,
                 }),
             ))

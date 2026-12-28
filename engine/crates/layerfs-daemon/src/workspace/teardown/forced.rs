@@ -106,13 +106,17 @@ pub(crate) fn guard(
         ));
     }
     let abort_bound = connection(&value.kernel)?;
+    // A broken Workspace keeps no Commit custody worth keeping: what it
+    // could not settle is relinquished and reported unknown.
+    let broken = value.broken().is_some();
     let commit = match (value.activity, &value.published) {
         (Activity::Idle, _) => CommitKnowledge::Absent,
         // A known publication is forced with its original outcome.
         (Activity::LocalFailure, Some(published)) => {
             CommitKnowledge::Published(Box::new(published.clone()))
         }
-        (Activity::Uncertain, _) if relinquish_unknown => CommitKnowledge::Unknown,
+        (Activity::Uncertain, _) if relinquish_unknown || broken => CommitKnowledge::Unknown,
+        (Activity::LocalFailure, None) if broken => CommitKnowledge::Unknown,
         (Activity::LocalFailure, None) => {
             return Err(refused(
                 ControlCode::Unknown,
@@ -201,8 +205,9 @@ impl Service {
         }
         // The success short-circuit reports no ForcedFacts: a retained
         // publication cannot travel through it, and an unknown custody is
-        // never relinquished here.
-        if value.activity != Activity::Idle {
+        // never relinquished here, but by a broken Workspace, which keeps
+        // nothing to settle.
+        if value.activity != Activity::Idle && value.broken().is_none() {
             return Err(refused(
                 ControlCode::Unknown,
                 CUSTODY,
@@ -510,10 +515,7 @@ impl Service {
             Some(facts.clone()),
         )
         .with_context(None, observer.clone());
-        let revoked = self.job(
-            workspace.route(),
-            |job_client: &crate::OwnerClient, job_route| job_client.kernel_revoke(job_route, mount),
-        );
+        let revoked = self.revoke_kernel(workspace, mount);
         let drained = drained_guard.disarm();
         match revoked {
             Ok(()) => Ok(drained),

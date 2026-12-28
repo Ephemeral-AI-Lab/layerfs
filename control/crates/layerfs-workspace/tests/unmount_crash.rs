@@ -115,7 +115,17 @@ fn status(kernel: Option<MountStatus>) -> WorkspaceStatus {
         local: None,
         // a Status record carries an engine observation or its refusal
         local_failure: Some(refused(ControlCode::Failed, "observe")),
+        broken: None,
         kernel,
+    }
+}
+
+/// The Status of a Workspace whose mount stopped: its daemon says it is
+/// broken, with the request's cause.
+fn broken_status() -> WorkspaceStatus {
+    WorkspaceStatus {
+        broken: Some("a kernel request failed".to_owned()),
+        ..status(Some(stopped()))
     }
 }
 
@@ -198,7 +208,7 @@ fn serve(stream: TcpStream, mode: Arc<Mutex<Mode>>, seen: Sent) {
                 if state.missing {
                     Reply::Refused(refused(ControlCode::Missing, "status:probe"))
                 } else if state.stopped {
-                    Reply::Status(Box::new(status(Some(stopped()))))
+                    Reply::Status(Box::new(broken_status()))
                 } else if state.unattached {
                     Reply::Status(Box::new(status(Some(unattached()))))
                 } else {
@@ -528,24 +538,32 @@ fn owner_failure_after_departure_reports_failure_and_clears_mount() {
     cleanup(&home);
 }
 
-/// #1426: a mount that stopped on a retained kernel request has a daemon
-/// whose activity still reads `Idle`, while every later kernel request is
-/// refused. Its status is broken `failed` with no fix: retained request
-/// custody is not forceable. A serving mount reads as before.
+/// #1426, #469: a mount that stopped on a retained kernel request has a
+/// daemon whose activity still reads `Idle`, while every later kernel request
+/// is refused; the daemon says the Workspace is broken. Its status is broken
+/// `failed`, fixed by a discarding, forced unmount. A serving mount reads as
+/// before.
 #[test]
-fn a_stopped_mount_is_broken_failed_with_no_fix() {
+fn a_stopped_mount_is_broken_failed_with_the_discarding_force_fix() {
     let broken = |answer: &SdkValue| {
         assert_eq!(answer.get_text("state"), Some("broken"), "{answer:?}");
         assert_eq!(answer.get_text("reason"), Some("failed"));
-        assert_eq!(answer.get("fix"), Some(&SdkValue::Null));
+        assert_eq!(
+            answer.get_text("fix"),
+            Some("layerfs workspace unmount s1:agent --discard --force")
+        );
         assert_eq!(answer.get("op"), Some(&SdkValue::Null));
         assert_eq!(answer.get_text("activity"), Some("idle"));
     };
-    let stopped = values::status(&status(Some(stopped())), None);
-    assert_eq!(stopped.get("mountStopped"), Some(&SdkValue::Bool(true)));
+    let stopped = values::status(&broken_status(), None);
+    assert_eq!(stopped.get("broken"), Some(&SdkValue::Bool(true)));
+    assert_eq!(
+        stopped.get_text("brokenCause"),
+        Some("a kernel request failed")
+    );
     broken(&answers::status(&stopped, "s1:agent"));
     let serving = values::status(&status(Some(ready())), None);
-    assert_eq!(serving.get("mountStopped"), Some(&SdkValue::Bool(false)));
+    assert_eq!(serving.get("broken"), Some(&SdkValue::Bool(false)));
     assert_eq!(
         answers::status(&serving, "s1:agent").get_text("state"),
         Some("ready")
@@ -563,7 +581,7 @@ fn a_stopped_mount_is_broken_failed_with_no_fix() {
         ..Default::default()
     });
     let nfs_idle = values::status(&status(Some(nfs_ready.clone())), None);
-    assert_eq!(nfs_idle.get("mountStopped"), Some(&SdkValue::Bool(false)));
+    assert_eq!(nfs_idle.get("broken"), Some(&SdkValue::Bool(false)));
     assert_eq!(
         answers::status(&nfs_idle, "s1:agent").get_text("state"),
         Some("ready")

@@ -145,34 +145,39 @@ fn a_status_says_whether_the_workspace_has_the_writeback_cache() {
     assert_eq!(cached.get_text("drain"), Some("/db.sqlite was renamed"));
 }
 
-/// A mount that a failed kernel request stopped is broken with no fix
-/// (#1426) whatever its `activity`: `uncertain` keeps `unresolved`, every
-/// other activity is `failed`, and no `--force` fix is named because the
-/// daemon refuses a forced unmount while it retains that request. An answer
-/// that does not say `mountStopped` (a worker of an earlier build) reads
-/// as before.
+/// A broken Workspace (a failed kernel request stopped its mount, #1426, or
+/// its overlay failed, #469) is broken `failed` whatever its `activity`,
+/// fixed by a discarding, forced unmount. An answer that does not say
+/// `broken` reads as before.
 #[test]
-fn a_stopped_mount_is_broken_failed_whatever_the_activity() {
-    let daemon = |activity: &str, stopped: SdkValue| {
+fn a_broken_workspace_is_broken_failed_whatever_the_activity() {
+    let daemon = |activity: &str, broken: SdkValue| {
         answers::status(
             &SdkValue::map([
                 ("baseLayer", SdkValue::text(LAYER)),
                 ("activity", SdkValue::text(activity)),
-                ("mountStopped", stopped),
+                ("broken", broken),
             ]),
             "box:agent",
         )
     };
-    for activity in ["Idle", "Attaching", "Committing", "Closing", "LocalFailure"] {
+    for activity in [
+        "Idle",
+        "Attaching",
+        "Committing",
+        "Closing",
+        "LocalFailure",
+        "Uncertain",
+    ] {
         let answer = daemon(activity, SdkValue::Bool(true));
         assert_eq!(answer.get_text("state"), Some("broken"), "{activity}");
         assert_eq!(answer.get_text("reason"), Some("failed"), "{activity}");
-        assert_eq!(answer.get("fix"), Some(&SdkValue::Null), "{activity}");
+        assert_eq!(
+            answer.get_text("fix"),
+            Some("layerfs workspace unmount box:agent --discard --force"),
+            "{activity}"
+        );
     }
-    let custody = daemon("Uncertain", SdkValue::Bool(true));
-    assert_eq!(custody.get_text("state"), Some("broken"));
-    assert_eq!(custody.get_text("reason"), Some("unresolved"));
-    assert_eq!(custody.get("fix"), Some(&SdkValue::Null));
 
     assert_eq!(
         daemon("Closing", SdkValue::Bool(false)).get_text("state"),

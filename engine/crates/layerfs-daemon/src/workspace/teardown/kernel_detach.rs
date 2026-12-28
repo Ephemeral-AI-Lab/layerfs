@@ -299,10 +299,7 @@ impl Service {
             DrainedGuard::new(self, token, TeardownStage::Revoke, drained, facts.clone())
                 .with_context(Some(ready), observer.clone());
         // Drain barrier holds: one fixed logical mark, then indexed retirement.
-        let revoked = self.job(
-            workspace.route(),
-            |job_client: &crate::OwnerClient, job_route| job_client.kernel_revoke(job_route, mount),
-        );
+        let revoked = self.revoke_kernel(&workspace, mount);
         let drained = drained_guard.disarm();
         match revoked {
             Ok(()) => {}

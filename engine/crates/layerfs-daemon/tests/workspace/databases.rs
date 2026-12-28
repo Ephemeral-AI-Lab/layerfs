@@ -1,7 +1,8 @@
 //! Public control lifetime and backing-file custody proofs for private overlay files.
 use crate::fixture;
 use layerfs_history::{BranchId, WorkspaceId};
-use layerfs_protocol::daemon::{CleanupObservation, Reply, Request, WorkspaceToken};
+use layerfs_overlay::CleanupState;
+use layerfs_protocol::daemon::{Reply, Request, WorkspaceToken};
 
 fn token(reply: &Reply) -> WorkspaceToken {
     match reply {
@@ -46,18 +47,10 @@ fn terminal_unmount_deletes_only_its_file_after_retained_requests_release() {
     assert_eq!(closed.reply, Reply::Unmounted(a_token));
     drop(closed);
     assert!(a_file.exists(), "retained request owns the file");
-    let queued = f
-        .service
-        .execute_control(&Request::Cleanup(a_token))
+    let queued = (f.owner.client())
+        .observe_cleanup(None, a_token.namespace, a_token.workspace.to_bytes())
         .unwrap();
-    assert_eq!(
-        queued.reply,
-        Reply::Cleanup {
-            token: a_token,
-            state: CleanupObservation::Queued
-        }
-    );
-    drop(queued);
+    assert_eq!(queued, CleanupState::Queued);
 
     drop((a, held_a));
     assert!(!a_file.exists(), "last request releases the closed file");
@@ -125,10 +118,12 @@ fn a_replaced_terminal_path_is_retained_and_never_deleted_on_a_guess() {
     drop((bound, held));
     assert_eq!(std::fs::read(&path).unwrap(), b"replacement custody");
     assert_eq!(std::fs::read(&retained).unwrap(), original);
-    assert!(f
-        .service
-        .execute_control(&Request::Cleanup(selected))
-        .is_err());
+    // The deletion refused is logged and the slot freed: no failure keeps
+    // one of the daemon's Workspaces for good (#469).
+    let cleanup = (f.owner.client())
+        .observe_cleanup(None, selected.namespace, selected.workspace.to_bytes())
+        .unwrap();
+    assert_eq!(cleanup, CleanupState::Gone);
     let other = f
         .service
         .execute_control(&Request::Mount {

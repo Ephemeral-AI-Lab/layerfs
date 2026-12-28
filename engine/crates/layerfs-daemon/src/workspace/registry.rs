@@ -40,7 +40,25 @@ pub(crate) struct Binding {
     /// is known detached (Unattached) or the binding goes.
     pub target: Option<super::kernel::Reserved>,
 }
+/// The phase of a refusal for a broken Workspace (`Binding::broken`).
+pub(crate) const BROKEN: &str = "workspace:broken";
+/// The refusal of an ordinary operation on a broken Workspace: its detail is
+/// the cause alone, which the caller's answer quotes.
+pub(super) fn broken(cause: String) -> Failure {
+    Failure::Kernel(Box::new(super::receipts::KernelFailure {
+        code: ControlCode::Failed,
+        phase: BROKEN,
+        detail: cause,
+        evidence: None,
+    }))
+}
 impl Binding {
+    /// Why this Workspace is broken, if it is: a failed kernel request
+    /// stopped its FUSE mount, or its overlay failed for good. Only a
+    /// discarding or forced unmount ends it.
+    pub(crate) fn broken(&self) -> Option<String> {
+        self.kernel.stopped_by().or_else(|| self.workspace.broken())
+    }
     /// Enters `activity` at its first phase; its start time moves only when
     /// the activity changes.
     pub(super) fn enter(&mut self, activity: Activity) {
@@ -129,6 +147,15 @@ impl Changes {
     }
 }
 impl Service {
+    /// Refuses an ordinary operation on `token`'s Workspace when it is
+    /// broken; any other state of the entry is its operation's to answer.
+    pub(super) fn refuse_broken(&self, token: WorkspaceToken) -> Result<(), Failure> {
+        let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+        match bound(&entries, token).ok().and_then(Binding::broken) {
+            Some(cause) => Err(broken(cause)),
+            None => Ok(()),
+        }
+    }
     /// Binds control to the already initialized owner and its configured capacity.
     pub fn new(store: Arc<Store>, owner: &Owner) -> Self {
         Self {
@@ -218,6 +245,9 @@ impl Service {
     ) -> Result<Arc<BoundWorkspace>, Failure> {
         let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
         let value = bound_mut(&mut entries, token)?;
+        if let Some(cause) = value.broken() {
+            return Err(broken(cause));
+        }
         idle(value)?;
         value.enter(activity);
         value.epoch = value.epoch.saturating_add(1);
@@ -451,6 +481,9 @@ pub(super) fn attachable(token: WorkspaceToken, value: &Binding) -> Result<(), F
     }
     #[cfg(not(target_os = "linux"))]
     let _ = token;
+    if let Some(cause) = value.broken() {
+        return Err(broken(cause));
+    }
     idle(value)?;
     if !matches!(value.kernel, Kernel::Unattached) {
         return Err(Failure::kernel(

@@ -145,7 +145,6 @@ impl Service {
                 self.mount(BindIntent::Named(request), place.clone(), timing)
             }),
             Request::Status(token) => self.status(*token),
-            Request::Cleanup(token) => self.cleanup(*token),
             Request::Commit(control) => self.commit(control.token, |workspace, writeback| {
                 workspace.commit_captured(&CommitOptions {
                     force: control.force,
@@ -219,17 +218,6 @@ impl Service {
                     ControlCode::Capacity,
                     "daemon Workspace capacity",
                 ));
-            }
-            // Stopped maintenance reclaims nothing further, so no new
-            // Workspace is admitted. The retained first failure is read
-            // here; no owner job is submitted and no entry is created.
-            if let Some(stopped) = self.owner.maintenance_failure().map_err(Failure::Owner)? {
-                return Err(Failure::Kernel(Box::new(KernelFailure {
-                    code: ControlCode::Capacity,
-                    phase: "mount:debt",
-                    detail: stopped.to_string(),
-                    evidence: Some(Box::new(stopped)),
-                })));
             }
             entries.insert(workspace, Entry::Binding);
             self.changes.bump();
@@ -320,7 +308,9 @@ impl Service {
         // Retained custody of an earlier Commit gets its one resolution
         // first, after a writeback mount's drain; unresolved, it refuses this
         // Commit as admission would. A failed `fsync` of that drain is in the
-        // write-out record, which refuses this Commit below.
+        // write-out record, which refuses this Commit below. A broken
+        // Workspace is refused before any of it.
+        self.refuse_broken(token)?;
         self.drain_for_resolution(token, "commit:drain")?;
         self.resolve_custody(token)?;
         let workspace = self.admit(token, Activity::Committing)?;
@@ -512,8 +502,8 @@ impl Service {
     /// left queued to the overlay's `layerfs-reclaim` thread and returns: one
     /// bounded step per hold of the Workspace lock, yielding to waiting jobs,
     /// so requests interleave with it and unmount stops it. A Workspace no
-    /// longer bound has nothing to hand over. A failed step is retained as
-    /// the maintenance failure that refuses new mounts.
+    /// longer bound has nothing to hand over. A failed step breaks this
+    /// Workspace alone, unless it was refused for lack of space.
     pub fn reclaim_after_commit(&self, token: WorkspaceToken) {
         let workspace = match self.entries.lock() {
             Ok(entries) => match super::super::registry::bound(&entries, token) {

@@ -34,8 +34,8 @@ pub enum OwnerError {
     Overlay(OverlayError),
     Stopped,
     Retained(Arc<OwnerError>),
-    /// The retained maintenance failure, refusing a capture whose fold-back
-    /// has stopped. One for lack of space is tried again by the next capture.
+    /// Maintenance refused for lack of space, refusing a capture whose
+    /// fold-back has stopped. The next capture tries it again.
     MaintenanceStopped(Arc<OverlayError>),
     Attempted(Box<WorkspaceCallFailure>),
     AdmissionFull,
@@ -68,13 +68,14 @@ impl fmt::Debug for WorkspaceCallFailure {
 }
 pub struct WorkspacePanic {
     pub payload: Mutex<Box<dyn std::any::Any + Send>>,
-    // A panic establishes neither rollback nor a checked close. Keep the exact
-    // connection and memory state in the failure, with no implicit replay/drop.
-    _connection: Mutex<std::mem::ManuallyDrop<Box<Overlay>>>,
 }
 impl fmt::Debug for WorkspacePanic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Workspace panic and original connection retained")
+        let payload = self.payload.lock().unwrap_or_else(|e| e.into_inner());
+        let message = (payload.downcast_ref::<&str>().copied())
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("no message");
+        write!(f, "a Workspace job panicked: {message}")
     }
 }
 pub struct OriginalInput(Mutex<Box<dyn std::any::Any + Send>>);
@@ -350,13 +351,22 @@ impl OwnerClient {
         let performed = catch_unwind(AssertUnwindSafe(|| action(db, route)));
         // A failure carries its receipt.
         let ended = job.count(observed || !matches!(performed, Ok(Ok(_))));
+        let broke = |state: &State| state.db.as_deref().is_some_and(Overlay::broken);
         let result = match performed {
-            Ok(result) => result,
-            Err(panic) => {
-                let cause = retain_panic(&mut job.state, panic);
-                Err(OwnerError::Retained(cause))
+            // The failure that broke the engine is the Workspace's cause.
+            Ok(Err(cause)) if broke(&job.state) && shared.broken.get().is_none() => {
+                Err(OwnerError::Retained(shared.break_with(Arc::new(cause))))
             }
+            Ok(result) => result,
+            Err(panic) => Err(OwnerError::Retained(retain_panic(
+                shared,
+                &mut job.state,
+                panic,
+            ))),
         };
+        if broke(&job.state) {
+            shared.break_with(Arc::new(OwnerError::Overlay(OverlayError::Broken)));
+        }
         let backing = match &result {
             Ok(_) => None,
             Err(_) => job.state.backing.clone(),
@@ -379,32 +389,24 @@ impl OwnerClient {
         shared.reclaimer.forget(shared);
         result
     }
+    /// Closes the connection, a broken one's too, and lets the file go: no
+    /// job reads it again. A connection that refuses to close keeps its
+    /// handle in the returned failure and breaks the Workspace.
     fn close_held(&self, shared: &Arc<Shared>) -> Result<(), OwnerError> {
         let requested = Instant::now();
         let mut state = shared.state.lock().map_err(|_| OwnerError::Stopped)?;
         let wait = elapsed(requested);
         let start = Instant::now();
-        let result = if let Some(cause) = &state.failure {
-            Err(OwnerError::Retained(cause.clone()))
-        } else {
-            state.stopping = true;
-            match state.db.take() {
-                Some(db) => match db.close_database() {
-                    Ok(()) => {
-                        if let Some(backing) = &state.backing {
-                            backing.closed();
-                        }
-                        Ok(())
-                    }
-                    Err(cause) => {
-                        let cause = Arc::new(OwnerError::Overlay(cause));
-                        state.failure = Some(cause.clone());
-                        Err(OwnerError::Retained(cause))
-                    }
-                },
-                None => Ok(()),
-            }
+        state.stopping = true;
+        let result = match state.db.take().map(|db| db.close_database()) {
+            Some(Err(cause)) => Err(OwnerError::Retained(
+                shared.break_with(Arc::new(OwnerError::Overlay(cause))),
+            )),
+            Some(Ok(())) | None => Ok(()),
         };
+        if let Some(backing) = &state.backing {
+            backing.closed();
+        }
         state.work.job(ServiceClass::General, wait, elapsed(start));
         shared.leave(state);
         result
@@ -439,7 +441,7 @@ impl OwnerClient {
         let _back = HandBack(shared);
         let (mut state, _) = shared.enter()?;
         let start = Instant::now();
-        if let Some(cause) = &state.failure {
+        if let Some(cause) = shared.broken.get() {
             return Err(OwnerError::Retained(cause.clone()));
         }
         let Some(db) = state.db.as_deref().filter(|_| !state.stopping) else {
@@ -488,16 +490,30 @@ impl OwnerClient {
         if let Some(pool) = self.roster() {
             return pool.maintenance_failure();
         }
-        let mut state = self
-            .connection()?
-            .state
-            .lock()
-            .map_err(|_| OwnerError::Stopped)?;
+        let shared = self.connection()?;
+        let mut state = shared.state.lock().map_err(|_| OwnerError::Stopped)?;
         state.work.observations = state.work.observations.saturating_add(1);
-        match &state.failure {
+        match shared.broken.get() {
             Some(cause) => Err(OwnerError::Retained(cause.clone())),
-            None => Ok(state.maintenance_error.clone()),
+            None => Ok(state.no_space_maintenance.clone()),
         }
+    }
+    /// Why this Workspace of `route` is broken, if it is: the innermost cause
+    /// of its first unrecoverable failure. Takes no Workspace lock.
+    pub fn broken(&self, route: Route) -> Option<String> {
+        let shared = match self.roster() {
+            Some(pool) => return pool.client(route.namespace()).ok()?.broken(route),
+            None => self.connection().ok()?,
+        };
+        let cause = shared.broken.get()?;
+        let mut inner: &(dyn std::error::Error + 'static) = cause.as_ref();
+        while let Some(source) = inner.source() {
+            inner = source;
+        }
+        Some(match inner.downcast_ref::<OwnerError>() {
+            Some(OwnerError::WorkspacePanicked(panic)) => format!("{panic:?}"),
+            _ => inner.to_string(),
+        })
     }
 }
 
@@ -551,9 +567,7 @@ impl<'a> Admitted<'a> {
         let mut fronted = false;
         let mut checks: Option<Box<JobWork>> = None;
         loop {
-            let refused = state
-                .failure
-                .as_ref()
+            let refused = (shared.broken.get())
                 .map(|cause| OwnerError::Retained(cause.clone()))
                 .or_else(|| (state.stopping || state.db.is_none()).then_some(OwnerError::Stopped));
             if let Some(cause) = refused {
@@ -611,7 +625,7 @@ impl<'a> Admitted<'a> {
                 // A capture behind a fold-back: only a step ends that wait,
                 // and none runs after one that failed since the capture came.
                 Ok(Err(false)) => state
-                    .maintenance_error
+                    .no_space_maintenance
                     .clone()
                     .map(OwnerError::MaintenanceStopped),
                 Ok(_) => None,
@@ -644,12 +658,7 @@ impl<'a> Admitted<'a> {
         let state = &mut *self.state;
         let db = state.db.as_deref().expect("open connection");
         let hold = self.running.end(db);
-        // A quarantined engine can run no later maintenance step: that stop
-        // is retained here, with no statement and no job.
-        let quarantined = db.quarantined();
-        if quarantined && state.maintenance_error.is_none() {
-            state.maintenance_error = Some(Arc::new(OverlayError::Quarantined));
-        }
+        let broken = db.broken();
         let mut receipt = observed.then(|| Box::new(JobWork::one(self.wait, &hold)));
         state.work.job(self.class, self.wait, hold.ns);
         state.work.foreground(&hold, db, receipt.as_deref_mut());
@@ -670,7 +679,7 @@ impl<'a> Admitted<'a> {
         Ended {
             receipt,
             written: hold.payload.write_input_bytes,
-            needs_maintenance: !quarantined && db.maintenance_pending(),
+            needs_maintenance: !broken && db.maintenance_pending(),
             disposals: db.take_open_disposals(),
         }
     }
@@ -706,18 +715,15 @@ impl<'a> Admitted<'a> {
     }
 }
 
+/// Breaks the Workspace with a panic and closes its connection: a panic
+/// leaves the engine's state unknown, so no later job may use it.
 pub(super) fn retain_panic(
+    shared: &Shared,
     state: &mut State,
     payload: Box<dyn std::any::Any + Send>,
 ) -> Arc<OwnerError> {
-    let db = state
-        .db
-        .take()
-        .expect("panic follows connection acquisition");
-    let cause = Arc::new(OwnerError::WorkspacePanicked(WorkspacePanic {
+    drop(state.db.take());
+    shared.break_with(Arc::new(OwnerError::WorkspacePanicked(WorkspacePanic {
         payload: Mutex::new(payload),
-        _connection: Mutex::new(std::mem::ManuallyDrop::new(db)),
-    }));
-    state.failure = Some(cause.clone());
-    cause
+    })))
 }

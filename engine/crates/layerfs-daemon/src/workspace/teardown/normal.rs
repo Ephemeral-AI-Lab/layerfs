@@ -45,6 +45,9 @@ impl Service {
             return outcome;
         }
         if !control.discard {
+            // A broken Workspace has lost its changes: only a discarding or
+            // forced unmount ends it.
+            self.refuse_broken(token)?;
             // A writeback Commit published and not installed gets its one
             // resolution first, after the drain; a discard drops it with the
             // rest.
@@ -149,7 +152,12 @@ impl Service {
             return Err(Failure::Retained(Box::new(kept.custody(token))));
         }
         let published = value.activity == Activity::LocalFailure && value.published.is_some();
-        if !(discard && value.writeback && published) {
+        // A discard also ends a broken Workspace over the Commit custody it
+        // kept: its local changes are lost, and the publication, if any,
+        // stays in the Branch.
+        let failed = matches!(value.activity, Activity::Uncertain | Activity::LocalFailure);
+        let broken = failed && value.broken().is_some();
+        if !(discard && (value.writeback && published || broken)) {
             idle(value)?;
         }
         let departure = match value.kernel {
@@ -177,6 +185,21 @@ impl Service {
         value.enter(Activity::Closing);
         value.epoch = value.epoch.saturating_add(1);
         Ok((value.workspace.clone(), departure, prior))
+    }
+    /// Revokes a kernel mount's references in the Workspace's overlay. A
+    /// broken Workspace refuses the job: its references go with its file,
+    /// which its Close deletes, so the teardown goes on.
+    pub(crate) fn revoke_kernel(
+        &self,
+        workspace: &BoundWorkspace,
+        mount: layerfs_overlay::KernelMount,
+    ) -> Result<(), Failure> {
+        match self.job(workspace.route(), |client: &crate::OwnerClient, route| {
+            client.kernel_revoke(route, mount)
+        }) {
+            Err(_) if workspace.broken().is_some() => Ok(()),
+            revoked => revoked,
+        }
     }
     /// Logical Close and routing removal, after every kernel owner is revoked.
     pub(crate) fn close(

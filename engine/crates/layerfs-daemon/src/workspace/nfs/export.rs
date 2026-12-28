@@ -560,9 +560,7 @@ impl Service {
         released: Option<Released>,
         failure: Failure,
     ) -> Stop {
-        match self.job(workspace.route(), |client: &crate::OwnerClient, route| {
-            client.kernel_revoke(route, mount)
-        }) {
+        match self.revoke_kernel(workspace, mount) {
             Ok(()) => Stop::Unattached(failure),
             Err(revoke) => Stop::Retained(Box::new(ExportKept {
                 ready: None,
@@ -745,9 +743,7 @@ impl Service {
                 ))
             }
         };
-        if let Err(failure) = self.job(workspace.route(), |client: &crate::OwnerClient, route| {
-            client.kernel_revoke(route, mount)
-        }) {
+        if let Err(failure) = self.revoke_kernel(workspace, mount) {
             return Err(self.settle_kept(
                 token,
                 ExportKept {

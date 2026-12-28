@@ -302,10 +302,7 @@ impl Service {
         mount: KernelMount,
         failure: KernelFailure,
     ) -> Stop {
-        match self.job(
-            workspace.route(),
-            |job_client: &crate::OwnerClient, job_route| job_client.kernel_revoke(job_route, mount),
-        ) {
+        match self.revoke_kernel(workspace, mount) {
             Ok(()) => Stop::Unattached(Failure::Kernel(Box::new(failure))),
             other => Stop::Retained(Box::new(Kept {
                 ready: None,

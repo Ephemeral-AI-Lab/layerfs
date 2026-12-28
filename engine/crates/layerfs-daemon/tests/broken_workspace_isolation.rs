@@ -1,0 +1,835 @@
+//! Acceptance checks for single-Workspace `broken` isolation, `--discard`/
+//! `--force` teardown resource release, `workspace:broken` refusals, and
+//! `doctor` `store_custody_uncertain` exemption on `layerfs-daemon::Service`.
+#[allow(dead_code)]
+#[path = "support/install/control_fixture.rs"]
+mod fixture;
+#[allow(dead_code)]
+#[path = "support/installed_store.rs"]
+mod installed;
+#[allow(dead_code)]
+#[path = "support/install/host.rs"]
+mod support;
+
+use layerfs_daemon::workspace::{Failure, KernelConfig, KernelServing, Service};
+use layerfs_daemon::{Owner, OwnerConfig, ServiceClass};
+use layerfs_history::records::GcScopeKind;
+use layerfs_history::{BranchId, WorkspaceId};
+use layerfs_overlay::{CleanupState, OverlayError, ProfileConfig};
+use layerfs_protocol::daemon::{
+    CommitControl, ControlCode, Reply, Request, StoreSession, UnmountControl, WorkspaceToken,
+};
+use layerfs_protocol::sdk::{SdkCall, SdkValue};
+use layerfs_storage::ReservationBlocks;
+use layerfs_store_service::store::open::open_store_observed;
+use layerfs_store_service::{lookup, methods, StoreService};
+use layerfs_vfs::{Operation, Outcome, Position, Time};
+use std::io::{Seek, SeekFrom, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+fn bound_token(reply: &Reply) -> WorkspaceToken {
+    match reply {
+        Reply::Bound { token, .. } => *token,
+        other => panic!("expected Reply::Bound, got {other:?}"),
+    }
+}
+
+fn assert_broken_kernel_refusal(
+    result: Result<layerfs_daemon::workspace::Success, Failure>,
+    expected_substr: &str,
+    op: &str,
+) {
+    match result {
+        Err(Failure::Kernel(refusal)) => {
+            assert_eq!(refusal.code, ControlCode::Failed, "{op}: {refusal:?}");
+            assert_eq!(refusal.phase, "workspace:broken", "{op}: {refusal:?}");
+            assert!(
+                refusal.detail.contains(expected_substr),
+                "{op}: expected cause containing {expected_substr:?}, got {:?}",
+                refusal.detail
+            );
+        }
+        other => panic!("{op}: expected Failure::Kernel(workspace:broken), got {other:?}"),
+    }
+}
+
+fn sdk_call(service: &Service, method: &str, args: SdkValue) -> SdkValue {
+    match service
+        .execute_control(&Request::Sdk(SdkCall {
+            method: method.to_owned(),
+            args,
+        }))
+        .unwrap()
+        .reply
+    {
+        Reply::Sdk(value) => value,
+        other => panic!("{method}: expected Reply::Sdk, got {other:?}"),
+    }
+}
+
+fn open_fds_referencing(file_name: &str) -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut found = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/proc/self/fd") {
+            for entry in entries.flatten() {
+                if let Ok(target) = std::fs::read_link(entry.path()) {
+                    let text = target.to_string_lossy();
+                    if text.contains(file_name) {
+                        found.push(text.into_owned());
+                    }
+                }
+            }
+        }
+        found
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file_name;
+        Vec::new()
+    }
+}
+
+fn wait_until(what: &str, mut predicate: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !predicate() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::yield_now();
+    }
+}
+
+fn assert_file_read_ok(store_path: &Path, project: &str) {
+    let parent = store_path.parent().unwrap();
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store_service = StoreService::open_direct(
+        store_path,
+        b"kernel-install",
+        [53; 32],
+        &parent.join("store-file-call.sqlite"),
+    )
+    .unwrap();
+    let answer = methods::call(
+        &store_service,
+        &SdkCall {
+            method: "file.read".into(),
+            args: SdkValue::map([
+                ("project", SdkValue::text(project)),
+                ("branch", SdkValue::text("main")),
+                ("path", SdkValue::text("/file")),
+                ("binary", SdkValue::Bool(true)),
+            ]),
+        },
+    )
+    .expect("Store file.read call must succeed beside a broken Workspace");
+    assert_eq!(answer.get_text("kind"), Some("ok"), "{answer:?}");
+    assert!(
+        answer.get_int("size").is_some_and(|n| n > 0),
+        "expected non-empty file size from file.read: {answer:?}"
+    );
+}
+
+fn write_blob(
+    service: &Service,
+    token: WorkspaceToken,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    static NEXT_SRC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(500);
+    let op = service.operation(token).map_err(|e| format!("{e:?}"))?;
+    let route = op.workspace().route();
+    let source = op
+        .overlay()
+        .acquire_base_source(
+            route,
+            NEXT_SRC.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        )
+        .map_err(|e| format!("{e:?}"))?;
+    let view = op
+        .workspace()
+        .view_for_source(source)
+        .map_err(|e| format!("{e:?}"))?;
+    let root = view.root_serial();
+    let created = op
+        .workspace()
+        .mutate(
+            op.overlay(),
+            op.ports(),
+            &view,
+            Operation::Create {
+                parent: root,
+                name: layerfs_content::filesystem::PathName::new(name).unwrap(),
+                mode: 0o644,
+            },
+            Time {
+                seconds: 123,
+                nanoseconds: 0,
+            },
+        )
+        .map_err(|e| format!("{e:?}"))?;
+    let (pub1, serial) = match created {
+        Outcome::Applied {
+            publication,
+            stat: Some(stat),
+        } => (publication, stat.serial),
+        other => return Err(format!("{other:?}")),
+    };
+    op.overlay()
+        .reply_attempted(pub1)
+        .map_err(|e| format!("{e:?}"))?;
+    let written = op
+        .workspace()
+        .mutate(
+            op.overlay(),
+            op.ports(),
+            &view,
+            Operation::Write {
+                serial,
+                position: Position::At(0),
+                data: bytes.to_vec().into(),
+            },
+            Time {
+                seconds: 123,
+                nanoseconds: 0,
+            },
+        )
+        .map_err(|e| format!("{e:?}"))?;
+    if let Outcome::Applied { publication, .. } = written {
+        op.overlay()
+            .reply_attempted(publication)
+            .map_err(|e| format!("{e:?}"))?;
+    }
+    drop(view);
+    op.overlay()
+        .release_base_source(route, source)
+        .map_err(|e| format!("{e:?}"))?;
+    Ok(())
+}
+
+#[test]
+fn single_broken_workspace_isolates_peers_new_mounts_and_store_file_calls() {
+    let mut f = fixture::Fixture::new("broken-isolation");
+    let branch = BranchId::from_bytes(f.host.project.manifest.branch).unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        let mounts = f.host.directory.join("mounts");
+        std::fs::create_dir_all(&mounts).unwrap();
+        let kernel = Arc::new(
+            KernelServing::start(KernelConfig {
+                mounts: mounts.clone(),
+                owner_uid: 1000,
+                owner_gid: 1000,
+                command_uid: 1000,
+                command_gid: 1000,
+                ready_wait: Duration::from_secs(5),
+                drain_wait: Duration::from_secs(5),
+                control: mounts,
+                mounting: layerfs_fuse::mount::Mounting::Direct,
+            })
+            .unwrap(),
+        );
+        f.service = Arc::new(Service::with_kernel(
+            f.installed.opened.store.clone(),
+            &f.owner,
+            kernel,
+        ));
+    }
+
+    let ws_a_id = WorkspaceId::from_authority([0x61; 32]).unwrap();
+    let ws_b_id = WorkspaceId::from_authority([0x62; 32]).unwrap();
+    let ws_c_id = WorkspaceId::from_authority([0x63; 32]).unwrap();
+
+    let token_a = bound_token(
+        &f.service
+            .execute_control(&Request::Mount {
+                workspace: ws_a_id,
+                branch,
+            })
+            .unwrap()
+            .reply,
+    );
+    let token_b = bound_token(
+        &f.service
+            .execute_control(&Request::Mount {
+                workspace: ws_b_id,
+                branch,
+            })
+            .unwrap()
+            .reply,
+    );
+
+    // Break Workspace A with a panic and trigger a follow-up failure to verify
+    // the first cause is preserved.
+    let op_a = f.service.operation(token_a).unwrap();
+    let route_a = op_a.workspace().route();
+    let _ = op_a
+        .overlay()
+        .call(
+            route_a,
+            ServiceClass::General,
+            None,
+            |_| -> Result<(), OverlayError> { panic!("first-isolation-panic") },
+        )
+        .expect_err("panicking owner job fails");
+    let _ = op_a
+        .overlay()
+        .call(
+            route_a,
+            ServiceClass::General,
+            None,
+            |_| -> Result<(), OverlayError> { panic!("second-panic-must-not-overwrite") },
+        )
+        .expect_err("subsequent job on broken Workspace is refused");
+    drop(op_a);
+
+    // Ordinary operations on broken Workspace A are uniformly refused with workspace:broken.
+    assert_broken_kernel_refusal(
+        f.service.execute_control(&Request::Commit(CommitControl {
+            caller: None,
+            token: token_a,
+            force: false,
+            message: None,
+            expected: None,
+        })),
+        "first-isolation-panic",
+        "commit broken A",
+    );
+    assert_broken_kernel_refusal(
+        f.service.execute_control(&Request::Unmount(UnmountControl {
+            token: token_a,
+            discard: false,
+        })),
+        "first-isolation-panic",
+        "plain unmount broken A",
+    );
+    assert_broken_kernel_refusal(
+        f.service.execute_control(&Request::Attach(token_a)),
+        "first-isolation-panic",
+        "attach broken A",
+    );
+
+    // Peer Workspace B still writes and commits cleanly.
+    fixture::write(&f.service, token_b, 0x77);
+    let committed_b = f
+        .service
+        .execute_control(&Request::Commit(CommitControl {
+            caller: None,
+            token: token_b,
+            force: false,
+            message: None,
+            expected: None,
+        }))
+        .expect("peer Workspace B Commit must succeed");
+    assert!(
+        matches!(committed_b.reply, Reply::Committed(_)),
+        "unexpected peer Commit reply: {:?}",
+        committed_b.reply
+    );
+
+    // New mount C on the same daemon succeeds (no mount:debt), writes, and commits.
+    let token_c = bound_token(
+        &f.service
+            .execute_control(&Request::Mount {
+                workspace: ws_c_id,
+                branch,
+            })
+            .expect("new Mount beside broken Workspace must succeed without mount:debt")
+            .reply,
+    );
+    fixture::write(&f.service, token_c, 0x88);
+    let committed_c = f
+        .service
+        .execute_control(&Request::Commit(CommitControl {
+            caller: None,
+            token: token_c,
+            force: false,
+            message: None,
+            expected: None,
+        }))
+        .expect("new Workspace C Commit must succeed");
+    assert!(
+        matches!(committed_c.reply, Reply::Committed(_)),
+        "unexpected new Workspace Commit reply: {:?}",
+        committed_c.reply
+    );
+
+    // Store file call succeeds beside the broken Workspace.
+    assert_file_read_ok(Path::new(&f.host.project.manifest.locator), "project");
+
+    // Daemon projections: list_workspaces, doctor_workspaces, and list_changed.
+    let hex_a = lookup::hex(&ws_a_id.to_bytes());
+    let hex_b = lookup::hex(&ws_b_id.to_bytes());
+
+    let listed = sdk_call(
+        &f.service,
+        "sandbox.list_workspaces",
+        SdkValue::map([
+            ("project", SdkValue::text("project")),
+            ("history", SdkValue::Bool(false)),
+        ]),
+    );
+    let SdkValue::List(ws_rows) = listed.get("workspaces").expect("workspaces list") else {
+        panic!("unexpected list_workspaces: {listed:?}");
+    };
+    let row_a = ws_rows
+        .iter()
+        .find(|r| r.get_text("workspace") == Some(hex_a.as_str()))
+        .expect("row A");
+    assert_eq!(
+        row_a.get("broken"),
+        Some(&SdkValue::Bool(true)),
+        "{row_a:?}"
+    );
+    assert!(
+        row_a
+            .get_text("brokenCause")
+            .is_some_and(|c| c.contains("first-isolation-panic")),
+        "{row_a:?}"
+    );
+    assert_eq!(row_a.get("mountStopped"), None, "{row_a:?}");
+    let row_b = ws_rows
+        .iter()
+        .find(|r| r.get_text("workspace") == Some(hex_b.as_str()))
+        .expect("row B");
+    assert_eq!(row_b.get("broken"), None, "{row_b:?}");
+    assert_eq!(row_b.get("mountStopped"), None, "{row_b:?}");
+
+    let doctor = sdk_call(
+        &f.service,
+        "sandbox.doctor_workspaces",
+        SdkValue::map([("offset", SdkValue::Int(0))]),
+    );
+    let SdkValue::List(doc_rows) = doctor.get("workspaces").expect("doctor rows") else {
+        panic!("unexpected doctor_workspaces: {doctor:?}");
+    };
+    let doc_a = doc_rows
+        .iter()
+        .find(|r| r.get_text("workspace") == Some(hex_a.as_str()))
+        .expect("doctor row A");
+    assert!(
+        doc_a
+            .get_text("broken")
+            .is_some_and(|c| c.contains("first-isolation-panic")),
+        "{doc_a:?}"
+    );
+    assert_eq!(doc_a.get("stopped"), None, "{doc_a:?}");
+    let doc_b = doc_rows
+        .iter()
+        .find(|r| r.get_text("workspace") == Some(hex_b.as_str()))
+        .expect("doctor row B");
+    assert_eq!(doc_b.get("broken"), Some(&SdkValue::Null), "{doc_b:?}");
+
+    for token in [token_a, token_b, token_c] {
+        f.service
+            .execute_control(&Request::Unmount(UnmountControl {
+                token,
+                discard: true,
+            }))
+            .unwrap();
+    }
+    f.cleanup();
+}
+
+#[test]
+fn non_space_maintenance_failure_breaks_only_that_workspace_without_mount_debt() {
+    let base = installed::Fixture::built("broken-maint-no-debt", |source| {
+        std::fs::write(source.join("file"), b"initial\n").unwrap();
+        1
+    });
+    let opened = open_store_observed(
+        base.config.clone(),
+        installed::BINDING,
+        installed::CURSOR,
+        4,
+        8 * 1024 * 1024,
+        ReservationBlocks::default(),
+    )
+    .unwrap();
+    let owner = Owner::start(
+        &base.directory.join("overlay.sqlite"),
+        ProfileConfig {
+            max_pages: Some(600),
+            ..ProfileConfig::default()
+        },
+        OwnerConfig {
+            namespaces: 4,
+            ..OwnerConfig::default()
+        },
+    )
+    .unwrap();
+    let service = Arc::new(Service::new(opened.store.clone(), &owner));
+
+    let ws_a = WorkspaceId::from_authority([0x71; 32]).unwrap();
+    let ws_b = WorkspaceId::from_authority([0x72; 32]).unwrap();
+    let token_a = bound_token(
+        &service
+            .execute_control(&Request::Mount {
+                workspace: ws_a,
+                branch: base.branch,
+            })
+            .unwrap()
+            .reply,
+    );
+
+    // Trigger a non-NoSpace maintenance failure during fold-back: write data,
+    // capture, fill the quota-limited overlay so fold-back hits SQLITE_FULL,
+    // and hard-link the overlay file so allocation.state() fails Uncertain.
+    let op_a = service.operation(token_a).unwrap();
+    let route_a = op_a.workspace().route();
+    drop(op_a);
+    for idx in 0..8 {
+        write_blob(&service, token_a, &format!("cap-{idx}"), &[0x31; 32 << 10]).unwrap();
+    }
+    let hold = owner.client().hold_maintenance(route_a).unwrap();
+    let capture = owner.client().capture(route_a).unwrap();
+    let mut filled = 0;
+    while write_blob(
+        &service,
+        token_a,
+        &format!("fill-{filled}"),
+        &[0x33; 64 << 10],
+    )
+    .is_ok()
+    {
+        filled += 1;
+        assert!(filled < 500, "quota must fill overlay");
+    }
+    while write_blob(
+        &service,
+        token_a,
+        &format!("small-{filled}"),
+        &[0x34; 4 << 10],
+    )
+    .is_ok()
+    {
+        filled += 1;
+        assert!(filled < 1_000, "quota must fill overlay");
+    }
+    owner.client().resolve_failed(route_a, capture).unwrap();
+    let overlay_a = base.directory.join(format!("{}.sqlite", token_a.namespace));
+    let hardlink_a = overlay_a.with_extension("extra-link");
+    std::fs::hard_link(&overlay_a, &hardlink_a).unwrap();
+    drop(hold);
+    owner.client().reclaim(route_a).unwrap();
+
+    wait_until("non-space maintenance failure", || {
+        match owner.client().maintenance_failure() {
+            Err(_) | Ok(Some(_)) => true,
+            Ok(None) => false,
+        }
+    });
+    std::fs::remove_file(&hardlink_a).unwrap();
+
+    // Mounting a fresh Workspace B must NOT fail with mount:debt.
+    let token_b = bound_token(
+        &service
+            .execute_control(&Request::Mount {
+                workspace: ws_b,
+                branch: base.branch,
+            })
+            .expect("Mount must not be blocked by mount:debt after peer maintenance failure")
+            .reply,
+    );
+    fixture::write(&service, token_b, 0x32);
+    let committed_b = service
+        .execute_control(&Request::Commit(CommitControl {
+            caller: None,
+            token: token_b,
+            force: false,
+            message: None,
+            expected: None,
+        }))
+        .expect("peer Commit must succeed");
+    assert!(matches!(committed_b.reply, Reply::Committed(_)));
+
+    // Workspace A itself is broken and refuses ordinary Commit and plain Unmount.
+    assert_broken_kernel_refusal(
+        service.execute_control(&Request::Commit(CommitControl {
+            caller: None,
+            token: token_a,
+            force: false,
+            message: None,
+            expected: None,
+        })),
+        "",
+        "commit after non-space maintenance failure",
+    );
+    assert_broken_kernel_refusal(
+        service.execute_control(&Request::Unmount(UnmountControl {
+            token: token_a,
+            discard: false,
+        })),
+        "",
+        "plain unmount after non-space maintenance failure",
+    );
+
+    // Discarding unmount ends Workspace A cleanly and removes its overlay file.
+    let ended_a = service
+        .execute_control(&Request::Unmount(UnmountControl {
+            token: token_a,
+            discard: true,
+        }))
+        .expect("--discard must end broken Workspace after maintenance failure");
+    assert_eq!(ended_a.reply, Reply::Unmounted(token_a));
+    drop(ended_a);
+    assert!(
+        !overlay_a.exists(),
+        "overlay file of broken Workspace A must be deleted"
+    );
+
+    service
+        .execute_control(&Request::Unmount(UnmountControl {
+            token: token_b,
+            discard: true,
+        }))
+        .unwrap();
+    drop(service);
+    owner.stop().unwrap();
+    drop(opened);
+    base.cleanup();
+}
+
+#[test]
+fn discard_and_force_end_broken_workspace_and_release_all_resources() {
+    let base = installed::Fixture::built("broken-release-all", |source| {
+        std::fs::write(source.join("file"), b"initial\n").unwrap();
+        1
+    });
+    // Capacity 1 for both Store readers and overlay namespaces so any leaked
+    // slot or reader blocks immediate remount.
+    let opened = open_store_observed(
+        base.config.clone(),
+        installed::BINDING,
+        installed::CURSOR,
+        1,
+        8 * 1024 * 1024,
+        ReservationBlocks::default(),
+    )
+    .unwrap();
+    let owner = Owner::start(
+        &base.directory.join("overlay.sqlite"),
+        ProfileConfig::default(),
+        OwnerConfig {
+            namespaces: 1,
+            ..OwnerConfig::default()
+        },
+    )
+    .unwrap();
+    let service = Arc::new(Service::new(opened.store.clone(), &owner));
+
+    // Case 1: --discard ends a panicked Workspace, closes DB (0 leaked fds),
+    // deletes overlay file, clears gc_intent, releases Store reader and 1/1 slot.
+    let ws_a = WorkspaceId::from_authority([0x81; 32]).unwrap();
+    let bound_a = service
+        .execute_control(&Request::Mount {
+            workspace: ws_a,
+            branch: base.branch,
+        })
+        .unwrap();
+    let token_a = bound_token(&bound_a.reply);
+    drop(bound_a);
+    let overlay_a = base.directory.join(format!("{}.sqlite", token_a.namespace));
+    assert!(overlay_a.is_file());
+    assert_eq!(
+        opened
+            .store
+            .history()
+            .gc_intents(GcScopeKind::Branch, base.branch.as_slice())
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let op_a = service.operation(token_a).unwrap();
+    let route_a = op_a.workspace().route();
+    let _ = op_a
+        .overlay()
+        .call(
+            route_a,
+            ServiceClass::General,
+            None,
+            |_| -> Result<(), OverlayError> { panic!("panic-before-discard") },
+        )
+        .expect_err("panicking job fails");
+    drop(op_a);
+
+    assert_broken_kernel_refusal(
+        service.execute_control(&Request::Unmount(UnmountControl {
+            token: token_a,
+            discard: false,
+        })),
+        "panic-before-discard",
+        "plain unmount after panic",
+    );
+
+    let discarded = service
+        .execute_control(&Request::Unmount(UnmountControl {
+            token: token_a,
+            discard: true,
+        }))
+        .expect("--discard must end panicked Workspace");
+    assert_eq!(discarded.reply, Reply::Unmounted(token_a));
+    drop(discarded);
+
+    assert!(
+        !overlay_a.exists(),
+        "overlay file must be deleted after --discard"
+    );
+    let leaked_fds = open_fds_referencing(&overlay_a.to_string_lossy());
+    assert!(
+        leaked_fds.is_empty(),
+        "overlay DB fd leaked after panic + --discard: {leaked_fds:?}"
+    );
+    assert_eq!(
+        owner
+            .client()
+            .observe_cleanup(None, token_a.namespace, token_a.workspace.to_bytes())
+            .unwrap(),
+        CleanupState::Gone
+    );
+    assert!(
+        opened
+            .store
+            .history()
+            .gc_intents(GcScopeKind::Branch, base.branch.as_slice())
+            .unwrap()
+            .is_empty(),
+        "gc_intent must be cleared after --discard"
+    );
+    assert_eq!(service.workspaces(), Some(0));
+    opened
+        .store
+        .mount_reader(ws_a)
+        .expect("Store reader for broken Workspace must have been released");
+    opened.store.close_reader(ws_a).unwrap();
+
+    // Immediate remount on the same 1-slot Store/Branch succeeds.
+    let ws_b = WorkspaceId::from_authority([0x82; 32]).unwrap();
+    let bound_b = service
+        .execute_control(&Request::Mount {
+            workspace: ws_b,
+            branch: base.branch,
+        })
+        .expect("immediate remount on same 1-slot Store/Branch after --discard must succeed");
+    let token_b = bound_token(&bound_b.reply);
+    drop(bound_b);
+    fixture::write(&service, token_b, 0x44);
+
+    // Case 2: Overlay corruption encountered during Commit leaves Activity::Uncertain + broken.
+    // doctor store_custody_uncertain must exempt broken (StoreSession::Open), and
+    // ForceUnmount must still end it and release every resource.
+    for idx in 0..24 {
+        write_blob(
+            &service,
+            token_b,
+            &format!("blob-{idx}"),
+            &[0x44; 256 << 10],
+        )
+        .unwrap();
+    }
+    let overlay_b = base.directory.join(format!("{}.sqlite", token_b.namespace));
+    let size = std::fs::metadata(&overlay_b).unwrap().len() as usize;
+    assert!(size > 4096, "overlay DB must exceed one page: {size}");
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&overlay_b)
+            .unwrap();
+        f.seek(SeekFrom::Start(4096)).unwrap();
+        f.write_all(&vec![0xA5; size - 4096]).unwrap();
+        f.flush().unwrap();
+    }
+    let commit_err = service
+        .execute_control(&Request::Commit(CommitControl {
+            caller: None,
+            token: token_b,
+            force: false,
+            message: None,
+            expected: None,
+        }))
+        .expect_err("Commit on corrupted overlay must fail");
+    drop(commit_err);
+
+    assert_eq!(
+        service.store_session(),
+        StoreSession::Open,
+        "doctor store_custody_uncertain must exempt broken Workspaces"
+    );
+
+    let forced = service
+        .execute_control(&Request::ForceUnmount {
+            token: token_b,
+            relinquish_unknown: true,
+        })
+        .expect("--force must end broken Workspace even with Uncertain Commit custody");
+    assert_eq!(forced.reply, Reply::Unmounted(token_b));
+    drop(forced);
+
+    assert!(
+        !overlay_b.exists(),
+        "overlay file must be deleted after --force"
+    );
+    let leaked_fds_b = open_fds_referencing(&overlay_b.to_string_lossy());
+    assert!(
+        leaked_fds_b.is_empty(),
+        "overlay DB fd leaked after --force: {leaked_fds_b:?}"
+    );
+    assert_eq!(
+        owner
+            .client()
+            .observe_cleanup(None, token_b.namespace, token_b.workspace.to_bytes())
+            .unwrap(),
+        CleanupState::Gone
+    );
+    assert!(
+        opened
+            .store
+            .history()
+            .gc_intents(GcScopeKind::Branch, base.branch.as_slice())
+            .unwrap()
+            .is_empty(),
+        "gc_intent must be cleared after --force"
+    );
+    assert_eq!(service.workspaces(), Some(0));
+    opened
+        .store
+        .mount_reader(ws_b)
+        .expect("Store reader for broken Workspace must have been released after --force");
+    opened.store.close_reader(ws_b).unwrap();
+
+    // Immediate remount on the same 1-slot Store/Branch succeeds and commits cleanly.
+    let ws_c = WorkspaceId::from_authority([0x83; 32]).unwrap();
+    let token_c = bound_token(
+        &service
+            .execute_control(&Request::Mount {
+                workspace: ws_c,
+                branch: base.branch,
+            })
+            .expect("immediate remount on same 1-slot Store/Branch after --force must succeed")
+            .reply,
+    );
+    fixture::write(&service, token_c, 0x55);
+    let committed_c = service
+        .execute_control(&Request::Commit(CommitControl {
+            caller: None,
+            token: token_c,
+            force: false,
+            message: None,
+            expected: None,
+        }))
+        .expect("Commit on remounted Workspace must succeed");
+    assert!(matches!(committed_c.reply, Reply::Committed(_)));
+    service
+        .execute_control(&Request::Unmount(UnmountControl {
+            token: token_c,
+            discard: true,
+        }))
+        .unwrap();
+
+    drop(service);
+    owner.stop().unwrap();
+    drop(opened);
+    base.cleanup();
+}

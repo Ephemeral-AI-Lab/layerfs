@@ -354,7 +354,7 @@ pub(crate) mod fake {
                     let SdkValue::Map(mut stopped) = row(*n, "idle", true) else {
                         unreachable!()
                     };
-                    stopped.push(("stopped".into(), t("disk I/O error")));
+                    stopped.push(("broken".into(), t("disk I/O error")));
                     page(1, None, vec![SdkValue::Map(stopped)])
                 }
                 List::Pages | List::LostPage | List::Changed => {

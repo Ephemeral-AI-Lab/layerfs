@@ -690,7 +690,9 @@ These refusals, made before anything was torn down, are
 not recorded, so the next call is sent to the daemon again: `Busy`, `Dirty`,
 `unmount:drain`, `unmount:flush`, `unmount:writeback`, and a refusal for retained Commit
 custody (`Unknown`, `detail.phase` `admission`, or `force:custody` with
-`--force`), which `workspace commit` can resolve. Other refusals are still
+`--force`), which `workspace commit` can resolve, and the refusal of an unmount
+without `--discard` or `--force` of a broken Workspace (`workspace:broken`), so
+its `--discard --force` reaches the daemon. Other refusals are still
 recorded and answered again, some made before any teardown among them. A
 Workspace the daemon no longer knows answers `ok`
 ([`unmount_guard.rs`](../../../../control/crates/layerfs-sandbox/src/record/unmount_guard.rs)).
@@ -788,13 +790,17 @@ gained Commits since the mount (a Commit will merge). `state` is left out
 when `ready`: `busy` with its `op` (`{name, phase, started_at}`: `mount` in
 `attach`, `commit` in `flush`, `publish` or `invalidate`, `unmount` in
 `close`) and `broken` with a `fix` after a failure, from the daemon's
-`activity`. The mount's own failure comes first on FUSE (#1426): a FUSE mount that a
-failed kernel request stopped answers every later request `EIO`, so it is
-`broken` with no `fix` whatever its `activity` (still reported: `uncertain`
-keeps `reason: unresolved`, every other activity is `reason: failed`),
-because a forced unmount is refused while the daemon retains that request;
-`workspace doctor` names the cause. An NFS export keeps serving when
-`work.retained` is above zero and is not read as stopped. The long form adds
+`activity`. A broken Workspace comes first (#1426, #469): one whose FUSE mount a
+failed kernel request stopped (it answers every later request `EIO`) or whose
+overlay failed for good is `broken`, `reason: failed`, with
+`fix: layerfs workspace unmount <ws> --discard --force`, whatever its
+`activity`; its uncommitted changes are lost. `workspace doctor` names the
+cause. A Commit or an unmount without `--discard` or `--force` of it is
+refused `Failed` (`detail: {phase: "workspace:broken", broken: true, cause}`,
+"Workspace broken: <cause>; uncommitted changes are lost; unmount it with
+--discard --force and mount a new Workspace", with that `fix`). A stopped
+FUSE mount whose request the daemon retains still stops a forced unmount
+at `Requests` until the unmount unification (#469 steps 6–7). The long form adds
 `branch`, `commit`, `base_layer`,
 `branch_head`, `activity`, `overlay` (`{inode_count, entry_count}`),
 `pending_merge` and `writeback` (whether the mount's negotiated kernel
@@ -915,7 +921,7 @@ layerfs workspace doctor <sandbox>:<name>
 layerfs.workspace.doctor("sandbox>:<name")
 ```
 
-Check whether the daemon lists the Workspace, whether its root is mounted and whether it retains an uncertain outcome, a stopped mount or custody: a mount a failed kernel request stopped is an error whose evidence names the cause (`stopped`).
+Check whether the daemon lists the Workspace, whether its root is mounted and whether it is broken or retains an uncertain outcome or custody: a broken Workspace (a mount a failed kernel request stopped, or an overlay that failed) is an error whose evidence names the cause (`broken`).
 
 The [finding contract](../../control/doctor/findings.md) defines status, rollup, evidence and
 remedies. `--detail` includes all checked nodes. In the CLI, `--fail-on`

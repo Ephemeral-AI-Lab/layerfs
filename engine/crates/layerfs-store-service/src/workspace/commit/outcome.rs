@@ -346,7 +346,7 @@ impl CommitError {
             Self::Workspace(WorkspaceError::Service(_)) => true,
             Self::Workspace(WorkspaceError::Overlay(
                 layerfs_overlay::OverlayError::Uncertain { .. }
-                | layerfs_overlay::OverlayError::Quarantined,
+                | layerfs_overlay::OverlayError::Broken,
             )) => true,
             _ => false,
         }
@@ -373,7 +373,7 @@ impl CommitError {
                 | WorkspaceError::Service(_)
                 | WorkspaceError::Overlay(
                     layerfs_overlay::OverlayError::Uncertain { .. }
-                    | layerfs_overlay::OverlayError::Quarantined,
+                    | layerfs_overlay::OverlayError::Broken,
                 ),
             ) => true,
             _ => false,
@@ -427,15 +427,14 @@ pub fn owner_uncertain(error: &OwnerError) -> bool {
         OwnerError::Attempted(failure) => owner_uncertain(&failure.cause),
         OwnerError::Retained(cause) => owner_uncertain(cause),
         OwnerError::Overlay(
-            layerfs_overlay::OverlayError::Uncertain { .. }
-            | layerfs_overlay::OverlayError::Quarantined,
+            layerfs_overlay::OverlayError::Uncertain { .. } | layerfs_overlay::OverlayError::Broken,
         ) => true,
         OwnerError::WorkspacePanicked(_) => true,
         OwnerError::Workspace(error) | OwnerError::Install { cause: error, .. } => matches!(
             error.as_ref(),
             WorkspaceError::Overlay(
                 layerfs_overlay::OverlayError::Uncertain { .. }
-                    | layerfs_overlay::OverlayError::Quarantined
+                    | layerfs_overlay::OverlayError::Broken
             ) | WorkspaceError::BindingPoisoned
                 | WorkspaceError::Service(_)
         ),

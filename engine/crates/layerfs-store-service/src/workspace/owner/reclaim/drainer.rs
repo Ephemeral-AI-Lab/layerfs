@@ -140,18 +140,15 @@ impl Drop for RunningGuard<'_> {
     fn drop(&mut self) {
         if let Some(shared) = self.shared.take() {
             if std::thread::panicking() {
-                let mut state = match shared.state.lock() {
+                let state = match shared.state.lock() {
                     Ok(guard) => guard,
                     Err(poisoned) => {
                         shared.state.clear_poison();
                         poisoned.into_inner()
                     }
                 };
-                if state.maintenance_error.is_none() {
-                    state.maintenance_error = Some(Arc::new(
-                        layerfs_overlay::OverlayError::Invalid("reclaim turn panicked"),
-                    ));
-                }
+                let cause = layerfs_overlay::OverlayError::Invalid("reclaim turn panicked");
+                shared.break_with(Arc::new(super::super::jobs::OwnerError::Overlay(cause)));
                 shared.leave(state);
             }
             // Drop `shared` before `queue.running` clears so `forget` returns only
