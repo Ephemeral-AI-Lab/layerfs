@@ -1919,7 +1919,9 @@ attached to the Store and dial with both.
   PostgreSQL 3, 4; null when unrecognized), the format this build writes,
   and `current`, `outdated` (an upgrade path exists; `fix: layerfs store
   upgrade <store>`), `unsupported` (none; `fix: layerfs store remove
-  <store>` for sqlite, `layerfs store disconnect <store>` for PostgreSQL)
+  <store>` for sqlite, but none in builds after 2.0.1, as that deletes the
+  file; `layerfs store disconnect <store>` for PostgreSQL, but in builds after
+  2.0.1 none for formats 3 to 5)
   or `newer` (written by a newer build; no fix). It reads only the version,
   a sqlite Store's header on a raw read-only connection (through its
   machine's worker on another machine) or one `SELECT` on PostgreSQL, so it
@@ -1975,8 +1977,12 @@ attached to the Store and dial with both.
 - **`upgrade`** (#804) brings a Store written in an earlier format in
   place, in one transaction, to the latest format this build writes,
   keeping everything it holds; nothing else converts a Store, open never
-  does. Today's steps: SQLite 2 → 3 and PostgreSQL 3 → 4. One argument and
-  nothing to choose; it runs where the Store's record says (a sqlite Store
+  does. Today's steps: SQLite 2 → 3 and PostgreSQL 3 → 4. Builds after 2.0.1
+  have no step for a Store written before LayerFS 2.0.0 (SQLite 2 to 4,
+  PostgreSQL 3 to 5): they refuse it `Unsupported`, with no `fix`, and the
+  message says to keep it and [which release upgrades
+  it](../../architecture/engine/store/README.md#a-store-written-before-layerfs-200).
+  One argument and nothing to choose; it runs where the Store's record says (a sqlite Store
   on another machine in that machine's worker). Short `{ outcome }`
   (`upgraded`, or `current` for a Store already at the latest format, which
   is not changed); long `outcome, store, engine, format_before,
@@ -1995,8 +2001,10 @@ attached to the Store and dial with both.
   upgrade <store>`, which adopts and settles it), `Unavailable` (the
   machine stopped or its worker of another build, fixes as for `compact`),
   `Unsupported` (an unrecognized source, a version with no step, a pre-2.0
-  Store, or one newer than this build; `fix: layerfs store remove <store>`
-  or `layerfs store disconnect <store>`, none for a newer Store), `Failed`
+  Store, or one newer than this build; `fix: layerfs store remove <store>`,
+  but none in builds after 2.0.1, or `layerfs store disconnect <store>`, but
+  in builds after 2.0.1 none for PostgreSQL 3 to 5; none for a newer Store),
+  `Failed`
   (a check before COMMIT, named). `Unknown` (a lost reply, a killed
   process) does not say whether the Store changed; its fix `layerfs store
   upgrade <store>` then answers `current` or does the work.

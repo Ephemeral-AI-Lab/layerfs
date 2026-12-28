@@ -81,9 +81,7 @@ pub(crate) fn routed(
     method: &str,
     fields: &[(String, SdkValue)],
 ) -> Option<Outcome> {
-    use crate::admin::host_worker::read::{
-        record_direct, record_worker, record_worker_unavailable, DirectReason,
-    };
+    use crate::admin::host_worker::read::{record_direct, DirectReason};
     use layerfs_machine::route::HostPaths;
 
     if !crate::admin::host_worker::read::cli() || layerfs_machine::in_process().is_none() {
@@ -136,16 +134,7 @@ pub(crate) fn routed(
     }
     // None: no ready worker, so the read goes direct (#833); the copy of
     // the password the request held went with it
-    match paths.call_validated(OP, args, |value| checked.valid_answer(value)) {
-        Some(outcome) => {
-            record_worker(&outcome);
-            Some(outcome)
-        }
-        None => {
-            record_worker_unavailable();
-            None
-        }
-    }
+    paths.call_validated(OP, args, |value| checked.valid_answer(value))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]

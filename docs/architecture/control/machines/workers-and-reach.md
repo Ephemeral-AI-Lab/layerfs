@@ -806,12 +806,9 @@ the call starts the worker in the background unless one is starting:
 | both locks free | direct; this caller starts the worker | `worker started` |
 | the start failed | direct; the failure is recorded | `worker start failed: <message>` |
 
-The host-worker planner counts pre-send direct fallbacks in
-`host_worker::read::route_counts()` and records the reason in `LAYERFS_TRACE`
-(`worker.route`, layerfs-project#290 R1). The `worker` counter counts
-successful host-worker replies. Failures during the handshake or request
-do not increment it. SQLite Stores on another machine follow that machine's
-worker route outside the host counters.
+The host-worker planner records the reason of each pre-send direct fallback
+in `LAYERFS_TRACE` (`worker.route`, layerfs-project#290 R1). SQLite Stores on
+another machine follow that machine's worker route.
 
 The call takes the startup lock without waiting, re-probes (a start that
 finished meanwhile is used), checks that `worker.lock` is free and the host

@@ -27,7 +27,9 @@ request; a maintainer can accept it.
 3. **The smallest input that fails.** To reach a limit, lower the limit in
    the test instead of writing 1 GB.
 4. **Wait for the event, never for a time.** A `sleep` is slow on a good day
-   and fails on a busy one.
+   and fails on a busy one. With threads, waits or a clock: 100 runs, four at
+   once, before it merges. It gets one fix, then
+   [it goes](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/develop/test-speed.md#what-holds-a-merge).
 5. **Random inputs: search long once, keep little.** Run the long search by
    hand and write how many cases it tried. Merge a few fixed seeds, and each
    input that found a bug.

@@ -31,8 +31,9 @@ one run, for one test at a time: a long sweep then passes the 120 s ceiling.
 A quick set that passes does not clear a change to those parts: of five
 faults planted in Commit (2026-12-26), the quick set found three, every turn of
 the slow set a fourth, and only some turns the fifth. Nothing starts the slow
-set by itself, since there is no CI: whoever moves `main` runs it, and a failure
-there is fixed before the next merge. After a run of every test, `python3
+set by itself, since there is no CI: whoever moves `main` runs it. A failure
+there that comes back is fixed before the next merge; one
+[by chance](#what-holds-a-merge) holds nothing. After a run of every test, `python3
 tools/ci_tests.py record <junit.xml>` writes the seconds the split goes by
 (a nextest profile writes the report with `[profile.<name>.junit] path`).
 
@@ -43,6 +44,41 @@ tools/ci_tests.py record <junit.xml>` writes the seconds the split goes by
 
 If a loop selection misses something, the final run catches it at the cost of
 one more loop. That is cheaper than a full run after every fix.
+
+### What holds a merge
+
+(owner, 2026-12-28: stop blocking merges.)
+
+| A test fails | Then |
+| --- | --- |
+| every time, and not on `main` | it holds the merge |
+| now and then, and more often than on `main` | it holds the merge: the change did it |
+| now and then, and about as often on `main` | name it in the pull request and merge |
+| in code that the change cannot reach | the same |
+
+- **Compare once, and briefly:** 20 runs on the change and 20 on `main`, side
+  by side, for about a minute. Too rare to show? Then it holds nothing.
+- **Read which check failed.** One that says data is lost, changed or wrong is a
+  bug until shown otherwise: it gets its own issue at once, and the owner hears
+  of it. It holds this merge only if this change can cause it.
+- **One fix, then out.** A flaky test gets one fix. If it still fails, delete
+  it. When only a timing check in it fails, delete that check and keep
+  the checks of the result. Say what is no longer covered. No retry, no sleep,
+  no longer limit.
+- **A new or changed test with threads, waits or a clock** passes 100 runs, four
+  at once, before it merges.
+- **Tests of heavy load** (many writers at once, a full queue, a race against
+  the clock) run once per new `main` and hold no merge. A failure is looked at
+  before the next release.
+
+**A change after the final checks** repeats only what it reaches, not the round:
+
+| It changes | Repeat |
+| --- | --- |
+| documents or comments | nothing but the documentation checks |
+| the words of a message | the tests that read those words |
+| tests only | those test programs |
+| product code | the tests that reach it (§2), and the full round only when it touches Commit, publication, storage, upgrade or removal |
 
 ## 2. Select tests from the diff
 

@@ -141,7 +141,9 @@ check reads only the head commit. A small conflict with a newer `main` needs
 no round of yours when maintainers may push to your branch: they solve it when
 landing the change.
 
-1. **Fix it on `<task>`** under the same tag, and run the final checks again.
+1. **Fix it on `<task>`** under the same tag, and run the
+   [checks the fix reaches](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/develop/test-speed.md#what-holds-a-merge) again.
+   Name the earlier full round, and the commit it ran on, under Tests.
 2. **Deliver to `<task>-pub-2`** (then `-3`, never the old one), as
    develop-in-layerfs [review rounds](../../develop-in-layerfs/references/deliver.md#review-rounds-and-newer-main)
    steps 1 and 2 show. Take a new `U` if you synced `main`.
@@ -159,8 +161,8 @@ landing the change.
    git -C <dir> merge -s ours -F <scratch>/commit.txt FETCH_HEAD || exit
    ```
 
-4. **[Agent review](../../maintain-layerfs/agent-review.md#start-one) of the new head,** at
-   least of what changed. Replace the report and the evidence block in the
+4. **[Agent review](../../maintain-layerfs/agent-review.md#start-one) of the new head:** the
+   same reviewer reads what changed. Replace the report and the evidence block in the
    body, and show both to the person.
 5. **On their yes,** push `HEAD` to the same branch, `workspace commit` and
    unmount `<task>-pub-2`, and update the body with

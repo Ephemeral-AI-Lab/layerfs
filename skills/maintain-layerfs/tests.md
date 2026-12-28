@@ -16,7 +16,8 @@ maintainer.
 2. **Run the whole test program** of each changed or new test, not only that
    test. With threads, waits or a clock in it: 20 times, beside other tests. Each
    run has its own limit of two minutes, and the first hang or failure ends
-   it: that is a finding, not a reason to run it again.
+   it: that is a finding, not a reason to run it again. Does it fail on `main`
+   too? Then it [holds nothing](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/develop/test-speed.md#what-holds-a-merge).
 3. **Break it halfway.** Make one call in the changed code fail or stop.
    Then read what the user is told, and do the same thing again: does it
    work now?

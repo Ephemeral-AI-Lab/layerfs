@@ -17,6 +17,7 @@ assignment. Earlier wording of these guides is in the
 | Normal / WAL / synchronous=NORMAL is the only SQLite Store profile (Disposable removed 2026-11-23); Durable execution is `NOT_RUN` | [Persistence profile](#active-persistence-profile--owner-direction-2026-11-17) |
 | One attempted operation: no automatic retry, busy handler, refresh or replay | [§4](#4-code-build-and-docs) |
 | Build tests with `--no-run` first; every test command stops at 120 s, and reaching it is a hang | [§4](#4-code-build-and-docs) |
+| A test that fails by chance never holds a merge; a new one gets one fix, then it goes | [§4](#4-code-build-and-docs) |
 | CI is off on every branch, `main` included; it never gates. Verify your own change and report checks and gaps | [§4](#4-code-build-and-docs) |
 | No new dependency an existing crate covers; no third-party patch, fork or vendor except the fuser Git fork | [§4](#4-code-build-and-docs) |
 | Refactors delete tests that are tricky to adapt; never weaken a surviving assertion | [§4](#4-code-build-and-docs) |
@@ -374,6 +375,13 @@ The workflow's §5 keeps the cache-credit failure these rules came from.
 - **Scope each loop's tests to the change.** After a fix, run what the diff
   can reach; run the full covering checks once, at final identity. How to
   select and group them: [test speed-ups](docs/develop/test-speed.md).
+- **A test that fails by chance holds nothing** (owner, 2026-12-28). A failure
+  that `main` shows too, or that the change cannot reach, is named in the
+  pull request, and the merge goes on. A flaky test gets one fix; if it still
+  fails, delete it or its flaky check and say what is no longer covered. Never
+  add a retry, a sleep or a longer limit. A small change after the final checks
+  repeats only the checks it reaches:
+  [what holds a merge](docs/develop/test-speed.md#what-holds-a-merge).
 - **There is no CI** (owner: off since 2026-10-23, on every branch since
   2026-12-02; the GitHub Actions workflows were removed on 2026-12-05).
   Nothing builds or tests on a push, a pull request or a schedule, and
@@ -385,8 +393,8 @@ The workflow's §5 keeps the cache-credit failure these rules came from.
   and gaps. [tools/ci_tests.py](tools/ci_tests.py) remains a local
   test-selection helper and
   [tools/ci/test_store_ext4.sh](tools/ci/test_store_ext4.sh) a local Store
-  harness. `tools/preflight.sh` stays retired; restore no equivalent
-  wrapper. An empty guard scan proves no implementation.
+  harness. The retired pre-push gate (removed 2026-12-28) stays retired;
+  restore no equivalent wrapper. An empty guard scan proves no implementation.
 - **Refactors delete tests rather than nurse them** (owner, 2026-10-18). A test
   tricky to adapt (it drives a removed route, internal type or retired model,
   or needs scaffolding the new design lacks) is deleted, not patched; keep or

@@ -76,7 +76,7 @@ Answer = "LFSA\x02" | id u64 BE           | reply kind          | fields
 | 8 | `EndSession` | `SessionEnded` |
 | 20 | `Sdk(SdkCall { method, args })` | `Sdk(value)` or `SdkRefused` |
 | 12 / 21 | `Observed { scope, request, traced }` | the inner reply; traced (21) wraps it in `Observed { reply, telemetry }` |
-| 5, 6, 14 | `Fork`, `History`, `Branches` | records kept; the daemon refuses them (Store calls) |
+| 5, 6, 14 | retired (`Fork`, `History`, `Branches`; removed 2026-12-28) | refused as unknown; their reply kinds 5, 6 and 17 are retired too; never reuse either |
 
 Any operation may also be answered `Refused(ControlRefusal)` or, after an
 effect, `Retained(TeardownCustody)`. Source:
@@ -95,7 +95,6 @@ effect, `Retained(TeardownCustody)`. Source:
 | `ConflictReport`, `MergedCommit` | Text fields carry up to `TEXT_FIELD_LIMIT` (4,096 bytes). The conflict report always fits one control record: it keeps the leading conflicts whose headers fit, then each one's leading hunks, whole, while they fit beside the headers still to come. It sets `truncated` when conflicts or hunks are omitted or a hunk line is clipped. | [`commit.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/commit.rs) |
 | `DirtyReport` | Carries the token, changed paths while they fit, inode and entry counts, and `pending_merge`. Omitted or clipped paths set `truncated`. | [`unmount.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/unmount.rs) |
 | `HelloRequest`, `DaemonStatus` | `expected_instance` (never zero), `wait_for_store`; status = instance, `DaemonPhase` (`InstallPending` 1, `Installing` 2, `Retained` 3, `ControlReady` 4, `Recovery` 5: ready, on the reserved slot), overlay and Store SQLite versions (both required at `ControlReady` and `Recovery`), then one trailing `StoreSession` byte (`Unknown` 0, `NotOpen` 1, `Open` 2, `Quarantined` 3, `Uncertain` 4, `Stale` 5; an answer that ends before it reads `Unknown`, a larger byte is refused; [Daemon](../daemon/README.md#phases-and-hello)) | [`hello.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/hello.rs), [`hello.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/hello.rs) |
-| History pages | `HISTORY_WINDOW` 32 per page | [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs) |
 
 ### SDK values
 

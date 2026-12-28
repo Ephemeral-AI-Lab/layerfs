@@ -73,10 +73,6 @@ impl Records {
     }
 }
 impl IndexedConstructionBacking for Records {
-    fn contains(&mut self, key: ConstructionRecordKey) -> ContentResult<bool> {
-        self.enter()?;
-        Ok(self.values.contains_key(&key))
-    }
     fn get(&mut self, key: ConstructionRecordKey) -> ContentResult<Option<Vec<u8>>> {
         self.enter()?;
         if self.fail_get == Some(key.kind) {
@@ -211,32 +207,13 @@ impl IndexedConstructionBacking for Records {
         }
         Ok(ConstructionRecordApply::Applied)
     }
-    fn first_keys(
-        &mut self,
-        kind: u32,
-        excluded: Option<[u8; 32]>,
-    ) -> ContentResult<Vec<[u8; 32]>> {
-        self.enter()?;
-        assert_eq!(
-            kind,
-            CONTEXT + 7,
-            "only the destructive release FIFO uses first_keys"
-        );
-        Ok(self
-            .values
-            .keys()
-            .filter(|key| key.kind == kind && excluded != Some(key.key))
-            .take(64)
-            .map(|key| key.key)
-            .collect())
-    }
     fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {
         self.enter()?;
-        // The rooted proof enumerates the placements classification sealed.
-        assert_eq!(
-            kind,
-            CONTEXT + 0x20,
-            "only sealed placements use this cursor: rows and roots are paged"
+        // The rooted proof enumerates the placements classification sealed; the
+        // destructive release FIFO always asks from the start.
+        assert!(
+            kind == CONTEXT + 0x20 || (kind == CONTEXT + 7 && after.is_none()),
+            "rows and roots are paged"
         );
         Ok(self
             .values

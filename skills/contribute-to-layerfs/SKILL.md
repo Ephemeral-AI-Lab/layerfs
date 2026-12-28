@@ -234,6 +234,7 @@ call, and `layerfs home log --tag gh:layerfs:1234` reads them back.
    opens, and after every push, a fresh agent session that never saw the
    author's work tries to break the head commit, and every finding is fixed
    or answered. Merge, Commit and storage changes need two ([start one](../maintain-layerfs/agent-review.md#start-one)).
+   After a push, the same reviewer reads only the difference.
 9. **Say what got worse.** Every cost of a change is reported, also when
    nobody asked. A small, honest cost is fine; a hidden one is not
    ([trade-offs](guides/trade-offs.md)).

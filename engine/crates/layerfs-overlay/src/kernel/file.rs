@@ -8,7 +8,8 @@ pub(crate) const fn kernel_request(request: u64) -> i64 {
     i64::from_ne_bytes(request.to_ne_bytes())
 }
 impl Overlay {
-    /// The descriptor inside a job that already checked its mount.
+    /// The descriptor of one handle, inside a job that already checked its
+    /// mount.
     pub(crate) fn kernel_file_row(
         &self,
         mount: KernelMount,

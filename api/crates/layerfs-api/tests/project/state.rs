@@ -329,21 +329,32 @@ mod with_a_store {
     /// A Store of schema version 2 (#776 R1: before each Commit recorded
     /// its attempt) is refused at open by its version: `store get --with
     /// stats` answers `Unsupported` (raised `OldStore`) with that refusal
-    /// as its message and `store upgrade` as its fix (#804: schema 2 has a step), its projects are
-    /// `blocked` by it `outdated`, and its doctor fails `store.format`
-    /// (reason `outdated`) with that refusal as its message and no proven
-    /// remedy, its project `not_checked`, blocked by the Store.
-    /// None says `Failed` or Debug text.
+    /// as its message, which names the LayerFS release that upgrades it, and
+    /// no fix; its projects are `blocked` by it `outdated`, and its doctor
+    /// fails `store.format` (reason `outdated`) with that refusal as its
+    /// message and no remedy, saying to keep the file, its project
+    /// `not_checked`, blocked by the Store. None says `Failed` or Debug
+    /// text, and none advises removing the Store.
     #[test]
-    fn an_old_format_store_answers_outdated_with_its_fix() {
+    fn an_old_format_store_answers_outdated_and_which_release_upgrades_it() {
         let (home, folder, _) = shop_with_api("outdated");
         layerfs_api::close_idle(std::time::Duration::ZERO);
         rusqlite::Connection::open(paths::store_file(&home, "shop"))
             .unwrap()
             .execute_batch("PRAGMA user_version=36")
             .unwrap();
-        let version = "SQLite Store schema version 2 (before each Commit recorded its attempt, \
-#776): not opened by this release; upgrade it in place with `layerfs store upgrade <store>`";
+        let version = format!(
+            "SQLite Store schema version 2 (before each Commit recorded its attempt, \
+#776): written before LayerFS 2.0.0 and not opened by this release; keep it, unmount its \
+Workspaces and run `layerfs store upgrade <store>` on it once with {}; if you have only a \
+backup of it, restore that with the same release under a new name and back it up again; if \
+that release answers `no such table: gc_intent`, first restore or open it with a build of \
+commit {} in an empty home of its own, back it up there, and restore that backup with the \
+pre-release",
+            layerfs_persistence::OLD_STORE_UPGRADER,
+            layerfs_persistence::GC_INTENT_COMMIT
+        );
+        let version = version.as_str();
         let with = |what: &str| ("with", SdkValue::List(vec![t(what)]));
         let stats = call(
             &home,
@@ -361,10 +372,7 @@ mod with_a_store {
             "{stats:?}"
         );
         assert_eq!(stats.detail.get_text("code"), Some("OldStore"), "{stats:?}");
-        assert_eq!(
-            stats.detail.get_text("fix"),
-            Some("layerfs store upgrade shop")
-        );
+        assert_eq!(stats.detail.get_text("fix"), None, "{stats:?}");
         let by = SdkValue::map([("store", t("shop")), ("reason", t("outdated"))]);
         let got = ok(&home, "project.get", &[("project", t("shop/api"))]);
         assert_eq!(got.get_text("state"), Some("blocked"), "{got:?}");
@@ -372,9 +380,8 @@ mod with_a_store {
         let row = &items(&ok(&home, "project.list", &[]))[0];
         assert_eq!(row.get("blocked_by"), Some(&by), "{row:?}");
         // the doctor's finding is `store.format` with reason `outdated`; it
-        // names `store upgrade` as a reason, not a remedy, since no proof
-        // test covers that call yet (layerfs-project#227 D6), and the
-        // project under it is not checked, blocked by the Store
+        // has no remedy (layerfs-project#227 D6) and says to keep the file,
+        // and the project under it is not checked, blocked by the Store
         let report = ok(
             &home,
             "store.doctor",
@@ -391,7 +398,11 @@ mod with_a_store {
             "{report:?}"
         );
         let why = report.get_text("no_fix_reason").unwrap_or_default();
-        assert!(why.contains("layerfs store upgrade"), "{report:?}");
+        assert!(why.starts_with("keep the file"), "{report:?}");
+        assert!(
+            !format!("{report:?}").contains("store remove"),
+            "{report:?}"
+        );
         let Some(SdkValue::List(projects)) = report.get("projects") else {
             panic!("{report:?}");
         };

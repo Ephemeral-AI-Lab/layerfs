@@ -161,13 +161,6 @@ fn retained(changes: &Vec<EditRecordChange>) -> Option<usize> {
     Some(bytes)
 }
 impl<P: OverlayOperationRecords + ?Sized> IndexedEditBacking for IndexedEditRecords<'_, P> {
-    fn contains(&mut self, record: EditRecordKey) -> ContentResult<bool> {
-        self.ready()?;
-        self.observe(
-            self.provider
-                .operation_record_contains(self.scope, key(record)),
-        )
-    }
     fn get(&mut self, record: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
         self.ready()?;
         self.observe(self.provider.operation_record_get(self.scope, key(record)))
@@ -256,17 +249,6 @@ impl<P: OverlayOperationRecords + ?Sized> IndexedEditBacking for IndexedEditReco
                 })
             }
         }
-    }
-    fn first_keys(
-        &mut self,
-        kind: u32,
-        excluded: Option<[u8; 32]>,
-    ) -> ContentResult<Vec<[u8; 32]>> {
-        self.ready()?;
-        self.observe(
-            self.provider
-                .operation_record_keys(self.scope, kind, excluded),
-        )
     }
     fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {
         self.ready()?;

@@ -63,12 +63,10 @@ fn complete_keys_and_full_file_scopes_never_alias_other_custody() {
         key: [0xff; 32],
         ..low
     };
-    assert!(!db.indexed_operation_record_contains(first, low).unwrap());
     assert_eq!(db.indexed_operation_record_get(first, low).unwrap(), None);
     apply(&db, first, &[put(low, vec![]), put(high, vec![11])]);
     apply(&db, second, &[put(low, vec![12])]);
     apply(&db, other_file, &[put(low, vec![13])]);
-    assert!(db.indexed_operation_record_contains(first, low).unwrap());
     assert_eq!(
         db.indexed_operation_record_get(first, low).unwrap(),
         Some(vec![])
@@ -83,13 +81,6 @@ fn complete_keys_and_full_file_scopes_never_alias_other_custody() {
             Some(vec![expected])
         );
     }
-    let before = db.diagnostics();
-    assert!(db.indexed_operation_record_contains(first, high).unwrap());
-    let work = db.diagnostics().since(&before);
-    assert_eq!(
-        work.statements[StatementKind::OperationRecord as usize].returned_blob_bytes,
-        0
-    );
     let foreign_temp = Temp::new();
     let foreign = foreign_temp.db();
     assert!(matches!(
@@ -104,7 +95,7 @@ fn complete_keys_and_full_file_scopes_never_alias_other_custody() {
 }
 
 #[test]
-fn optional_exclusion_keeps_zero_identity_and_finds_new_lower_keys() {
+fn a_window_from_the_start_keeps_zero_identity_and_finds_new_lower_keys() {
     let temp = Temp::new();
     let db = temp.db();
     let scope = scope(&db, 221, 1, u64::MAX);
@@ -112,7 +103,9 @@ fn optional_exclusion_keeps_zero_identity_and_finds_new_lower_keys() {
     let rows: Vec<_> = (0..65).map(|n| put(key(19, n), vec![])).collect();
     apply(&db, scope, &rows);
     let before = db.diagnostics();
-    let first = db.indexed_operation_record_keys(scope, 19, None).unwrap();
+    let first = db
+        .indexed_operation_record_keys_after(scope, 19, None)
+        .unwrap();
     let work = db.diagnostics().since(&before);
     assert_eq!(first.len(), 64);
     assert_eq!(first[0], zero.key, "None never excludes a sentinel");
@@ -131,11 +124,11 @@ fn optional_exclusion_keeps_zero_identity_and_finds_new_lower_keys() {
     );
     assert_eq!(operation_record.bound_bytes, 32);
     assert_eq!(operation_record.fullscan_steps, 0);
-    let filtered = db
-        .indexed_operation_record_keys(scope, 19, Some(zero.key))
+    let after = db
+        .indexed_operation_record_keys_after(scope, 19, Some(zero.key))
         .unwrap();
-    assert_eq!(filtered.first(), Some(&key(19, 1).key));
-    assert_eq!(filtered.last(), Some(&key(19, 64).key));
+    assert_eq!(after.first(), Some(&key(19, 1).key));
+    assert_eq!(after.last(), Some(&key(19, 64).key));
     apply(
         &db,
         scope,
@@ -146,14 +139,14 @@ fn optional_exclusion_keeps_zero_identity_and_finds_new_lower_keys() {
         }],
     );
     assert_eq!(
-        db.indexed_operation_record_keys(scope, 19, None)
+        db.indexed_operation_record_keys_after(scope, 19, None)
             .unwrap()
             .first(),
         Some(&key(19, 1).key)
     );
     apply(&db, scope, &[put(zero, vec![])]);
     assert_eq!(
-        db.indexed_operation_record_keys(scope, 19, None)
+        db.indexed_operation_record_keys_after(scope, 19, None)
             .unwrap()
             .first(),
         Some(&zero.key)
@@ -291,13 +284,12 @@ fn first_detached_window_finds_children_inserted_below_consumed_candidates() {
     let scope = scope(&db, 207, 1, 1);
     let changes: Vec<_> = (1..=80).map(|n| put(key(4, n), vec![])).collect();
     apply(&db, scope, &changes);
-    let root = key(4, 1);
     let keys = db
-        .indexed_operation_record_first_keys(scope, 4, root.key)
+        .indexed_operation_record_keys_after(scope, 4, None)
         .unwrap();
     assert_eq!(keys.len(), 64);
-    assert_eq!(keys.first(), Some(&key(4, 2).key));
-    assert_eq!(keys.last(), Some(&key(4, 65).key));
+    assert_eq!(keys.first(), Some(&key(4, 1).key));
+    assert_eq!(keys.last(), Some(&key(4, 64).key));
     apply(
         &db,
         scope,
@@ -311,12 +303,10 @@ fn first_detached_window_finds_children_inserted_below_consumed_candidates() {
         ],
     );
     let keys = db
-        .indexed_operation_record_first_keys(scope, 4, root.key)
+        .indexed_operation_record_keys_after(scope, 4, None)
         .unwrap();
     assert_eq!(keys.first(), Some(&key(4, 0).key));
-    assert!(!keys.contains(&root.key));
     assert!(!keys.contains(&key(4, 2).key));
-    assert!(db.indexed_operation_record_contains(scope, root).unwrap());
 }
 
 #[test]
@@ -356,8 +346,9 @@ fn state_exceeding_eight_mib_reclaims_in_windows_without_reusing_a_released_owne
     db.close().unwrap();
     assert_eq!(db.cleanup_state().unwrap(), CleanupState::Held);
     assert!(db
-        .indexed_operation_record_contains(second, key(1, 0))
-        .unwrap());
+        .indexed_operation_record_get(second, key(1, 0))
+        .unwrap()
+        .is_some());
     assert!(matches!(
         db.indexed_operation_record_apply(second, &[put(key(2, 0), vec![])]),
         Err(OverlayError::Closed)

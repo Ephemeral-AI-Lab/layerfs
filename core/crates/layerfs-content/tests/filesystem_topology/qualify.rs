@@ -36,9 +36,6 @@ struct Records {
     fail_batch: Option<u64>,
 }
 impl IndexedConstructionBacking for Records {
-    fn contains(&mut self, key: ConstructionRecordKey) -> ContentResult<bool> {
-        Ok(self.values.contains_key(&key))
-    }
     fn get(&mut self, key: ConstructionRecordKey) -> ContentResult<Option<Vec<u8>>> {
         self.gets += 1;
         Ok(self.values.get(&key).cloned())
@@ -88,9 +85,6 @@ impl IndexedConstructionBacking for Records {
             };
         }
         Ok(ConstructionRecordApply::Applied)
-    }
-    fn first_keys(&mut self, _: u32, _: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {
-        panic!("qualification enumerates no record keys")
     }
 }
 

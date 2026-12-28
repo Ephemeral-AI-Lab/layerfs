@@ -4,7 +4,7 @@
 //! block, and the gaps share one table's budget.
 
 use layerfs_content::compare::text::{
-    diff_exact, diff_lines, lines, match_lines, match_lines_with_exactness, DiffLine, LineOp,
+    diff_lines, lines, match_lines, match_lines_with_exactness, DiffLine, LineOp,
 };
 use layerfs_content::merge::merge3;
 
@@ -44,7 +44,7 @@ fn side(diff: &[DiffLine], skip: LineOp) -> Vec<&str> {
 #[test]
 fn conflict_locations_include_line_breaks_in_marker_labels() {
     for labels in [["a\nb", "c"], ["a", "b\r\nc\n"], ["a\n", "b\nc"]] {
-        let merged = merge3("1\nx\n2\ny\n3", "A\nx\nB\ny\nC", "D\nx\nE\ny\nF", labels);
+        let merged = merge3("1\nx\n2\ny\n3", "A\nx\nB\ny\nC", "D\nx\nE\ny\nF", labels).unwrap();
         let openings: Vec<_> = merged
             .text
             .split('\n')
@@ -71,7 +71,7 @@ fn distant_edits_past_the_table_bound_merge_cleanly() {
     let base = numbered(2000);
     let ours = edited(&base, &[(200, "A"), (1300, "A")]);
     let theirs = edited(&base, &[(600, "B")]);
-    let merged = merge3(&text(&base), &text(&ours), &text(&theirs), LABELS);
+    let merged = merge3(&text(&base), &text(&ours), &text(&theirs), LABELS).unwrap();
     assert!(merged.hunks.is_empty(), "{} hunks", merged.hunks.len());
     let both = edited(&base, &[(200, "A"), (600, "B"), (1300, "A")]);
     assert_eq!(merged.text, text(&both));
@@ -82,7 +82,7 @@ fn an_overlap_past_the_table_bound_is_one_line_per_side() {
     let base = numbered(2000);
     let ours = edited(&base, &[(200, "A"), (1300, "A")]);
     let theirs = edited(&base, &[(1300, "B")]);
-    let merged = merge3(&text(&base), &text(&ours), &text(&theirs), LABELS);
+    let merged = merge3(&text(&base), &text(&ours), &text(&theirs), LABELS).unwrap();
     assert_eq!(merged.hunks.len(), 1);
     assert_eq!(merged.hunks[0].ours, ["line1300-by-A"]);
     assert_eq!(merged.hunks[0].theirs, ["line1300-by-B"]);
@@ -98,7 +98,7 @@ fn a_moved_or_copied_line_keeps_a_distant_edit() {
     let mut copied = edited(&base, &[(200, "A"), (1300, "A")]);
     copied.insert(1600, "line700".to_owned());
     for (label, ours) in [("moved", moved), ("copied", copied)] {
-        let merged = merge3(&text(&base), &text(&ours), &text(&theirs), LABELS);
+        let merged = merge3(&text(&base), &text(&ours), &text(&theirs), LABELS).unwrap();
         assert!(
             merged.hunks.is_empty(),
             "{label}: {} hunks",
@@ -120,7 +120,7 @@ fn a_middle_with_no_unique_line_stays_one_block_and_loses_no_edit() {
     let base: Vec<String> = (0..3000).map(|i| shapes[i % 4].to_owned()).collect();
     let ours = edited(&base, &[(200, "A"), (2500, "A")]);
     let theirs = edited(&base, &[(1300, "B")]);
-    let merged = merge3(&text(&base), &text(&ours), &text(&theirs), LABELS);
+    let merged = merge3(&text(&base), &text(&ours), &text(&theirs), LABELS).unwrap();
     assert_eq!(merged.hunks.len(), 1);
     let hunk = &merged.hunks[0];
     let by = |lines: &[String], who: &str| lines.iter().filter(|l| l.ends_with(who)).count();
@@ -261,15 +261,15 @@ fn common(x: &[String], y: &[String]) -> usize {
 }
 
 #[test]
-fn diff_exact_discloses_only_a_true_coarse_fallback() {
+fn exactness_discloses_only_a_true_coarse_fallback() {
     // A middle of distinct numbered lines resolves on its unique lines: exact.
     let base = numbered(2000);
     let new = edited(&base, &[(200, "A"), (1300, "A")]);
-    assert!(diff_exact(&refs(&base), &refs(&new)));
+    assert!(match_lines_with_exactness(&refs(&base), &refs(&new)).1);
     // A middle with no line on both sides stays one block: coarse.
     let x: Vec<String> = (0..1100).map(|i| format!("line{i}")).collect();
     let y: Vec<String> = (0..1100).map(|i| format!("other{i}")).collect();
-    assert!(!diff_exact(&refs(&x), &refs(&y)));
+    assert!(!match_lines_with_exactness(&refs(&x), &refs(&y)).1);
     // Gaps share one table budget: past it the remaining gaps are coarse.
     let (mut left, mut right) = (Vec::new(), Vec::new());
     for k in 0..3 {
@@ -280,7 +280,7 @@ fn diff_exact_discloses_only_a_true_coarse_fallback() {
         left.push(format!("unique{k}"));
         right.push(format!("unique{k}"));
     }
-    assert!(!diff_exact(&refs(&left), &refs(&right)));
+    assert!(!match_lines_with_exactness(&refs(&left), &refs(&right)).1);
 }
 
 #[test]
@@ -335,7 +335,7 @@ fn one_sided_gaps_stay_exact_after_spending_the_table_budget() {
 /// `fd09ad1c74`, where every text was still split into its lines.
 const SPLIT_LINES: &str = "ef54810c7ca6d9af6afda23a3f69e4204a4da756f2f5e180b7bd17dbca85bd72";
 
-/// On indexed lines, `diff_lines`, `match_lines_with_exactness`, `diff_exact`
+/// On indexed lines, `diff_lines`, `match_lines_with_exactness`
 /// and `merge3` answer as they did on split lines: texts under and past the
 /// table bound, with duplicate, unique, empty and CRLF lines, with and
 /// without a final newline. The merged text is sized to its bytes.
@@ -410,12 +410,12 @@ fn indexed_lines_answer_as_split_lines_did() {
                 digest.update(&[0]);
             }
             let (mapping, exact) = match_lines_with_exactness(x, y);
-            digest.update(&[u8::from(exact), u8::from(diff_exact(x, y))]);
+            digest.update(&[u8::from(exact); 2]);
             for at in mapping {
                 digest.update(&at.map_or(u64::MAX, |j| j as u64).to_le_bytes());
             }
         }
-        let merged = merge3(base, ours, theirs, LABELS);
+        let merged = merge3(base, ours, theirs, LABELS).unwrap();
         assert_eq!(merged.text.capacity(), merged.text.len());
         digest.update(merged.text.as_bytes());
         for hunk in &merged.hunks {
@@ -430,6 +430,7 @@ fn indexed_lines_answer_as_split_lines_did() {
     assert_eq!(digest, SPLIT_LINES);
     let (base, ours, theirs) = &cases[5];
     let hunks: Vec<_> = merge3(base, ours, theirs, LABELS)
+        .unwrap()
         .hunks
         .iter()
         .map(|hunk| hunk.line)

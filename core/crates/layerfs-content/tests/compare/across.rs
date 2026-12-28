@@ -155,9 +155,7 @@ fn resolve_windows(
         let window = &roots[at..at + width];
         let before = reader.demands.get();
         let mut work = AcrossWork::default();
-        let answers = across
-            .resolve(&reader, window, memo, true, &mut work)
-            .unwrap();
+        let answers = across.resolve(&reader, window, memo, &mut work).unwrap();
         let spent = reader.demands.get() - before;
         assert_eq!(spent, work.demands(), "{path}: work counts every demand");
         demands.push(spent);
@@ -176,56 +174,6 @@ fn resolve_windows(
     }
     assert!(reader.largest.get() <= 128, "a demand above 128 objects");
     demands
-}
-
-/// The per-version fallback reads exactly what the per-version walk reads,
-/// and answers the same.
-fn fallback_matches(history: &History, path: &str, strict: bool) {
-    let names = names(path);
-    let roots = history.walk_order();
-    let reference_reader = Counting::new(&history.tree.store);
-    let expected = roots
-        .iter()
-        .map(|root| reference(&reference_reader, *root, &names, strict))
-        .collect::<Vec<_>>();
-    let reader = Counting::new(&history.tree.store);
-    let mut work = AcrossWork::default();
-    let answers = PathAcross::new(names.clone(), strict)
-        .resolve(
-            &reader,
-            &roots,
-            &mut DirectoryMemo::new(0),
-            false,
-            &mut work,
-        )
-        .unwrap();
-    let answers = answers
-        .iter()
-        .map(|version| version.answer)
-        .collect::<Vec<_>>();
-    assert_eq!(answers, expected, "{path} strict={strict}");
-    assert_eq!(
-        reader.demands.get(),
-        reference_reader.demands.get(),
-        "{path} strict={strict}: the fallback reads what the walk reads"
-    );
-    assert_eq!(reader.demands.get(), work.demands());
-    // With a memo the fallback skips directory reads it already holds.
-    let memoized = Counting::new(&history.tree.store);
-    let answers = PathAcross::new(names, strict)
-        .resolve(
-            &memoized,
-            &roots,
-            &mut DirectoryMemo::new(MEMO),
-            false,
-            &mut AcrossWork::default(),
-        )
-        .unwrap();
-    assert!(answers
-        .iter()
-        .map(|version| version.answer)
-        .eq(expected.iter().copied()));
-    assert!(memoized.demands.get() <= reader.demands.get());
 }
 
 /// Inode table height, and the directory pages a lookup of `name` in
@@ -271,7 +219,6 @@ fn deep_narrow_content_edits_cost_one_inode_wave_per_window() {
         // component. Later windows: roots and one inode wave.
         assert_eq!(demands, vec![28, 2, 2, 2], "strict={strict}");
         println!("ACROSS deep-narrow strict={strict} windows 16/32/64/128: {demands:?}");
-        fallback_matches(&history, &path, strict);
     }
 }
 
@@ -306,7 +253,6 @@ fn a_changing_wide_directory_costs_its_page_height_per_window() {
         assert_eq!(demands, vec![cold, 1 + h + hd_wide], "strict={strict}");
         println!("ACROSS wide-flat strict={strict} windows 16/32: {demands:?}");
     }
-    fallback_matches(&history, "/wide/f05000", true);
 }
 
 /// `/a/l` a symlink, `/a/b/f` a file, `/e` edited in every version.
@@ -337,14 +283,12 @@ fn an_intermediate_symlink_is_refused_where_the_walk_refuses_it() {
             &reader,
             &history.walk_order(),
             &mut DirectoryMemo::new(MEMO),
-            true,
             &mut AcrossWork::default(),
         )
         .unwrap();
     assert!(answers
         .iter()
         .all(|version| version.answer == PathAnswer::Symlink { component: 1 }));
-    fallback_matches(&history, "/a/l/f", true);
 }
 
 /// `/a/x` and `/e`; at version 30 `/a/k` appears, or with `kind_change`
@@ -383,7 +327,6 @@ fn a_path_created_inside_a_window_costs_one_directory_wave() {
         let demands = resolve_windows(&history, "/a/k", strict, &mut DirectoryMemo::new(MEMO));
         assert_eq!(demands, vec![6, 3], "strict={strict}");
     }
-    fallback_matches(&history, "/a/k", true);
 }
 
 #[test]
@@ -393,7 +336,6 @@ fn a_kind_change_with_a_new_serial_reads_the_old_serial_once_more() {
         let demands = resolve_windows(&history, "/a/k", strict, &mut DirectoryMemo::new(MEMO));
         assert_eq!(demands, vec![6, 4], "strict={strict}");
     }
-    fallback_matches(&history, "/a/k", false);
 }
 
 #[test]
@@ -424,7 +366,7 @@ fn repeated_names_keep_the_first_slot_when_a_predicted_binding_changes() {
         let mut work = AcrossWork::default();
         let before = reader.demands.get();
         let actual = path
-            .resolve(&reader, &[root], &mut memo, true, &mut work)
+            .resolve(&reader, &[root], &mut memo, &mut work)
             .unwrap();
         assert_eq!(
             actual[0].answer,
@@ -462,7 +404,6 @@ fn a_kind_change_on_the_same_serial_costs_nothing_extra() {
     // The memo already holds `/` and `/a`: one binding wave fewer.
     let demands = resolve_windows(&history, "/a/k/x", true, &mut memo);
     assert_eq!(demands, vec![4, 2]);
-    fallback_matches(&history, "/a/k/x", true);
 }
 
 #[test]
@@ -823,7 +764,6 @@ fn random_histories_answer_as_each_version_walked_alone() {
                 total += resolve_windows(&history, path, strict, &mut memo)
                     .iter()
                     .sum::<u64>();
-                fallback_matches(&history, path, strict);
             }
         }
         println!(

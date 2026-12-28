@@ -94,13 +94,6 @@ impl MergeRecordsWork {
     }
 }
 
-/// A key window: keys after a bound, or every key but one.
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) enum Window {
-    After,
-    Excluding,
-}
-
 /// Where one process's merges spill past the resident bound: a local,
 /// disk-backed directory, the folder of the process's overlay template
 /// (the host worker's and SDK's private folder, a Sandbox daemon's
@@ -288,12 +281,7 @@ impl MergeRecords {
         Ok(out)
     }
 
-    fn keys(
-        &mut self,
-        window: Window,
-        kind: u32,
-        bound: &[u8],
-    ) -> Result<Vec<[u8; 32]>, PersistenceError> {
+    fn keys(&mut self, kind: u32, bound: &[u8]) -> Result<Vec<[u8; 32]>, PersistenceError> {
         if self.resident {
             // The window the statement would answer, from the records held.
             let first = EditRecordKey { kind, key: [0; 32] };
@@ -302,15 +290,12 @@ impl MergeRecords {
                 .range(first..)
                 .take_while(|(key, _)| key.kind == kind)
                 .map(|(key, _)| key.key)
-                .filter(|key| match window {
-                    Window::Excluding => key.as_slice() != bound,
-                    Window::After => key.as_slice() > bound,
-                })
+                .filter(|key| key.as_slice() > bound)
                 .take(WINDOW)
                 .collect());
         }
         self.flush()?;
-        let keys = self.spilled(|spill| spill.keys(window, kind, bound))?;
+        let keys = self.spilled(|spill| spill.keys(kind, bound))?;
         self.work.reads += 1;
         Ok(keys)
     }
@@ -406,10 +391,6 @@ fn refused() -> ContentError {
 }
 
 impl IndexedEditBacking for MergeRecords {
-    fn contains(&mut self, key: EditRecordKey) -> ContentResult<bool> {
-        self.job(|records| Ok(records.values(&[key])?[0].is_some()))
-    }
-
     fn get(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
         self.job(|records| Ok(records.values(&[key])?.remove(0)))
     }
@@ -437,21 +418,10 @@ impl IndexedEditBacking for MergeRecords {
         self.job(|records| records.apply_buffered(changes))
     }
 
-    fn first_keys(
-        &mut self,
-        kind: u32,
-        excluded: Option<[u8; 32]>,
-    ) -> ContentResult<Vec<[u8; 32]>> {
-        self.job(|records| match excluded {
-            Some(root) => records.keys(Window::Excluding, kind, &root),
-            None => records.keys(Window::After, kind, &[]),
-        })
-    }
-
     fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {
         self.job(|records| match after {
-            Some(after) => records.keys(Window::After, kind, &after),
-            None => records.keys(Window::After, kind, &[]),
+            Some(after) => records.keys(kind, &after),
+            None => records.keys(kind, &[]),
         })
     }
 }

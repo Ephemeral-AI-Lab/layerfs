@@ -344,7 +344,8 @@ fn a_store_of_the_value_group_format_is_refused_at_open() {
     // Schema version 2 (36 to 38, 42 to 44) recorded no Commit attempt
     // (#776 R1), schema version 3 (56 to 58, 62 to 64) no Commit author
     // (#1104), schema version 4 (76 to 78, 82 to 84) no caller: refused by
-    // name at open, naming `store upgrade` (#804).
+    // name at open, naming the LayerFS release that upgrades them, and the
+    // file is left byte for byte as it was.
     for (version, name) in [36, 37, 38, 42, 43, 44]
         .map(|v| (v, "SQLite Store schema version 2"))
         .into_iter()
@@ -358,6 +359,7 @@ fn a_store_of_the_value_group_format_is_refused_at_open() {
             .unwrap()
             .execute_batch(&format!("PRAGMA user_version={version}"))
             .unwrap();
+        let before = std::fs::read(&path).unwrap();
         for opened in [
             SqliteHandles::open_writable(config(&path), BINDING, [73; 32]).err(),
             SqliteHandles::open_read_only(config(&path), BINDING, [73; 32]).err(),
@@ -365,13 +367,19 @@ fn a_store_of_the_value_group_format_is_refused_at_open() {
             match opened {
                 Some(PersistenceError::Refused { status }) => assert!(
                     status.starts_with(name)
-                        && status.contains("layerfs store upgrade <store>")
-                        && layerfs_persistence::upgradable_store(&status)
-                        && layerfs_persistence::outdated_store(&status).is_some(),
+                        && status.contains("written before LayerFS 2.0.0")
+                        && status.contains("keep it")
+                        && status.contains("`layerfs store upgrade <store>` on it once with ")
+                        && status.contains(layerfs_persistence::OLD_STORE_UPGRADER)
+                        && status.contains("a backup of it")
+                        && layerfs_persistence::store_before_2_0(&status)
+                        && !layerfs_persistence::upgradable_store(&status)
+                        && layerfs_persistence::outdated_store(&status) == Some(&status),
                     "{status}"
                 ),
                 other => panic!("{version}: {other:?}"),
             }
+            assert!(std::fs::read(&path).unwrap() == before, "{version} changed");
         }
     }
     for change in [

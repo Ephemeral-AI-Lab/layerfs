@@ -615,17 +615,6 @@ pub fn list(home: &Path, request: &ListRequest) -> Outcome {
                     item: item.clone(),
                 });
             }
-        } else if let Some(SdkValue::List(listed)) = answer.get("sandboxes") {
-            // A worker from before record pagination answers with its full inventory.
-            for group in listed {
-                let sandbox = group.get_text("sandbox").unwrap_or("");
-                if !owns(sandbox) {
-                    continue;
-                }
-                if let Some(SdkValue::List(values)) = group.get("workspaces") {
-                    rows.extend(values.iter().map(|value| row(sandbox, value)));
-                }
-            }
         }
         rows.retain(|r| {
             after

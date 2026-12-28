@@ -163,15 +163,6 @@ impl<'a> SerialState<'a> {
         Self::check_keys(&keys, keys.capacity(), after)?;
         Ok(keys)
     }
-    pub(crate) fn first_keys(&self, kind: u32) -> ContentResult<Vec<[u8; 32]>> {
-        let backing = self
-            .backing
-            .as_ref()
-            .ok_or(ContentError::InvalidRecord("filesystem backing mode"))?;
-        let keys = backing.borrow_mut().first_keys(kind, None)?;
-        Self::check_keys(&keys, keys.capacity(), None)?;
-        Ok(keys)
-    }
     fn check_keys(
         keys: &[[u8; 32]],
         capacity: usize,
