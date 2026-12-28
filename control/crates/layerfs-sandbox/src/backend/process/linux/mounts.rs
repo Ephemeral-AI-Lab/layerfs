@@ -181,38 +181,22 @@ fn unmount(point: &Path, lazy: bool) -> io::Result<()> {
         .stderr(Stdio::piped())
         .spawn()?;
     let deadline = Instant::now() + HELPER_WAIT;
-    let status = loop {
-        match child.try_wait()? {
-            Some(status) => break status,
-            None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
-            None => {
-                let pid = child.id();
-                let _ = child.kill();
-                let reap = Instant::now() + REAP_WAIT;
-                loop {
-                    match child.try_wait() {
-                        Ok(Some(status)) => {
-                            RETAINED.record(pid, status);
-                            break;
-                        }
-                        Ok(None) if Instant::now() < reap => {
-                            std::thread::sleep(Duration::from_millis(5))
-                        }
-                        _ => {
-                            RETAINED.retain(child);
-                            break;
-                        }
-                    }
-                }
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!(
-                        "fusermount3 of {} ran past 10 s and was killed",
-                        point.display()
-                    ),
-                ));
-            }
+    let pause = Duration::from_millis(5);
+    let Some(status) = layerfs_os::process::wait(deadline, pause, || child.try_wait())? else {
+        let pid = child.id();
+        let _ = child.kill();
+        let reap = Instant::now() + REAP_WAIT;
+        match layerfs_os::process::wait(reap, pause, || child.try_wait()) {
+            Ok(Some(status)) => RETAINED.record(pid, status),
+            _ => RETAINED.retain(child),
         }
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "fusermount3 of {} ran past 10 s and was killed",
+                point.display()
+            ),
+        ));
     };
     let mut said = String::new();
     if let Some(mut pipe) = child.stderr.take() {

@@ -14,9 +14,8 @@ use layerfs_content::filesystem::{
 };
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::{
-    ConstructionRecordApply, ConstructionRecordChange, ConstructionRecordExpected,
-    ConstructionRecordKey, ContentError, ContentResult, IndexedConstructionBacking, ObjectId,
-    ObjectRole,
+    ContentError, ContentResult, EditRecordApply, EditRecordChange, EditRecordExpected,
+    EditRecordKey, IndexedEditBacking, ObjectId, ObjectRole,
 };
 use std::collections::BTreeMap;
 use support::filesystem::{name_of, synthetic, value, FailingReader, Session, TreeStore};
@@ -28,34 +27,31 @@ const ENVELOPE: usize = 64 * 1024;
 /// guarded atomic batch inside the retained-capacity envelope.
 #[derive(Default)]
 struct Records {
-    values: BTreeMap<ConstructionRecordKey, Vec<u8>>,
+    values: BTreeMap<EditRecordKey, Vec<u8>>,
     gets: u64,
     batches: u64,
     peak_batch_bytes: usize,
     peak_value_bytes: usize,
     fail_batch: Option<u64>,
 }
-impl IndexedConstructionBacking for Records {
-    fn get(&mut self, key: ConstructionRecordKey) -> ContentResult<Option<Vec<u8>>> {
+impl IndexedEditBacking for Records {
+    fn get(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
         self.gets += 1;
         Ok(self.values.get(&key).cloned())
     }
-    fn apply(
-        &mut self,
-        changes: Vec<ConstructionRecordChange>,
-    ) -> ContentResult<ConstructionRecordApply> {
+    fn apply(&mut self, changes: Vec<EditRecordChange>) -> ContentResult<EditRecordApply> {
         self.batches += 1;
         if self.fail_batch == Some(self.batches) {
             return Err(ContentError::ProviderFailure {
                 what: "fixture original batch refusal",
             });
         }
-        let mut bytes = changes.capacity() * std::mem::size_of::<ConstructionRecordChange>();
+        let mut bytes = changes.capacity() * std::mem::size_of::<EditRecordChange>();
         let mut previous = None;
         for change in &changes {
             assert!(previous < Some(change.key), "batch order");
             previous = Some(change.key);
-            if let ConstructionRecordExpected::ExactBytes(old) = &change.expected {
+            if let EditRecordExpected::ExactBytes(old) = &change.expected {
                 bytes += old.capacity();
             }
             let value = change.value.as_ref().map_or(0, Vec::capacity);
@@ -67,11 +63,11 @@ impl IndexedConstructionBacking for Records {
         for (index, change) in changes.iter().enumerate() {
             let actual = self.values.get(&change.key);
             let holds = match &change.expected {
-                ConstructionRecordExpected::Missing => actual.is_none(),
-                ConstructionRecordExpected::ExactBytes(old) => actual == Some(old),
+                EditRecordExpected::Missing => actual.is_none(),
+                EditRecordExpected::ExactBytes(old) => actual == Some(old),
             };
             if !holds {
-                return Ok(ConstructionRecordApply::NotApplied {
+                return Ok(EditRecordApply::NotApplied {
                     index,
                     key: change.key,
                     actual: actual.cloned(),
@@ -84,7 +80,7 @@ impl IndexedConstructionBacking for Records {
                 None => self.values.remove(&change.key),
             };
         }
-        Ok(ConstructionRecordApply::Applied)
+        Ok(EditRecordApply::Applied)
     }
 }
 

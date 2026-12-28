@@ -18,7 +18,7 @@
 //! Records are only ever used on the calling thread (`MergeRecords` is
 //! `Send`, not `Sync`).
 
-use crate::storage::merge_spill::{self, Spill};
+use crate::storage::spill::merge_rows::{self, Spill};
 use layerfs_content::{
     ContentError, ContentResult, EditRecordApply, EditRecordChange, EditRecordExpected,
     EditRecordKey, IndexedEditBacking,
@@ -147,7 +147,7 @@ impl MergeScratch {
     /// directory removes nothing.
     pub fn sweep(&self) {
         if let Ok(directory) = &self.directory {
-            merge_spill::sweep(directory);
+            merge_rows::sweep(directory);
         }
     }
 
@@ -174,7 +174,7 @@ impl MergeScratch {
         process_bytes: usize,
     ) -> Option<Arc<dyn layerfs_storage::port::PackSpills>> {
         let directory = self.directory.as_ref().ok()?.clone();
-        Some(Arc::new(crate::storage::pack_spill::PackSpillFolder {
+        Some(Arc::new(crate::storage::spill::packs::PackSpillFolder {
             directory,
             process_bytes,
         }))

@@ -38,7 +38,7 @@ use crate::filesystem::tree::pages::finish::{apply_directory_root_observed, Dire
 use crate::filesystem::tree::pages::SortedWork;
 use crate::object::inode_leaf::{InodeKind, InodeValue};
 use crate::object::{AuthenticatedObjects, FinalizedObject, ObjectRole};
-use crate::IndexedConstructionBacking;
+use crate::IndexedEditBacking;
 
 /// Work one complete filesystem operation performed.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -187,7 +187,7 @@ pub fn update_filesystem_streamed_timed(
 pub fn build_filesystem_streamed_backed(
     objects: &mut FilesystemObjects<'_>,
     input: &impl PreparedDirectoryStreams,
-    records: &mut dyn IndexedConstructionBacking,
+    records: &mut dyn IndexedEditBacking,
     ordering: Option<&mut dyn OrderingBacking>,
 ) -> ContentResult<FilesystemResult> {
     build_filesystem_streamed_backed_timed(
@@ -203,7 +203,7 @@ pub fn build_filesystem_streamed_backed(
 pub fn build_filesystem_streamed_backed_timed(
     objects: &mut FilesystemObjects<'_>,
     input: &impl PreparedDirectoryStreams,
-    records: &mut dyn IndexedConstructionBacking,
+    records: &mut dyn IndexedEditBacking,
     ordering: Option<&mut dyn OrderingBacking>,
     phases: &FilesystemPhases<'_>,
 ) -> ContentResult<FilesystemResult> {
@@ -226,7 +226,7 @@ pub fn build_filesystem_streamed_backed_timed(
 pub fn update_filesystem_streamed_backed(
     objects: &mut FilesystemObjects<'_>,
     input: &impl PreparedDirectoryStreams,
-    records: &mut dyn IndexedConstructionBacking,
+    records: &mut dyn IndexedEditBacking,
     ordering: Option<&mut dyn OrderingBacking>,
 ) -> ContentResult<FilesystemResult> {
     update_filesystem_streamed_backed_timed(
@@ -242,7 +242,7 @@ pub fn update_filesystem_streamed_backed(
 pub fn update_filesystem_streamed_backed_timed(
     objects: &mut FilesystemObjects<'_>,
     input: &impl PreparedDirectoryStreams,
-    records: &mut dyn IndexedConstructionBacking,
+    records: &mut dyn IndexedEditBacking,
     ordering: Option<&mut dyn OrderingBacking>,
     phases: &FilesystemPhases<'_>,
 ) -> ContentResult<FilesystemResult> {
@@ -264,7 +264,7 @@ pub fn update_filesystem_streamed_backed_timed(
 pub fn update_filesystem_streamed_backed_counted(
     objects: &mut FilesystemObjects<'_>,
     input: &impl PreparedDirectoryStreams,
-    records: &mut dyn IndexedConstructionBacking,
+    records: &mut dyn IndexedEditBacking,
 ) -> ContentResult<(FilesystemResult, LogicalChanges)> {
     let before = input
         .base()
@@ -288,7 +288,7 @@ pub fn update_filesystem_streamed_backed_counted(
 pub fn update_filesystem_backed(
     objects: &mut FilesystemObjects<'_>,
     input: &impl PreparedRows,
-    records: &mut dyn IndexedConstructionBacking,
+    records: &mut dyn IndexedEditBacking,
 ) -> ContentResult<FilesystemResult> {
     if input.base().is_none() {
         return Err(ContentError::InvalidRecord("update base root"));
@@ -316,7 +316,7 @@ fn run_state<'b>(
     objects: &mut FilesystemObjects<'_>,
     input: &dyn OperationInput,
     backing: Option<&'b mut dyn OrderingBacking>,
-    state_backing: Option<&mut dyn IndexedConstructionBacking>,
+    state_backing: Option<&mut dyn IndexedEditBacking>,
     phases: &FilesystemPhases<'_>,
     logical: Option<&mut LogicalTransitions>,
 ) -> ContentResult<FilesystemResult> {

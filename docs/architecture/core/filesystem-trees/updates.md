@@ -32,9 +32,9 @@ and logical size, within [Filesystem trees](README.md).
 | --- | --- | --- |
 | `build_filesystem[_timed]` | none | resident `PreparedRows` |
 | `update_filesystem[_timed]` | required | resident `PreparedRows` |
-| `update_filesystem_backed` | required | resident `PreparedRows` plus a caller `IndexedConstructionBacking` for serial state: few rows that may release many entries |
+| `update_filesystem_backed` | required | resident `PreparedRows` plus a caller `IndexedEditBacking` for serial state: few rows that may release many entries |
 | `build_filesystem_streamed[_timed]`, `update_filesystem_streamed[_timed]` | none / required | `PreparedDirectoryStreams` |
-| `build_filesystem_streamed_backed[_timed]`, `update_filesystem_streamed_backed[_timed]` | none / required | streams plus a caller `IndexedConstructionBacking` for serial state |
+| `build_filesystem_streamed_backed[_timed]`, `update_filesystem_streamed_backed[_timed]` | none / required | streams plus a caller `IndexedEditBacking` for serial state |
 
 A build with a base, or an update without one, is `InvalidRecord`. The
 bracketed phases are the scopes recorded through `FilesystemPhases`

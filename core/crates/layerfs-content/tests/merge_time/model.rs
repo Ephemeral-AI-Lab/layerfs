@@ -12,11 +12,10 @@ use layerfs_content::merge::{
     merge_roots, stamp_branch_merge, MergeInput, MergeTimeContext, Rules, RulesFrom, WalkSide,
 };
 use layerfs_content::{
-    build_filesystem, construct_bytes, AuthenticatedObjects, ConstructionPolicy,
-    ConstructionRecordApply, ConstructionRecordChange, ConstructionRecordExpected,
-    ConstructionRecordKey, ContentError, ContentResult, DirectoryUpdate, FilesystemInput,
-    FilesystemObjects, FilesystemResources, FinalizedConsumer, FinalizedObject,
-    IndexedConstructionBacking, InodeUpdate, ObjectId, PathName,
+    build_filesystem, construct_bytes, AuthenticatedObjects, ConstructionPolicy, ContentError,
+    ContentResult, DirectoryUpdate, EditRecordApply, EditRecordChange, EditRecordExpected,
+    EditRecordKey, FilesystemInput, FilesystemObjects, FilesystemResources, FinalizedConsumer,
+    FinalizedObject, IndexedEditBacking, InodeUpdate, ObjectId, PathName,
 };
 use layerfs_telemetry::timer::Timing;
 
@@ -97,11 +96,11 @@ impl FinalizedConsumer for Sink<'_> {
 
 /// The stamp's records, held in memory.
 #[derive(Default)]
-pub struct Records(BTreeMap<ConstructionRecordKey, Vec<u8>>);
+pub struct Records(BTreeMap<EditRecordKey, Vec<u8>>);
 
 impl Records {
     fn window(&self, kind: u32, after: Option<[u8; 32]>) -> impl Iterator<Item = [u8; 32]> + '_ {
-        let start = ConstructionRecordKey {
+        let start = EditRecordKey {
             kind,
             key: after.unwrap_or([0; 32]),
         };
@@ -114,23 +113,20 @@ impl Records {
     }
 }
 
-impl IndexedConstructionBacking for Records {
-    fn get(&mut self, key: ConstructionRecordKey) -> ContentResult<Option<Vec<u8>>> {
+impl IndexedEditBacking for Records {
+    fn get(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
         Ok(self.0.get(&key).cloned())
     }
 
-    fn apply(
-        &mut self,
-        changes: Vec<ConstructionRecordChange>,
-    ) -> ContentResult<ConstructionRecordApply> {
+    fn apply(&mut self, changes: Vec<EditRecordChange>) -> ContentResult<EditRecordApply> {
         for (index, change) in changes.iter().enumerate() {
             let actual = self.0.get(&change.key);
             let matches = match &change.expected {
-                ConstructionRecordExpected::Missing => actual.is_none(),
-                ConstructionRecordExpected::ExactBytes(bytes) => actual == Some(bytes),
+                EditRecordExpected::Missing => actual.is_none(),
+                EditRecordExpected::ExactBytes(bytes) => actual == Some(bytes),
             };
             if !matches {
-                return Ok(ConstructionRecordApply::NotApplied {
+                return Ok(EditRecordApply::NotApplied {
                     index,
                     key: change.key,
                     actual: actual.cloned(),
@@ -143,7 +139,7 @@ impl IndexedConstructionBacking for Records {
                 None => self.0.remove(&change.key),
             };
         }
-        Ok(ConstructionRecordApply::Applied)
+        Ok(EditRecordApply::Applied)
     }
 
     fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {

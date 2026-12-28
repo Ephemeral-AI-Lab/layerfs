@@ -189,7 +189,7 @@ impl Space {
 
 /// Removes the names starting with `prefix` that a dead process left in
 /// `directory`. Best effort: a name that stays costs disk, never
-/// correctness. A merge's spill files (`storage/merge_spill.rs`) share it
+/// correctness. A merge's spill files (`storage/spill/merge_rows.rs`) share it
 /// under a prefix of their own, so neither sweep removes the other's.
 pub(crate) fn sweep(directory: &Path, prefix: &str) {
     let Ok(entries) = std::fs::read_dir(directory) else {

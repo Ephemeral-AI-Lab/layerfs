@@ -4,6 +4,7 @@ layerfs-api	inspect	list_live::list_and_get_answer_the_records_then_the_live_sta
 layerfs-api	machine_power	force::force_stop_bypasses_in_use_and_dead_worker_preserving_disk_store_and_records	10.1
 layerfs-api	open_cache	a_running_call_holds_the_host_stop_and_an_idle_copy_does_not	0.6
 layerfs-api	open_cache	a_running_call_keeps_its_store_open_against_a_move_or_remove	0.6
+layerfs-api	postgres	export::postgresql_large_export_and_historical_copy	3.5
 layerfs-api	postgres	settle::postgresql_torn_init_reads_do_not_settle_and_writes_forward_fork_or_remove	0.6
 layerfs-api	project	export::warm_cargo_rebuilds_when_exporting_an_older_snapshot_for_build	0.6
 layerfs-api	project	stats::budget_exhaustion_returns_partial_counts	0.8
@@ -763,6 +764,7 @@ layerfs-store-service	commit_fused_sizes_seeded	spread_rewrites_sqlite	3.8
 layerfs-store-service	commit_model	differential_faults::faulted_postgresql_matches_sqlite_commit_by_commit	16.5
 layerfs-store-service	commit_model	edge_commits::edge_commits_agree_on_both_backends	10.1
 layerfs-store-service	commit_model	history_readback::every_fused_version_reads_back_through_its_chains	4.5
+layerfs-store-service	commit_model	random_model::seeded_moves_merges_and_hidden_paths	0.7
 layerfs-store-service	commit_model	random_model::seeded_workloads_match_the_model_on_both_backends	6.9
 layerfs-store-service	commit_model	similar_tiny_files::postgresql_similar_tiny_file_commits	0.7
 layerfs-store-service	commit_model	stress::several_sessions_commit_in_short_loops	3.5

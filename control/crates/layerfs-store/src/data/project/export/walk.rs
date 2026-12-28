@@ -1,8 +1,9 @@
 //! The pinned snapshot and its depth-first walk, encoded as bounded
 //! `tree::Record` parts for the writer (here or in a worker).
 use crate::data::project::init::tree::{header, Record};
-use layerfs_content::compare::{bytes::same_content, memo::Memo, tree::TreeTable};
+use layerfs_content::compare::{bytes::same_content, memo::Memo};
 use layerfs_content::file::FileView;
+use layerfs_content::filesystem::tree::entries::TreeTable;
 use layerfs_content::filesystem::{
     name::{path::PathName, symlink::SymlinkTarget},
     tree::{

@@ -146,12 +146,11 @@ impl Docker {
         let out = out.reading(child.stdout.take());
         let err = err.reading(child.stderr.take());
         let start = Instant::now();
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if start.elapsed() < deadline => {
-                    std::thread::sleep(Duration::from_millis(20))
-                }
+        let status =
+            match layerfs_os::process::wait(start + deadline, Duration::from_millis(20), || {
+                child.try_wait()
+            }) {
+                Ok(Some(status)) => status,
                 Ok(None) => {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -162,8 +161,7 @@ impl Docker {
                     )));
                 }
                 Err(e) => return Err(Failure::Error(format!("docker: {e}"))),
-            }
-        };
+            };
         let (out, err) = (
             out.join().unwrap_or_default(),
             err.join().unwrap_or_default(),

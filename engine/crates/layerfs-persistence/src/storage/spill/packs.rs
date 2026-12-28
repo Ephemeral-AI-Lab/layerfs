@@ -16,7 +16,7 @@
 //! spill drops; an atomic count, not a lock. A put takes [`charge`]: the
 //! pack's bytes plus what its pages add on disk, so the files of every
 //! spill together stay within the budget.
-use crate::storage::merge_spill::Spill;
+use crate::storage::spill::merge_rows::Spill;
 use layerfs_storage::{
     policy::SPILL_FREE_FLOOR_BYTES,
     port::{PackSpill, PackSpills, PersistenceError},

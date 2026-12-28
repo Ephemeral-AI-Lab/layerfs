@@ -4,18 +4,18 @@ use crate::filesystem::name::path::PathName;
 use crate::object::inode_leaf::{
     decode_inode_value, encode_inode_value, InodeValue, INODE_VALUE_BYTES,
 };
-use crate::{ConstructionRecordChange, ConstructionRecordExpected, ConstructionRecordKey};
 use crate::{ContentError, ContentResult, ObjectId};
+use crate::{EditRecordChange, EditRecordExpected, EditRecordKey};
 
 pub(super) const ROW: u32 = 0x4653_0005;
 pub(super) const WORK: u32 = ROW + 2;
 pub(super) const FRAME: u32 = ROW + 3;
 pub(super) const NODE: u32 = ROW + 4;
 
-pub(super) fn key(kind: u32, serial: u64) -> ConstructionRecordKey {
+pub(super) fn key(kind: u32, serial: u64) -> EditRecordKey {
     let mut key = [0; 32];
     key[24..].copy_from_slice(&serial.to_be_bytes());
-    ConstructionRecordKey { kind, key }
+    EditRecordKey { kind, key }
 }
 pub(super) fn serial(key: [u8; 32]) -> ContentResult<u64> {
     if key[..24].iter().any(|byte| *byte != 0) {
@@ -36,13 +36,10 @@ pub(super) fn change(
     serial: u64,
     old: Option<Vec<u8>>,
     value: Option<Vec<u8>>,
-) -> ConstructionRecordChange {
-    ConstructionRecordChange {
+) -> EditRecordChange {
+    EditRecordChange {
         key: key(kind, serial),
-        expected: old.map_or(
-            ConstructionRecordExpected::Missing,
-            ConstructionRecordExpected::ExactBytes,
-        ),
+        expected: old.map_or(EditRecordExpected::Missing, EditRecordExpected::ExactBytes),
         value,
     }
 }

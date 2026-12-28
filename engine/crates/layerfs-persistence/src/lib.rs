@@ -60,7 +60,6 @@ pub use gc::compact::{
     CompactResidue, CompactStatus, CompactZeroReason, OwnerLiveness, DELTA_BASE_REFERENCES_CAP,
     POSTGRES_COMPACT_PHASES, SQLITE_COMPACT_PHASES,
 };
-pub use gc::spill::sort::unnamed_file;
 pub use history::{
     Committer, Fused, HistoryProvider, KeptHistory, KeptNode, KeptNodeId, KeptObjects, KeptWaste,
     MarkResult, Sequence, Spans, FIXED_ROWS as FUSED_FIXED_ROWS, HINT_BATCH_ROWS,
@@ -72,8 +71,9 @@ pub use postgres::config::{
     Config as PostgresConfig, Host as PostgresHost, LoadBalanceHosts as PostgresLoadBalanceHosts,
 };
 pub use storage::local_disk::{local_filesystem, one_kernel, NotLocal, LOCAL_NAMES};
-pub use storage::merge_records::{
+pub(crate) use storage::publication;
+pub use storage::spill::merge_records::{
     MergeRecords, MergeRecordsWork, MergeScratch, BUFFER_BYTES, MERGE_LEASE, RESIDENT_BYTES,
 };
-pub(crate) use storage::publication;
+pub use storage::spill::sort::unnamed_file;
 pub use storage_provider::StorageProvider;

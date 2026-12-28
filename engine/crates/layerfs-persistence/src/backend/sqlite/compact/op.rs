@@ -15,8 +15,6 @@ use layerfs_history::error::HistoryResult;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
 
 /// The §11 totals a rebuild recorded once it built the installed Store, so a
 /// later call that adopts an installed `G + 1` leftover answers the original
@@ -376,32 +374,11 @@ pub fn compact_op_status(store: &Path) -> Option<CompactOpStatus> {
     })
 }
 
-pub(crate) fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
-        })
-}
+pub(crate) use layerfs_os::clock::now_ms;
 
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
+pub(crate) use layerfs_content::object::hex::hex;
 
-pub(crate) fn unhex_vec(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 {
-        return None;
-    }
-    (0..text.len())
-        .step_by(2)
-        .map(|index| u8::from_str_radix(&text[index..index + 2], 16).ok())
-        .collect()
-}
+pub(crate) use layerfs_content::object::hex::unhex as unhex_vec;
 
 pub(crate) fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
     let bytes = unhex_vec(text)?;

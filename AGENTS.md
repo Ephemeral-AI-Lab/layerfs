@@ -10,6 +10,8 @@ supersessions govern; a closed handoff or historical receipt is not a new
 assignment. Earlier wording of these guides is in the
 [archived guide history](docs/research/history/agents-guides/README.md).
 
+Before adding a helper, check [shared parts](docs/architecture/shared-parts.md) and explain any second copy.
+
 ## Rules you must not break
 
 | Rule | Where |

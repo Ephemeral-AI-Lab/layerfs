@@ -268,13 +268,7 @@ fn takes_value(call: &Call, word: &str, next: Option<&str>) -> bool {
 
 /// `word` as one shell word: as it is when it is plain, else in single
 /// quotes.
-pub fn quote(word: &str) -> String {
-    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./:@%+=,".contains(c);
-    match !word.is_empty() && word.chars().all(plain) {
-        true => word.to_owned(),
-        false => format!("'{}'", word.replace('\'', r"'\''")),
-    }
-}
+pub use layerfs_home::reply::outcome::shell_word as quote;
 
 /// `file blame`: one row per range of lines, with its Commit and message.
 fn blame(value: &SdkValue) -> String {

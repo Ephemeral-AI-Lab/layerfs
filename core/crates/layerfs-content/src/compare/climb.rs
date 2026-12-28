@@ -9,11 +9,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::changes::BindingHints;
-use super::tree::TreeTable;
 use crate::error::ContentResult;
 use crate::filesystem::limits::MAXIMUM_PAGE_BYTES;
 use crate::filesystem::name::path::PathName;
 use crate::filesystem::tree::directory::read::{lookup_directories, DirectoryReadWork};
+use crate::filesystem::tree::entries::TreeTable;
 use crate::filesystem::tree::inode::read::{lookup_tables, InodeReadWork};
 use crate::filesystem::tree::pages::DirectoryRoot;
 use crate::object::inode_leaf::InodeKind;
