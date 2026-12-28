@@ -2,8 +2,10 @@
 //! digest.
 //!
 //! A mark starts at the roots of every Commit and Layer the §6.1 history
-//! closure retained and follows each object's direct logical references and
-//! its record-header delta base to the fixpoint. The walk is metadata-only: a
+//! closure retained and follows logical references from logically reached
+//! objects and the record-header delta base of every reached object to the
+//! fixpoint; an object reached only as a delta base keeps its delta-base chain
+//! without marking its logical children live. The walk is metadata-only: a
 //! role that names no other object costs one header read, not a payload
 //! decode, and reference-bearing pages are decoded without a second identity
 //! hash. Nothing is deleted, rewritten or compacted here.

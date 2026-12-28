@@ -313,6 +313,26 @@ impl<'a> Reader<'a> {
             .fetch(self.input.read, ids, self.input.options);
     }
 
+    /// The location of each of `ids`, in their order, read in batches and kept
+    /// for the reads that follow. `None` for an identity without a location, or
+    /// whose location did not read or is not one a read may use: repeated, of
+    /// another identity, or past the ceiling. At most [`OBJECTS`] identities,
+    /// so that all of them are held at once.
+    pub fn located(&self, ids: &[ObjectId]) -> Vec<Option<ObjectLocation>> {
+        self.locations(ids);
+        let held = self.input.locations.borrow();
+        ids.iter()
+            .map(|id| {
+                let matched = held.0.get(id)?.as_ref().ok()?;
+                let location = matched.first.as_ref()?.location;
+                (!matched.duplicate
+                    && location.object_id == *id
+                    && location.pack_id <= self.ceiling)
+                    .then_some(location)
+            })
+            .collect()
+    }
+
     pub fn child_packs(&self, ids: &[ObjectId]) {
         let input = &self.input;
         let primary = input.packs.borrow();
