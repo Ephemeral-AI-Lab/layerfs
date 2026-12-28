@@ -165,8 +165,12 @@ export const steps = [
   ok("project get", "flow", "project.get", [P]),
   ok("projects", "flow", "project.list", []),
   ok("stores", "flow", "store.list", []),
+  // A healthy home answers `{ ok: true }` and nothing else: the build
+  // folder the test holds is a complete bundle of this build, so no
+  // machine finding fires. A home doctor would report instead — a
+  // findings shape with no `ok` — and this check must fail on it.
   ok("doctor", "flow", "home.doctor", [], {}, {
-    check: (v) => assert.ok(v.ok === true || Array.isArray(v.findings) || Array.isArray(v.not_checked)),
+    check: (v) => assert.equal(v.ok, true),
   }),
 
   // --- project.export: a fresh directory, the default and an explicit Branch, and refusals
