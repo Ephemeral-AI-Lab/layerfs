@@ -8,7 +8,7 @@ use layerfs_protocol::daemon::{
     ControlCode, Reply, Request, WindowsNfsControl, WindowsNfsReply, WindowsNfsStep, WorkspaceToken,
 };
 use layerfs_protocol::{daemon::WindowsNfsEndpoint, sdk::SdkRefusal};
-use std::io;
+use std::{io, path::Path};
 
 impl WorkspaceApi<'_> {
     /// Send one Windows attachment operation. Only the authenticated controller
@@ -36,9 +36,9 @@ impl WorkspaceApi<'_> {
         }
     }
 
-    /// Rename the open entry to a sibling on this writable UNC export.
-    /// The authenticated daemon selects the private endpoint. The caller
-    /// cannot redirect the operation to a different share or volume.
+    /// Accept a relative source and either a free leaf or a relative
+    /// destination with exactly the same parent. Never put a private
+    /// share name on a command line.
     pub fn rename_unc_sibling(
         &mut self,
         token: WorkspaceToken,
@@ -46,19 +46,51 @@ impl WorkspaceApi<'_> {
         path: &str,
         name: &str,
     ) -> Result<(), SdkRefusal> {
-        windows_rename::validate(path, name).map_err(access_error)?;
+        let pair = sibling(path, name, true)?;
+        self.rename_in_mount(token, mount, |_| Ok(pair))
+    }
+
+    /// Rename between ordinary paths below the exact live UNC root this
+    /// controller received. Both paths must be absolute and in the same
+    /// directory. Select this operation before attempting the mutation.
+    pub fn rename_unc_paths(
+        &mut self,
+        token: WorkspaceToken,
+        mount: u64,
+        from: &Path,
+        to: &Path,
+    ) -> Result<(), SdkRefusal> {
+        self.rename_in_mount(token, mount, |offer| {
+            let root = offer.unc_root().map_err(|_| invalid_paths())?;
+            sibling(below(from, &root)?, below(to, &root)?, false)
+        })
+    }
+
+    fn rename_in_mount(
+        &mut self,
+        token: WorkspaceToken,
+        mount: u64,
+        select: impl FnOnce(&WindowsNfsReply) -> Result<(String, String), SdkRefusal>,
+    ) -> Result<(), SdkRefusal> {
         let reply = self
             .windows_nfs(token, WindowsNfsStep::ForRename(mount))
             .map_err(rename_failure)?;
         let endpoint = reply
             .endpoint
-            .ok_or_else(|| refused("InvalidInput", "missing Windows UNC endpoint"))?;
+            .as_ref()
+            .filter(|ep| {
+                ep.unc
+                    && !ep.read_only
+                    && ep.letter.is_none()
+                    && reply.token == token
+                    && reply.mount == mount
+                    && reply.unmount_replies.is_none()
+            })
+            .ok_or_else(invalid_paths)?;
+        let (path, name) = select(&reply)?;
         let host = WindowsNfsEndpoint::unc_host(token);
-        let share = endpoint
-            .path
-            .strip_prefix('/')
-            .ok_or_else(|| refused("InvalidInput", "invalid Windows UNC export"))?;
-        let source = Source::open(host, share, path, name).map_err(access_error)?;
+        let share = endpoint.path.strip_prefix('/').ok_or_else(invalid_paths)?;
+        let source = Source::open(host, share, &path, &name).map_err(access_error)?;
         // Opening may have crossed an attachment drain. Confirm the original
         // token and mount are still active. Never open a replacement source.
         self.windows_nfs(token, WindowsNfsStep::ObserveUnc(mount))
@@ -76,6 +108,35 @@ impl WorkspaceApi<'_> {
             )
         })
     }
+}
+
+fn invalid_paths() -> SdkRefusal {
+    refused(
+        "InvalidInput",
+        "expected two sibling names on the active writable Windows UNC attachment",
+    )
+}
+
+// Use the original spelling. Path::components or canonicalization could
+// discard separators or dot components before validation, or follow a link.
+fn below<'a>(path: &'a Path, root: &str) -> Result<&'a str, SdkRefusal> {
+    path.to_str()
+        .and_then(|s| s.strip_prefix(root))
+        .and_then(|s| s.strip_prefix('\\'))
+        .ok_or_else(invalid_paths)
+}
+
+fn sibling(from: &str, to: &str, allow_leaf: bool) -> Result<(String, String), SdkRefusal> {
+    let source = from.replace('\\', "/");
+    let destination = to.replace('\\', "/");
+    let parent = source.rsplit_once('/').map(|(dir, _)| dir);
+    let name = match destination.rsplit_once('/') {
+        Some((dir, leaf)) if parent == Some(dir) => leaf,
+        None if allow_leaf || parent.is_none() => &destination,
+        _ => return Err(invalid_paths()),
+    };
+    windows_rename::validate(&source, name).map_err(access_error)?;
+    Ok((source, name.to_owned()))
 }
 
 fn rename_failure(error: Box<OperationFailure>) -> SdkRefusal {

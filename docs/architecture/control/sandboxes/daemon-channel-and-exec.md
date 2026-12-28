@@ -111,9 +111,14 @@ There is no connection retry, command replay or local registration of keys.
 
 Rename requires ForRename on the exact writable UNC attachment. The channel
 matches the token, mount, mode and endpoint. The [controller](../../../../control/crates/layerfs-sandbox/src/route/daemon/workspace/windows.rs)
-opens the named source and sends ObserveUnc before the one OS operation.
-It cannot target a drive, different host, absolute destination or
-replacement name. A disconnected client keeps an uncertain result.
+accepts either two mount-relative paths or a relative source and a new
+name. The typed `rename_unc_paths` accepts two full paths and strips only
+the exact authenticated root followed by a backslash. It never resolves
+a caller-selected host or drive. Both forms validate the original ASCII
+components, require the same parent and reduce the destination to a leaf.
+Only then does the controller open the source and send ObserveUnc before
+the single non-replacing handle rename. A disconnected client keeps an
+uncertain result.
 
 [WindowsNfsDrive](../../../../control/crates/layerfs-sandbox/src/route/daemon/workspace/windows_drive.rs)
 adds the controller’s local checks for a discovery offer. The caller owns the

@@ -279,6 +279,56 @@ fn cli_unc_rename_restart() {
     assert!(wire.lookup(&stage, b"note").unwrap().0 == file);
     assert!(wire.read_all(&file, 8192) == bytes);
     println!("CHECK CLI and NFS collisions preserved both entries");
+    let native = a.root.join("ordinary");
+    fs::create_dir(&native).unwrap();
+    let folder = native.join("draft");
+    fs::create_dir(&folder).unwrap();
+    {
+        let mut file = fs::File::create_new(folder.join("budget.txt")).unwrap();
+        file.write_all(b"secure contents").unwrap();
+        file.sync_all().unwrap();
+    }
+    let top = wire.lookup(&parent, b"ordinary").unwrap().0;
+    let old_folder = wire.lookup(&top, b"draft").unwrap().0;
+    let old_file = wire.lookup(&old_folder, b"budget.txt").unwrap().0;
+    let from = r"ordinary\draft\budget.txt";
+    for invalid in [
+        r"stage\foreign",
+        r"ordinary\elsewhere",
+        r"ordinary\draft\..\traversal",
+        r"ordinary\\draft\gap",
+        r"ORDINARY\draft\changed",
+        r"ordinary\draft\new:stream",
+        r"\ordinary\draft\rooted",
+        r"D:\destination",
+        r"\\localhost\unrelated\other",
+    ] {
+        first.run(
+            &a.receipt,
+            &["rename", &a.ws, from, invalid],
+            Some("InvalidInput"),
+        );
+    }
+    assert!(wire.lookup(&old_folder, b"budget.txt").unwrap().0 == old_file);
+    let renamed = first.run(
+        &a.receipt,
+        &["rename", &a.ws, from, r"ordinary\draft\forecast report.txt"],
+        None,
+    );
+    assert_eq!(renamed.get_text("outcome"), Some("renamed"));
+    assert_eq!(wire.lookup(&old_folder, b"budget.txt").err(), Some(2));
+    assert!(wire.lookup(&old_folder, b"forecast report.txt").unwrap().0 == old_file);
+    let folder_move = first.run(
+        &a.receipt,
+        &["rename", &a.ws, r"ordinary\draft", "ordinary/final"],
+        None,
+    );
+    assert_eq!(folder_move.get_text("outcome"), Some("renamed"));
+    assert_eq!(wire.lookup(&top, b"draft").err(), Some(2));
+    assert!(wire.lookup(&top, b"final").unwrap().0 == old_folder);
+    assert!(wire.read_all(&old_file, 8192) == b"secure contents");
+    assert!(fs::read(native.join(r"final\forecast report.txt")).unwrap() == b"secure contents");
+    println!("CHECK CLI two relative Windows paths preserved file and directory handles");
     for (old, new) in [("stage/note", "receipt 7.txt"), ("stage", "renamed")] {
         let answer = first.run(&a.receipt, &["rename", &a.ws, old, new], None);
         assert_eq!(answer.get_text("outcome"), Some("renamed"));
@@ -323,6 +373,21 @@ fn cli_unc_rename_restart() {
     assert_eq!(wire.lookup(&parent, b"illegal").err(), Some(2));
     assert_eq!(wire.lookup(&renamed, b"temporary").err(), Some(2));
     assert_eq!(names(&b.root.join("renamed")), ["kept", "receipt 7.txt"]);
+    assert_eq!(names(&b.root.join("ordinary")), ["final"]);
+    assert_eq!(
+        names(&b.root.join(r"ordinary\final")),
+        ["forecast report.txt"]
+    );
+    assert!(
+        fs::read(b.root.join(r"ordinary\final\forecast report.txt")).unwrap() == b"secure contents"
+    );
+    let ordinary = wire.lookup(&parent, b"ordinary").unwrap().0;
+    let finalized = wire.lookup(&ordinary, b"final").unwrap().0;
+    let final_file = wire.lookup(&finalized, b"forecast report.txt").unwrap().0;
+    assert_eq!(wire.lookup(&ordinary, b"draft").err(), Some(2));
+    assert_eq!(wire.lookup(&finalized, b"budget.txt").err(), Some(2));
+    assert!(wire.read_all(&final_file, 8192) == b"secure contents");
+    println!("CHECK CLI relative Windows paths after Commit and restart");
     let receipt = wire.lookup(&renamed, b"receipt 7.txt").unwrap().0;
     assert!(wire.read_all(&receipt, 8192) == bytes);
     drop(wire);
@@ -334,6 +399,8 @@ fn cli_unc_rename_restart() {
         trace.contains("rename")
             && !trace.contains("stage/note")
             && !trace.contains("receipt 7.txt")
+            && !trace.contains("budget.txt")
+            && !trace.contains("forecast report.txt")
     );
     println!(
         "CHECK CLI native sibling names after restart, {}",

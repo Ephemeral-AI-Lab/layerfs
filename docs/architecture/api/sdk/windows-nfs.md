@@ -70,9 +70,11 @@ The controller must capture the first answer with `--detail` privately.
    binding information and investigate before taking any further action.
 3. Write files. To change one name in place use
    `rename $ws stage/note receipt.txt --controller-stdin --json`. It needs
-   the exact live, writable UNC attachment. The source uses slash-separated
-   ASCII components below the share. The target is one free ASCII name in
-   the same directory. Devices, traversal, reparse points, case-only
+   the exact live, writable UNC attachment. Both arguments can be ASCII
+   paths relative to the mount. Use a slash or backslash between names.
+   The destination may also be a single free leaf in the source directory.
+   The parent spelling must match exactly, apart from the separators.
+   Devices, traversal, reparse points, case-only
    changes, existing targets and cross-directory moves are refused.
    [The native operation](../../engine/bridge/README.md#windows-attachment-records)
    sends one handle-relative request. Windows Explorer and other tools may
@@ -128,9 +130,30 @@ publishes pending writes, removes its overlay or proves a client flush.
 
 ## Renaming through Windows
 
-Choose `workspace rename` before issuing a filesystem rename if the
-operation meets the same-directory restrictions above. An ordinary
-Windows path rename can report
+Choose the rename operation before attempting the change. For example, in
+PowerShell the controller can pass two relative Windows paths to the CLI.
+Write the private JSON to its input pipe exactly as for the other calls.
+
+```powershell
+layerfs workspace rename $ws 'ordinary\draft\budget.txt' 'ordinary\draft\forecast report.txt' --controller-stdin --json
+```
+
+A Rust controller holding the two full UNC paths can pass them directly
+to the [Windows Workspace API](../../../../control/crates/layerfs-sandbox/src/route/daemon/workspace/windows.rs).
+Here `root` is the private path from this exact mount.
+
+```rust
+let dir = root.join("reports").join("draft");
+api.rename_unc_paths(token, mount, &dir.join("item.txt"), &dir.join("final report.txt"))?;
+```
+
+Both paths must begin with the exact host and share returned by the live
+writable attachment. The controller compares the original components before
+opening anything on the share. It keeps the root off the command line.
+Absolute paths belong only in the typed call. The CLI accepts relative
+paths. Both routes issue one rename on the opened source handle.
+
+Explorer and ordinary filesystem calls such as `std::fs::rename` can report
 [ERROR_NOT_SAME_DEVICE (17)](https://learn.microsoft.com/en-us/windows/win32/debug/system-error-codes--0-499-)
 even within one UNC export. A controller cannot infer from this code
 whether a particular request reached the server. Inspect the original

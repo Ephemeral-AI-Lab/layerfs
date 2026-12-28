@@ -149,6 +149,73 @@ fn each_stage_matches_only_its_own_reply() {
     }
 }
 
+#[test]
+fn invalid_relative_paths_do_not_consume_a_control_call() {
+    let (mut control, server) = channel(
+        Step::ObserveUnc(6),
+        Some(Reply::WindowsNfs(observed(6, 1))),
+        false,
+    );
+    let mut api = WorkspaceApi::from_control(&mut control);
+    for (from, to) in [
+        (r"draft\file", r"other\new"),
+        (r"draft\file", r"Draft\new"),
+        (r"draft\file", r"draft\..\new"),
+        (r"draft\file", r"draft\FILE"),
+        (r"draft\file", r"draft\CON"),
+        (r"\draft\file", r"\draft\new"),
+        (r"draft\\file", r"draft\\new"),
+        (r"draft\file", r"draft\new."),
+        (r"draft\file", r"draft\new:stream"),
+        (r"draft\file", r"draft\new "),
+        (r"D:\draft\file", r"D:\draft\new"),
+        (r"\\host\share\file", r"\\host\share\new"),
+    ] {
+        let err = api.rename_unc_sibling(token(), 6, from, to).unwrap_err();
+        assert_eq!(err.code, "InvalidInput");
+    }
+    assert_eq!(
+        api.windows_nfs(token(), Step::ObserveUnc(6)).unwrap(),
+        observed(6, 1)
+    );
+    drop(control);
+    server.join().unwrap();
+}
+
+#[test]
+fn full_paths_require_the_original_root_and_the_same_parent() {
+    use std::path::Path;
+    let offer = unc(false);
+    let root = offer.unc_root().unwrap();
+    for (old, new) in [
+        (format!(r"{root}x\file"), format!(r"{root}x\new")),
+        (format!(r"{root}\dir\file"), format!(r"{root}\new")),
+        (format!(r"{root}\dir\file"), format!(r"{root}\other\new")),
+        (format!(r"{root}\file"), format!(r"{root}\.\new")),
+        (format!(r"{root}\file"), format!(r"{root}\\new")),
+        (format!(r"{root}\file"), "new".to_owned()),
+        (format!(r"{root}\file"), format!(r"{root}\NUL")),
+        (
+            format!(r"{root}\file"),
+            format!(r"{root}\.nfs.01234567.0000"),
+        ),
+    ] {
+        let (mut ctl, server) = channel(
+            Step::ForRename(6),
+            Some(Reply::WindowsNfs(offer.clone())),
+            false,
+        );
+        let error = WorkspaceApi::from_control(&mut ctl)
+            .rename_unc_paths(token(), 6, Path::new(&old), Path::new(&new))
+            .unwrap_err();
+        assert_eq!(error.code, "InvalidInput");
+        assert!(!format!("{error:?}").contains(&NAME[1..]));
+        assert!(!ctl.is_failed());
+        drop(ctl);
+        server.join().unwrap();
+    }
+}
+
 fn quarantine(step: Step, reply: Option<Reply>, wrong_id: bool, phase: ControlPhase) {
     let (mut control, server) = channel(step, reply, wrong_id);
     let failure = WorkspaceApi::from_control(&mut control)
@@ -546,6 +613,75 @@ mod live {
         println!("CHECK SDK all 311 directory names, writer {create}");
     }
 
+    fn rename_windows_paths(
+        api: &mut WorkspaceApi<'_>,
+        token: WorkspaceToken,
+        mount: u64,
+        root: &Path,
+        ep: &WindowsNfsEndpoint,
+    ) {
+        use std::io::Write;
+        let dir = root.join("reports");
+        let before = dir.join("draft");
+        let after = dir.join("ready");
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(&before).unwrap();
+        let source = before.join("item.txt");
+        let target = before.join("final report.txt");
+        let collision = before.join("occupied");
+        for (path, content) in [
+            (&source, b"saved bytes".as_slice()),
+            (&collision, b"preserve me".as_slice()),
+        ] {
+            let mut file = fs::File::create_new(path).unwrap();
+            file.write_all(content).unwrap();
+            file.sync_all().unwrap();
+        }
+        let host = WindowsNfsEndpoint::unc_host(token);
+        let mut wire = Client::connect((host, ep.port).into(), ANON, ANON);
+        let top = wire.mnt(&ep.path);
+        let parent = wire.lookup(&top, b"reports").unwrap().0;
+        let child = wire.lookup(&parent, b"draft").unwrap().0;
+        let file = wire.lookup(&child, b"item.txt").unwrap().0;
+        let kept = wire.lookup(&child, b"occupied").unwrap().0;
+        let other = PathBuf::from(format!(r"\\{host}\{}x", &ep.path[1..]));
+        let refused = [
+            (source.clone(), dir.join("wrong")),
+            (source.clone(), root.join("wrong")),
+            (source.clone(), before.join(r"..\other")),
+            (source.clone(), before.join(r".\other")),
+            (source.clone(), before.join("ITEM.txt")),
+            (source.clone(), before.join("LPT1")),
+            (source.clone(), other.join(r"reports\draft\wrong")),
+            (other.join(r"reports\draft\name"), target.clone()),
+            (source.clone(), PathBuf::from("leaf")),
+            (PathBuf::from(r"reports\draft\item.txt"), target.clone()),
+            (source.clone(), PathBuf::from(r"D:\wrong")),
+        ];
+        for (old, new) in refused {
+            let err = api.rename_unc_paths(token, mount, &old, &new).unwrap_err();
+            assert_eq!(err.code, "InvalidInput");
+            assert!(!format!("{err:?}").contains(&ep.path[1..]));
+        }
+        let err = api
+            .rename_unc_paths(token, mount, &source, &collision)
+            .unwrap_err();
+        assert_eq!(err.code, "Exists");
+        assert!(wire.lookup(&child, b"occupied").unwrap().0 == kept);
+        assert!(wire.read_all(&kept, 8192) == b"preserve me");
+        assert!(wire.lookup(&child, b"item.txt").unwrap().0 == file);
+        api.rename_unc_paths(token, mount, &source, &target)
+            .unwrap();
+        assert_eq!(wire.lookup(&child, b"item.txt").err(), Some(2));
+        assert!(wire.lookup(&child, b"final report.txt").unwrap().0 == file);
+        api.rename_unc_paths(token, mount, &before, &after).unwrap();
+        assert_eq!(wire.lookup(&parent, b"draft").err(), Some(2));
+        assert!(wire.lookup(&parent, b"ready").unwrap().0 == child);
+        assert!(wire.read_all(&file, 8192) == b"saved bytes");
+        assert!(fs::read(after.join("final report.txt")).unwrap() == b"saved bytes");
+        println!("CHECK SDK full Windows paths preserved file, folder and occupied handles");
+    }
+
     fn system_reopen(wide: bool) {
         use std::io::Write;
         assert!(std::env::var("LAYERFS_TEST_WINDOWS_UNC").is_ok_and(|v| v == "default-ids"));
@@ -580,6 +716,8 @@ mod live {
         println!("CHECK SDK flushed and closed writer");
         if wide {
             paged_names(&root, true);
+        } else {
+            rename_windows_paths(&mut api, x, a, &root, &export);
         }
         check_windows_read(&mut api, x, a, export, &root, &bytes);
         let CommitOutcome::Committed {
@@ -609,6 +747,29 @@ mod live {
         println!("CHECK SDK restart {old} -> {}", worker.0.id());
         if wide {
             paged_names(&root, false);
+        } else {
+            let ready = root.join(r"reports\ready");
+            let saved = ready.join("final report.txt");
+            assert!(fs::read(&saved).unwrap() == b"saved bytes");
+            assert!(fs::read(ready.join("occupied")).unwrap() == b"preserve me");
+            assert_eq!(
+                fs::metadata(ready.join("item.txt")).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+            assert_eq!(
+                fs::metadata(root.join(r"reports\draft"))
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::NotFound
+            );
+            assert_eq!(
+                api.rename_unc_paths(y, b, &saved, &ready.join("refused"))
+                    .unwrap_err()
+                    .code,
+                "InvalidInput"
+            );
+            assert!(fs::read(&saved).unwrap() == b"saved bytes");
+            println!("CHECK SDK full Windows paths after Commit and restart");
         }
         check_windows_read(&mut api, y, b, export, &root, &bytes);
         close(&mut api, y, &next);

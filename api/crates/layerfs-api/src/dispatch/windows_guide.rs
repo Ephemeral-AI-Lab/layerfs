@@ -27,9 +27,11 @@ pub fn arg(call: &str, name: &str) -> Option<&'static str> {
         }
         ("workspace.commit", "message") => "the Commit message",
         ("workspace.rename", "relative") => {
-            "source relative to the UNC root, using / between ASCII components"
+            "ASCII path relative to this mount, separated by / or \\"
         }
-        ("workspace.rename", "new_name") => "a free ASCII name in the same directory",
+        ("workspace.rename", "new_name") => {
+            "a free ASCII name or relative path in the exact same directory"
+        }
         (_, "controller") => "read the private controller JSON only from stdin, once per call",
         (_, "workspace") => "the exact host:<id> returned by this mount",
         _ => return None,
@@ -52,7 +54,7 @@ pub fn example(call: &str) -> Option<&'static str> {
         }
         "workspace.rename" => {
             concat!(
-                "layerfs workspace rename $ws stage/note receipt.txt ",
+                "layerfs workspace rename $ws stage\\note stage\\receipt.txt ",
                 "--controller-stdin --json --caller example"
             )
         }

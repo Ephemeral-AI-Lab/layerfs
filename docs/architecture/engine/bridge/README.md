@@ -226,8 +226,10 @@ opens a synchronous file or directory on that exact share under the current
 user. It holds the parent handles, rejects reparse points and rechecks
 the attachment before using NtSetInformationFile with FileRenameInformation
 once. The counted destination is one ASCII name. RootDirectory and the
-replace flags are zero. The operation never takes a destination path or
-handles from a CLI caller. It never substitutes a copy or an unlink.
+replace flags are zero. The [controller](../../control/sandboxes/daemon-channel-and-exec.md)
+checks any destination parent before opening the source. No destination
+path or caller-supplied handle reaches the native rename. It never
+substitutes a copy or an unlink.
 The NFS server also enforces [no replacement](../kernel-routes/nfs.md#windows-tcp-export).
 
 Setup, controller and client require a trusted local environment.
