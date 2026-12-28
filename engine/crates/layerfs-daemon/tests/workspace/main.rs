@@ -4,6 +4,7 @@ mod doctor_registry;
 #[allow(dead_code)]
 #[path = "../support/install/control_fixture.rs"]
 mod fixture;
+mod hidden_filter;
 mod idle_ending;
 mod mount_holders;
 mod named_mount;

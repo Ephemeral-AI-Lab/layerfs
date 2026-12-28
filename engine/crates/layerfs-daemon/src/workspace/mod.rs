@@ -9,6 +9,7 @@ pub(crate) mod receipts;
 mod registry;
 pub(crate) mod route;
 pub(crate) mod status;
+pub use status::is_hidden;
 pub(crate) mod teardown;
 mod writeback;
 pub use kernel::{KernelConfig, KernelServing};

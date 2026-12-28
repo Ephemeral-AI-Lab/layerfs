@@ -139,6 +139,23 @@ struct Entries {
     elsewhere: bool,
 }
 
+/// Whether the absolute `path` is the hidden relative `hid` or below it.
+/// Both are normalized: `hid` has no leading `/`, `path` does. A `hid` that
+/// arrives with a leading `/` matches nothing: a match would read the hidden
+/// path as never hidden and list the bind's own whiteout as a user change,
+/// the failure this filter exists to prevent. The contract is pinned by
+/// `a_leading_slash_hidden_name_matches_nothing` in tests/workspace.
+pub fn is_hidden(path: &str, hid: &str) -> bool {
+    if hid.starts_with('/') {
+        return false;
+    }
+    let rest = match path.strip_prefix('/') {
+        Some(rest) => rest,
+        None => return false,
+    };
+    rest == hid || rest.starts_with(&format!("{hid}/"))
+}
+
 /// Whether `path` is at or below `scope`; every path is without one.
 fn inside(path: &str, scope: Option<&str>) -> bool {
     scope.is_none_or(|scope| {
@@ -190,7 +207,14 @@ impl Service {
             let inodes = read.inodes.iter().filter(|_| scope.is_some());
             pass.for_read(&state, inodes.map(|inode| inode.serial).collect());
             let mut places = Places::open(self, route, binding.scope, &state, pass)?;
-            entries.name(&mut places, &read, &state, scope.as_deref())?;
+            // The paths this bind hides with a whiteout (#1699), each with
+            // its marker's frontier serial: a whiteout over one of them is
+            // what the mount wrote, not a deletion a user made, so it is no
+            // uncommitted change, and a name made again under one is a new
+            // name. Read once per read; an empty set is the common case and
+            // costs one kept-markers check.
+            let hidden = workspace.hidden_names().map_err(Failure::Workspace)?;
+            entries.name(&mut places, &read, &state, scope.as_deref(), &hidden)?;
             partial |= entries.lost;
         }
         // Each job has its own short observation. When a Commit has replaced the
@@ -326,6 +350,14 @@ impl Known {
         Ok(Self { had, values })
     }
 
+    /// Whether the base holds `serial`, read from the changed inodes' values
+    /// (#1699): a name the base does not hold is one the bind's whiteout hid
+    /// and a name made again is new. `frontier` is the marker's serial; a
+    /// zero frontier names no marker and holds nothing.
+    fn holds(&self, serial: u64, frontier: u64) -> bool {
+        frontier != 0 && self.values.contains_key(&serial)
+    }
+
     /// Whether the base holds `serial` as a folder.
     fn folder(&self, serial: u64) -> bool {
         let value = self.values.get(&serial);
@@ -352,6 +384,7 @@ impl Entries {
         read: &Rows,
         state: &WorkspaceState,
         scope: Option<&str>,
+        hidden: &[(String, u64)],
     ) -> Result<(), Failure> {
         let known = Known::read(places, read)?;
         let root = places.tree.root_serial();
@@ -377,9 +410,21 @@ impl Entries {
             places.bind(entry);
         }
         // A name that binds what it did is no change: that inode's own row
-        // tells the rest. Nor is one made and removed again.
+        // tells the rest. Nor is one made and removed again. A name over a
+        // path this bind hides with a whiteout (#1699) is no change either
+        // while the row binds nothing: the marker asked for the absence, the
+        // saved tree still holds the bytes, and the bind's own whiteout is
+        // what removed the name. A name made again under one is listed
+        // below, as a new name.
         let changed: Vec<_> = (read.names.iter().zip(&known.had))
             .filter(|((entry, _), had)| entry.serial != **had)
+            .filter(|((entry, _), _)| {
+                !(entry.serial.is_none()
+                    && places.path(entry.parent).is_some_and(|parent| {
+                        let path = format!("{parent}/{}", String::from_utf8_lossy(&entry.name));
+                        hidden.iter().any(|(hid, _)| is_hidden(&path, hid))
+                    }))
+            })
             .collect();
         let folders = (changed.iter()).map(|((entry, _), _)| entry.parent);
         let names = places.find(&inodes.keys().copied().collect(), folders.collect())?;
@@ -399,7 +444,22 @@ impl Entries {
                         Some(kind) => *kind == layerfs_overlay::InodeKind::Directory,
                         None => known.folder(serial),
                     };
-                    let change = if entry.inherited { "modified" } else { "added" };
+                    // A name over a path this bind hides (#1699) that the
+                    // base does not hold is a new name, not the hidden path
+                    // returning: the bind's whiteout hid it, and what binds
+                    // it now was made above the marker's frontier.
+                    let recreated = entry.inherited
+                        && places.path(entry.parent).is_some_and(|parent| {
+                            let path = format!("{parent}/{}", String::from_utf8_lossy(&entry.name));
+                            hidden.iter().any(|(hid, frontier)| {
+                                is_hidden(&path, hid) && !known.holds(serial, *frontier)
+                            })
+                        });
+                    let change = if entry.inherited && !recreated {
+                        "modified"
+                    } else {
+                        "added"
+                    };
                     (change, folder)
                 }
                 None => {

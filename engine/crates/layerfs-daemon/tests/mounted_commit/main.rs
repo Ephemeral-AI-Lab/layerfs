@@ -6,6 +6,7 @@
 mod bytes;
 mod changed_activity;
 mod changed_again;
+mod changed_hidden;
 mod changed_names;
 mod changed_partial;
 mod changed_random;
