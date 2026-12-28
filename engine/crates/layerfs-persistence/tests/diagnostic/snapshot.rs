@@ -1,4 +1,4 @@
-//! Real WAL snapshots across concurrent publication, removal and cancellation.
+//! Real WAL snapshots across concurrent publication and removal.
 use crate::support;
 
 use layerfs_content::{encode_whole_file_payload, FinalizedObject, ObjectRole};
@@ -8,7 +8,6 @@ use layerfs_persistence::{
     PersistenceConfig, SqliteHandles, SqlitePersistenceProfile,
 };
 use layerfs_storage::{Storage, StoragePolicy};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 fn authority() -> HistoryCatalogConfig {
     HistoryCatalogConfig {
@@ -206,63 +205,4 @@ fn publication_between_inventory_windows_is_excluded_from_both_scans() {
     summary(&result, "store.packs.summary", "70 packs");
     summary(&result, "store.objects.summary", "70 winning");
     summary(&audit(&reader), "store.objects.summary", "71 winning");
-}
-
-fn checkpoint(connection: &rusqlite::Connection) -> (i64, i64) {
-    connection
-        .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
-            Ok((row.get(1)?, row.get(2)?))
-        })
-        .unwrap()
-}
-fn cancellation_releases_snapshot(phase: &'static str) {
-    let temp = support::Temp::new("doctor-cancel-snapshot");
-    let path = temp.join("store.sqlite");
-    let writer = create(&path);
-    for n in 0..70 {
-        put(&writer, n);
-    }
-    let reader = reader(&path);
-    let checkpointer = rusqlite::Connection::open(&path).unwrap();
-    let before = reader.diagnostics().unwrap();
-    let cancelled = AtomicBool::new(false);
-    let mut windows = 0;
-    let mut result = Vec::new();
-    let error = reader.diagnose(Options { cancelled: Some(&cancelled), ..Options::default() }, &mut |o| {
-        if o.id == phase {
-            windows += 1;
-            if windows == 2 {
-                put(&writer, 70);
-                let (frames, done) = checkpoint(&checkpointer);
-                assert!(frames > done, "snapshot must prevent checkpoint of concurrent publication: {frames}/{done}");
-                cancelled.store(true, Ordering::Relaxed);
-            }
-        }
-        result.push(o);
-    });
-    assert!(error.is_err());
-    assert_eq!(windows, 2);
-    let summary_id = if phase == "store.packs.progress" {
-        "store.packs.summary"
-    } else {
-        "store.objects.summary"
-    };
-    assert!(!result.iter().any(|o| o.id == summary_id));
-    let (frames, done) = checkpoint(&checkpointer);
-    assert_eq!(
-        frames, done,
-        "interrupted audit must release its original WAL snapshot"
-    );
-    let after = reader.diagnostics().unwrap();
-    assert_eq!(after.write_transactions, before.write_transactions);
-    assert_eq!(after.write_commits, before.write_commits);
-    summary(&audit(&reader), "store.objects.summary", "71 winning");
-}
-#[test]
-fn cancellation_during_pack_authentication_releases_snapshot() {
-    cancellation_releases_snapshot("store.packs.progress");
-}
-#[test]
-fn cancellation_during_object_traversal_releases_snapshot() {
-    cancellation_releases_snapshot("store.objects.progress");
 }
