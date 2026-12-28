@@ -585,7 +585,10 @@ long form adds `outcome`, `branch`, `parent` (the Commit before it, or for a
 Branch's first Commit the publication it was forked at; null when
 unchanged), `root`, `message`, `created_at` and `merged_from`. `--expected
 C` refuses `Conflict` unless the Branch's head is `C`, an id or a prefix of
-8 or more characters resolved as `commit get` resolves it. It is checked
+8 or more characters resolved as `commit get` resolves it, in the
+Workspace's own Store, sqlite or PostgreSQL, whichever of its Sandbox's
+Stores it is. A head that cannot be read refuses `Unavailable` and an id no
+Commit has `NotFound`, with nothing committed. It is checked
 before the Commit and again inside the publication's own transaction: a head
 that moves after the first check is refused the same way, with nothing
 committed, and is never merged with. `--force --expected C` replaces only
@@ -784,7 +787,11 @@ has that merge until a later Commit saves it ([Status](../../engine/daemon/contr
 `changes_count`, the number read, is given when more than the 20 shown were
 read or beside a `partial` list that holds any.
 `branch_moved: true` when the Branch
-gained Commits since the mount (a Commit will merge). `state` is left out
+gained Commits since the mount (a Commit will merge), on whichever of its
+Sandbox's Stores the Workspace is
+([where calls run](../../control/README.md#where-each-call-runs)); a head
+that cannot be read answers `branch_moved: false` and `branch_head: null`.
+`state` is left out
 when `ready`: `busy` with its `op` (`{name, phase, started_at}`: `mount` in
 `attach`, `commit` in `flush`, `publish` or `invalidate`, `unmount` in
 `close`) and `broken` with a `fix` after a failure, from the daemon's

@@ -24,12 +24,22 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// This process's leases and how many holders use each.
-static HELD: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+static HELD: Mutex<BTreeMap<PathBuf, Uses>> = Mutex::new(BTreeMap::new());
+
+/// The holders of one lease of this process: all of them, and those that
+/// took it through [`claim`]'s checked admission ([`share_claimed`]).
+#[derive(Default)]
+struct Uses {
+    all: usize,
+    claimed: usize,
+}
 const HOST_WORKER: &str = "host-worker";
 
 /// One use of a Store's lease; the last drop in this process removes it.
 pub struct Lease {
     path: Option<PathBuf>,
+    /// Whether this use came through [`claim`] (or shares one that did).
+    claimed: bool,
 }
 
 impl Lease {
@@ -37,11 +47,13 @@ impl Lease {
     /// meanwhile: nothing is read or written.
     pub fn share(&self) -> Lease {
         let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(count) = self.path.as_ref().and_then(|path| held.get_mut(path)) {
-            *count += 1;
+        if let Some(uses) = self.path.as_ref().and_then(|path| held.get_mut(path)) {
+            uses.all += 1;
+            uses.claimed += usize::from(self.claimed);
         }
         Lease {
             path: self.path.clone(),
+            claimed: self.claimed,
         }
     }
 
@@ -56,9 +68,10 @@ impl Lease {
             return Ok(());
         };
         let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(count) = held.get_mut(&path) {
-            *count -= 1;
-            if *count == 0 {
+        if let Some(uses) = held.get_mut(&path) {
+            uses.all -= 1;
+            uses.claimed -= usize::from(self.claimed);
+            if uses.all == 0 {
                 held.remove(&path);
                 remove_file(&path)?;
             }
@@ -93,7 +106,32 @@ pub fn claim(home: &Path, store: &str) -> Result<(Lease, StoreRecord), SdkRefusa
     let record = StoreRecord::read(home, store)?.ok_or_else(none)?;
     record.unblocked()?;
     record.admit_machine(home)?;
-    Ok((claim_unblocked_locked(home, store)?, record))
+    let mut lease = claim_unblocked_locked(home, store)?;
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(uses) = lease.path.as_ref().and_then(|path| held.get_mut(path)) {
+        uses.claimed += 1;
+        lease.claimed = true;
+    }
+    drop(held);
+    Ok((lease, record))
+}
+
+/// One more use of this process's lease of Store `store` under `root` when
+/// a holder of it took it through [`claim`] (a call's checked admission,
+/// never an exclusive operation's lease): counted under the lock that
+/// counts its uses, so its last holder cannot release it in between, and
+/// with nothing read or written. `None` when this process holds no such
+/// lease.
+pub fn share_claimed(root: &Path, store: &str) -> Option<Lease> {
+    let path = paths::lease_dir(root, store).join(std::process::id().to_string());
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    let uses = held.get_mut(&path).filter(|uses| uses.claimed > 0)?;
+    uses.all += 1;
+    uses.claimed += 1;
+    Some(Lease {
+        path: Some(path),
+        claimed: true,
+    })
 }
 
 /// Claims a lease after the caller checked the record under the Store lock.
@@ -139,8 +177,11 @@ fn hold_role_locked(root: &Path, store: &str, role: Option<&str>) -> Result<Leas
             return Err(failed(error));
         }
     }
-    *held.entry(path.clone()).or_insert(0) += 1;
-    Ok(Lease { path: Some(path) })
+    held.entry(path.clone()).or_default().all += 1;
+    Ok(Lease {
+        path: Some(path),
+        claimed: false,
+    })
 }
 
 /// Whether this process holds Store `store`'s lease under `root` now.

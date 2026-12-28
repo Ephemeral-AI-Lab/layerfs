@@ -21,6 +21,7 @@
 //! same folder removes it. Each call runs once: a refused or failed call
 //! returns its own error, nothing is sent again.
 use crate::admin::open::args::{OpenArgs, ROUTING};
+use crate::admin::open::lease;
 use layerfs_home::lock::mutex::lock;
 use layerfs_home::reply::outcome::{failed, refused, with_fix, Outcome};
 use layerfs_protocol::sdk::{SdkCall, SdkRefusal, SdkValue};
@@ -594,6 +595,46 @@ pub fn with_service<T>(
 /// the call's own arguments `args` (any routing key in them is dropped).
 pub fn call(method: &str, open: &OpenArgs, args: SdkValue) -> Outcome {
     call_owned(method, open, args, Route::Direct)
+}
+
+/// [`call`] for one read (`commit.get`, `branch.list`) on the Store `open`
+/// names, whether or not this process holds it, all of it under this
+/// read's own use of the Store's lease ([`lease_of`]): on the Store's service
+/// when this process holds one (a PostgreSQL Store's too), else a sqlite
+/// Store's opened for the read and closed after ([`with_service`]), a
+/// PostgreSQL Store's on one new read session ([`postgres_read`]), as a
+/// Sandbox's calls open no Store service on one (#65). A Workspace call
+/// reads its own Store with it, which need not be the one its caller holds
+/// (a Sandbox's second Store, #1666).
+pub fn read(method: &str, open: &OpenArgs, args: SdkValue) -> Outcome {
+    let _lease = lease_of(open)?;
+    match service(open, Route::Direct) {
+        Ok(service) => dispatch(&service, method, args),
+        Err(_) if open.postgresql.is_some() => postgres_read(method, open, args),
+        Err(_) => with_service(open, |service| dispatch(service, method, args)),
+    }
+}
+
+/// This process's use of the lease of the Store `open` names, held for one
+/// read on it, so the read never outlives it, whichever reader opened the
+/// service it uses: one more use of a lease a call's checked admission took
+/// here (the call's own Store, or another read's), counted with nothing read
+/// or written ([`lease::share_claimed`]); else under a worker's own root one
+/// held there ([`lease::hold_locked`]); else one taken through that
+/// admission, the Store's record checked under its lock ([`lease::hold`]).
+pub(crate) fn lease_of(open: &OpenArgs) -> Result<lease::Lease, SdkRefusal> {
+    use layerfs_home::disk::layout::{detect, Layout};
+    let (Some(home), Some(store)) = (open.home.as_deref(), open.store.as_deref()) else {
+        let why = "a Store read names its home and Store";
+        return Err(refused("InvalidInput", why));
+    };
+    if let Some(shared) = lease::share_claimed(home, store) {
+        return Ok(shared);
+    }
+    match detect(home) {
+        Ok(Layout::WorkerRoot) => lease::hold_locked(home, store),
+        _ => lease::hold(home, store),
+    }
 }
 
 pub(crate) fn call_owned(method: &str, open: &OpenArgs, args: SdkValue, owner: Route) -> Outcome {

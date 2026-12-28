@@ -121,6 +121,19 @@ a mount's caller reads no Store (the daemon finds the Branch by name), and
 a status's head read takes the Store's own route
 ([`executor.rs`](../../../control/crates/layerfs-store/src/admin/route/executor.rs),
 [`direct.rs`](../../../control/crates/layerfs-sandbox/src/route/direct.rs)).
+A Workspace call on a machine leases and holds the Sandbox's first Store
+only, and runs on the Workspace's own Store. Each sqlite status head read
+and each `commit --expected` read holds its own use of that Store's lease
+for the whole read: one more use of a lease a call's checked admission took
+in this process (counted in memory), else a lease taken with the Store's
+record checked under its lock (under a worker's own root, held there). It
+reads on the Store's service when this process holds one; else a sqlite
+Store is opened for the read and closed after, and a PostgreSQL Store's
+`--expected` read takes one read session of its own. A PostgreSQL status
+head is read on the held read session
+([`branch.rs`](../../../control/crates/layerfs-store/src/data/branch.rs) `head`,
+[`service.rs`](../../../control/crates/layerfs-store/src/admin/open/service.rs) `read`, `lease_of`;
+[`lease.rs`](../../../control/crates/layerfs-store/src/admin/open/lease.rs) `share_claimed`).
 Store calls in a process pass the engine's kernel guard
 ([Stores and projects](stores-and-projects/README.md#invariants)). The
 worker and daemon wire records are in [Bridge](../engine/bridge/README.md)
