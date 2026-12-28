@@ -146,7 +146,7 @@ fn open(store: &Path, args: &OpenArgs, owner: Route) -> Result<Opened, SdkRefusa
             )
         }
     };
-    // an older-format Store names the call that clears it (`state::outdated_fix`)
+    // an older-format Store names the call that clears it, if any (`state::outdated_fix`)
     let opened = opened.map_err(|refusal| with_upgrade_fix(args, &identity, refusal));
     match opened {
         Ok(service) => Ok(Opened {

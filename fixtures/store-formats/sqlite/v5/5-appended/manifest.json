@@ -1,7 +1,7 @@
 {
   "engine": "sqlite",
-  "format": "sqlite-schema-3",
-  "user_version": 62,
+  "format": "sqlite-schema-5",
+  "user_version": 102,
   "journal_mode": "delete",
   "old_build": {
     "runtime": "2.0.0-3f9c8e680bca",
@@ -9,48 +9,52 @@
     "version": "2.0.0",
     "bundle": "linux-aarch64"
   },
-  "captured_at": "2026-12-08T03:53:42Z",
+  "created_by": {
+    "commit": "cf6e268b3bb55b09145fb16f26dfc4a66c0aae53",
+    "version": "2.0.0"
+  },
+  "captured_at": "2026-12-28T01:57:45Z",
   "machine": "docker",
   "scenario": {
     "seed": 804,
     "large_file_bytes": 1572864,
     "store": "fx",
     "events": {
-      "web_init": "32aa03a09a187652a44d1ca94da1385bbc17272c6400342859ead0167cf9bec9c1",
-      "lib_init": "323efbf43ee0443b5c100c23e8d914628f77af6fc4be8208b2f680a8fc15e9955f",
-      "feature_rm_dir": "12770fcdb1840ad2df54c270f9454cc2a5da09449198e6851e8aefaf9e75730d79",
-      "merge": "12f63a61c60e03f0875dfd356e587f3fd6035c6a0235f6b4ed5526d2029601db00",
-      "merge_second_parent": "12d12a000f7c6c8c62ab0720f364a8d563df7286368558ae5873d05bfba06ad30c",
-      "publish_feature": "32bf646847530d040851134174fdb4cdd149bfd08d3cc2a0f0f4f96e5c8275f194",
-      "publish_forced": "32f6f859189abc9bb3a29a23703f1b15f45fbf410696bc0c7541d18aa584ee38b8",
-      "publish_forced_previous": "32bf646847530d040851134174fdb4cdd149bfd08d3cc2a0f0f4f96e5c8275f194",
+      "web_init": "32d5b07e8ce266e0fedd5ef164f3e6e21f169e07ce3c9bdefc52660047b0707cc1",
+      "lib_init": "32ef5118ccf687ac0cd2df5562e7fcf7ae69d8b2dddd3650fb7b3ccd840828156b",
+      "feature_rm_dir": "12fa5def0879fac613c8c6e8fad88a959f06eae712e9ac5a07de358c40b8489703",
+      "merge": "12bdf57a559214796a0e51c44da3f26e72568f467bdec4a9529dfd66548d2b42e5",
+      "merge_second_parent": "12c8da466ac96981b8a9184a87beba4a91d1685b1c34b6762585b3d04f592d8ed5",
+      "publish_feature": "3218bfd9c30f22022690c2dc819b26ac6d03af475849d9e1bd2d4f5cf86b20dec4",
+      "publish_forced": "320faf56095639276ac5f0719331b23f6678309ecb21c1383787d692652271a8ba",
+      "publish_forced_previous": "3218bfd9c30f22022690c2dc819b26ac6d03af475849d9e1bd2d4f5cf86b20dec4",
       "compact": {
         "outcome": "compacted",
-        "freed_bytes": 667648,
+        "freed_bytes": 663552,
         "generation_before": 1,
         "generation_after": 2
       },
-      "ws_commit_1": "12f01c01201f5b32b9edbcc15d4834c7360fef7c04a077eef5de2254558ea37caa",
-      "ws_commit_config_v6": "121d05e6aca834afd3276ad12e32118712bf6a6b8296804eb28b32bf75e8b04b8e",
-      "ws_commit_config_v7": "12bd58796a3555b2c4b61fb2a456cda5fbc7588c1648d58f128a61af5e75298912",
-      "ws_moved_head": "126d86d7e53bebea1f77f068e445acb3b0bcb658118bc57da31c16d63904aca69d",
-      "ws_forced": "123f6a88f2f3ad34e0c5aa12061946fac8096e7ed9a420e91e8d046fed32ec244e",
-      "ws_forced_displaced": "126d86d7e53bebea1f77f068e445acb3b0bcb658118bc57da31c16d63904aca69d",
-      "lib_publish": "320b36ab90bb5a87a642b62f9ccf233bb3bef0ff05c89447c083e4867322c4a6b5"
+      "ws_commit_1": "126c83a283a2af266f728863875753038d49a9949b9459e3051721a27db6957d4f",
+      "ws_commit_config_v6": "12177933df22b740508717d9242dc77eafa9cb83fdb62174582ca3b9e9d7ee87bd",
+      "ws_commit_config_v7": "1228bf61ddceb8460d12579b60a0231b4deec956390b9b0c0fb829ddea5cbe0987",
+      "ws_moved_head": "12e928d1a0b42ee39e510f26f1ca7262ef1d306a305e5af32d3816fc52b9ba1aa8",
+      "ws_forced": "122f63d64da5fa0abe0dd1d6077ab13e711893d0a44815ffbe7d705f7b1b044c55",
+      "ws_forced_displaced": "12e928d1a0b42ee39e510f26f1ca7262ef1d306a305e5af32d3816fc52b9ba1aa8",
+      "lib_publish": "322496e7bbe2512b91999b4a021d1b71a016d61f76daa31872dcf87f850fc789cd"
     }
   },
   "projects": {
     "lib": {
       "branches": {
         "dev": {
-          "head": "1291183338c74af4072bb1df2289ee7fddb4bce7012cf8ab41b6e21f0bbd0e662d",
+          "head": "12f2ff8145fcfb2c1dafb0c6230dd025a9fa87e0a68a0cc8317e8524ec32939f5b",
           "commits": [
-            "127751266012858a3ecc93d661c5d5c62324f8fed06dffd8c65b7ddd406092bc51",
-            "12b734659aba89b7db025f740e613315301d8682ae80cd12bc30f5f96573928077",
-            "12f85610a281e658e58035813e3247c77997581a571babe8df9f9fe6f0d21ac673",
-            "12a36f854c4dd3629d0e1572790fbe98bbd835c2d338183b18e0d4e74b114aec59",
-            "124cfe2c382751509a2a1badc67a9466219228b2cb7bb4ae7f8c530b9f276d1f38",
-            "1291183338c74af4072bb1df2289ee7fddb4bce7012cf8ab41b6e21f0bbd0e662d"
+            "1249c2cf81175cfffa0f49a1a5d71d52fff9bace834d795cd605eba348bfc39569",
+            "127f4da24c0437c6e667f01294ba93f0092c06f9ca6642c815c01767a6f637effd",
+            "1207fa4b4625957f45bb9d8ccbae28e2a7898ca966efd96a69152d33cd66712a31",
+            "12e43ad70f20355626b59bd6a84af467e89b49234ab443a36792b8e879abf9b32f",
+            "1274c66eee24b0acc368335401d5704c5e8ea564344052d1f6d3dc258f3c9d1a36",
+            "12f2ff8145fcfb2c1dafb0c6230dd025a9fa87e0a68a0cc8317e8524ec32939f5b"
           ],
           "files": {
             "/include": {
@@ -86,10 +90,10 @@
           }
         },
         "main": {
-          "head": "320b36ab90bb5a87a642b62f9ccf233bb3bef0ff05c89447c083e4867322c4a6b5",
+          "head": "322496e7bbe2512b91999b4a021d1b71a016d61f76daa31872dcf87f850fc789cd",
           "commits": [
-            "323efbf43ee0443b5c100c23e8d914628f77af6fc4be8208b2f680a8fc15e9955f",
-            "320b36ab90bb5a87a642b62f9ccf233bb3bef0ff05c89447c083e4867322c4a6b5"
+            "32ef5118ccf687ac0cd2df5562e7fcf7ae69d8b2dddd3650fb7b3ccd840828156b",
+            "322496e7bbe2512b91999b4a021d1b71a016d61f76daa31872dcf87f850fc789cd"
           ],
           "files": {
             "/include": {
@@ -125,9 +129,9 @@
           }
         },
         "old": {
-          "head": "12e159e4a6f66dbbd5bf7fac5b6d56703bbf1f660748c054a02e3a47a61a432ecb",
+          "head": "1204b1b5ad6ef5baad3226ccfc6a10a92d3632176d258c352f9769699892027a6c",
           "commits": [
-            "12e159e4a6f66dbbd5bf7fac5b6d56703bbf1f660748c054a02e3a47a61a432ecb"
+            "1204b1b5ad6ef5baad3226ccfc6a10a92d3632176d258c352f9769699892027a6c"
           ],
           "files": {
             "/include": {
@@ -174,17 +178,17 @@
     "web": {
       "branches": {
         "feature": {
-          "head": "12f63a61c60e03f0875dfd356e587f3fd6035c6a0235f6b4ed5526d2029601db00",
+          "head": "12bdf57a559214796a0e51c44da3f26e72568f467bdec4a9529dfd66548d2b42e5",
           "commits": [
-            "12d1dc5a21868d6e7635efef2a927c30fcd4f72db8a8ec8b240bd345df5de4378c",
-            "120410041d6c04e63320f980f08b4575c58c69481dd2f13d457d825e906590f950",
-            "129f610f6b1bd635fb976c066ce216965d23734b276291faf80176b298bf9b6595",
-            "12d33362b105dc1b608e3110065e1de2e365b54f538e2d4b1adf128ff828c6877b",
-            "12b1ef6e6a74f8bd68dfd759cb020605ef3a41195f71f412b8578dc0b4b0998c8c",
-            "12a81ed1f6c01b486ef830296252c3ceecab493e7611c93fd723b9587f8f8f1c73",
-            "1235a83959d5172c81b84b83ac4a7407767aa5cb9d8b2f42c11b6bcc181527658c",
-            "12770fcdb1840ad2df54c270f9454cc2a5da09449198e6851e8aefaf9e75730d79",
-            "12f63a61c60e03f0875dfd356e587f3fd6035c6a0235f6b4ed5526d2029601db00"
+            "1203a787f275e511794cd53d7e6cef6111dd5e2f6127f0ed2b1862f52085f64d35",
+            "125e5153ebd53f5800cedcc405e753905325646dee24ab20273de94262fcc33b32",
+            "12d00fdb2ea34ae2c6980afccbffa1f25bba2fd880fa745e9d25e4872eff7d778a",
+            "1235218aaf82ce9c3d80f90539e5eb4276c0d20bfb49f948cef24218a40483a435",
+            "1228d67cd528c8ee121447a65fe2c762eafc094f1f275595563389e63da02e7d8d",
+            "12d50ef23e710bd87cebef11fdb2bfa96f529bba2e7b244f0ac32dd8cb0332089e",
+            "12a557d0ce1cbe3c668410901d89d288ac0633339ae15ba84deccfe9debb997302",
+            "12fa5def0879fac613c8c6e8fad88a959f06eae712e9ac5a07de358c40b8489703",
+            "12bdf57a559214796a0e51c44da3f26e72568f467bdec4a9529dfd66548d2b42e5"
           ],
           "files": {
             "/.git": {
@@ -345,14 +349,22 @@
             "/src/app-hardlink.py": {
               "kind": "file",
               "mode": "0644",
-              "sha256": "1f1bd722ae6636c03ea589ee9bd6eacd1e63d583beea04b87b649ec2288b7685",
-              "size": 2213
+              "sha256": "81cb1424fee40b3ca5464be8f325bc9937cf94ab88c10f1c6642574061557e41",
+              "size": 2214,
+              "hard_links": [
+                "/src/app-hardlink.py",
+                "/src/app.py"
+              ]
             },
             "/src/app.py": {
               "kind": "file",
               "mode": "0644",
               "sha256": "81cb1424fee40b3ca5464be8f325bc9937cf94ab88c10f1c6642574061557e41",
-              "size": 2214
+              "size": 2214,
+              "hard_links": [
+                "/src/app-hardlink.py",
+                "/src/app.py"
+              ]
             },
             "/src/helpers.py": {
               "kind": "file",
@@ -363,9 +375,9 @@
           }
         },
         "hotfix": {
-          "head": "12adcc407a8fe6a74a1d686bcb69240cf558b6bdb2af7a41fec85c91ac14faf0a4",
+          "head": "12e4f79b698bb1533a81218db207bbc5c5c2d2188cd48110d5113a103b104bac62",
           "commits": [
-            "12adcc407a8fe6a74a1d686bcb69240cf558b6bdb2af7a41fec85c91ac14faf0a4"
+            "12e4f79b698bb1533a81218db207bbc5c5c2d2188cd48110d5113a103b104bac62"
           ],
           "files": {
             "/.git": {
@@ -533,13 +545,21 @@
               "kind": "file",
               "mode": "0644",
               "sha256": "1f1bd722ae6636c03ea589ee9bd6eacd1e63d583beea04b87b649ec2288b7685",
-              "size": 2213
+              "size": 2213,
+              "hard_links": [
+                "/src/app-hardlink.py",
+                "/src/app.py"
+              ]
             },
             "/src/app.py": {
               "kind": "file",
               "mode": "0644",
               "sha256": "1f1bd722ae6636c03ea589ee9bd6eacd1e63d583beea04b87b649ec2288b7685",
-              "size": 2213
+              "size": 2213,
+              "hard_links": [
+                "/src/app-hardlink.py",
+                "/src/app.py"
+              ]
             },
             "/src/util.py": {
               "kind": "file",
@@ -550,11 +570,11 @@
           }
         },
         "main": {
-          "head": "32f6f859189abc9bb3a29a23703f1b15f45fbf410696bc0c7541d18aa584ee38b8",
+          "head": "320faf56095639276ac5f0719331b23f6678309ecb21c1383787d692652271a8ba",
           "commits": [
-            "32aa03a09a187652a44d1ca94da1385bbc17272c6400342859ead0167cf9bec9c1",
-            "32bf646847530d040851134174fdb4cdd149bfd08d3cc2a0f0f4f96e5c8275f194",
-            "32f6f859189abc9bb3a29a23703f1b15f45fbf410696bc0c7541d18aa584ee38b8"
+            "32d5b07e8ce266e0fedd5ef164f3e6e21f169e07ce3c9bdefc52660047b0707cc1",
+            "3218bfd9c30f22022690c2dc819b26ac6d03af475849d9e1bd2d4f5cf86b20dec4",
+            "320faf56095639276ac5f0719331b23f6678309ecb21c1383787d692652271a8ba"
           ],
           "files": {
             "/.git": {
@@ -722,13 +742,21 @@
               "kind": "file",
               "mode": "0644",
               "sha256": "1f1bd722ae6636c03ea589ee9bd6eacd1e63d583beea04b87b649ec2288b7685",
-              "size": 2213
+              "size": 2213,
+              "hard_links": [
+                "/src/app-hardlink.py",
+                "/src/app.py"
+              ]
             },
             "/src/app.py": {
               "kind": "file",
               "mode": "0644",
               "sha256": "1f1bd722ae6636c03ea589ee9bd6eacd1e63d583beea04b87b649ec2288b7685",
-              "size": 2213
+              "size": 2213,
+              "hard_links": [
+                "/src/app-hardlink.py",
+                "/src/app.py"
+              ]
             },
             "/src/util.py": {
               "kind": "file",
@@ -739,10 +767,10 @@
           }
         },
         "other": {
-          "head": "12d12a000f7c6c8c62ab0720f364a8d563df7286368558ae5873d05bfba06ad30c",
+          "head": "12c8da466ac96981b8a9184a87beba4a91d1685b1c34b6762585b3d04f592d8ed5",
           "commits": [
-            "1225829c6eca5cb4d8ca93c39fb784fdabb970bdbe07d83ba2b271c06dfd60e852",
-            "12d12a000f7c6c8c62ab0720f364a8d563df7286368558ae5873d05bfba06ad30c"
+            "12642ac377a2a1debb4cd2861e2c7fc77847ba3a95e532f213b551791a50d6b815",
+            "12c8da466ac96981b8a9184a87beba4a91d1685b1c34b6762585b3d04f592d8ed5"
           ],
           "files": {
             "/.git": {
@@ -916,13 +944,21 @@
               "kind": "file",
               "mode": "0644",
               "sha256": "1f1bd722ae6636c03ea589ee9bd6eacd1e63d583beea04b87b649ec2288b7685",
-              "size": 2213
+              "size": 2213,
+              "hard_links": [
+                "/src/app-hardlink.py",
+                "/src/app.py"
+              ]
             },
             "/src/app.py": {
               "kind": "file",
               "mode": "0644",
               "sha256": "1f1bd722ae6636c03ea589ee9bd6eacd1e63d583beea04b87b649ec2288b7685",
-              "size": 2213
+              "size": 2213,
+              "hard_links": [
+                "/src/app-hardlink.py",
+                "/src/app.py"
+              ]
             },
             "/src/util.py": {
               "kind": "file",
@@ -933,12 +969,12 @@
           }
         },
         "ws": {
-          "head": "123f6a88f2f3ad34e0c5aa12061946fac8096e7ed9a420e91e8d046fed32ec244e",
+          "head": "122f63d64da5fa0abe0dd1d6077ab13e711893d0a44815ffbe7d705f7b1b044c55",
           "commits": [
-            "12f01c01201f5b32b9edbcc15d4834c7360fef7c04a077eef5de2254558ea37caa",
-            "121d05e6aca834afd3276ad12e32118712bf6a6b8296804eb28b32bf75e8b04b8e",
-            "12bd58796a3555b2c4b61fb2a456cda5fbc7588c1648d58f128a61af5e75298912",
-            "123f6a88f2f3ad34e0c5aa12061946fac8096e7ed9a420e91e8d046fed32ec244e"
+            "126c83a283a2af266f728863875753038d49a9949b9459e3051721a27db6957d4f",
+            "12177933df22b740508717d9242dc77eafa9cb83fdb62174582ca3b9e9d7ee87bd",
+            "1228bf61ddceb8460d12579b60a0231b4deec956390b9b0c0fb829ddea5cbe0987",
+            "122f63d64da5fa0abe0dd1d6077ab13e711893d0a44815ffbe7d705f7b1b044c55"
           ],
           "files": {
             "/.git": {
@@ -1135,7 +1171,12 @@
               "kind": "file",
               "mode": "0644",
               "sha256": "1f1bd722ae6636c03ea589ee9bd6eacd1e63d583beea04b87b649ec2288b7685",
-              "size": 2213
+              "size": 2213,
+              "hard_links": [
+                "/src/app-hardlink.py",
+                "/src/app-link2.py",
+                "/src/app.py"
+              ]
             },
             "/src/app-link2.py": {
               "kind": "file",
@@ -1143,6 +1184,7 @@
               "sha256": "1f1bd722ae6636c03ea589ee9bd6eacd1e63d583beea04b87b649ec2288b7685",
               "size": 2213,
               "hard_links": [
+                "/src/app-hardlink.py",
                 "/src/app-link2.py",
                 "/src/app.py"
               ]
@@ -1153,6 +1195,7 @@
               "sha256": "1f1bd722ae6636c03ea589ee9bd6eacd1e63d583beea04b87b649ec2288b7685",
               "size": 2213,
               "hard_links": [
+                "/src/app-hardlink.py",
                 "/src/app-link2.py",
                 "/src/app.py"
               ]
@@ -1180,19 +1223,21 @@
     }
   },
   "notes": [
-    "the Store of fixtures/store-formats/sqlite/v2 (written by old_build), upgraded in place by the parent build's own `store upgrade` engine function (layerfs_persistence::upgrade::upgrade_sqlite at deea82cbf8c1), the function `layerfs store upgrade` and `backup restore` run; nothing else was written, so every head and Commit below is the source fixture's",
+    "the Store of fixtures/store-formats/sqlite/v2/d-appended (written by old_build), upgraded in place by the parent build's own `store upgrade` engine function (layerfs_persistence::upgrade::upgrade_sqlite at 3d238328d28d), the function `layerfs store upgrade` and `backup restore` run; nothing else was written, so every head and Commit below is the source fixture's",
     "no CLI could carry it: a newer build opens no home an older build made, `backup restore` refuses macOS, and `store connect` refuses an older PostgreSQL Store before saving it",
-    "the upgrade closed the Store on macOS, whose SQLite keeps an empty -wal and its -shm after the last close; the -wal was 0 bytes, so both were removed and store.sqlite holds every change",
+    "the upgrade closed the Store on Linux (a Docker container) and an empty -wal was left; the -wal was 0 bytes, so both were removed and store.sqlite holds every change",
     "the old build's `project init` imports hard-linked host files as separate files (distinct inodes); the fixture's hard links come from `ln` in a mounted Workspace (web ws)",
     "scenario.events names notable Commits: the merge, the forced publish and the forced Workspace Commit with the heads they displaced",
+    "the Store was created and written up to the merge by the older build in created_by, its only Store kind a sqlite Store on native; old_build opened it (its open-time migrations append the columns the older source lacks), moved it to the machine and wrote the rest",
+    "history_meta: sha256(schema_source) a6a75b84f961a78068d6b22b952e68758fac714c8ea69e91142b7ebdf08ae0c1, sha256(schema_definition) 7a1e2e335466d84cb4e8c68f055432554e78bb5b69cc14312e1e0dbad677328d",
     "store.sqlite is the file the old build's `store move fx native` left: closed, no -wal or -shm, journal_mode delete in its header",
     "files: content, size and symlink targets from the old build's `project export` of each Branch head; kind and mode from its `file stat`; hard_links lists paths whose `file stat` shares one inode"
   ],
   "upgraded": {
-    "from": "fixtures/store-formats/sqlite/v2",
-    "from_sha256": "98f1caf7e69a56dc4b398a78b8472cd9b6ad552fd35f01cb8c95e3e941b4649d",
+    "from": "fixtures/store-formats/sqlite/v2/d-appended",
+    "from_sha256": "cd2cfb662e7f25ea90b95a49c80ee150d04986172885b4aeb71a140dd3fd7703",
     "by": {
-      "commit": "deea82cbf8c12555eeb7977bf9567cabea2cd7de",
+      "commit": "3d238328d28db1e0e50bbeacaf2c4305a6c8e899",
       "function": "layerfs_persistence::upgrade::upgrade_sqlite",
       "built": "store_format.py's upgrader against that checkout's layerfs-persistence and Cargo.lock"
     },
@@ -1200,9 +1245,11 @@
       "outcome": "Upgraded",
       "engine": "sqlite",
       "format_before": 2,
-      "format_after": 3,
+      "format_after": 5,
       "steps": [
-        "2->3"
+        "2->3",
+        "3->4",
+        "4->5"
       ],
       "warnings": []
     }

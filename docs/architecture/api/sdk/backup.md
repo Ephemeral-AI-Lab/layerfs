@@ -350,7 +350,8 @@ has no Commit of its own and the Store was not compacted since. In all these
 cases the file holds every Commit of this Store's Branches.
 
 A Store of an older format than this build's cannot be compared: a different
-file over it is `Failed`, with `layerfs store upgrade <store>` as the `fix`.
+file over it is `Failed`. The message says how to upgrade the Store, and the
+`fix` restores the file under a new name.
 
 | Refusal | When |
 | --- | --- |
@@ -360,7 +361,7 @@ file over it is `Failed`, with `layerfs store upgrade <store>` as the `fix`.
 | `Exists` | a Store of that name was made during the download |
 | `Stopped` | stopped by the caller (`detail { phase, committed, where }`: `committed: false` before `install` / `rename`, or `committed: true` if interrupted on post-install Store lock wait, settling `op` into `last_op { outcome: "stopped" }` and writing the link or retiring `op` in-process if the lock stays held; `where` is the Store's machine or target in-process host machine) |
 | `Busy` | another writer held the Store when the two were compared; nothing was replaced |
-| `Failed` | the download or its checks failed; the Store and the file could not be compared, or the Store is of an older format (the `fix` upgrades it); the backup's binding is another Store's; the restored Store's projects cannot be read; the home moved (`home.move`) before the staging folder was made |
+| `Failed` | the download or its checks failed; the Store and the file could not be compared, as when the Store is of an older format (the message says how to upgrade it); the backup's binding is another Store's; the restored Store's projects cannot be read; the home moved (`home.move`) before the staging folder was made |
 | `Unavailable` | the OS refused to start the thread of the download: the transfer did not start, and nothing was downloaded |
 | any code, `detail.committed: true` | the Store was installed but its records were not all written: `Store <name> was replaced` (or `created`) `by the restore, but its records were not all written: …`; the restore is left uncertain for the next call to settle, and only when that write fails too does `detail.settle` say the record still names it |
 

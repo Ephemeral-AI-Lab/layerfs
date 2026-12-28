@@ -76,15 +76,18 @@ pub const OLD_STORE: &str = "OldStore";
 
 /// The fix of older-format Store `store`, refused with version refusal
 /// `status`: `layerfs store upgrade <store>` when `status` names a format
-/// `store upgrade` brings to the latest (SQLite 2, PostgreSQL 3, #804);
-/// otherwise this build cannot open it, and its data stays for the build
-/// that wrote it: a PostgreSQL Store is disconnected, a sqlite Store has no
-/// fix, as `store remove` would delete its file (#1706).
+/// `store upgrade` brings to the latest (#804). Otherwise this build cannot
+/// open it, and its data stays for the build that wrote it: a PostgreSQL
+/// Store is disconnected. A sqlite Store has no fix, as `store remove` would
+/// delete its file (#1706), and neither has a Store written before LayerFS
+/// 2.0.0, whose refusal names the release that upgrades it (#1704).
 pub fn outdated_fix(store: &str, postgresql: bool, status: &str) -> Option<String> {
-    let call = match (layerfs_persistence::upgradable_store(status), postgresql) {
-        (true, _) => "upgrade",
-        (false, true) => "disconnect",
-        (false, false) => return None,
+    let call = if layerfs_persistence::upgradable_store(status) {
+        "upgrade"
+    } else if postgresql && !layerfs_persistence::store_before_2_0(status) {
+        "disconnect"
+    } else {
+        return None;
     };
     Some(format!("layerfs store {call} {}", shell_word(store)))
 }

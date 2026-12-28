@@ -524,7 +524,8 @@ fn a_pre_2_0_store_is_refused_at_open() {
     // version 4 (before each Commit could record its author, #1104), 5
     // (before the caller rename), 6 (before the unique object id key, #389)
     // and 7 (before the prefix index was dropped, #1417) are refused by their
-    // own names too, naming `store upgrade`.
+    // own names too: 6 and 7 naming `store upgrade`, 3 to 5 (written before
+    // LayerFS 2.0.0) the release that upgrades them. Nothing is changed.
     for version in [2, 3, 4, 5, 6, 7] {
         store
             .admin()
@@ -544,9 +545,21 @@ fn a_pre_2_0_store_is_refused_at_open() {
                     matches!(&opened, Some(PersistenceError::Refused { status })
                         if status.starts_with(&name)
                             && layerfs_persistence::outdated_store(status).is_some()
-                            && layerfs_persistence::upgradable_store(status) == (version > 2)),
+                            && layerfs_persistence::upgradable_store(status) == (version > 5)
+                            && layerfs_persistence::store_before_2_0(status)
+                                == (3..=5).contains(&version)
+                            && status.contains(layerfs_persistence::OLD_STORE_UPGRADER)
+                                == (3..=5).contains(&version)
+                            && status.contains("layerfs store upgrade <store>")
+                                == (version > 2)),
                     "{version} {check:?}: {opened:?}"
                 );
+                let kept: i64 = store
+                    .admin()
+                    .query_one("SELECT schema_version FROM history_meta", &[])
+                    .unwrap()
+                    .get(0);
+                assert_eq!(kept, version);
                 if version == 7 {
                     assert!(
                         matches!(&opened, Some(PersistenceError::Refused { status })

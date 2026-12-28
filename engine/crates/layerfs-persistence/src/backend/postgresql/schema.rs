@@ -10,9 +10,9 @@
 //! schema made by [`create`] also has Init's acquisition tables (#533 step
 //! 10b, `acquisition.sql`), recorded in its schema source; one an earlier
 //! release imported from SQLite has none and refuses acquisition. An open
-//! migrates nothing: a schema version 2, 3, 4 or 5 Store is refused by name
-//! and any other schema mismatch is `Integrity` (2.0 has no backward
-//! compatibility; `store upgrade` converts versions 3, 4 and 5).
+//! migrates nothing: a schema version 2 to 7 Store is refused by name and any
+//! other schema mismatch is `Integrity` (`store upgrade` converts versions 6
+//! and 7).
 //! A merge's records never reach the server: they stay in the merging
 //! process and spill to a private local file (`storage/merge_spill.rs`).
 use super::session::{connection::Session, first::Ahead, transaction::Transaction};

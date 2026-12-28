@@ -47,7 +47,7 @@ fn the_scenario_run_by_this_build_writes_what_the_fixture_holds() {
     assert!(status.success(), "capture with this build");
     assert_eq!(std::fs::read(&sums).unwrap(), frozen, "SHA256SUMS changed");
     let fresh = json::parse(&std::fs::read_to_string(out.join("manifest.json")).unwrap()).unwrap();
-    let old = manifest("sqlite/v2");
+    let old = manifest(SQLITE_FIXTURE);
     let projects = |m: &layerfs_protocol::sdk::SdkValue| fields(m.get("projects").unwrap());
     for ((name, now), (old_name, then)) in projects(&fresh).iter().zip(projects(&old).iter()) {
         assert_eq!(name, old_name);
