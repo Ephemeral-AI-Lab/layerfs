@@ -4,10 +4,11 @@ Each file holds what one build stored for the same few Saves. The tests in
 [`pack/stored_packs.rs`](../../pack/stored_packs.rs) read every object back
 with today's reader, so a pack version cannot stop being readable unnoticed.
 
-Two versions already had: the whole files in versions 11 and 14 are refused.
-A group of them is one bare record, and since version 17 the reader expects
-framed records. Only Stores of SQLite schema 9 (2026-09-21) held such packs,
-and those are refused at open. The test records the refusal.
+Two versions already had: the whole files in versions 11 and 14 are refused
+by their version number. A group of them is one bare record, and since version
+17 the reader expects framed records. Only Stores of SQLite schema 9
+(2026-09-21) held such packs, and those are refused at open. The test records
+the refusal.
 
 **These files are frozen.** A Store may hold such packs, so a failing read is a
 fault in the code. When a build starts to write another version, add a file

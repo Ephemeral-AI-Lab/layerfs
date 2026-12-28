@@ -1,7 +1,8 @@
 //! Real packs of every accepted version, written by the builds that wrote them.
 //!
 //! `fixtures/packs/` holds the packs six LayerFS builds stored for the same
-//! Saves, with every pack version `parse_header` accepts. Each object is read
+//! Saves, with every pack version `parse_header` accepts and the two it
+//! refuses (11 and 14). Each object is read
 //! back through the real reader, which authenticates it against its identity.
 //! The fixtures are frozen: a failure means that stored data can no longer be
 //! read, never that a fixture is out of date.
@@ -17,8 +18,7 @@ use layerfs_content::{
     AdvisoryPredecessors, ContentResult, FinalizedConsumer, FinalizedObject, ObjectId, ObjectRole,
 };
 use layerfs_storage::location::{ObjectLocation, PackDomain, PackInfo};
-use layerfs_storage::pack::layout::{parse_control_header, PACK_MAGIC};
-use layerfs_storage::pack::parse_header;
+use layerfs_storage::pack::layout::{parse_control_header, PackLane, PACK_MAGIC};
 use layerfs_storage::port::ObjectKey;
 use layerfs_storage::{Storage, StorageError, StoragePolicy};
 use std::collections::BTreeSet;
@@ -39,10 +39,9 @@ const FIXTURES: [(&str, &[u32]); 6] = [
     (fixture!("v16-v23-v24-v25"), &[16, 23, 24, 25]),
     (TODAY, &[16, 23, 25, 26]),
 ];
-/// Versions whose header is accepted and whose records are refused. A group of
-/// them is one bare record, and the reader has expected framed records since
-/// version 17. Only Stores of the retired SQLite schema 9 held them, and those
-/// are refused at open.
+/// Versions the reader refuses by number. A group of them is one bare record,
+/// and the reader has expected framed records since version 17. Only Stores of
+/// the retired SQLite schema 9 held them, and those are refused at open.
 const REFUSED: [u32; 2] = [11, 14];
 /// The packs today's encoders write.
 const TODAY: &str = fixture!("v16-v23-v25-v26");
@@ -72,6 +71,19 @@ fn version(pack: &[u8]) -> u32 {
     u32::from_le_bytes(pack[8..12].try_into().unwrap())
 }
 
+/// The lane a fixture pack was written in. The reader refuses versions 11 and
+/// 14 by number, so the loader maps the fixture versions itself instead of
+/// asking the reader: the fixtures are frozen, and their refusal is under test.
+fn lane(pack: &[u8]) -> PackLane {
+    match version(pack) {
+        9 | 19 | 24 | 26 => PackLane::Ordinary,
+        10 | 15 | 20 | 25 => PackLane::Chunk,
+        11 | 14 | 17 | 18 | 23 => PackLane::WholeFile,
+        13 | 16 => PackLane::Singleton,
+        other => panic!("fixture version {other}"),
+    }
+}
+
 /// One Store of a fixture, rebuilt as the in-memory Store holds it.
 struct Store {
     name: String,
@@ -94,7 +106,7 @@ fn stores(text: &str) -> Vec<Store> {
                 assert_eq!(key.as_bytes()[..], hex(&sha256)[..], "pack {pack_id}");
                 let info = PackInfo {
                     pack_id,
-                    domain: PackDomain::for_lane(parse_header(&body).unwrap().lane),
+                    domain: PackDomain::for_lane(lane(&body)),
                     key,
                     length: body.len(),
                 };
@@ -156,11 +168,23 @@ fn every_object_of_every_old_build_reads_back() {
             let (refused, rows): (Vec<_>, Vec<_>) = rows
                 .into_iter()
                 .partition(|row| REFUSED.contains(&from(row)));
-            // Refused by name, never misread.
+            // Refused by their version number at the pack header, and no
+            // object in such a pack is ever served.
             for row in refused {
+                let pack = &packs[&row.pack_id];
+                assert!(
+                    matches!(
+                        parse_control_header(&pack.body, pack.body.len()),
+                        Err(StorageError::UnsupportedPolicy { field })
+                            if field == "pack framing version"
+                    ),
+                    "{} v{}",
+                    store.name,
+                    from(&row)
+                );
                 let read = storage.reader().unwrap().read_objects(&[row.object_id]);
                 let label = format!("{} v{} {read:?}", store.name, from(&row));
-                assert!(matches!(read, Err(StorageError::Integrity(_))), "{label}");
+                assert!(read.is_err(), "{label}");
             }
             let ids: Vec<ObjectId> = rows.iter().map(|row| row.object_id).collect();
             let together = storage.reader().unwrap().read_objects(&ids).unwrap();
@@ -182,11 +206,14 @@ fn every_object_of_every_old_build_reads_back() {
 
 /// A version this reader accepts has a real pack here, and no other version
 /// is accepted. A new version needs a fixture; an old one cannot be dropped.
+/// The refused versions keep their fixtures: a Store may hold such a pack, and
+/// the reader must keep refusing it by its version number.
 #[test]
 fn every_accepted_version_has_a_real_pack() {
     let held: BTreeSet<u32> = FIXTURES
         .iter()
         .flat_map(|(_, v)| v.iter().copied())
+        .filter(|version| !REFUSED.contains(version))
         .collect();
     let accepted = |version: &u32| {
         let length = 65_536_u32;

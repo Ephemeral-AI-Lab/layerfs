@@ -1,9 +1,9 @@
 //! Pack grammars, framing lanes and exact fit arithmetic.
 //!
 //! A pack is a control area, a **reserved directory region** and group bodies.
-//! Five framings are implemented: v9 ordinary groups, v10 chunk chunk records,
-//! v11 compact whole-file records, v12 pooled metadata groups and v13 singleton
-//! packs. A lane is a framing, not a worker or a second store, and existing
+//! The four lanes - ordinary groups, chunk records, whole-file records and
+//! singleton packs - each write the version whose record grammar they use
+//! today. A lane is a framing, not a worker or a second store, and existing
 //! locators stay stable when a pack's directory grows.
 //!
 //! **The directory region is reserved at the lane's own width**, so a body never
@@ -74,7 +74,8 @@ pub const VERSION_ORDINARY: u32 = 9;
 pub const VERSION_CHUNK: u32 = 10;
 /// Compact whole-file framing version.
 ///
-/// Still read, and no longer written, for the same reason as [`VERSION_CHUNK`].
+/// Refused by number: a group of this version holds one bare record, and the
+/// reader has expected framed records since [`VERSION_WHOLE_FILE_GROUPED`].
 pub const VERSION_WHOLE_FILE: u32 = 11;
 /// Singleton framing version: one oversized record in one pack.
 ///
@@ -90,8 +91,9 @@ pub const VERSION_SINGLETON: u32 = 13;
 pub const VERSION_CHUNK_STORED: u32 = 15;
 /// Compact whole-file framing that may carry a payload stored verbatim.
 ///
-/// Still read, and no longer written: this version's whole-file groups hold
-/// exactly one record, which is the shape [`VERSION_WHOLE_FILE_GROUPED`] removes.
+/// Refused by number, as [`VERSION_WHOLE_FILE`] is: its whole-file groups hold
+/// exactly one bare record, which is the shape [`VERSION_WHOLE_FILE_GROUPED`]
+/// replaces with framed records.
 pub const VERSION_WHOLE_FILE_STORED: u32 = 14;
 /// Compact whole-file framing whose groups carry many records.
 ///
@@ -160,7 +162,9 @@ impl PackLane {
     ///
     /// The payload lanes write the version whose grammar they now use. The
     /// versions they no longer write are read by [`parse_header`] all the same,
-    /// which is what keeps every pack this Store has already written readable.
+    /// which is what keeps every pack this Store has already written readable;
+    /// the whole-file versions whose groups hold one bare record (11 and 14)
+    /// are the exception, refused by version number.
     pub const fn version(self) -> u32 {
         match self {
             Self::Ordinary => VERSION_ORDINARY_PAGES,
@@ -415,11 +419,9 @@ pub fn parse_control_header(bytes: &[u8], total_length: usize) -> StorageResult<
         VERSION_CHUNK | VERSION_CHUNK_STORED | VERSION_CHUNK_TIGHT | VERSION_CHUNK_SIZED => {
             PackLane::Chunk
         }
-        VERSION_WHOLE_FILE
-        | VERSION_WHOLE_FILE_STORED
-        | VERSION_WHOLE_FILE_GROUPED
-        | VERSION_WHOLE_FILE_TIGHT
-        | VERSION_WHOLE_FILE_SIZED => PackLane::WholeFile,
+        VERSION_WHOLE_FILE_GROUPED | VERSION_WHOLE_FILE_TIGHT | VERSION_WHOLE_FILE_SIZED => {
+            PackLane::WholeFile
+        }
         VERSION_SINGLETON | VERSION_SINGLETON_STORED => PackLane::Singleton,
         _ => {
             return Err(StorageError::UnsupportedPolicy {
