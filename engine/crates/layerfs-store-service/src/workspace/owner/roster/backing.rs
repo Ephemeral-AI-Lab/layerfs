@@ -14,7 +14,9 @@ pub struct Backing {
     file: Option<std::fs::File>,
     namespace: i64,
     incarnation: [u8; 32],
+    #[cfg(unix)]
     device: u64,
+    #[cfg(unix)]
     inode: u64,
     pool: Weak<Workspaces>,
     terminal: AtomicBool,
@@ -27,7 +29,26 @@ impl Backing {
         incarnation: [u8; 32],
         pool: Weak<Workspaces>,
     ) -> io::Result<Self> {
+        #[cfg(not(windows))]
         let file = std::fs::File::open(&path)?;
+        #[cfg(windows)]
+        let file = {
+            // The newly created Overlay still holds its non-delete-sharing
+            // parent and file. Keep the name pinned past the SQLite close.
+            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(3)
+                .custom_flags(0x0020_0000)
+                .open(&path)?;
+            if file.metadata()?.file_attributes() & 0x400 != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "overlay reparse point",
+                ));
+            }
+            file
+        };
         let metadata = file.metadata()?;
         #[cfg(unix)]
         let named = std::fs::symlink_metadata(&path)?;
@@ -42,9 +63,13 @@ impl Backing {
             }
             (metadata.dev(), metadata.ino(), metadata.nlink())
         };
-        #[cfg(not(unix))]
-        let (device, inode, links) = (0, 0, 0);
-        if !metadata.is_file() || links != 1 {
+        #[cfg(unix)]
+        let valid = metadata.is_file() && links == 1;
+        #[cfg(windows)]
+        let valid = metadata.is_file();
+        #[cfg(not(any(unix, windows)))]
+        let valid = false;
+        if !valid {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "overlay file identity",
@@ -55,7 +80,9 @@ impl Backing {
             file: Some(file),
             namespace,
             incarnation,
+            #[cfg(unix)]
             device,
+            #[cfg(unix)]
             inode,
             pool,
             terminal: AtomicBool::new(false),
@@ -69,7 +96,9 @@ impl Backing {
         self.closed.store(true, Ordering::Release);
     }
     fn delete(&self) -> io::Result<()> {
+        #[cfg(unix)]
         let metadata = std::fs::symlink_metadata(&self.path)?;
+        #[cfg(unix)]
         let original = self
             .file
             .as_ref()

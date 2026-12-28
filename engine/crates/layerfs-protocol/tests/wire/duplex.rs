@@ -295,3 +295,131 @@ fn terminal_read_error_keeps_phase_and_original_fence_attempt() {
     assert_eq!(failure.work.io_attempts, 1);
     assert_eq!(failure.work.wire_bytes, 0);
 }
+
+#[cfg(windows)]
+#[test]
+fn a_reclaimed_channel_releases_parked_reads_while_the_peer_stays_open() {
+    use layerfs_protocol::duplex::PeerEndPhase;
+    use std::sync::mpsc;
+    let bound = Duration::from_secs(2);
+    for (name, prefix, terminal) in [
+        ("empty", &[][..], false),
+        ("header", &[0][..], false),
+        ("body", &[0, 16, 7][..], false),
+        ("terminal", &[][..], true),
+    ] {
+        let (mut client, mut server, mut raw, witness) = pair_with_retained_sockets();
+        let handle = server.close_handle().unwrap();
+        client.send.send(b"initial").unwrap();
+        assert_eq!(server.receive.receive().unwrap(), b"initial");
+        let prior = server.receive.work();
+        if !prefix.is_empty() {
+            raw.write_all(prefix).unwrap();
+            let mut queued = [0; 3];
+            let n = witness.peek(&mut queued).unwrap();
+            assert!(n != 0 && n <= prefix.len());
+            assert_eq!(&queued[..n], &prefix[..n]);
+        }
+        server.clear_io_waits().unwrap();
+        let (start, ready) = mpsc::sync_channel(0);
+        let (result, done) = mpsc::sync_channel(1);
+        let worker = thread::spawn(move || {
+            start.send(()).unwrap();
+            if terminal {
+                let err = server.receive.wait_peer_end().unwrap_err();
+                assert!(matches!(
+                    err.phase,
+                    PeerEndPhase::Read | PeerEndPhase::Fence
+                ));
+                assert!(!err.fence_attempted);
+                assert_eq!(err.received, None);
+            } else {
+                assert!(server.receive.receive().is_err());
+            }
+            result.send(server).ok();
+        });
+        ready.recv_timeout(bound).unwrap();
+        assert!(matches!(
+            done.recv_timeout(Duration::from_millis(150)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        handle.close().unwrap();
+        let parked = done.recv_timeout(bound);
+        // Hold both ends open until we know whether the fence released the reader.
+        let clean = parked.is_ok();
+        drop((client, raw));
+        let mut server = parked
+            .or_else(|_| done.recv_timeout(bound))
+            .expect("reader should exit");
+        worker.join().unwrap();
+        assert!(clean, "{name} read required peer shutdown");
+        let work = server.receive.work();
+        assert!(server.is_quarantined());
+        assert_eq!(work.wire_bytes - prior.wire_bytes, prefix.len() as u64);
+        assert_eq!(work.records, prior.records);
+        assert_eq!(work.crypto_attempts, prior.crypto_attempts);
+        assert!(work.io_attempts - prior.io_attempts > work.io_calls - prior.io_calls);
+        assert!(matches!(
+            server.receive.receive(),
+            Err(ChannelError::Quarantined)
+        ));
+        assert!(matches!(
+            server.send.send(b"late"),
+            Err(ChannelError::Quarantined)
+        ));
+        assert!(matches!(handle.close(), Err(ChannelError::Quarantined)));
+        drop(witness);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_fence_cancels_a_parked_writer_without_replaying_the_record() {
+    use std::{sync::mpsc, time::Instant};
+    let (client, mut server, raw, witness) = pair_with_retained_sockets();
+    let handle = server.close_handle().unwrap();
+    server.clear_io_waits().unwrap();
+    let (progress, sent) = mpsc::sync_channel(1);
+    let (completion, done) = mpsc::sync_channel(1);
+    let bound = Duration::from_secs(3);
+    let start = Instant::now();
+    let worker = thread::spawn(move || {
+        let mut bytes = vec![0; MAX_PLAINTEXT_BYTES];
+        let mut index = 0u64;
+        while start.elapsed() < 2 * bound {
+            bytes[..8].copy_from_slice(&index.to_be_bytes());
+            if let Err(e) = server.send.send(&bytes) {
+                completion.send((e, server)).ok();
+                return;
+            }
+            index += 1;
+            let _ = progress.try_send(());
+        }
+    });
+    // No reader consumes the frames. First establish positive progress,
+    // then observe the writer stall while filling a subsequent record.
+    sent.recv_timeout(bound).unwrap();
+    while sent.recv_timeout(Duration::from_millis(200)).is_ok() {
+        assert!(start.elapsed() < bound);
+    }
+    handle.close().unwrap();
+    let result = done.recv_timeout(bound);
+    drop((client, raw));
+    let (error, mut server) = result.expect("writer should exit with the peer still open");
+    worker.join().unwrap();
+    assert!(matches!(error, ChannelError::Io(_)));
+    let work = server.send.work();
+    assert!(work.records > 0 && work.io_attempts > work.io_calls);
+    assert_eq!(work.channel_calls, work.records + 1);
+    assert_eq!(work.crypto_attempts, work.channel_calls);
+    assert_eq!(work.record_io_attempts, work.channel_calls);
+    assert_eq!(
+        work.plaintext_bytes,
+        work.records * MAX_PLAINTEXT_BYTES as u64
+    );
+    assert!(matches!(
+        server.send.send(b"late"),
+        Err(ChannelError::Quarantined)
+    ));
+    drop(witness);
+}

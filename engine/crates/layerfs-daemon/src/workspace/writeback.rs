@@ -143,15 +143,15 @@ impl Service {
         phase: &str,
         message: &str,
     ) -> Result<Success, Failure> {
-        let discard = {
+        let (discard, epoch) = {
             let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
             let binding = bound(&entries, token)?;
             attachable(token, binding)?;
-            !binding.attached
+            (!binding.attached, binding.epoch)
         };
         let control = layerfs_protocol::daemon::UnmountControl { token, discard };
         let released = matches!(
-            self.unmount(control),
+            self.unmount_bound(control, Some(epoch)),
             Ok(Success {
                 reply: Reply::Unmounted(_),
                 ..

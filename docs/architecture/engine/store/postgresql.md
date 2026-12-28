@@ -152,6 +152,13 @@ privilege the role lacks is
 compaction holds one already and never retains the URL.
 `PostgresSelection`'s `Debug` redacts the URL.
 
+The experimental Windows foreground daemon takes its binding, cursor key,
+schema, connection settings and write policy from one private setup record.
+Each process opens the existing Store and prepares its mount statements.
+The [loopback process fixture](../../../../engine/crates/layerfs-service/tests/windows_service/process.rs)
+uses a private database with `synchronous_commit=off`. It checks process
+loss while the database remains online. It makes no power-loss claim.
+
 ## Session
 
 ```text

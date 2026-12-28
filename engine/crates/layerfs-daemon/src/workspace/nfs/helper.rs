@@ -1,14 +1,17 @@
 //! One bounded NFS client helper attempt, including post-KILL observation.
 use layerfs_nfs::Server;
 use layerfs_os::process::Retained;
+#[cfg(unix)]
 use nix::fcntl::{fcntl, FcntlArg, OFlag};
 use std::{
     io::{self, Read},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
+#[cfg(unix)]
+use std::{process::Stdio, time::Instant};
 
 /// How long one helper run may take before it is killed and reported.
 pub const HELPER_WAIT: Duration = Duration::from_secs(60);
@@ -22,8 +25,14 @@ const HIDDEN: &str = "<hidden>";
 /// randomness in hexadecimal. This path is what admits a client. The daemon
 /// gives it to the helpers and writes it to no log, record, receipt or error.
 pub(super) fn export_path() -> io::Result<String> {
-    let mut bytes = [0; 16];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    #[cfg(windows)]
+    let bytes = layerfs_protocol::duplex::fresh_nonce()?;
+    #[cfg(not(windows))]
+    let bytes = {
+        let mut bytes = [0; 16];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        bytes
+    };
     Ok(format!("/{:032x}", u128::from_ne_bytes(bytes)))
 }
 
@@ -135,6 +144,12 @@ impl Helpers {
     pub fn reaped(&self) -> Vec<(u32, String)> {
         self.retained.exits()
     }
+    #[cfg(not(unix))]
+    pub fn run(self: &Arc<Self>, _helper: &Helper, _address: &Address, _directory: &str) -> Ran {
+        Ran::Failed("Unix mount helpers are unavailable".into())
+    }
+
+    #[cfg(unix)]
     pub fn run(self: &Arc<Self>, helper: &Helper, address: &Address, directory: &str) -> Ran {
         self.reap();
         let Some(mut command) = helper.command(address, directory) else {
@@ -260,6 +275,15 @@ pub(super) fn listed(points: &[PathBuf], home: &Path, directory: &Path) -> bool 
 
 /// Mount points at or under `home`, deepest first, from `table` or the host's
 /// mount table (`mount` on macOS, `/proc/self/mountinfo` on Linux).
+#[cfg(not(unix))]
+pub(super) fn mounted_under(_home: &Path, _table: Option<&Path>) -> io::Result<Vec<PathBuf>> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Unix mount table",
+    ))
+}
+
+#[cfg(unix)]
 pub(super) fn mounted_under(home: &Path, table: Option<&Path>) -> io::Result<Vec<PathBuf>> {
     let points: Vec<PathBuf> = if let Some(table) = table {
         let text = match std::fs::read_to_string(table) {

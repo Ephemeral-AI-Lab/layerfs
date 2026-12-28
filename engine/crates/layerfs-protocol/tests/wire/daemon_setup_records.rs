@@ -3,10 +3,20 @@ use layerfs_protocol::provision::daemon_setup::{DaemonLimits, DaemonSetup, IdleE
 use layerfs_protocol::provision::manifest::{ProviderKind, StoreManifest, StoreProfile};
 use layerfs_protocol::{DaemonStore, KernelRoute, StoreAuthority};
 
+// The manifest format also requires a leading slash. A UNC literal
+// satisfies both checks on Windows. These tests never open a Store.
+fn manifest_path() -> String {
+    if cfg!(windows) {
+        "//localhost/fixture/layerfs-store/global/store.sqlite".into()
+    } else {
+        "/layerfs-store/global/store.sqlite".into()
+    }
+}
+
 fn manifest() -> StoreManifest {
     StoreManifest {
         provider: ProviderKind::Sqlite,
-        locator: "/layerfs-store/global/store.sqlite".into(),
+        locator: manifest_path(),
         profile: StoreProfile::Normal,
         binding: vec![7; 32],
         cursor_key: [9; 32],
@@ -37,8 +47,8 @@ fn setup(store: DaemonStore, route: KernelRoute) -> DaemonSetup {
         private_key: [1; 32],
         control_peer: [2; 32],
         route,
-        overlay: "/layerfs-local/overlay/overlay.sqlite".into(),
-        mounts: "/workspaces".into(),
+        overlay: super::host_path("/layerfs-local/overlay/overlay.sqlite"),
+        mounts: super::host_path("/workspaces"),
         command_uid: 501,
         command_gid: 20,
         limits: DaemonLimits {
@@ -61,11 +71,11 @@ fn each_store_and_route_round_trips() {
     for route in [KernelRoute::Fuse, KernelRoute::Nfs] {
         for store in [
             DaemonStore::Sqlite {
-                locator: "/layerfs-store/global/store.sqlite".into(),
+                locator: manifest_path(),
                 install: None,
             },
             DaemonStore::Sqlite {
-                locator: "/layerfs-store/global/store.sqlite".into(),
+                locator: manifest_path(),
                 install: Some(manifest()),
             },
             postgres(),
@@ -91,17 +101,19 @@ fn a_postgresql_setup_never_prints_its_url_or_cursor_key() {
 #[test]
 fn an_install_manifest_must_match_the_locator_and_be_disposable() {
     let mut m = manifest();
-    m.locator = "/other/store.sqlite".into();
+    m.locator = manifest_path().replace("/global/", "/other/");
+    m.check().unwrap();
+    assert_ne!(m.locator, manifest_path());
     for store in [
         DaemonStore::Sqlite {
-            locator: "/layerfs-store/global/store.sqlite".into(),
+            locator: manifest_path(),
             install: Some(m),
         },
         {
             let mut m = manifest();
             m.profile = StoreProfile::Durable;
             DaemonStore::Sqlite {
-                locator: "/layerfs-store/global/store.sqlite".into(),
+                locator: manifest_path(),
                 install: Some(m),
             }
         },
@@ -114,23 +126,30 @@ fn an_install_manifest_must_match_the_locator_and_be_disposable() {
 fn unknown_route_or_store_bytes_and_the_old_magic_are_refused() {
     let value = setup(
         DaemonStore::Sqlite {
-            locator: "/x/store.sqlite".into(),
+            locator: super::host_path("/x/store.sqlite"),
             install: None,
         },
         KernelRoute::Fuse,
     );
     let bytes = value.encode().unwrap();
-    // the route byte sits after the fixed fields: flip it to an unknown value
-    let store_field = bytes
-        .windows(12)
-        .position(|w| w == b"/x/store.sql")
-        .unwrap();
+    // The final byte is the absent install flag. The locator has a
+    // two-byte size preceded by the route and Store discriminants.
+    let path = super::host_path("/x/store.sqlite");
+    let start = bytes.len() - 1 - path.len();
+    assert_eq!(&bytes[start..bytes.len() - 1], path.as_bytes());
+    assert_eq!(&bytes[start - 4..start - 2], &[0, 0]);
     let mut bad_route = bytes.clone();
-    bad_route[store_field - 1] = 9;
+    bad_route[start - 4] = 9;
     assert!(DaemonSetup::decode(&bad_route).is_err());
     let mut bad_kind = bytes.clone();
-    bad_kind[store_field - 1 + 1] = 9;
+    bad_kind[start - 3] = 9;
     assert!(DaemonSetup::decode(&bad_kind).is_err());
+    // Preserve the old length and path corruption cases as well.
+    for index in [start - 1, start] {
+        let mut malformed = bytes.clone();
+        malformed[index] = 9;
+        assert!(DaemonSetup::decode(&malformed).is_err());
+    }
     let mut old = bytes;
     old[4] = 8;
     assert!(DaemonSetup::decode(&old).is_err());
@@ -142,7 +161,7 @@ fn unknown_route_or_store_bytes_and_the_old_magic_are_refused() {
 #[test]
 fn the_idle_exit_section_is_optional_and_checked() {
     let store = || DaemonStore::Sqlite {
-        locator: "/x/store.sqlite".into(),
+        locator: super::host_path("/x/store.sqlite"),
         install: None,
     };
     let plain = setup(store(), KernelRoute::Nfs);
@@ -151,7 +170,7 @@ fn the_idle_exit_section_is_optional_and_checked() {
     let mut idle = plain.clone();
     idle.idle_exit = Some(IdleExit {
         after_ms: 60_000,
-        guard: "/home/u/.layerfs/sandbox/host/lock".into(),
+        guard: super::host_path("/home/u/.layerfs/sandbox/host/lock"),
     });
     let with = idle.encode().unwrap();
     assert!(with.starts_with(&without));
@@ -162,7 +181,7 @@ fn the_idle_exit_section_is_optional_and_checked() {
     for bad in [
         IdleExit {
             after_ms: 0,
-            guard: "/lock".into(),
+            guard: super::host_path("/lock"),
         },
         IdleExit {
             after_ms: 1,

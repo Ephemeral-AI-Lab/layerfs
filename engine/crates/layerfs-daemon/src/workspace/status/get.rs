@@ -44,7 +44,11 @@ impl Service {
                 value.epoch,
                 value.published.clone(),
                 // Copied with the control fields: maintained counters only.
-                (self.kernel.is_some() || self.export.is_some()).then(|| value.kernel.block()),
+                (self.kernel.is_some()
+                    || self.export.is_some()
+                    || (cfg!(windows)
+                        && !matches!(value.kernel, super::super::kernel::Kernel::Unattached)))
+                .then(|| value.kernel.block()),
             )
         };
         let observed = self.job(

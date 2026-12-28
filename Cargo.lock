@@ -946,6 +946,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "layerfs-service"
+version = "2.0.1"
+dependencies = [
+ "layerfs-content",
+ "layerfs-daemon",
+ "layerfs-history",
+ "layerfs-nfs",
+ "layerfs-persistence",
+ "layerfs-protocol",
+ "layerfs-storage",
+ "sha2 0.11.0",
+]
+
+[[package]]
 name = "layerfs-storage"
 version = "2.0.1"
 dependencies = [

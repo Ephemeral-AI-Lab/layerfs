@@ -75,6 +75,28 @@ Workspaces share no connection, file, pager or lock.
 
 ### Database
 
+For the Windows build of the [shared NFS library](../kernel-routes/nfs.md#windows-library-checks),
+[the Overlay manifest](../../../../engine/crates/layerfs-overlay/Cargo.toml)
+selects the existing bundled SQLite through `rusqlite`, as on Linux and macOS.
+On x64 MSVC [the Cargo configuration](../../../../.cargo/config.toml)
+sets `CFLAGS_x86_64_pc_windows_msvc` to `-USQLITE_API` so the compiler uses
+SQLite's default declaration in place of the Unix visibility attribute.
+A caller overriding that variable must include the flag. The remaining
+SQLite options still apply. The Windows daemon experiment creates a new
+MEMORY/OFF/EXCLUSIVE overlay from a template in a private local folder.
+[Startup](../../../../engine/crates/layerfs-overlay/src/backing/startup.rs)
+and the [Windows checks](../../../../engine/crates/layerfs-overlay/src/backing/windows.rs)
+reject redirected ancestors, open a new file exclusively for creation and
+hold the parent and file without delete sharing. The caller supplies local
+storage and controls the folder's ACL. A checked length is a logical byte
+count. Physical block accounting remains unavailable on Windows.
+
+A creation timestamp and a name cannot establish deletion authority.
+After close the [owner](../../../../engine/crates/layerfs-store-service/src/workspace/owner/roster/backing.rs)
+retains the file and reports an unsupported deletion. The owner also leaves
+a failed or unconfirmed startup in caller custody. Use a separate folder
+for each process. See [Windows control](../daemon/control-calls.md#windows-direct-nfs).
+
 | Table | Holds | Source |
 | --- | --- | --- |
 | `fs_inode` | One row per changed inode per generation: kind, mode, mtime, nlink, size, `inherited_cutoff`, `born`, `entries`, `subdirs`, shrink `epoch`/`height`, `referenced`, content `sequence` | [`schema.sql`](../../../../engine/crates/layerfs-overlay/sql/schema.sql) |

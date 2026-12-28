@@ -31,6 +31,7 @@ fn close_phase(detached: bool) -> &'static str {
 impl Service {
     /// Refuses uncommitted changes with their paths unless `discard`.
     pub(crate) fn unmount(&self, control: UnmountControl) -> Result<Success, Failure> {
+        #[cfg(target_os = "linux")]
         let token = control.token;
         // A forced detach the kernel refused `EBUSY` is asked again before
         // the retained custody would answer: its holder may be gone (#538).
@@ -44,6 +45,26 @@ impl Service {
             custody.disarm();
             return outcome;
         }
+        self.unmount_bound(control, None)
+    }
+    /// A refused Attach can release only the binding it inspected. It
+    /// cannot initiate forced teardown or drop a later attachment's edits.
+    pub(in crate::workspace) fn unmount_bound(
+        &self,
+        control: UnmountControl,
+        expected_epoch: Option<u64>,
+    ) -> Result<Success, Failure> {
+        let token = control.token;
+        // A Windows NFS export can start and finish entirely between the
+        // clean check and Close. Require an unchanged binding for ordinary
+        // non-discard unmounts too. An explicit discard is still explicit.
+        #[cfg(windows)]
+        let expected_epoch = if expected_epoch.is_none() && !control.discard {
+            let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+            Some(super::super::registry::bound(&entries, token)?.epoch)
+        } else {
+            expected_epoch
+        };
         if !control.discard {
             // A writeback Commit published and not installed gets its one
             // resolution first, after the drain; a discard drops it with the
@@ -79,7 +100,8 @@ impl Service {
             // the mount holds its only record.
             self.refuse_unreported(token)?;
         }
-        let (workspace, departure, prior) = self.admit_unmount(token, control.discard)?;
+        let (workspace, departure, prior) =
+            self.admit_unmount(token, control.discard, expected_epoch)?;
         let mut custody = CustodyGuard::arm(self, token);
         enum Guarded<'a> {
             Unattached,
@@ -137,6 +159,7 @@ impl Service {
         &self,
         token: WorkspaceToken,
         discard: bool,
+        expected_epoch: Option<u64>,
     ) -> Result<(Arc<BoundWorkspace>, Departure, Activity), Failure> {
         let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
         let value = bound_mut(&mut entries, token)?;
@@ -147,6 +170,18 @@ impl Service {
         #[cfg(target_os = "linux")]
         if let Kernel::Retained(kept) = &value.kernel {
             return Err(Failure::Retained(Box::new(kept.custody(token))));
+        }
+        if let Some(epoch) = expected_epoch {
+            // A Windows export can finish and become Unattached again in
+            // between. Check the generation and attachment history under
+            // the same registry lock that enters Closing.
+            super::super::registry::attachable(token, value)?;
+            if epoch == u64::MAX || value.epoch != epoch || (discard && value.attached) {
+                return Err(Failure::Rejected(
+                    layerfs_protocol::daemon::ControlCode::Busy,
+                    "Workspace changed before Close",
+                ));
+            }
         }
         let published = value.activity == Activity::LocalFailure && value.published.is_some();
         if !(discard && value.writeback && published) {

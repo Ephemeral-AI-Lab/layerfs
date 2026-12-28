@@ -23,7 +23,7 @@ use std::sync::Arc;
 /// The daemon's user inside its Sandbox (the runtime's `User` is `0:0`). A
 /// daemon opens only a Store file and directory it owns, so an installer
 /// must run as this user too.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 const DAEMON_UID: u32 = 0;
 
 /// The destination and its exclusive temporary name.
@@ -155,6 +155,7 @@ pub enum Made {
 /// directory, shared by an install and `store.create` (`make_empty`): a
 /// `mkdir` that fails — `AlreadyExists`, when another caller made the
 /// directory first, included — claims nothing.
+#[cfg(unix)]
 pub fn make_private_directory(directory: &Path) -> io::Result<Made> {
     use std::os::unix::fs::DirBuilderExt;
     if directory.exists() {
@@ -162,6 +163,20 @@ pub fn make_private_directory(directory: &Path) -> io::Result<Made> {
     }
     fs::DirBuilder::new().mode(0o700).create(directory)?;
     Ok(Made::ThisCall)
+}
+
+/// A non-Unix caller cannot make a 0700 Store directory or claim an existing one.
+#[cfg(not(unix))]
+pub fn make_private_directory(_directory: &Path) -> io::Result<Made> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "SQLite Store directory",
+    ))
+}
+
+#[cfg(not(unix))]
+fn installer_user() -> Result<(), String> {
+    Err("Unsupported: SQLite Store install".to_owned())
 }
 
 /// Makes the Store's directory owner-only (`0700`, created as such when it is
@@ -256,7 +271,7 @@ fn installer_user() -> Result<(), String> {
     Ok(())
 }
 /// Refuses an installer that is not the daemons' user.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn installer_user() -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
     // the owner of /proc/self is this process's effective user

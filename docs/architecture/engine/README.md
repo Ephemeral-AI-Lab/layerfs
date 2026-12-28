@@ -13,6 +13,9 @@ call table.
 ## Picture
 
 ```text
+                    layerfs-service (Windows)
+                                |
+                                v
                            +--------+
             +--------------| Daemon |----------------+
             |              +--------+                |
@@ -36,6 +39,10 @@ call table.
              core: objects, files, physical storage, history
 ```
 
+The Windows executable `layerfs-service` links the daemon library into its
+own process. All other nodes represent libraries. The following description
+covers dependencies between those library crates.
+
 Arrows follow the `[dependencies]` of each crate's `Cargo.toml` (test-only
 dependencies left out). Store calls also reach the Overlay for the Workspace
 roster. Commit spans two crates: construction in `layerfs-vfs`,
@@ -54,7 +61,7 @@ crate except `layerfs-project`.
 | [Commit](commit/README.md) | `layerfs-vfs` `construction/`, `layerfs-store-service` `store/` | Capturing a Workspace's published frontier, constructing and publishing a Commit, merging with a moved head, and installing the new base. | [Construction](commit/construction.md) |
 | [Kernel routes](kernel-routes/README.md) | `layerfs-vfs` `ports/`, `layerfs-fuse`, `layerfs-nfs` | How the kernel reaches a Workspace: route-neutral mount ports, then FUSE or a loopback NFSv3 export, and the coherence both keep. | [FUSE](kernel-routes/fuse.md), [NFS](kernel-routes/nfs.md) |
 | [Bridge](bridge/README.md) | `layerfs-protocol`, `layerfs-os` | The wire contract between a controller and a Workspace daemon: the authenticated channel, every record, daemon setup and Store install records. The one home of the wire; control and API pages link here. | — |
-| [Daemon](daemon/README.md) | `layerfs-daemon` | The Workspace daemon process: startup, the operator methods, control calls, Workspace lifetime and forced teardown. | [Control calls](daemon/control-calls.md) |
+| [Daemon](daemon/README.md) | `layerfs-daemon`, `layerfs-service` | The Workspace daemon, its Unix and Windows entries, the operator methods, control calls, Workspace lifetime and forced teardown. | [Control calls](daemon/control-calls.md) |
 
 ## Rules for this layer
 

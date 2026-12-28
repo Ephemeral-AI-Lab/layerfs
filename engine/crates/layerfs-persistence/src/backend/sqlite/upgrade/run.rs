@@ -45,7 +45,7 @@ fn recorded_variant(path: &Path, user_version: i64) -> Option<String> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
     let connection = match super::format::wal_committed(path).ok()? {
         false => {
-            let uri = crate::backend::sqlite::compact::verify::immutable_uri(path);
+            let uri = crate::backend::sqlite::compact::verify::immutable_uri(path).ok()?;
             Connection::open_with_flags(uri, flags).ok()?
         }
         true => Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?,

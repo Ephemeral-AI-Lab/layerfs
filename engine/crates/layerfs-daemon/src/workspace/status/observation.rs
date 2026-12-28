@@ -93,6 +93,8 @@ impl Service {
 
 pub(crate) fn request_token(request: &Request) -> Option<WorkspaceToken> {
     match request {
+        #[cfg(windows)]
+        Request::WindowsNfs(control) => Some(control.token),
         Request::Commit(control) => Some(control.token),
         Request::Unmount(control) => Some(control.token),
         Request::Status(token)
@@ -112,6 +114,8 @@ pub(crate) fn reply_token(reply: &Reply) -> Option<WorkspaceToken> {
         | Reply::Drained(token)
         | Reply::Cleanup { token, .. } => Some(*token),
         Reply::Status(value) | Reply::Located(value) => Some(value.token),
+        #[cfg(windows)]
+        Reply::WindowsNfs(value) => Some(value.token),
         Reply::Ready(value) => Some(value.token),
         Reply::Retained(value) => Some(value.token),
         Reply::ForceUnmounted(value) => Some(value.token),

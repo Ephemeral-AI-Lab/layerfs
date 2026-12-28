@@ -186,6 +186,11 @@ power-loss guarantee is claimed
 ([`postgresql_options.rs`](../../../../engine/crates/layerfs-persistence/src/config/postgresql_options.rs)).
 A PostgreSQL Store has no profile; its write setting is `synchronous_commit`.
 
+The experimental [Windows foreground daemon](../daemon/README.md#windows-foreground-startup)
+uses an existing [PostgreSQL Store](postgresql.md#authority-and-access).
+The Workspace overlay is separate. Windows SQLite Store installation,
+compaction and host project import remain unsupported.
+
 ## Limits and failures
 
 | Limit or failure | Value or error | Source |

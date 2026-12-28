@@ -404,6 +404,7 @@ ENGINE_CRATES = {
     "layerfs-os",
     "layerfs-vfs",
     "layerfs-daemon",
+    "layerfs-service",
     "layerfs-fuse",
     "layerfs-overlay",
     "layerfs-persistence",
