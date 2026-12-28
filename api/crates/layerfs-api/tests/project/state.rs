@@ -75,7 +75,7 @@ fn project_record(home: &Path, store: &str, name: &str, fields: Vec<(&str, SdkVa
 
 /// A recorded operation `call` at `phase`, owned by process `pid` (0 is no
 /// process; 1 is one that lives and is not this one).
-fn op(call: &str, phase: &str, pid: i64, uncertain: bool) -> SdkValue {
+pub(super) fn op(call: &str, phase: &str, pid: i64, uncertain: bool) -> SdkValue {
     SdkValue::map([
         ("id", t("op-0000000000000001")),
         ("name", t(call)),
@@ -234,7 +234,7 @@ fn a_recorded_init_or_delete_makes_the_project_busy_or_broken() {
         &home,
         "shop",
         "stopped",
-        vec![("op", op("project.init", "install", 0, false))],
+        vec![("op", op("project.init", "check", 0, false))],
     );
     // a gone owner's certain delete holds nothing: the Store's block shows
     project_record(
@@ -261,21 +261,38 @@ fn a_recorded_init_or_delete_makes_the_project_busy_or_broken() {
             ("started_at", t("1970-01-01T00:00:01Z")),
         ]))
     );
-    for name in ["lost", "stopped"] {
+    // A delete may be resumed. A missing machine cannot tell us
+    // whether the interrupted Init has already published a project.
+    let resume = t("layerfs project delete shop/lost");
+    for (name, fix) in [("lost", Some(&resume)), ("stopped", None)] {
         let broken = state(name);
         assert_eq!(broken.get_text("state"), Some("broken"), "{broken:?}");
         assert_eq!(broken.get_text("reason"), Some("unresolved"));
-        let fix = format!("layerfs project delete shop/{name}");
-        assert_eq!(broken.get_text("fix"), Some(fix.as_str()));
+        assert_eq!(broken.get("fix"), fix, "{broken:?}");
     }
     assert_eq!(state("stale").get_text("state"), Some("blocked"));
 
     // the listing says the same, row by row
     let list = ok(&home, "project.list", &[]);
-    let words: Vec<_> = (items(&list).iter())
+    let rows = items(&list);
+    let words: Vec<_> = rows
+        .iter()
         .map(|row| row.get_text("state").unwrap_or("ready").to_owned())
         .collect();
     assert_eq!(words, ["busy", "broken", "blocked", "broken"], "{list:?}");
+    assert_eq!(rows[1].get("fix"), Some(&resume));
+    assert_eq!(rows[3].get_text("project"), Some("shop/stopped"));
+    assert_eq!(rows[3].get("fix"), None);
+    project_record(
+        &home,
+        "shop",
+        "stopped",
+        vec![("op", op("project.init", "install", 0, false))],
+    );
+    let stopped = state("stopped");
+    assert_eq!(stopped.get_text("state"), Some("broken"));
+    assert_eq!(stopped.get_text("reason"), Some("unresolved"));
+    assert_eq!(stopped.get("fix"), None);
     std::fs::remove_dir_all(home).unwrap();
 }
 
@@ -306,6 +323,8 @@ fn a_delete_is_refused_busy_while_another_live_process_holds_the_project() {
 #[cfg(target_os = "linux")]
 mod with_a_store {
     use super::*;
+    use layerfs_store::data::project::delete::run::{Intent, IntentState};
+    use layerfs_store::data::project::record::project::ProjectRecord;
 
     fn shop_with_api(tag: &str) -> (PathBuf, PathBuf, String) {
         let home = private_home(tag);
@@ -493,26 +512,47 @@ pre-release",
         assert!(!paths::project_dir(&home, "shop", "ghost").exists());
 
         // a delete's intent left behind on a project the Store still lists
-        let intent = paths::store_dir(&home, "shop")
-            .join("delete")
-            .join("api.json");
-        std::fs::create_dir_all(intent.parent().unwrap()).unwrap();
-        std::fs::write(&intent, "{}").unwrap();
+        let api = ProjectRecord::read(&home, "shop", "api").unwrap().unwrap();
+        let pending = Intent {
+            store: "shop".to_owned(),
+            project: "api".to_owned(),
+            stack: api.stack_id().unwrap(),
+            deleted_ms: 77,
+            attempt_ms: 1,
+            state: IntentState::Pending,
+            op: Some([0x3c; 16]),
+        };
+        Intent::write(&home, &pending).unwrap();
         let broken = ok(&home, "project.get", &[("project", t("shop/api"))]);
         assert_eq!(broken.get_text("state"), Some("broken"), "{broken:?}");
         assert_eq!(broken.get_text("reason"), Some("unresolved"));
-        std::fs::remove_file(&intent).unwrap();
-
-        // an Init that stopped part-way and never reached the Store: listed
-        // broken, and `project delete` removes its entry
-        project_record(
-            &home,
-            "shop",
-            "half",
-            vec![("op", op("project.init", "install", 0, true))],
+        assert_eq!(
+            broken.get_text("fix"),
+            Some("layerfs project delete shop/api")
         );
-        let half = ok(&home, "project.get", &[("project", t("shop/half"))]);
-        assert_eq!(half.get_text("reason"), Some("unresolved"), "{half:?}");
+        Intent::unlink(&home, "shop", "api").unwrap();
+
+        // The phase can be stale by the time we see an empty listing.
+        // A worker could still publish after the caller has exited.
+        for (phase, uncertain) in [("check", false), ("send", false), ("install", true)] {
+            project_record(
+                &home,
+                "shop",
+                "half",
+                vec![("op", op("project.init", phase, 0, uncertain))],
+            );
+            let half = ok(&home, "project.get", &[("project", t("shop/half"))]);
+            let rows = items(&ok(&home, "project.list", &[]));
+            let listed = rows
+                .iter()
+                .find(|row| row.get_text("project") == Some("shop/half"))
+                .unwrap();
+            for row in [&half, listed] {
+                assert_eq!(row.get_text("reason"), Some("unresolved"), "{row:?}");
+                assert_eq!(row.get("fix"), None, "{phase}: {row:?}");
+            }
+        }
+        // An explicit delete can still clear this particular entry.
         let deleted = ok(&home, "project.delete", &[("project", t("shop/half"))]);
         assert_eq!(deleted, SdkValue::map([("ok", SdkValue::Bool(true))]));
         assert!(!paths::project_dir(&home, "shop", "half").exists());
@@ -605,29 +645,122 @@ pre-release",
         std::fs::remove_dir_all(home).unwrap();
         std::fs::remove_dir_all(folder).unwrap();
     }
-    #[test]
-    fn a_project_whose_manifests_are_gone_is_broken_and_create_names_its_delete() {
-        let (home, folder, _) = shop_with_api("manifests");
-        // what an intermediate build left: the entry, but no manifest pair
-        let record = layerfs_store::data::project::record::project::ProjectRecord::read(
-            &home, "shop", "api",
-        )
-        .unwrap()
-        .expect("a record");
-        record
-            .without("manifest")
-            .without("installed")
-            .write(&home)
-            .unwrap();
 
+    fn assert_no_delete(home: &Path, commit: Option<&str>, reason: &str) {
+        let got = ok(home, "project.get", &[("project", t("shop/api"))]);
+        let short = items(&ok(home, "project.list", &[]));
+        let detail = items(&ok(
+            home,
+            "project.list",
+            &[
+                ("detail", SdkValue::Bool(true)),
+                ("with", SdkValue::List(vec![t("stats")])),
+            ],
+        ));
+        assert_eq!(short.len(), 1);
+        assert_eq!(detail.len(), 1);
+        for row in [&got, &short[0], &detail[0]] {
+            assert_eq!(row.get_text("state"), Some("broken"), "{row:?}");
+            assert_eq!(row.get_text("reason"), Some(reason), "{row:?}");
+        }
+        assert_eq!(got.get("fix"), None, "{got:?}");
+        assert_eq!(short[0].get("fix"), None, "{short:?}");
+        assert_eq!(detail[0].get("fix"), Some(&SdkValue::Null), "{detail:?}");
+        assert_eq!(got.get_text("commit"), commit);
+        assert_eq!(detail[0].get("commit"), Some(&SdkValue::opt_text(commit)));
+        if commit.is_none() {
+            assert_eq!(detail[0].get("size"), Some(&SdkValue::Null));
+        }
+    }
+
+    #[test]
+    fn an_unreadable_store_cannot_confirm_an_init_left_only_a_home_entry() {
+        let (home, folder, commit) = shop_with_api("unread-init");
+        project_record(
+            &home,
+            "shop",
+            "api",
+            vec![("op", op("project.init", "check", 0, false))],
+        );
+        layerfs_api::close_idle(std::time::Duration::ZERO);
+        let path = paths::store_file(&home, "shop");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let version: i64 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        db.pragma_update(None, "user_version", 36).unwrap();
+        drop(db);
+        assert_no_delete(&home, None, "unresolved");
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .pragma_update(None, "user_version", version)
+            .unwrap();
+        assert_no_delete(&home, Some(&commit), "unresolved");
+        layerfs_api::close_idle(std::time::Duration::ZERO);
+        std::fs::remove_dir_all(home).unwrap();
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_live_or_stopped_init_does_not_suggest_deleting_a_committed_project() {
+        let (home, folder, commit) = shop_with_api("init-kept");
+        // A live Init takes precedence over the listing.
+        let mine = i64::from(std::process::id());
+        project_record(
+            &home,
+            "shop",
+            "api",
+            vec![("op", op("project.init", "install", mine, false))],
+        );
         let got = ok(&home, "project.get", &[("project", t("shop/api"))]);
-        assert_eq!(got.get_text("state"), Some("broken"), "{got:?}");
-        assert_eq!(got.get_text("reason"), Some("failed"));
-        assert_eq!(got.get_text("fix"), Some("layerfs project delete shop/api"));
-        let list = ok(&home, "project.list", &[]);
-        let row = &items(&list)[0];
-        assert_eq!(row.get_text("state"), Some("broken"), "{row:?}");
-        assert_eq!(row.get_text("reason"), Some("failed"));
+        let short = items(&ok(&home, "project.list", &[]));
+        for row in [&got, &short[0]] {
+            assert_eq!(row.get_text("state"), Some("busy"), "{row:?}");
+            assert_eq!(row.get("op").unwrap().get_text("name"), Some("init"));
+            assert_eq!(row.get("fix"), None, "{row:?}");
+        }
+
+        // A refused Init left its claim over a project the Store already held.
+        project_record(
+            &home,
+            "shop",
+            "api",
+            vec![("op", op("project.init", "install", 0, true))],
+        );
+        assert_no_delete(&home, Some(&commit), "unresolved");
+
+        let old = layerfs_history::LayerStackId::from_authority([0xab; 16]);
+        // A stale Stack ID hides the replacement's head and size.
+        // A fresh local delete would resolve the replacement by name.
+        project_record(
+            &home,
+            "shop",
+            "api",
+            vec![
+                ("op", op("project.init", "check", 0, true)),
+                ("stack", t(&layerfs_protocol::sdk::hex(&old.to_bytes()))),
+            ],
+        );
+        assert_no_delete(&home, None, "unresolved");
+        layerfs_api::close_idle(std::time::Duration::ZERO);
+        std::fs::remove_dir_all(home).unwrap();
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn missing_manifests_do_not_suggest_deleting_a_committed_project() {
+        let (home, folder, commit) = shop_with_api("manifests");
+        let record = ProjectRecord::read(&home, "shop", "api")
+            .unwrap()
+            .expect("a record");
+        for damaged in [
+            record.clone().without("manifest"),
+            record.clone().without("installed"),
+            record.without("manifest").without("installed"),
+        ] {
+            damaged.write(&home).unwrap();
+            assert_no_delete(&home, Some(&commit), "failed");
+        }
 
         let report = ok(
             &home,
@@ -635,8 +768,8 @@ pre-release",
             &[("project", t("shop/api")), ("detail", SdkValue::Bool(true))],
         );
         // the doctor's finding is `project.manifest`, with no remedy: no
-        // call restores a manifest (Ephemeral-AI-Lab/layerfs#749), and the
-        // delete `project get` names would remove the project, so the
+        // call restores a manifest (Ephemeral-AI-Lab/layerfs#749), and
+        // deleting the record would remove the project, so the
         // doctor names it only in its reason (layerfs-project#227 D6)
         assert_eq!(report.get_text("status"), Some("error"), "{report:?}");
         assert_eq!(
@@ -653,10 +786,6 @@ pre-release",
         let why = report.get_text("no_fix_reason").unwrap_or_default();
         assert!(why.contains("project delete"), "{report:?}");
 
-        // the read `sandbox.create` makes of the same entry (its
-        // `lifecycle::installed`) is `Failed` with that delete, and
-        // create keeps the fix instead of naming the machine doctor: the
-        // store test `restored_records.rs` holds that read's own case
         layerfs_api::close_idle(std::time::Duration::ZERO);
         std::fs::remove_dir_all(home).unwrap();
         std::fs::remove_dir_all(folder).unwrap();

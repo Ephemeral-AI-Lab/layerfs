@@ -357,6 +357,10 @@ fn worker_sqlite_skips_precreate_on_failure_and_settles_missing_main() {
 fn worker_settle_refuses_busy_while_the_init_holds_its_copy() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let home = home_with_box("wk-held-home", &listener);
+    // Status calls consult the worker only for a running machine.
+    let machine = paths::machine_record(&home, "box");
+    let record = home::read_record(&machine).unwrap().unwrap();
+    write_record(&machine, &home::with_field(record, "state", t("running"))).unwrap();
     let root = tempdir("wk-held-root");
     serve(listener, &root);
 
@@ -371,7 +375,6 @@ fn worker_settle_refuses_busy_while_the_init_holds_its_copy() {
 
     let worker_store = StoreRecord::of(&home, "shop").unwrap();
     let worker_open = OpenArgs::in_root(&root, "shop", Some(worker_store.to_record().clone()));
-    let _ = create_stack_without_main(&worker_open, "held", empty_root, [4u8; 16]);
     let src = tempdir("wk-held-src");
     std::fs::write(src.join("h.txt"), b"h\n").unwrap();
     let copy_id = "1112131415161718191a1b1c1d1e1f20";
@@ -393,6 +396,30 @@ fn worker_settle_refuses_busy_while_the_init_holds_its_copy() {
     let hold = layerfs_store::data::project::init::staged::hold(&staged_dir)
         .unwrap()
         .expect("the copy is free before the test holds it");
+    // The caller is gone and the Store does not list the Stack yet.
+    // The worker can still publish it after either read.
+    let get = ok_pairs(&home, "project.get", &[("project", t("shop/held"))]);
+    let list = ok_pairs(&home, "project.list", &[]);
+    let Some(SdkValue::List(rows)) = list.get("items") else {
+        panic!("{list:?}")
+    };
+    // The ready seed proves the list came from the worker.
+    assert!(
+        rows.iter()
+            .any(|r| r.get_text("project") == Some("shop/seed") && r.get("state").is_none()),
+        "{rows:?}"
+    );
+    let held = rows
+        .iter()
+        .find(|r| r.get_text("project") == Some("shop/held"))
+        .unwrap();
+    for row in [&get, held] {
+        assert_eq!(row.get_text("state"), Some("broken"));
+        assert_eq!(row.get_text("reason"), Some("unresolved"));
+        assert_eq!(row.get("fix"), None, "{row:?}");
+    }
+    assert!(staged_dir.is_dir());
+    let _ = create_stack_without_main(&worker_open, "held", empty_root, [4u8; 16]);
     let busy = call_pairs(
         &home,
         "branch.fork",

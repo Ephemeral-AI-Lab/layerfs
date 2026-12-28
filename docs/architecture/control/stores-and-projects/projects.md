@@ -14,22 +14,41 @@ A project is always `<store>/<project>`. Its record is
 `store/<store>/project/<project>/record.json`: name, creation time, a
 PostgreSQL project's LayerStack and a sqlite project's manifest
 ([`project.rs`](../../../../control/crates/layerfs-store/src/data/project/record/project.rs)).
-`project.list` and `get` read these records, by Store then name
-([`run.rs`](../../../../control/crates/layerfs-store/src/data/project/init/run.rs)).
+[`project.list`](../../../../control/crates/layerfs-store/src/data/project/status/list.rs)
+and [`project.get`](../../../../control/crates/layerfs-store/src/data/project/status/get.rs)
+match these records against the Store's list.
 Canonical construction is the engine's
 [Project Init](../../engine/project-init/README.md); this page is where it
 runs and how the folder gets there.
 
-## Completeness (`record.rs`)
+## Completeness and recovery
 
 A local sqlite project's record is usable only when its `manifest` decodes,
 and `ready` only when its `installed` manifest is present and decodes
-(`ProjectRecord::complete` and `ready`). `project.get`/`project.list`, the
-home tree and `project doctor`'s `project.record` take that one decision: a
-record that exists but cannot be used is `broken` `failed`, fixed by
-`layerfs project delete <store>/<project>`, which retires it in its Store. A PostgreSQL
-record (its `stack` is the identity) and a sqlite record placed on a worker
-are exempt: the worker writes and reads that record on its machine.
+(`ProjectRecord::complete` and `ready`). A failed manifest check names
+the field and the error. It cannot establish that the project is gone.
+`project.get` and `project.list` report an unusable local manifest as
+`broken` with reason `failed` and no delete suggestion. `project doctor`
+reports the same problem under `project.manifest`. The first mount
+can rebuild an incomplete record from the local Store. If repair cannot
+match the recorded Stack, the original manifest error carries no delete
+suggestion either.
+
+[Project matching](../../../../control/crates/layerfs-store/src/data/project/status/live.rs)
+uses the recorded Stack ID when available, otherwise the name. A
+different Stack under the same name cannot supply the record's Commit
+or size. A fresh local delete can retire that Stack by name.
+
+[Project state](../../../../control/crates/layerfs-store/src/data/project/status/state.rs)
+gives a running or unresolved operation precedence over the Store's
+block. An interrupted Init never suggests deletion. Its recorded phase
+can be stale by the time the Store answers, and a worker can publish
+after the caller exits. A later write can settle the Init against the
+Store. A pending delete keeps its own recovery command.
+
+A PostgreSQL record (its `stack` is the identity) and a sqlite record
+placed on a worker are exempt from the local manifest check. The worker
+writes and reads its record on its machine.
 
 ## Leftover entries (`project delete`)
 
@@ -70,7 +89,7 @@ lock, is never taken for one; a symlink, a file and an entry on record
 | Time limit | default 1 hour (`timeout` in ms) | same, `INIT_TIMEOUT_MS` |
 | Progress | `{phase, done, total}`: `check`, `send` (bytes, worker route only), `install`, `record` | same |
 | Lease | this process holds the Store's lease for the whole Init, on every route | same |
-| Lost answer | `Unknown`; the home gains no record (`project list` does not show it; the Store may hold it) | same |
+| Lost answer | `Unknown` during `send` records the staged copy for cleanup and releases the entry. During `install` the entry keeps the uncertain Init until a write or maintenance call settles it | same |
 | Stop on the worker route | read after the send and again before the Init request is sent: `Stopped { phase: send \| install, committed: false }`, the sent copy is discarded (recorded `init_staged` if the discard is not certain) and the home entry goes. A copy neither discarded nor recorded (or an entry that cannot be removed) still answers `Stopped`, with that failure beside it (`; settling its entry failed too: …`, `detail.settle { code, message }`), and keeps the entry, its `op` uncertain and no longer this process's, for another process's call to settle (`stopped_with`, the mark by `settle_init`; when even the mark cannot be written, the `op` stays this process's until it ends; layerfs-project#373 B7, review 1). An Init already sent is never cancelled: it runs to its answer | [`run.rs`](../../../../control/crates/layerfs-store/src/data/project/init/run.rs) |
 | PostgreSQL | the schema's URL is the call's and never stored | [`postgresql.rs`](../../../../control/crates/layerfs-store/src/data/project/init/postgresql.rs) |
 

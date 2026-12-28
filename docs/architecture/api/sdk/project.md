@@ -47,16 +47,25 @@ Windows device name, checked before dispatch
 (`out of scope: project.<call>`,
 [`guard/scope.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/scope.rs)).
 
-**A project's state** ([`status/state.rs`](../../../../control/crates/layerfs-store/src/data/project/status/state.rs))
-comes from the records, with no probe: `busy` while an Init or a delete of
-it runs (`op { name, phase, started_at }`, `name` `init` or `delete`);
-`blocked` when its Store, or that Store's machine, is not ready or the Store
-cannot be read (`blocked_by { store | machine, reason }`); `broken` with
-`reason: unresolved` for a delete or an Init that stopped part-way, with
-`fix: layerfs project delete <project>`; else `ready`. A project is never
-`stopped` or `unknown`. A project on record that its Store does not list is
-hidden from `list` and `NotFound` to `get` (`project doctor` reports it as a
-notice). An export is a read and records no `op`.
+**A project's state** comes from [the project record and the Store's list](../../../../control/crates/layerfs-store/src/data/project/status/state.rs).
+A running Init or delete takes precedence and reports `busy` with
+`op { name, phase, started_at }` (`name` is `init` or `delete`). An interrupted
+Init or an uncertain delete reports `broken` with `reason: unresolved`.
+Otherwise, a Store that is unavailable or cannot be read blocks its
+projects (`blocked_by { store | machine, reason }`). An unusable local
+manifest gives `broken` with `reason: failed`. A project is never
+`stopped` or `unknown`.
+
+An interrupted Init or an unusable manifest carries no delete suggestion.
+An Init can advance between reading its record and listing the Store.
+A worker can still publish after the caller exits. If another Stack now
+owns the name, its Commit and size stay hidden. An unresolved delete
+still names the command to finish it.
+
+Without a pending operation, a project missing from the Store's list
+is hidden from `list` and `NotFound` to `get` (`project doctor` reports it
+as a notice). A usable project with no pending operation is `ready`.
+An export is a read and records no `op`.
 
 ### project.init
 
@@ -119,7 +128,7 @@ or removes it against Store truth (without changing any behavior on reads)
 | `Unsupported` | the kernel guard refuses the Store's directory | [`kernel_guard.rs`](../../../../engine/crates/layerfs-store-service/src/store/kernel_guard.rs) |
 | `Failed` | a file or folder of the source could not be read: the message is its path and the reason, and no project is left; or the deadline passed, or another engine failure | [`init/sqlite.rs`](../../../../control/crates/layerfs-store/src/data/project/init/sqlite.rs) |
 | `Stopped` | stopped by the caller before `install` commits (`detail { phase, committed: false, where }`, where `where` is the Store's machine for sqlite, `null` for PostgreSQL) | |
-| `Unknown` | worker route: a stage or the answer was lost; the entry stays `broken` `unresolved` until `project delete` | [`guest/client.rs`](../../../../control/crates/layerfs-machine/src/route/guest/client.rs) |
+| `Unknown` | worker route with a lost reply during `send` or `install`. A lost `send` leaves a staged copy for cleanup. A lost `install` leaves the Init `broken` `unresolved` until a write or maintenance call settles it against the Store | [`guest/client.rs`](../../../../control/crates/layerfs-machine/src/route/guest/client.rs) |
 
 Run on macOS (`macos-host`) with a debug build:
 
@@ -159,9 +168,10 @@ Pages by Store, then name; the `next_cursor` carries the `--store` filter
 only, and one given with another filter, or to another call, is
 `InvalidInput`. A row's short form is `{ project }` with its `state` and
 companion when not `ready`; its long form adds `store`, `engine`, `machine`,
-`commit` (main's head, null for a project whose Store was not read) and
-`created_at`. A Store whose records say it is not ready is not asked: its
-recorded projects are listed `blocked`. `--with stats` adds `size` to each
+`commit` (main's head, null without a matching head) and `created_at`.
+A Store whose records say it is not ready is not asked. Its projects
+are `blocked` unless their own operation takes precedence.
+`--with stats` adds `size` to each
 row: the length main's head publication records, one record per project and
 no tree walk; it is left out for a blocked project
 ([`status/listing.rs`](../../../../control/crates/layerfs-store/src/data/project/status/listing.rs)).
@@ -192,9 +202,9 @@ Node    await layerfs.project.get(project)
 | long | `store, state, commit, op, blocked_by, reason, fix, project, engine, machine, created_at` |
 | call | writes one call-log line; MCP `admin` |
 
-One project's record and state; `commit` is main's head. A project whose
-Store cannot be opened answers `blocked`, not a refusal. It takes no
-`--with`.
+One project's record and state, with main's head as `commit` when available.
+If the Store cannot be opened, a project's own operation still takes
+precedence. Other projects answer `blocked`. The call takes no `--with`.
 
 ```console
 $ layerfs project get shop/api
@@ -412,8 +422,9 @@ listings and name resolution. The Store marker is the commit point: when the
 home entry cannot be removed, the call still succeeds with
 `home_entry_kept: true` and keeps its intent
 (`store/<store>/delete/<project>.json`), so running it again finishes the
-entry. Running it again also clears a `broken` `unresolved` project,
-including the entry of an Init that never reached the Store
+entry. For an Init that never reached the Store, deletion clears just
+the leftover entry. If the Store holds the project, deletion can retire
+it even when its home entry says `broken`
 ([`delete/run.rs`](../../../../control/crates/layerfs-store/src/data/project/delete/run.rs)).
 The long form is `ok, home_entry_kept, outcome ("deleted"), deleted_at`.
 A real folder under `store/<store>/project/` with no record, when the Store

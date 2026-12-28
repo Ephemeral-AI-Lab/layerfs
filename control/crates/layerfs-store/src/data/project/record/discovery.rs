@@ -3,7 +3,8 @@
 //! names, a project's folder and record, the turn calls take on one folder,
 //! and the record file format (moved from `sandbox/files.rs`,
 //! layerfs-project#105).
-use layerfs_home::reply::outcome::{failed, refused, shell_word, with_fix};
+use super::project::manifest_field;
+use layerfs_home::reply::outcome::{failed, refused};
 use layerfs_persistence::{SealedStore, SqlitePersistenceProfile};
 use layerfs_protocol::daemon::Reply;
 use layerfs_protocol::provision::manifest::StoreManifest;
@@ -309,44 +310,12 @@ pub fn project_of(
 
 /// The project whose entry is `path` and whose record is `value`.
 fn decoded(path: &Path, value: &SdkValue) -> Result<Project> {
-    let fix = format!(
-        "layerfs project delete {store}/{name}",
-        store = shell_word(
-            path.parent()
-                .and_then(Path::parent)
-                .and_then(Path::file_name)
-                .and_then(|name| name.to_str())
-                .unwrap_or("")
-        ),
-        name = shell_word(
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("")
-        )
-    );
-    let decode = |field| match value.get(field) {
-        Some(SdkValue::Bytes(bytes)) => StoreManifest::decode(bytes).map_err(|error| {
-            with_fix(
-                failed(format!(
-                    "the project record's `{field}` does not decode: {error}"
-                )),
-                fix.clone(),
-            )
-        }),
-        _ => Err(with_fix(
-            refused("Failed", "no complete project manifest"),
-            fix.clone(),
-        )),
-    };
-    let manifest = decode("manifest")?;
+    let manifest = manifest_field(value, "manifest")?
+        .ok_or_else(|| refused("Failed", "no complete project manifest"))?;
     if manifest.profile != layerfs_protocol::provision::manifest::StoreProfile::Normal {
         return Err(refused("InvalidInput", "Normal required"));
     }
-    let installed = if matches!(value.get("installed"), Some(SdkValue::Bytes(_))) {
-        Some(decode("installed")?)
-    } else {
-        None
-    };
+    let installed = manifest_field(value, "installed")?;
     Ok(Project {
         store: SealedStore {
             path: path.join("sealed.sqlite"),

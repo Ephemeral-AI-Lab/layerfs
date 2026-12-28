@@ -83,6 +83,24 @@ fn the_store_open_repairs_an_incomplete_sqlite_project_record() {
         reach_hint: None,
         others: Vec::new(),
     };
+    // A different Stack under this name prevents repair. Even when the
+    // original refusal reaches the caller it must not suggest deletion.
+    let incomplete = ProjectRecord::read(&home, "shop", "api").unwrap().unwrap();
+    let old = layerfs_history::LayerStackId::from_authority([0xab; 16]);
+    incomplete
+        .clone()
+        .with(
+            "stack",
+            SdkValue::text(layerfs_protocol::sdk::hex(&old.to_bytes())),
+        )
+        .write(&home)
+        .unwrap();
+    let refused = serve::opened(&host).err().expect("Stack mismatch");
+    assert_eq!(refused.code, "Failed");
+    assert_eq!(refused.message, "no complete project manifest");
+    assert_eq!(refused.detail.get("fix"), None);
+    incomplete.write(&home).unwrap();
+
     // the repair happens in the open, before any launch
     let opened = serve::opened(&host).expect("Store open repairs the project record");
     assert!(matches!(opened, serve::OpenedStore::File(_)));

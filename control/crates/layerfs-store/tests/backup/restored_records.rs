@@ -272,17 +272,13 @@ fn a_project_without_a_main_branch_keeps_the_listing_record() {
         .expect("the record")
         .expect("a record");
     assert!(record.to_record().get("manifest").is_none());
-    // the read a Sandbox makes refuses it as a project that exists but
-    // cannot be used: `Failed` with the delete that clears its entry (c7)
+    // A missing manifest cannot justify retiring the Store's project.
     let refusal = discovery::project(Some(&home), Some(STORE), Some(PROJECT))
         .err()
         .expect("refused");
     assert_eq!(refusal.code, "Failed");
     assert_eq!(refusal.message, "no complete project manifest");
-    assert_eq!(
-        fix(&refusal).as_deref(),
-        Some("layerfs project delete box/proj")
-    );
+    assert_eq!(fix(&refusal), None);
 }
 
 #[test]
@@ -384,13 +380,10 @@ fn a_local_sqlite_record_needs_its_manifests_to_be_usable() {
         "{}",
         incomplete.message
     );
-    assert_eq!(
-        fix(&incomplete).as_deref(),
-        Some("layerfs project delete box/proj")
-    );
+    assert_eq!(fix(&incomplete), None);
     let ready = bare.ready(&home, &store).expect_err("not ready");
     assert!(ready.message.contains("`manifest`"), "{}", ready.message);
-    assert_eq!(fix(&ready), fix(&incomplete));
+    assert_eq!(fix(&ready), None);
 
     let with_manifest = manifest();
     let record = project(vec![(
@@ -404,10 +397,7 @@ fn a_local_sqlite_record_needs_its_manifests_to_be_usable() {
         "{}",
         missing.message
     );
-    assert_eq!(
-        fix(&missing).as_deref(),
-        Some("layerfs project delete box/proj")
-    );
+    assert_eq!(fix(&missing), None);
 
     let mut installed = with_manifest.clone();
     installed.daemon_sqlite = Some(SQLITE.to_owned());
@@ -423,6 +413,13 @@ fn a_corrupt_manifest_is_named_with_its_field_and_decode_error() {
     let home = home("corrupt");
     let store = store_record(layerfs_home::names::HOST_MACHINE);
     let record = project(vec![("manifest", SdkValue::Bytes(vec![0; 8]))]);
+    record.write(&home).unwrap();
+    let unreadable = discovery::project(Some(&home), Some(STORE), Some(PROJECT))
+        .err()
+        .expect("corrupt manifest");
+    assert_eq!(unreadable.code, "Failed");
+    assert!(unreadable.message.contains("`manifest` does not decode"));
+    assert_eq!(fix(&unreadable), None);
     let refusal = record.complete(&home, &store).expect_err("corrupt");
     assert_eq!(refusal.code, "Failed");
     assert!(
@@ -435,10 +432,7 @@ fn a_corrupt_manifest_is_named_with_its_field_and_decode_error() {
         "{}",
         refusal.message
     );
-    assert_eq!(
-        fix(&refusal).as_deref(),
-        Some("layerfs project delete box/proj")
-    );
+    assert_eq!(fix(&refusal), None);
 
     let good = manifest();
     let record = project(vec![
@@ -448,9 +442,17 @@ fn a_corrupt_manifest_is_named_with_its_field_and_decode_error() {
         ),
         ("installed", SdkValue::Bytes(vec![0; 8])),
     ]);
+    let unreadable =
+        discovery::project_of(Some(&home), Some(STORE), Some(PROJECT), record.to_record())
+            .err()
+            .expect("corrupt installed");
+    assert_eq!(unreadable.code, "Failed");
+    assert!(unreadable.message.contains("`installed` does not decode"));
+    assert_eq!(fix(&unreadable), None);
     let refusal = record
         .complete(&home, &store)
         .expect_err("corrupt installed");
+    assert_eq!(fix(&refusal), None);
     assert!(
         refusal.message.contains("`installed`"),
         "{}",

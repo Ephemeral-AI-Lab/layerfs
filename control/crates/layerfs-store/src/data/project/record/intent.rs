@@ -121,7 +121,8 @@ pub fn end(home: &Path, store: &str, name: &str) -> Result<()> {
 /// Marks the operation this process holds on the project uncertain, and
 /// when `log` appends it to `log/uncertain.jsonl` (an Init through a worker
 /// has logged its copy's line already): its owner's end leaves the project
-/// `broken` `unresolved`, fixed by `project delete`.
+/// `broken` `unresolved`. A later write can settle an interrupted Init
+/// against the Store. A pending delete can be resumed.
 pub fn uncertain(home: &Path, store: &str, name: &str, message: &str, log: bool) -> Result<()> {
     let _lock = home::take(home)?;
     let Some(record) = ProjectRecord::read(home, store, name)? else {
