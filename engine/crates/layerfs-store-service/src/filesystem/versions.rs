@@ -39,7 +39,8 @@
 use super::cache::{batches, Cached, ROOTS};
 use crate::store::Store;
 use crate::{history::rows::Rows, lookup as args};
-use layerfs_content::compare::{AcrossWork, EntryFacts, PathAcross, PathAnswer};
+use layerfs_content::compare::{AcrossWork, PathAcross, PathAnswer};
+use layerfs_content::filesystem::tree::entries::EntryFacts;
 use layerfs_content::filesystem::{name::path::PathName, FilesystemRootId};
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_content::{AuthenticatedObjects, ContentError, ContentResult, ObjectId};

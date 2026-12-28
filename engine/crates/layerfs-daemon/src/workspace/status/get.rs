@@ -34,7 +34,7 @@ impl Service {
         Ok(success)
     }
     pub(crate) fn status(&self, token: WorkspaceToken) -> Result<Success, Failure> {
-        let (workspace, binding, activity, epoch, published, kernel) = {
+        let (workspace, binding, activity, epoch, published, kernel, broken) = {
             let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
             let value = bound(&entries, token)?;
             (
@@ -45,6 +45,9 @@ impl Service {
                 value.published.clone(),
                 // Copied with the control fields: maintained counters only.
                 (self.kernel.is_some() || self.export.is_some()).then(|| value.kernel.block()),
+                value
+                    .broken()
+                    .map(|cause| super::super::kernel::bounded(&cause)),
             )
         };
         let observed = self.job(
@@ -79,6 +82,7 @@ impl Service {
                 published,
                 local,
                 local_failure,
+                broken,
                 kernel,
             })),
             commit: None,

@@ -470,9 +470,10 @@ fn a_sandbox_state_is_derived_from_its_record_and_intent() {
 }
 
 #[test]
-fn a_stopped_mount_is_broken_with_no_fix_in_sandbox_get() {
+fn a_broken_workspace_is_broken_failed_with_the_discarding_force_fix_in_sandbox_get() {
     use layerfs_home::reply::state::{Reason, State};
     use layerfs_sandbox::status::state::{activity, unmount_fix};
+    let fix = unmount_fix("box:agent");
     for word in [
         "idle",
         "attaching",
@@ -480,19 +481,15 @@ fn a_stopped_mount_is_broken_with_no_fix_in_sandbox_get() {
         "closing",
         "failed",
         "local_failure",
+        "uncertain",
     ] {
         assert_eq!(
             activity(word, true, "box:agent"),
-            State::broken(Reason::Failed, None),
+            State::broken(Reason::Failed, Some(&fix)),
             "{word}"
         );
     }
-    assert_eq!(
-        activity("uncertain", true, "box:agent"),
-        State::broken(Reason::Unresolved, None)
-    );
     assert_eq!(activity("idle", false, "box:agent"), State::Ready);
-    let fix = unmount_fix("box:agent");
     assert_eq!(
         activity("uncertain", false, "box:agent"),
         State::broken(Reason::Unresolved, Some(&fix))

@@ -3,8 +3,9 @@
 use super::outcome::CommitError;
 use layerfs_content::compare::tree::directory_bindings_from;
 use layerfs_content::compare::{
-    directory_bindings, new_bindings, BindingHints, ChangedDirectories, TreeTable,
+    directory_bindings, new_bindings, BindingHints, ChangedDirectories,
 };
+use layerfs_content::filesystem::tree::entries::TreeTable;
 use layerfs_content::filesystem::FilesystemRootId;
 use layerfs_content::filesystem::{
     construction::captured_bindings::BindingChanges, name::path::PathName,

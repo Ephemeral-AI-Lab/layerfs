@@ -287,7 +287,6 @@ fn kind(request: &layerfs_protocol::daemon::Request) -> &'static str {
         Request::Attach(_) | Request::AttachNamed { .. } | Request::AttachWith { .. } => "attach",
         Request::Drain(_) => "drain",
         Request::Locate(_) => "locate",
-        Request::Cleanup(_) => "cleanup",
         Request::Sdk(_) => "sdk",
         Request::Hello(_) => "hello",
         Request::EndSession => "end-session",

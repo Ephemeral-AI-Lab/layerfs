@@ -234,7 +234,7 @@ fn an_uncertain_commit_outcome_is_workspace_activity_with_no_fix_reason() {
         |_, _, _| {
             Err(CommitError::Workspace(
                 OverlayError::Uncertain {
-                    cause: Box::new(OverlayError::Quarantined),
+                    cause: Box::new(OverlayError::Broken),
                     completion: None,
                 }
                 .into(),

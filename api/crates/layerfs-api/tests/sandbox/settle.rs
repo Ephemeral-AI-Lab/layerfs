@@ -85,7 +85,7 @@ fn dead_op(name: &str, phase: &str, args: SdkValue) -> SdkValue {
 
 fn host_sandbox_record(name: &str, extra: &[(&str, SdkValue)]) -> SdkValue {
     let mut fields = vec![
-        ("layout".to_owned(), SdkValue::Int(4)),
+        ("layout".to_owned(), SdkValue::Int(5)),
         ("name".to_owned(), t(name)),
         ("machine".to_owned(), t(layerfs_home::names::HOST_MACHINE)),
     ];

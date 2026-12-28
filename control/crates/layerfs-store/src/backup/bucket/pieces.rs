@@ -457,15 +457,7 @@ fn hash_file_with(
 }
 
 /// Lowercase hex.
-pub fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(DIGITS[(byte >> 4) as usize] as char);
-        out.push(DIGITS[(byte & 15) as usize] as char);
-    }
-    out
-}
+pub use layerfs_content::object::hex::hex;
 
 /// Parses 64 lowercase hex digits.
 pub fn parse_hex32(text: &str) -> Option<[u8; 32]> {

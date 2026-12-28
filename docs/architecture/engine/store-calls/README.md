@@ -276,12 +276,11 @@ already holds (identical chunks have one id) and stores none again. The
 plan walks only `to` for such a `cp`.
 
 **Path walks.** A change resolves its paths from the root, overlay first,
-with a full stat of each component on a Store that plans no reads (SQLite:
-a directory's stat reads its children's values, which the lookup below it
-reuses). On a Store whose provider pays a round trip per demand
+with a full stat of each component on a Store that plans no reads (SQLite).
+On a Store whose provider pays a round trip per demand
 (PostgreSQL), the directories a walk passes are bound by kind only
-(`SourceView::lookup_kind`: serial and kind, no metadata, length or
-child-directory count); only the last component of a path the change reads
+(`SourceView::lookup_kind`: serial and kind, no metadata or length read);
+only the last component of a path the change reads
 gets a full stat, and a parent only its serial (#818 W6). The checks keep
 their order either way: the name's grammar, then `NotDirectory` at the
 entry before it, then `NoSuchPath`. On that Store (PostgreSQL,
@@ -289,10 +288,8 @@ entry before it, then `NoSuchPath`. On that Store (PostgreSQL,
 ([`change/plan.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/plan.rs)):
 the change list's paths, `PLAN_PATHS` (1,024) changes at a time, are
 walked level by level, each level's directory pages read as one grouped
-demand (at most 128 directories, 1 MiB of names) and the children found,
-with all children of each directory whose root page holds its entries and
-whose count is not remembered (the count is then remembered, as the
-directory's full stat would derive it), as one inode wave of at most
+demand (at most 128 directories, 1 MiB of names) and the children found
+as one inode wave of at most
 `BaseView::PLAN_SERIALS` (1,024) serials (`BaseView::plan_level`). The plan
 only fills the Workspace client's caches; every change still resolves on
 its own, so answers are unchanged. A window's plan stops at its first

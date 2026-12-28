@@ -20,6 +20,7 @@ use layerfs_protocol::provision::daemon_setup::{DaemonLimits, DaemonSetup};
 use layerfs_protocol::provision::manifest::StoreManifest;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_protocol::{DaemonStore, KernelRoute};
+use layerfs_store::data::project::record::discovery::Guard;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -270,7 +271,7 @@ pub fn create_held(
     named: Option<&str>,
     place: Option<&(String, String)>,
     directory: &Path,
-    _turn: &layerfs_store::data::project::record::discovery::Guard,
+    _turn: &Guard,
 ) -> Outcome {
     // the platform is checked against the deployment before any effect (#529)
     let deploy = host
@@ -289,10 +290,8 @@ pub fn create_held(
             // remove` forgets it, so its name is free again (D-8): nothing it
             // named runs
             if let Some(outdated) = crate::record::discovery::outdated(directory)? {
-                let daemon = outdated
-                    .layout_3_daemon()
-                    .unwrap_or_else(|| DaemonRecord::from_record(&SdkValue::Null));
-                if !(outdated.retired() || daemon.retired()) {
+                let (docker, daemon) = outdated.obsolete_worker();
+                if !docker {
                     return Err(crate::record::reopen::layout_3(id));
                 }
                 discard(directory, &daemon)?;
@@ -371,10 +370,7 @@ pub trait WorkspaceDrain {
     /// Drains and unmounts the Workspace at `path` of the Sandbox `host`
     /// names, discarding what it did not commit. Its outcome is not awaited:
     /// a Workspace it cannot drain is reported as unknown by the close.
-    fn drain(
-        &self, host: &Host, path: &str,
-        turn: &layerfs_store::data::project::record::discovery::Guard,
-    );
+    fn drain(&self, host: &Host, path: &str, turn: &Guard);
 }
 
 /// `sandbox.remove(sandbox, { force })`: stops Sandbox `sandbox` now, under
@@ -413,15 +409,13 @@ pub fn close_held(
     held: &[String],
     drain: &dyn WorkspaceDrain,
     directory: &Path,
-    turn: &layerfs_store::data::project::record::discovery::Guard,
+    turn: &Guard,
 ) -> Outcome {
     let id = host.sandbox()?.to_owned();
     if let Some(outdated) = crate::record::discovery::outdated(directory)? {
-        let daemon = outdated
-            .layout_3_daemon()
-            .unwrap_or_else(|| DaemonRecord::from_record(&SdkValue::Null));
+        let (docker, daemon) = outdated.obsolete_worker();
         // a layout 3 daemon record with no runtime is the docker backend's
-        return match outdated.retired() || daemon.retired() {
+        return match docker {
             true => forget(&id, directory, &daemon),
             false => forget_unread(&id, directory, &daemon, "an earlier records layout"),
         };
@@ -455,8 +449,7 @@ pub fn close_held(
         });
     }
     // its running commands (D-10): `Busy`, or with `force` cancelled first
-    let unreached = &mut crate::exec::settle::unreached;
-    crate::exec::settle::settle(directory, &id, None, force, unreached)?;
+    crate::exec::settle::settle(directory, &id, None, force)?;
     // every live daemon's Workspaces; a daemon found gone (it crashed) lost
     // its Workspaces with it and is only deleted below
     let stores = crate::record::discovery::daemon_stores(directory)?;

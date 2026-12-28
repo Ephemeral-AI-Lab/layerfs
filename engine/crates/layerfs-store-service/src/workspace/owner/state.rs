@@ -10,8 +10,9 @@ pub struct State {
     pub db: Option<Box<Overlay>>,
     pub work: OwnerWork,
     pub stopping: bool,
-    pub failure: Option<Arc<OwnerError>>,
-    pub maintenance_error: Option<Arc<OverlayError>>,
+    /// A maintenance step refused for lack of space: no step runs until a
+    /// capture asks again (`reclaim::step::ask_again`).
+    pub no_space_maintenance: Option<Arc<OverlayError>>,
     pub cursor: layerfs_overlay::MaintenanceCursor,
     /// Bytes of mutation made while maintenance was due that no step has
     /// matched since (`reclaim::step::charge`).
@@ -34,6 +35,10 @@ pub struct Shared {
     pub route: OnceLock<layerfs_vfs::Route>,
     pub state: Mutex<State>,
     pub changed: Condvar,
+    /// The first failure this Workspace cannot recover from: every later job
+    /// is refused with it, and only a terminal close ends the Workspace. Set
+    /// under the lock, read without it.
+    pub broken: OnceLock<Arc<OwnerError>>,
     /// Live maintenance holds (`hold.rs`): while any is taken, no step of
     /// queued maintenance runs. Outside the lock, so a hold lands while the
     /// reclaim thread keeps retaking it and stops it at its next step.
@@ -68,8 +73,7 @@ impl Shared {
                 db: None,
                 work: OwnerWork::default(),
                 stopping: false,
-                failure: None,
-                maintenance_error: None,
+                no_space_maintenance: None,
                 cursor: layerfs_overlay::MaintenanceCursor::default(),
                 owed: 0,
                 initial: None,
@@ -80,6 +84,7 @@ impl Shared {
                 asleep: 0,
             }),
             changed: Condvar::new(),
+            broken: OnceLock::new(),
             held: AtomicU32::new(0),
             waiting: AtomicU32::new(0),
         }
@@ -127,6 +132,16 @@ impl Drop for HandBack<'_> {
     }
 }
 impl Shared {
+    /// Marks the Workspace broken with `cause` unless it already is, and
+    /// answers the first cause.
+    pub fn break_with(&self, state: &mut State, cause: OwnerError) -> Arc<OwnerError> {
+        // End the connection under the job lock. Only this cause survives the
+        // job, even if the caller kept the Workspace open for inspection.
+        let first = self.broken.get_or_init(|| Arc::new(cause));
+        state.no_space_maintenance = None;
+        drop(state.db.take());
+        first.clone()
+    }
     /// Takes the lock as a foreground caller, counted in `waiting` while it
     /// waits, so the reclaim thread takes no step ahead of it. The caller
     /// holds a `HandBack`.

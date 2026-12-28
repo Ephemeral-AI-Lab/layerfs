@@ -34,7 +34,7 @@ fn remembered_regular_file_allocation_is_measured_without_a_population_cap() {
     std::fs::create_dir(&path).unwrap();
     let db = Overlay::create(&path.join("overlay.sqlite"), ProfileConfig::default()).unwrap();
     db.open_workspace([2; 32]).unwrap();
-    let mount = db.create_kernel_mount(1).unwrap();
+    let mount = db.create_kernel_mount_named(1, false).unwrap();
     let lookup = |serial| {
         let outcome = db.observe_kernel_visit(mount, 1, None, Some(b"file"), |_, _| {
             Ok(KernelDecision::Finished {
@@ -49,12 +49,11 @@ fn remembered_regular_file_allocation_is_measured_without_a_population_cap() {
                     inherited_cutoff: 0,
                     born: 0,
                     entries: 0,
-                    subdirs: 0,
                 }),
                 value: serial,
             })
         });
-        assert_eq!(outcome.result.unwrap(), None);
+        outcome.result.unwrap();
         assert_eq!(outcome.decision, Some(serial));
     };
     // Warm only fixed statement/journal setup for this allocation diagnostic.

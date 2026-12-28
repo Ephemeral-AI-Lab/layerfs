@@ -260,6 +260,11 @@ impl SandboxRecord {
     /// The record of a started Sandbox: what its create answered
     /// (`started`), with its intent dropped.
     pub fn started(mut self, started: &Started) -> Self {
+        // A remote worker does not update the home's interrupted claim.
+        // Only a claim without runtime evidence can adopt the new layout.
+        if !self.current() && !self.outdated() {
+            self.fields.put("layout", SdkValue::Int(LAYOUT));
+        }
         self.fields.remove(intent::FIELD);
         for (field, value) in [
             ("id", &started.sandbox),
@@ -679,6 +684,17 @@ impl SandboxRecord {
     /// such a record is refused with a recreate message, never migrated.
     pub fn layout_3_daemon(&self) -> Option<DaemonRecord> {
         (self.fields.kept("daemon")).and_then(DaemonRecord::decode)
+    }
+
+    /// Only a real layout-3 daemon can imply Docker by omitting its runtime.
+    /// An absent daemon is normal for a layout-4 worker environment.
+    pub(crate) fn obsolete_worker(&self) -> (bool, DaemonRecord) {
+        let daemon = self.layout_3_daemon();
+        let docker = self.retired() || daemon.as_ref().is_some_and(DaemonRecord::retired);
+        let record = daemon
+            .or_else(|| self.environment().cloned())
+            .unwrap_or_else(|| DaemonRecord::from_record(&SdkValue::Null));
+        (docker, record)
     }
 
     /// Whether it is a started record of an earlier layout: neither this

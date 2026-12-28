@@ -856,6 +856,16 @@ fn stopped(fixture: &support::Fixture) -> Arc<OverlayError> {
     failure().unwrap()
 }
 
+/// The first failure that broke the Workspace, once there is one.
+fn broken(fixture: &support::Fixture) -> Arc<OwnerError> {
+    let failure = || match fixture.owner.client().maintenance_failure() {
+        Err(OwnerError::Retained(cause)) => Some(cause),
+        _ => None,
+    };
+    until("the Workspace breaks", || failure().is_some());
+    failure().unwrap()
+}
+
 /// Asserts that a Commit was refused before it captured anything, because the
 /// fold it waits for met a full overlay.
 fn refused_for_space(refused: &CommitFailure) {
@@ -1011,9 +1021,10 @@ fn a_commit_goes_on_with_a_fold_that_a_full_overlay_stopped() {
 }
 
 /// A step refused for lack of space whose rollback cannot be established (the
-/// overlay file is not the one it was) has an outcome nobody knows. It stays
-/// retained, and so does a known refusal once the engine has closed itself:
-/// no Commit has a step tried again.
+/// overlay file is not the one it was) has an outcome nobody knows: it breaks
+/// the Workspace, and so does the failed observation that closes an engine
+/// whose known refusal waits for a capture. The first cause stays, and no
+/// Commit has a step tried again (#469).
 #[test]
 fn a_commit_never_tries_a_step_of_a_closed_engine_again() {
     for known_first in [false, true] {
@@ -1040,8 +1051,11 @@ fn a_commit_never_tries_a_step_of_a_closed_engine_again() {
             std::fs::hard_link(&file, &other).unwrap();
             drop(hold);
         }
-        let kept = stopped(&fixture);
-        assert_eq!(kept.is_no_space(), known_first, "{kept:?}");
+        let kept = broken(&fixture);
+        assert!(
+            matches!(kept.as_ref(), OwnerError::Overlay(cause) if !cause.is_no_space()),
+            "{kept:?}"
+        );
         std::fs::remove_file(&other).unwrap();
         let steps = maintenance(&fixture).0;
         for _ in 0..2 {
@@ -1050,7 +1064,7 @@ fn a_commit_never_tries_a_step_of_a_closed_engine_again() {
             // The Commit is refused before its capture; the capture itself.
             let client = fixture.owner.client();
             client.capture(route).expect_err("the engine is closed");
-            assert!(Arc::ptr_eq(&kept, &stopped(&fixture)), "{kept:?}");
+            assert!(Arc::ptr_eq(&kept, &broken(&fixture)), "{kept:?}");
         }
         assert_eq!(maintenance(&fixture).0, steps, "a step ran");
         drop(workspace);

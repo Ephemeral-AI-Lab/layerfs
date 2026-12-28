@@ -30,6 +30,7 @@ use layerfs_sandbox::route::machine::Host;
 use layerfs_sandbox::route::place::PLACED;
 use layerfs_sandbox::OperationCause;
 use layerfs_sandbox::Unmounted;
+use layerfs_store::data::project::record::discovery::Guard;
 
 /// A mount's `NoSuchSandbox`: `refusal` (its detail kept) with the next
 /// step in its message, which agents read.
@@ -694,21 +695,29 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
 }
 
 /// [`unmount`] under a Sandbox close's discovery turn.
-pub(crate) fn unmount_held(host: &Host, path: &str, turn: &layerfs_store::data::project::record::discovery::Guard) -> Outcome {
+pub(crate) fn unmount_held(host: &Host, path: &str, turn: &Guard) -> Outcome {
     unmount_inner(host, Some(path), true, true, Some(turn))
 }
 
-fn unmount_inner(host: &Host, path: Option<&str>, discard: bool, force: bool, held: Option<&layerfs_store::data::project::record::discovery::Guard>) -> Outcome {
+fn unmount_inner(
+    host: &Host,
+    path: Option<&str>,
+    discard: bool,
+    force: bool,
+    held: Option<&Guard>,
+) -> Outcome {
     let path = required(path, "path")?;
+    let take_turn = |dir: &std::path::Path| {
+        held.is_none()
+            .then(|| layerfs_sandbox::record::discovery::guard(dir))
+            .transpose()
+    };
     // its daemon definitively gone: it is closed with that daemon's
     // Workspaces, its stale mount detached first (one-root §3.4a); another
     // Store's record can name the same `--path` folder
     let directory = layerfs_sandbox::record::discovery::sandbox_dir(host).ok();
     if let Some(directory) = directory.filter(|directory| directory.is_dir()) {
-        let _owned_guard = held
-            .is_none()
-            .then(|| layerfs_sandbox::record::discovery::guard(&directory))
-            .transpose()?;
+        let _owned_guard = take_turn(&directory)?;
         if let Some((store, handed)) = reclaim_if_gone(host, &directory, |record| {
             record.store() == Some(host.store.as_str()) && record.path() == Some(path)
         })? {
@@ -723,8 +732,11 @@ fn unmount_inner(host: &Host, path: Option<&str>, discard: bool, force: bool, he
         Err(refusal) if orphaned(host, &refusal) => {
             let forgotten = match held {
                 Some(turn) => layerfs_sandbox::record::discovery::forget_orphan_held(
-                    host, path, force,
-                    &layerfs_sandbox::record::discovery::sandbox_dir(host)?, turn,
+                    host,
+                    path,
+                    force,
+                    &layerfs_sandbox::record::discovery::sandbox_dir(host)?,
+                    turn,
                 ),
                 None => layerfs_sandbox::record::discovery::forget_orphan(host, path, force),
             }?;
@@ -748,10 +760,7 @@ fn unmount_inner(host: &Host, path: Option<&str>, discard: bool, force: bool, he
             return layerfs_sandbox::record::unmount_guard::repeat(&value);
         }
     }
-    let owned_guard = held
-        .is_none()
-        .then(|| layerfs_sandbox::record::discovery::guard(&state.directory))
-        .transpose()?;
+    let owned_guard = take_turn(&state.directory)?;
     // Recheck admission after the guard wait before sending anything.
     if let Some(value) = layerfs_sandbox::record::unmount_guard::find(&state, path)? {
         if !layerfs_sandbox::record::unmount_guard::admits(&value, force) {
@@ -771,9 +780,10 @@ fn unmount_inner(host: &Host, path: Option<&str>, discard: bool, force: bool, he
     };
     // its running commands (D-10): `Busy`, or with `force` cancelled first
     let wsid = layerfs_protocol::sdk::hex(&token.workspace.to_bytes());
-    let unreached = &mut layerfs_sandbox::exec::settle::unreached;
-    layerfs_sandbox::exec::settle::settle(&state.directory, &state.id, Some(&wsid), force, unreached)?;
-    // One short deadline keeps a refusing daemon from holding the guard for 60 s (#540).
+    layerfs_sandbox::exec::settle::settle(&state.directory, &state.id, Some(&wsid), force)?;
+    // One short deadline, not the full admission wait: a Workspace unmount
+    // must not hold the folder guard while a refusing daemon keeps the
+    // ordinary 60 s control wait running (#540).
     layerfs_sandbox::record::discovery::refresh_within(&state, UNMOUNT_STATUS_WAIT)?;
     // the daemon's kernel probe answers Busy for a process still holding it
     let attempt = layerfs_sandbox::record::unmount_guard::begin(&state, token, path, force)?;
@@ -786,9 +796,11 @@ fn unmount_inner(host: &Host, path: Option<&str>, discard: bool, force: bool, he
         let mut control = state.controls.lend()?;
         sent = true;
         let mut api = workspace(&mut control);
-        // An unattempted request is cancelled; an unanswered attempted one may
-        // be restored only if it was pre-depart (`finish` below).
-        let mut answered = |failure: Box<layerfs_sandbox::OperationFailure>| {
+        // A request whose sending was never attempted reached no daemon:
+        // the attempt's record is undone like a call that never connected.
+        // One that was attempted may have run; without an answer, only a
+        // pre-depart attempt may be restored (`finish` below).
+        let answered = |failure: Box<layerfs_sandbox::OperationFailure>| {
             if let OperationCause::Exchange(exchange) = &failure.cause {
                 if exchange.attempted {
                     unanswered = true;
@@ -800,17 +812,12 @@ fn unmount_inner(host: &Host, path: Option<&str>, discard: bool, force: bool, he
         };
         // Forced: one abort write ends the connection, also after a normal
         // unmount stalled at Join; uncommitted changes are dropped.
-        if force {
-            match api.unmount(token, true).map_err(&mut answered)? {
-                Some(outcome) => Ok(values::force_unmounted(&outcome)),
-                None => values::unmounted(&Unmounted::Closed),
-            }
+        let result = if force {
+            api.unmount(token, true)
         } else {
-            match api.unmount_checked(token, discard) {
-                Ok(answer) => values::unmounted(&answer),
-                Err(error) => Err(answered(error)),
-            }
-        }
+            api.unmount_checked(token, discard)
+        };
+        values::unmounted(&result.map_err(answered)?)
     })();
     let outcome = match outcome {
         // Only admission `Missing` is terminal; post-detach `Missing` stays a
@@ -855,10 +862,7 @@ fn unmount_inner(host: &Host, path: Option<&str>, discard: bool, force: bool, he
     if outcome.is_ok() || terminal {
         let group = state.runtime().ok();
         let cleanup = (|| {
-            let _guard = held
-                .is_none()
-                .then(|| layerfs_sandbox::record::discovery::guard(&state.directory))
-                .transpose()?;
+            let _guard = take_turn(&state.directory)?;
             let _sandbox = layerfs_sandbox::record::lock_in(&state.directory, &state.id)?;
             let record = layerfs_sandbox::record::discovery::workspace_file(&state, token);
             match std::fs::remove_file(&record) {

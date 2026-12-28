@@ -58,7 +58,6 @@ fn host(root: &Path) -> Host {
         deploy: None,
         postgresql: None,
         message: Message::Absent,
-        started: None,
         reach_hint: None,
         others: Vec::new(),
     }
@@ -181,4 +180,40 @@ impl layerfs_sandbox::lifecycle::serve::WorkspaceDrain for NoDrain {
         _: &layerfs_store::data::project::record::discovery::Guard,
     ) {
     }
+}
+
+#[test]
+fn a_worker_preserves_an_old_environment_until_explicit_close() {
+    let root = root("old-environment");
+    let dir = paths::sandbox_dir(&root, "old");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("record.json");
+    let record = SdkValue::map([
+        ("layout", SdkValue::Int(4)),
+        ("name", t("old")),
+        ("runtime_id", t("prior")),
+        ("environment", SdkValue::map([("runtime", t("process"))])),
+    ]);
+    write_record(&file, &record).unwrap();
+    let backend = if cfg!(target_os = "macos") {
+        "process"
+    } else {
+        "namespaces"
+    };
+    let worker = Host {
+        deploy: Some(Deploy {
+            sandbox: Some(backend.to_owned()),
+            ..Deploy::default()
+        }),
+        ..host(&root)
+    };
+    let refusal = layerfs_sandbox::lifecycle::serve::create(&worker, None, None).unwrap_err();
+    assert_eq!(refusal.code, "Unsupported");
+    assert_eq!(read_record(&file).unwrap(), Some(record));
+    let answer = layerfs_sandbox::lifecycle::serve::close(&worker, false, &[], &NoDrain).unwrap();
+    assert_eq!(answer.get_text("kind"), Some("Forgotten"));
+    assert!(answer.get("container").is_none());
+    assert!(layerfs_home::json::print(&answer).contains("no signal was sent"));
+    assert!(!dir.exists());
+    std::fs::remove_dir_all(root).unwrap();
 }

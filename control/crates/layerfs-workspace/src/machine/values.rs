@@ -6,7 +6,7 @@
 //! codes. A daemon control refusal is the Sandbox's
 //! (`layerfs_sandbox::route::daemon::refusal`).
 use layerfs_history::{CommitId, CommitOutcome};
-use layerfs_protocol::daemon::{ConflictReport, ForcedOutcome, WorkspaceStatus};
+use layerfs_protocol::daemon::{CommitKnowledge, ConflictReport, ForcedOutcome, WorkspaceStatus};
 use layerfs_protocol::sdk::{
     commit_value, conflicts, conflicts_truncated, hex, lww, lww_truncated,
 };
@@ -52,13 +52,6 @@ pub fn status(status: &WorkspaceStatus, current_head: Option<Option<CommitId>>) 
     let kernel = status.kernel.as_ref();
     let ready = kernel.and_then(|kernel| kernel.ready.as_ref());
     let writeback = ready.is_some_and(|ready| ready.receipt.writeback());
-    // Only a FUSE mount negotiates a non-zero protocol ABI (`abi_major != 0`);
-    // NFS exports leave `abi_major == 0` and keep serving when `work.retained > 0`.
-    let fuse_mount = ready.is_some_and(|ready| ready.receipt.abi_major != 0);
-    let mount_stopped = fuse_mount
-        && kernel
-            .and_then(|kernel| kernel.work.as_ref())
-            .is_some_and(|work| work.retained > 0);
     SdkValue::map([
         ("kind", SdkValue::text("ok")),
         ("base", head(binding.branch.head_commit)),
@@ -74,7 +67,8 @@ pub fn status(status: &WorkspaceStatus, current_head: Option<Option<CommitId>>) 
             }),
         ),
         ("activity", SdkValue::text(format!("{:?}", status.activity))),
-        ("mountStopped", SdkValue::Bool(mount_stopped)),
+        ("broken", SdkValue::Bool(status.broken.is_some())),
+        ("brokenCause", SdkValue::opt_text(status.broken.clone())),
         ("writeback", SdkValue::Bool(writeback)),
         (
             "overlay",
@@ -234,7 +228,20 @@ pub fn conflict_message(report: &ConflictReport) -> String {
     )
 }
 
-/// `sandbox.unmount` with `force`: what the forced teardown established.
+/// Report only the outcome frozen at admission. A later Branch head
+/// cannot tell the caller whether this particular attempt was published.
+fn commit_notice(commit: &CommitKnowledge) -> SdkValue {
+    match commit {
+        CommitKnowledge::Absent => SdkValue::Null,
+        CommitKnowledge::Unknown => SdkValue::text("unknown"),
+        CommitKnowledge::Published(done) => match done.as_ref() {
+            CommitOutcome::Committed { record, .. } => SdkValue::text(hex(record.id.as_slice())),
+            CommitOutcome::UpToDate { .. } => SdkValue::text("up_to_date"),
+        },
+    }
+}
+
+/// What the forced teardown established.
 pub fn force_unmounted(outcome: &ForcedOutcome) -> SdkValue {
     let text = |value: &dyn std::fmt::Debug| SdkValue::text(format!("{value:?}"));
     SdkValue::map([
@@ -242,6 +249,7 @@ pub fn force_unmounted(outcome: &ForcedOutcome) -> SdkValue {
         ("abort", text(&outcome.facts.abort)),
         ("detach", text(&outcome.facts.detach)),
         ("cleanup", text(&outcome.cleanup)),
+        ("commit", commit_notice(&outcome.facts.commit)),
     ])
 }
 
@@ -278,6 +286,11 @@ pub fn uncommitted(listed: usize, cut: bool) -> String {
 pub fn unmounted(answer: &Unmounted) -> Result<SdkValue, SdkRefusal> {
     match answer {
         Unmounted::Closed => Ok(SdkValue::map([("kind", SdkValue::text("Unmounted"))])),
+        Unmounted::ClosedWithCommit(commit) => Ok(SdkValue::map([
+            ("kind", SdkValue::text("Unmounted")),
+            ("commit", commit_notice(commit)),
+        ])),
+        Unmounted::Forced(outcome) => Ok(force_unmounted(outcome)),
         Unmounted::Dirty(report) => Err(SdkRefusal {
             code: "Dirty".to_owned(),
             message: uncommitted(report.paths.len(), report.truncated),

@@ -73,6 +73,17 @@ pub fn retired(id: &str, container: Option<&str>) -> SdkRefusal {
 /// records (its daemon, if it still runs, is not signalled) and `sandbox
 /// create` makes it again.
 pub fn layout_3(id: &str) -> SdkRefusal {
+    if super::built_ins::is_host(id) {
+        return with_fix(
+            refused(
+                "Unsupported",
+                "The host environment belongs to an earlier build. After its Workspaces are \
+                 unmounted, `layerfs sandbox remove host` forgets its records without stopping \
+                 its processes. The next `layerfs workspace mount --host` recreates it.",
+            ),
+            crate::status::state::remove_fix(id),
+        );
+    }
     let refusal = refused(
         "Unsupported",
         format!(
@@ -148,12 +159,8 @@ pub fn recorded(host: &Host, id: &str, value: &DaemonRecord) -> Result<Recorded>
     }
 }
 /// Why a local Sandbox record (`runtime` `native` or `namespaces`) is not
-/// one this build reads, or `None` when it is, or is not local. A record
-/// with a `forward` is not local whatever its `runtime` says: the caller's
-/// home keeps only the forward to a worker's Sandbox (its name, runtime,
-/// platform and image), and the worker reads its own local record (B10:
-/// checking it here sent every Sandbox remove on a machine down the
-/// records-only path). A local record is unread when it is a native
+/// one this build reads, or `None` when it is, or is not local. A local
+/// record is unread when it is a native
 /// record on a build that runs no process Sandbox (only macOS and Linux,
 /// for the host environment, run one), or a field a
 /// 2.0 record always has that is missing or of another shape (`directory`,
@@ -161,9 +168,6 @@ pub fn recorded(host: &Host, id: &str, value: &DaemonRecord) -> Result<Recorded>
 /// namespaces record's `image`). Its identity cannot be checked, so
 /// nothing is signalled through it.
 pub fn unread(value: &DaemonRecord) -> Option<String> {
-    if value.forward().is_some() {
-        return None;
-    }
     let runtime = value.runtime()?;
     if runtime == NATIVE && !cfg!(any(target_os = "linux", target_os = "macos")) {
         return Some("a native Sandbox, which this build runs on macOS and Linux only".to_owned());

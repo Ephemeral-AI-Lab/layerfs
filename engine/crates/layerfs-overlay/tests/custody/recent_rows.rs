@@ -36,7 +36,6 @@ fn node(serial: u64, kind: InodeKind, size: u64, stamp: i64) -> Inode {
         inherited_cutoff: 0,
         born: 0,
         entries: if directory { stamp as u64 } else { 0 },
-        subdirs: 0,
     }
 }
 /// A name of the test; every fourth is as long as a name can be.
@@ -154,13 +153,16 @@ fn run(seed: u64) {
                 last += APART;
             }
             10 if open.len() < 3 => {
-                let source = db.acquire_base_source(1).unwrap();
-                open.push(db.open_file(source, stamp as u64, &changed, true).unwrap());
-                db.release_base_source(source).unwrap();
+                open.push(crate::support::fixture::kernel_open_file(
+                    &db,
+                    stamp as u64,
+                    &changed,
+                    true,
+                ));
             }
             10 | 11 => {
                 if !open.is_empty() {
-                    db.close_file(open.remove(0)).unwrap();
+                    crate::support::fixture::kernel_close_open_file(&db, open.remove(0)).unwrap();
                 }
             }
             12 => match capture.take() {

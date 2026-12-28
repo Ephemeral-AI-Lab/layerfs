@@ -603,7 +603,7 @@ fn an_unmount_never_reads_or_sends_postgresql_url_and_ends_handed_reclaimed_inte
         1,
         "unrelated Store intent must stay untouched"
     );
-    // Reclaiming a gone PostgreSQL daemon via a forwarded no-path `Host`
+    // Reclaiming a gone PostgreSQL daemon via a no-path `Host`
     // (`store_path: None`, `store_record: None`, `postgresql: None`) still
     // hands its bound intents back; missing login on the caller side strips
     // `ending` without refusing the unmount.

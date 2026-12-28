@@ -41,12 +41,11 @@ fn a_waiter_of_a_removed_sandbox_folder_takes_the_same_lock() {
     std::fs::remove_dir_all(&directory).unwrap();
     drop(first);
     held.recv().unwrap();
-    assert!(layerfs_sandbox::record::discovery::guard_soon(
-        &directory,
-        std::time::Duration::ZERO
-    )
-    .unwrap()
-    .is_none());
+    assert!(
+        layerfs_sandbox::record::discovery::guard_soon(&directory, std::time::Duration::ZERO)
+            .unwrap()
+            .is_none()
+    );
     release.send(()).unwrap();
     waiter.join().unwrap();
     std::fs::remove_dir_all(home).unwrap();
@@ -80,16 +79,60 @@ fn only_layout_five_sandbox_records_are_current() {
     assert!(!current.outdated());
 }
 
+/// A second process has its own in-memory turn table, so only the OS lock
+/// can exclude it after a close deletes and recreates the Sandbox folder.
+#[test]
+fn recreated_sandbox_excludes_another_process() {
+    use layerfs_sandbox::record::discovery::{guard, guard_soon};
+    use std::process::Command;
+    use std::time::Duration;
+
+    const CHILD: &str = "LAYERFS_TEST_RECREATED_SANDBOX";
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let acquired = guard_soon(std::path::Path::new(&dir), Duration::ZERO).unwrap();
+        println!("acquired={}", acquired.is_some());
+        return;
+    }
+
+    let home = scratch_home("process");
+    let dir = home.join("sandbox/s1");
+    layerfs_home::disk::private_dir(&dir).unwrap();
+    let held = guard(&dir).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    layerfs_home::disk::private_dir(&dir).unwrap();
+    let probe = |expected: bool| {
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "codec::recreated_sandbox_excludes_another_process",
+                "--nocapture",
+            ])
+            .env(CHILD, &dir)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        assert!(stdout.contains(&format!("acquired={expected}")), "{stdout}");
+    };
+    probe(false);
+    drop(held);
+    probe(true);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 #[test]
 fn a_sandbox_record_reads_and_writes_back_the_same_json() {
     for text in [
         // a native record: `daemon` came mid-create, before `id`
         r#"{"v":1,"name":"t1","project":"shop/api","machine":"macos-host","created":3,"backend":"process","route":"nfs","runtime_id":"c0","daemon":{"platform":"mac","name":"lfs-0-t1","container":"c0","runtime":"process","uid":501,"gid":20,"directory":"/r/lfs-0-t1","pid":7,"start":"9","boot":"00000000000000000000000000000001","port":5,"image":"local","labels":[{"key":"layerfs.role","value":"sandbox"}]},"id":"t1","platform":"mac","runtime":"process","image":"local"}"#,
-        // nulls, a mistyped field, an unknown one and a forward
-        r#"{"name":"b","id":null,"created":"soon","left":"ended","extra":[1,{"a":null}],"daemon":{"forward":{"address":"127.0.0.1:9","machine":"lima","pid":3,"pid_start":"4","pid_boot":"ff"},"name":null,"runtime":"namespaces","platform":"lima","image":null,"docker":"/var/run/docker.sock"}}"#,
+        // nulls, a mistyped field and an unknown one
+        r#"{"name":"b","id":null,"created":"soon","left":"ended","extra":[1,{"a":null}],"daemon":{"name":null,"runtime":"namespaces","platform":"lima","image":null,"docker":"/var/run/docker.sock"}}"#,
         // labels of another shape and a daemon that is not a map
         r#"{"daemon":{"labels":[{"value":"v","key":"k","more":1}]},"image":7}"#,
         r#"{"daemon":"none","op":"not an intent"}"#,
+        // a legacy record whose daemon names a forward: the route is gone,
+        // but the unknown field round-trips untouched, never misread
+        r#"{"v":1,"name":"old","machine":"macos-host","daemon":{"platform":"mac","runtime":"process","pid":7,"start":"9","forward":{"pid":11,"address":"tcp://127.0.0.1:9000","log":"forward.log"}}}"#,
     ] {
         let record = SandboxRecord::from_record("b", value(text));
         assert_eq!(print(&record.to_record()), text);
@@ -436,4 +479,20 @@ fn layout_four_worker_and_half_created_records_are_outdated() {
     // a layout-4 claim with no runtime yet is not a started record
     let claim = SandboxRecord::from_record("s1", value(r#"{"layout":4}"#));
     assert!(!claim.outdated());
+}
+
+#[test]
+fn finishing_a_remote_create_updates_an_interrupted_claims_layout() {
+    let claim = SandboxRecord::from_record(
+        "work",
+        value(r#"{"layout":4,"name":"work","machine":"docker","generation":"prior"}"#),
+    );
+    let answer = Started::read(&value(
+        r#"{"sandbox":"work","runtime":"namespaces","runtime_id":"ab"}"#,
+    ));
+    let record = claim.started(&answer);
+    assert!(record.current());
+    assert!(!record.outdated());
+    assert_eq!(record.id(), Some("work"));
+    assert_eq!(record.generation(), Some("prior"));
 }

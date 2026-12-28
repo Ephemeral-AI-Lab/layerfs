@@ -70,7 +70,7 @@ fn a_refused_create_removes_only_the_directory_this_call_made() {
     // a home on tmpfs: `make_empty`'s own `0700` mkdir succeeds and the kernel
     // guard then refuses the filesystem
     let Some(home) = scratch(Path::new("/dev/shm"), "tmpfs-home") else {
-        eprintln!("skipping: /dev/shm is not writable for this test");
+        eprintln!("NOT_RUN: /dev/shm is not writable for this test");
         return;
     };
     layerfs_home::disk::layout::create(&home).unwrap();

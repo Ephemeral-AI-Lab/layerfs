@@ -24,8 +24,9 @@
 
 use crate::filesystem::change::mutation::Mutation;
 use crate::store::{BoundWorkspace, CommitError, PortError, Store};
-use layerfs_content::compare::tree::join;
-use layerfs_content::compare::{list_directory, same_value, EntryFacts, TreeTable};
+use layerfs_content::compare::same_value;
+use layerfs_content::filesystem::tree::entries::join;
+use layerfs_content::filesystem::tree::entries::{list_directory, EntryFacts, TreeTable};
 use layerfs_content::filesystem::{
     update_filesystem_backed, DirectoryUpdate, FilesystemInput, FilesystemObjects,
     FilesystemResources, FilesystemRootId, PathName,

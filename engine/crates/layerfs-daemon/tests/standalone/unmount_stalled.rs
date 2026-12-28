@@ -305,6 +305,17 @@ fn later_failure(stage: TeardownStage) {
     rig.harness.stop_retained();
     drop(rig.store);
     rig.fixture.cleanup();
+    if stage == TeardownStage::Revoke {
+        // #469: the panic broke the Workspace, whose kernel references go
+        // with its file, so the discarding unmount ends it; nothing is left
+        // to force.
+        let Ok(done) = result else {
+            panic!("expected the broken Workspace to end: {result:?}");
+        };
+        assert_eq!(done.reply, Reply::Unmounted(token));
+        assert!(again.is_err(), "{again:?}");
+        return;
+    }
     let Err(Failure::Retained(custody)) = result else {
         panic!("expected retained {stage:?}: {result:?}");
     };
@@ -324,7 +335,7 @@ fn later_failure(stage: TeardownStage) {
 }
 
 #[test]
-fn stalled_abort_facts_survive_revoke_failure() {
+fn a_stalled_unmount_of_a_workspace_broken_before_revoke_ends_it() {
     later_failure(TeardownStage::Revoke);
 }
 

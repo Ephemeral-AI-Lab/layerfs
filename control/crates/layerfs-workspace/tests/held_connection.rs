@@ -220,7 +220,6 @@ fn mount(home: &Path, name: &str) -> Result<SdkValue, SdkRefusal> {
         deploy: None,
         postgresql: None,
         message: Message::Absent,
-        started: None,
         reach_hint: None,
         others: Vec::new(),
     };

@@ -9,8 +9,9 @@
 //! before its first listed pair do not follow how far the cursor is.
 use crate::support;
 
-use layerfs_content::compare::{BindingHints, ChangeWalk, Memo, Pair, Plan, TreeTable};
+use layerfs_content::compare::{BindingHints, ChangeWalk, Memo, Pair, Plan};
 use layerfs_content::filesystem::name::path::PathName;
+use layerfs_content::filesystem::tree::entries::TreeTable;
 use layerfs_content::filesystem::FilesystemResources;
 use layerfs_content::{AuthenticatedObjects, ContentResult, ObjectId};
 use std::cell::Cell;

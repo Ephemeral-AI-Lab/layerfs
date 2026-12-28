@@ -7,10 +7,9 @@ use crate::support;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
-use layerfs_content::compare::{
-    AcrossWork, DirectoryMemo, EntryFacts, PathAcross, PathAnswer, TreeTable,
-};
+use layerfs_content::compare::{AcrossWork, DirectoryMemo, PathAcross, PathAnswer};
 use layerfs_content::filesystem::tree::directory::read::{lookup_counted, DirectoryReadWork};
+use layerfs_content::filesystem::tree::entries::{EntryFacts, TreeTable};
 use layerfs_content::filesystem::tree::inode::read::{
     lookup_many, lookup_tables, visit_many, InodeReadWork,
 };

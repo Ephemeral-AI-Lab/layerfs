@@ -76,33 +76,21 @@ pub fn create(
     events: &mut Events<'_>,
     request: &CreateRequest,
 ) -> Result<Created, SdkRefusal> {
-    create_impl(
+    create_on(
         home,
         events,
         request,
-        crate::route::machine::dispatch::unclosing,
-        true,
+        crate::route::machine::dispatch::unclosing_held,
     )
 }
 
-/// [`create`], whose start runs through `local` on a machine whose calls
-/// run in this process (`crate::route::machine::dispatch::unclosing` in [`create`]; a test may
-/// stand in for the Sandbox's own side there).
+/// [`create`] with a native start runner that reuses the caller's turn.
+/// Tests can stand in for the Sandbox's own side here.
 pub fn create_on(
     home: &Path,
     events: &mut Events<'_>,
     request: &CreateRequest,
-    local: crate::route::machine::send::Local,
-) -> Result<Created, SdkRefusal> {
-    create_impl(home, events, request, local, false)
-}
-
-fn create_impl(
-    home: &Path,
-    events: &mut Events<'_>,
-    request: &CreateRequest,
-    local: crate::route::machine::send::Local,
-    native_held: bool,
+    local_held: crate::route::machine::send::LocalHeld,
 ) -> Result<Created, SdkRefusal> {
     let name = request.name.as_str();
     layerfs_home::names::SandboxName::parse(name)?;
@@ -119,7 +107,13 @@ fn create_impl(
              `layerfs workspace mount <project> <branch> --host` mounts in with no create",
         ));
     }
-    started_on(home, events, request, local, native_held)
+    started_on(
+        home,
+        events,
+        request,
+        crate::route::machine::dispatch::unclosing,
+        local_held,
+    )
 }
 
 /// The built-in host environment's record and environment, made once on
@@ -151,7 +145,13 @@ pub fn ensure_host(
         name: name.to_owned(),
         ..CreateRequest::default()
     };
-    match started_on(home, events, &request, local, true) {
+    match started_on(
+        home,
+        events,
+        &request,
+        local,
+        crate::route::machine::dispatch::unclosing_held,
+    ) {
         Err(refusal) if refusal.code == "Exists" => Ok(()),
         started => started.map(drop),
     }
@@ -163,7 +163,7 @@ fn started_on(
     events: &mut Events<'_>,
     request: &CreateRequest,
     local: crate::route::machine::send::Local,
-    native_held: bool,
+    local_held: crate::route::machine::send::LocalHeld,
 ) -> Result<Created, SdkRefusal> {
     let home = home.to_path_buf();
     let name = request.name.as_str();
@@ -207,7 +207,7 @@ fn started_on(
         &record,
         asked,
         local,
-        native_held.then_some(crate::route::machine::dispatch::unclosing_held),
+        Some(local_held),
         &turn,
     )
     .map(|value| Started::read(&value));

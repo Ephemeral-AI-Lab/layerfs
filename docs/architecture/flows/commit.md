@@ -52,7 +52,7 @@ reply arrives, and nothing guesses or resends.
 
 | # | What happens | Owning topic |
 | --- | --- | --- |
-| 1 | The API finds the Workspace's Sandbox record, refuses a held intent, and sends `workspace.commit` where the Sandbox's Workspace calls run (here, the worker, or a forwarded daemon). | [Control: where each call runs](../control/README.md#where-each-call-runs), [SDK: `workspace.commit`](../api/sdk/workspace.md#workspacecommit) |
+| 1 | The API finds the Workspace's Sandbox record, refuses a held intent, and sends `workspace.commit` where the Sandbox's Workspace calls run (here or the worker). | [Control: where each call runs](../control/README.md#where-each-call-runs), [SDK: `workspace.commit`](../api/sdk/workspace.md#workspacecommit) |
 | 2 | One pooled control connection carries one `Commit` request to the daemon. | [Daemon channel and exec: the control channel](../control/sandboxes/daemon-channel-and-exec.md#daemon-the-control-channel), [Bridge: control records](../engine/bridge/README.md#control-records) |
 | 3 | The daemon's registry admits the Workspace only when it is idle; one Commit at a time per Workspace. | [Daemon control calls: registry](../engine/daemon/control-calls.md#registry), [Commit: invariants](../engine/commit/README.md#invariants) |
 | 4 | Nothing changed and the head unchanged: `UpToDate`, with no capture, Save, lane or install. | [Commit: what it does](../engine/commit/README.md#what-it-does) |

@@ -3,9 +3,7 @@ use super::directories::{CookieStore, CookieUndo, DirectoryState, OpenDisposals}
 use super::files::FileReferences;
 use super::journal::{JournalMap, OwnerTable};
 use crate::custody::orphan::{Left, Orphan, MAX_DEFERRED_ORPHANS};
-use crate::{
-    BaseSource, CapturedReader, FileRead, Inode, KernelMount, LookupOwner, OpenFile, OperationOwner,
-};
+use crate::{BaseSource, CapturedReader, Inode, KernelMount, OpenFile, OperationOwner};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -49,7 +47,6 @@ impl OrphanMap {
         self.reserved += 1;
         inode.inherited_cutoff = inode.size;
         inode.entries = 0;
-        inode.subdirs = 0;
         self.deferred.put(
             key,
             DeferredOrphan {
@@ -129,8 +126,6 @@ pub(crate) struct OpenState {
     pub files: OwnerTable<(u64, i64), OpenFile>,
     /// Writable descriptors of a writeback mount, counted by (mount, serial).
     pub kernel_writers: JournalMap<(u64, u64), u64>,
-    pub reads: OwnerTable<i64, FileRead>,
-    pub lookups: OwnerTable<i64, LookupOwner>,
     /// The references that are no lookup row of the mount. No row is empty.
     pub custody: JournalMap<i64, FileReferences>,
     pub orphans: OrphanMap,
@@ -164,8 +159,6 @@ impl OpenState {
         self.replaced.commit();
         self.files.commit();
         self.kernel_writers.commit();
-        self.reads.commit();
-        self.lookups.commit();
         self.custody.commit();
         self.orphans.commit();
         self.forgotten.commit();
@@ -187,8 +180,6 @@ impl OpenState {
         self.replaced.rollback();
         self.files.rollback();
         self.kernel_writers.rollback();
-        self.reads.rollback();
-        self.lookups.rollback();
         self.custody.rollback();
         self.orphans.rollback();
         self.forgotten.rollback();

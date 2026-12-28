@@ -792,8 +792,7 @@ pub(crate) fn forget_settled(
     let Some(wsid) = record.id() else {
         return Ok(());
     };
-    let unreached = &mut crate::exec::settle::unreached;
-    crate::exec::settle::settle(directory, sandbox, Some(wsid), force, unreached)
+    crate::exec::settle::settle(directory, sandbox, Some(wsid), force)
 }
 /// Clears mount point `point` of Workspace `name` of a daemon that no
 /// longer runs in Sandbox `sandbox`'s folder `directory`. A process

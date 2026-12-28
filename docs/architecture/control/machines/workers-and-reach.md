@@ -133,7 +133,7 @@ output to `/layerfs/data/log/worker.log` (`$LAYERFS_WORKER_LOG`; folder
 | Rule | Detail |
 | --- | --- |
 | Rotation | only by a launcher, only at a start, only when the log is past 16 MiB. A smaller log is appended to, so a failed start or a restart loop keeps the lines of the run before, and a reader's position in the log holds across restarts |
-| While the worker runs | never rotated: a rename would not move the worker's descriptor. The log grows until the next start (start-only is the rule for 2.0). `forward.log`, which a machine's forwards share, is the one log copied and emptied in place, when a forward starts |
+| While the worker runs | never rotated: a rename would not move the worker's descriptor. The log grows until the next start (start-only is the rule for 2.0) |
 | Content | the worker's own lines (`layerfs worker: …`) and a panic's message. Never a request's arguments, the secret, or a PostgreSQL URL |
 | `docker` | the container's own output (what the entry says before it becomes the worker) is bounded too: `--log-driver local --log-opt max-size=16m --log-opt max-file=2`, always the three together, since `--log-opt max-size` alone fails `docker run` where the Engine's default driver is journald |
 
@@ -426,37 +426,10 @@ part of the URL but a loopback host. Each adapter declares its `Loopback`.
 message but a host
 ([`table/postgresql_url.rs`](../../../../control/crates/layerfs-machine/src/table/postgresql_url.rs)).
 
-## Forwards
-
-A Sandbox daemon listens on `127.0.0.1:<guest_port>` in its machine.
-`forward(spec, guest_port)` answers the host loopback address at which this
-process reaches it, so Workspace calls skip the worker
-([`setup/forward.rs`](../../../../control/crates/layerfs-machine/src/setup/forward.rs)).
-
-```text
- host                                       machine guest
- Workspace call -> 127.0.0.1:<free>         Sandbox daemon 127.0.0.1:<gp>
-                     | ssh -N (detached, pid kept)          ^
-                     +======================================+
- ssh -N -o ExitOnForwardFailure=yes <opts> -L 127.0.0.1:<free>:127.0.0.1:<gp>
-```
-
-| Platform | Answer |
-| --- | --- |
-| `host` | `127.0.0.1:<guest_port>`, no pid |
-| `lima` | a free host port through Lima's `ssh.config` with `ControlMaster=no`; the `ssh` pid |
-| `docker`, `apple-container` | `Unsupported`: "the <platform> machine <name> forwards no Sandbox daemon port: …"; Workspace calls stay on the worker |
-
-| Step | Bound |
-| --- | --- |
-| port 0 refused `InvalidInput`; pick a free host port; `tool::detach` the `ssh`, stderr appended to `<work_dir>/forward.log`, which the machine's forwards share. A log past 16 MiB is first copied to `forward.1.log` and emptied in place: it is never renamed, since the other forwards hold it open and would go on writing into the renamed file (a line one of them writes between the copy and the emptying is lost) | 10 s to start |
-| wait, then check the pid runs with `127.0.0.1:<port>:` on its command line; dead is `Failed` with the log's last 3 lines, not retried | 600 ms |
-| `forward_close`: only if the marker is still on the pid's command line; SIGTERM, then SIGKILL | 3 s |
-
 ## Related
 
 - [Machines](README.md): the adapter that runs step 1.
-- [Sandboxes: daemon channel and exec](../sandboxes/daemon-channel-and-exec.md): who dials a forwarded daemon.
+- [Sandboxes: daemon channel and exec](../sandboxes/daemon-channel-and-exec.md): the Sandbox control channel.
 - [Stores and projects](../stores-and-projects/README.md): `store.call`, `store.file` and `project.*` routes.
 - [Stores and projects: SQLite and PostgreSQL](../stores-and-projects/sqlite-and-postgresql.md): the password inside the URL.
 - [Bridge](../../engine/bridge/README.md): the daemon wire contract.

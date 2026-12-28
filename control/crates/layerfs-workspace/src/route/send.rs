@@ -1,7 +1,6 @@
-//! The `workspace` family: each call goes to its Sandbox's machine, or,
-//! for a Sandbox whose daemon this host reaches (#535 G4), straight to its
-//! daemon; an exec always runs through the Sandbox's runtime, in its
-//! machine. A mount names its project and starts that Store's daemon in
+//! The `workspace` family: each call goes to its Sandbox's machine; an exec
+//! runs through the Sandbox's runtime there. A mount names its project and
+//! starts that Store's daemon in
 //! the Sandbox when none runs there (records layout 4).
 use layerfs_home::names::{WorkspaceAt, WorkspaceName, WorkspaceRef};
 use layerfs_home::reply::events::Events;
@@ -10,8 +9,7 @@ use layerfs_home::reply::outcome::{refused, with_fix, Outcome};
 use layerfs_machine::route::Unreached;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::family::sandbox_of;
-use layerfs_sandbox::record::{SandboxRecord, WorkspaceRecord, WorkspaceScope};
-use layerfs_sandbox::route::direct;
+use layerfs_sandbox::record::{SandboxRecord, WorkspaceScope};
 use layerfs_sandbox::route::machine::send::{on_machine, reach, Asked};
 use layerfs_sandbox::route::machine::{Call, Message};
 use std::path::{Path, PathBuf};
@@ -445,33 +443,19 @@ fn host_target(request: &MountRequest) -> Result<Option<String>> {
 }
 
 /// The Workspace `ws` names, as every call but mount starts: the home, the
-/// Sandbox's record, the Workspace's path (or name), the directory an exec
-/// on a Sandbox this host reaches runs in, and whether it reaches the
-/// Sandbox's daemon.
+/// Sandbox's record and the Workspace's path (or name).
 pub(crate) struct At {
     pub(crate) home: PathBuf,
     pub(crate) record: SandboxRecord,
     pub(crate) path: String,
-    pub(crate) directory: Option<String>,
-    pub(crate) forwarded: bool,
-    /// The Workspace's record in the home, for an exec or a cancel on a
-    /// Sandbox this host reaches: this home keeps the command's record too.
-    pub(crate) workspace: Option<WorkspaceRecord>,
     /// The Workspaces a folder scope binds the call to (D4).
     pub(crate) scope: Option<WorkspaceScope>,
 }
 
 /// Starts a call on `ws`: a status (`reads`) is not refused while an
-/// intent holds the Sandbox; an exec (`exec`) on a Sandbox whose daemon
-/// this host reaches has its directory checked here. `scope` is the
-/// Workspaces a folder scope binds it to (D4), sent to the worker that
-/// keeps its record.
-pub(crate) fn at(
-    home: &Path,
-    ws: &str,
-    (reads, exec): (bool, bool),
-    scope: Option<&WorkspaceScope>,
-) -> Result<At> {
+/// intent holds the Sandbox. `scope` is the Workspaces a folder scope binds
+/// it to (D4), sent to the worker that keeps its record.
+pub(crate) fn at(home: &Path, ws: &str, reads: bool, scope: Option<&WorkspaceScope>) -> Result<At> {
     let home = home.to_path_buf();
     let ws = WorkspaceRef::parse(ws)?;
     // every Workspace has a name: the path form of the handle is gone
@@ -502,59 +486,38 @@ pub(crate) fn at(
         }
     }
     // a path, or a name the Sandbox's side resolves to its path
-    let mut path = ws.at.as_str().to_owned();
-    let (mut directory, mut workspace) = (None, None);
-    let forwarded = direct::forwarded(&record);
-    // an exec runs through the Sandbox's runtime, in its machine, even when
-    // this host reaches its daemon: its directory is checked here, where
-    // its Workspace records are (#535 G4)
-    if forwarded && exec {
-        let (found, kept) = crate::route::direct::exec_directory(&home, &record, ws.at.as_str())?;
-        if let Some(id) = kept.id() {
-            layerfs_home::log::calls::note_workspace_id(id);
-        }
-        path = found;
-        directory = Some(path.clone());
-        workspace = Some(kept);
-    }
+    let path = ws.at.as_str().to_owned();
     layerfs_home::log::calls::note_workspace(&ws.to_string());
     layerfs_home::log::calls::note_sandbox(record.name());
     Ok(At {
         home,
         record,
         path,
-        directory,
-        forwarded,
-        workspace,
         scope: scope.cloned(),
     })
 }
 
-/// Runs `call` with `message` on the Workspace: straight to its daemon
-/// when this host reaches it, else through its machine.
+/// Runs `call` with `message` on the Workspace through its machine.
 fn changing(events: &mut Events<'_>, at: At, call: Call, message: Message) -> Outcome {
-    match at.forwarded {
-        true => crate::route::direct::call(&at.home, events, &at.record, call, message),
-        false => on_machine(
-            &at.home,
-            events,
-            &at.record,
-            Asked {
-                call,
-                message,
-                image: None,
-                start: None,
-                project: None,
-                scope: at.scope.clone(),
-            },
-            crate::route::dispatch::call,
-        ),
-    }
+    on_machine(
+        &at.home,
+        events,
+        &at.record,
+        Asked {
+            call,
+            message,
+            image: None,
+            start: None,
+            project: None,
+            scope: at.scope.clone(),
+        },
+        crate::route::dispatch::call,
+    )
 }
 
 /// `workspace.commit`: the Workspace's changes as one Commit.
 pub fn commit(home: &Path, events: &mut Events<'_>, request: &CommitRequest) -> Outcome {
-    let at = at(home, &request.ws, (false, false), request.scope.as_ref())?;
+    let at = at(home, &request.ws, false, request.scope.as_ref())?;
     let call = Call::Commit {
         path: Some(at.path.clone()),
         force: request.force,
@@ -563,6 +526,22 @@ pub fn commit(home: &Path, events: &mut Events<'_>, request: &CommitRequest) -> 
         detail: request.detail,
     };
     changing(events, at, call, request.message.clone())
+        .map_err(|refusal| broken_fix(refusal, &request.ws))
+}
+
+/// A refusal of an operation on `ws` because the Workspace is broken, with
+/// the discarding forced unmount it needs; any other refusal as it came.
+pub fn broken_fix(refusal: SdkRefusal, ws: &str) -> SdkRefusal {
+    match refusal.detail.get_text("phase") {
+        Some(layerfs_sandbox::route::daemon::refusal::BROKEN) => {
+            let ws = shell_word(ws);
+            with_fix(
+                refusal,
+                format!("layerfs workspace unmount {ws} --discard --force"),
+            )
+        }
+        _ => refusal,
+    }
 }
 
 /// A refused `workspace.unmount` of `ws` with its `fix`. Uncommitted changes
@@ -578,6 +557,7 @@ pub fn commit(home: &Path, events: &mut Events<'_>, request: &CommitRequest) -> 
 /// [`held_fix`]. `discard` is whether the refused call discarded; `nfs`
 /// whether the Workspace's Sandbox serves it over NFS (its record's route).
 pub fn unmount_fix(refusal: SdkRefusal, ws: &str, discard: bool, nfs: bool) -> SdkRefusal {
+    let refusal = broken_fix(refusal, ws);
     let ws = shell_word(ws);
     let commit = format!("layerfs workspace commit {ws}");
     if refusal.code == "Dirty" {
@@ -638,27 +618,9 @@ fn held_fix(mut refusal: SdkRefusal, ws: &str, discard: bool, nfs: bool) -> SdkR
     with_fix(refusal, fix)
 }
 
-/// `workspace.unmount`: the Workspace's terminal unmount. On a Sandbox
-/// this host reaches directly, this home keeps the Workspace's command
-/// records: they are settled here first (refused `Busy`, or cancelled with
-/// `force`); every other side settles its own.
+/// `workspace.unmount`: the Workspace's terminal unmount.
 pub fn unmount(home: &Path, events: &mut Events<'_>, request: &UnmountRequest) -> Outcome {
-    let at = at(home, &request.ws, (false, false), request.scope.as_ref())?;
-    if at.forwarded {
-        let dir = at.record.dir(&at.home);
-        let by_path = at.path.starts_with('/');
-        let kept =
-            (layerfs_sandbox::record::discovery::workspaces(&dir)?.into_iter()).find(|(_, w)| {
-                match by_path {
-                    true => w.path() == Some(at.path.as_str()),
-                    false => w.name() == Some(at.path.as_str()),
-                }
-            });
-        if let Some(id) = kept.as_ref().and_then(|(_, w)| w.id()) {
-            let force = request.force == Some(true);
-            layerfs_sandbox::exec::remote::settle(events, (&at.home, &at.record), Some(id), force)?;
-        }
-    }
+    let at = at(home, &request.ws, false, request.scope.as_ref())?;
     let call = Call::Unmount {
         path: Some(at.path.clone()),
         discard: request.discard,
@@ -672,16 +634,13 @@ pub fn unmount(home: &Path, events: &mut Events<'_>, request: &UnmountRequest) -
 
 /// `workspace.status`: the Workspace's state; it starts no machine (P4).
 pub fn status(home: &Path, events: &mut Events<'_>, request: &StatusRequest) -> Outcome {
-    let at = at(home, &request.ws, (true, false), request.scope.as_ref())?;
+    let at = at(home, &request.ws, true, request.scope.as_ref())?;
     let call = Call::Status {
         path: Some(at.path.clone()),
         under: request.path.clone(),
         after: request.after.clone(),
         limit: request.limit,
     };
-    if at.forwarded {
-        return crate::route::direct::call(&at.home, events, &at.record, call, Message::Absent);
-    }
     let asked = Asked {
         scope: at.scope.clone(),
         ..Asked::from(call)

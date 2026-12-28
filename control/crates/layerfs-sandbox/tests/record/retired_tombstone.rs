@@ -348,7 +348,6 @@ fn the_close_forgets_docker_and_unread_records_without_a_tombstone() {
         deploy: None,
         postgresql: None,
         message: Message::Absent,
-        started: None,
         reach_hint: None,
         others: Vec::new(),
     };
@@ -388,6 +387,7 @@ static SENT: std::sync::Mutex<Option<Option<(String, String)>>> = std::sync::Mut
 fn started_here(
     host: Host,
     call: layerfs_sandbox::route::machine::Call,
+    _turn: &layerfs_store::data::project::record::discovery::Guard,
 ) -> layerfs_home::reply::outcome::Outcome {
     let layerfs_sandbox::route::machine::Call::Create { place, .. } = call else {
         return Err(layerfs_home::reply::outcome::refused(

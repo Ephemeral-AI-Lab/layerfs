@@ -4,9 +4,10 @@ use crate::support::{
     topology::{update_resident, Rowset, Shape, ROOT},
 };
 use layerfs_content::compare::text::MAXIMUM_TEXT_BYTES;
-use layerfs_content::compare::{Memo, TreeTable};
+use layerfs_content::compare::Memo;
 use layerfs_content::file::read_all_bounded;
 use layerfs_content::filesystem::name::path::PathName;
+use layerfs_content::filesystem::tree::entries::TreeTable;
 use layerfs_content::filesystem::{FilesystemResources, FilesystemRootId};
 use layerfs_content::merge::{paths_with_markers, text_has_markers};
 use layerfs_content::{construct_bytes, ConstructionPolicy, ContentError, ObjectRole};

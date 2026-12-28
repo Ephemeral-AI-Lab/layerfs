@@ -4,5 +4,6 @@
 
 pub mod attribute;
 pub mod directory;
+pub mod entries;
 pub mod inode;
 pub mod pages;

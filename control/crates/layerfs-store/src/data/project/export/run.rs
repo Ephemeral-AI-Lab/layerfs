@@ -144,7 +144,7 @@ fn export_path(path: Option<&str>) -> Result<Option<String>> {
     let Some(path) = path else {
         return Ok(None);
     };
-    let path = layerfs_store_service::filesystem::change::run::path(path)?;
+    let path = layerfs_store_service::filesystem::path::path(path)?;
     Ok((path != "/").then_some(path))
 }
 

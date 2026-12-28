@@ -14,10 +14,7 @@
 //! A record this build does not read (a field missing, here `boot`) is
 //! refused with `sandbox remove` as its fix, and that remove, forced or
 //! not, takes its records alone with no signal sent (RV3 FAIL 2). The
-//! native runtime is macOS only (RV3 FAIL 3), and so are these tests. A
-//! forwarded record (a worker's Sandbox: forward, name, runtime, platform,
-//! image) names no local daemon and is never read as an unread local one
-//! (B10, the CUT3 regression).
+//! native runtime is macOS only (RV3 FAIL 3), and so are these tests.
 //!
 //! Nothing runs a daemon: a record names this test's own process.
 #![cfg(target_os = "macos")]

@@ -194,12 +194,12 @@ pub fn flag(args: &SdkValue, name: &str, default: bool) -> Result<bool, SdkRefus
 
 /// The required absolute path argument `name`, checked.
 pub fn path(args: &SdkValue, name: &str) -> Result<String, SdkRefusal> {
-    run::path(text(args, name)?)
+    crate::filesystem::path::path(text(args, name)?)
 }
 
 /// The `path` argument, checked; `/` when absent.
 pub fn optional_path(args: &SdkValue) -> Result<String, SdkRefusal> {
-    run::path(args.get_text("path").unwrap_or("/"))
+    crate::filesystem::path::path(args.get_text("path").unwrap_or("/"))
 }
 
 /// A positive line number argument; `default` when absent or null.

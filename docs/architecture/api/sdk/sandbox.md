@@ -7,7 +7,7 @@ The `sandbox` calls: start, list, read, remove and check a named Sandbox (an env
 | | |
 | --- | --- |
 | Source | [`crates/layerfs-api/src/families/sandbox`](../../../../api/crates/layerfs-api/src/families/sandbox) (one file per call), [`layerfs-sandbox/src`](../../../../control/crates/layerfs-sandbox/src) (`family.rs`, `create.rs`, `list.rs`, `get.rs`, `remove.rs`, `state.rs`, `lifecycle.rs`, `force.rs`, `inspect/files.rs`, `inspect/roots.rs`, `inspect/root.rs`, `inspect/log.rs`) |
-| Runs by default | `list`: the caller's process, home records only. `create`, `get`, `remove`: records and locks in the caller's process, then the Sandbox's machine: this process for a local machine, else the machine's worker; `get` may dial a forwarded daemon directly. `files`, `log`: where the Sandbox's run folder is, on the [inspection route](../../control/sandboxes/inspect.md), with no lock, lease or daemon. `doctor`: [the doctors](../../control/doctor/README.md) |
+| Runs by default | `list`: the caller's process, home records only. `create`, `get`, `remove`: records and locks in the caller's process, then the Sandbox's machine: this process for a local machine, else the machine's worker. `files`, `log`: where the Sandbox's run folder is, on the [inspection route](../../control/sandboxes/inspect.md), with no lock, lease or daemon. `doctor`: [the doctors](../../control/doctor/README.md) |
 | Design | [Sandboxes](../../control/sandboxes/README.md), [inspection](../../control/sandboxes/inspect.md), [daemon channel and exec](../../control/sandboxes/daemon-channel-and-exec.md), [backends](../../control/sandboxes/backends.md) |
 
 ## Calls
@@ -230,7 +230,7 @@ refusal decides: a machine that says the Sandbox does
 not run is `broken` `lost`; a daemon that admits no control connection is
 `broken` `not_answering`, its `message` carrying the refusal's counts; a
 daemon that closes the connection before admitting it or does not answer
-in the bound, and a machine or forward that does not answer, is `unknown`, with `observed_at`
+in the bound, and a machine that does not answer, is `unknown`, with `observed_at`
 (when its state was last known). The record is written only when that
 changes its `reason` (which moves the home's `generation`); when it was
 observed is kept in `observed.json` beside the record, which does not.
@@ -239,9 +239,11 @@ Reading never clears an `op`.
 Each Workspace is named by its handle `workspace` (`<sandbox>:<name>`), its
 `branch`, the exec ids `running` in it now and, when not ready, its `state`
 (`busy` with `op.name` `mount`, `commit` or `unmount`; `broken` with
-`fix: layerfs workspace unmount <workspace> --discard --force`, or with no
-`fix` when a failed kernel request stopped a FUSE mount — `reason: unresolved`
-for `uncertain`, `failed` otherwise, matching `workspace status`, #1426). The long
+`fix: layerfs workspace unmount <workspace> --discard --force`: `reason: failed`
+for a broken Workspace (a failed kernel request stopped its FUSE mount, or its
+overlay failed; its uncommitted changes are lost) whatever its activity,
+else `unresolved` for `uncertain` and `failed` otherwise, matching
+`workspace status`, #1426, #469). The long
 row adds `path`, `commit`, `base_layer`, `mounted_at`, `branch_moved`,
 `pending_merge`, `commands` (`[{exec, started_at, program, tag, caller}]`; no
 argument or environment value is shown) and `id`. The Sandbox's long form

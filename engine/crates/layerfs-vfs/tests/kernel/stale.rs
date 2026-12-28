@@ -129,17 +129,17 @@ fn read(
                 assert!(outcome.directory_candidate.is_none());
                 return (Seen::Stale, None, None);
             }
-            (Ok(None), Some(KernelReadDecision::Needs(needs))) => facts
+            (Ok(()), Some(KernelReadDecision::Needs(needs))) => facts
                 .supply(&b.workspace.base().unwrap(), needs, None)
                 .unwrap(),
-            (Ok(None), Some(KernelReadDecision::Value(decided))) => {
+            (Ok(()), Some(KernelReadDecision::Value(decided))) => {
                 return (
                     Seen::Value(decided.inode.clone()),
                     outcome.open_candidate,
                     outcome.directory_candidate,
                 )
             }
-            (Ok(None), Some(KernelReadDecision::Refused { refusal, .. })) => {
+            (Ok(()), Some(KernelReadDecision::Refused { refusal, .. })) => {
                 return (Seen::Refused(*refusal), None, None)
             }
             _ => panic!("undecided kernel read {operation:?}: {outcome:?}"),
@@ -210,7 +210,7 @@ fn decide(
 #[test]
 fn a_serial_an_install_dropped_is_stale_for_each_kernel_request_and_the_mount_serves_on() {
     let b = Bench::new("kernel-stale-dropped");
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     // The kernel holds the directory `cache` (6) and the file `file` (2,
     // also named `alias`), and has both open.
     assert_eq!(value(&b, mount, 1, lookup(1, "cache")).serial, 6);
@@ -337,7 +337,7 @@ fn a_serial_an_install_dropped_is_stale_for_each_kernel_request_and_the_mount_se
 #[test]
 fn a_kernel_rename_checks_each_retained_parent_against_the_current_view() {
     let b = Bench::new("kernel-stale-parents");
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     // The kernel looks up `cache` (6) and `output` (7) at the root.
     assert_eq!(value(&b, mount, 1, lookup(1, "cache")).serial, 6);
     assert_eq!(value(&b, mount, 1, lookup(1, "output")).serial, 7);
@@ -461,7 +461,7 @@ fn maximum_length_base_names_with_local_names_after_them_are_each_listed_once() 
     // Kernel READDIR: each reply publishes what it lists, and the next
     // request resumes at the last offset handed out. Windows of any size
     // list the same: the largest, one of a 4 KiB reply and a tiny one.
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     for (request, names) in [(50, PAGE_ROWS), (51, 129), (52, 7)] {
         assert_eq!(kernel_names(&b, mount, request, names), expected);
     }
@@ -636,7 +636,7 @@ fn a_writeback_mount_records_the_kernel_names_of_the_files_it_references() {
     assert!(names(2).is_empty());
     // A mount without writeback records none.
     b.overlay.revoke_kernel_mount(mount).unwrap();
-    let plain = b.overlay.create_kernel_mount(1).unwrap();
+    let plain = b.overlay.create_kernel_mount_named(1, false).unwrap();
     assert_eq!(value(&b, plain, 1, lookup(1, "store")).serial, 6);
     assert_eq!(value(&b, plain, 6, lookup(6, "moved")).serial, 2);
     assert!(b.overlay.kernel_names(&[2]).unwrap().is_empty());

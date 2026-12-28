@@ -141,11 +141,7 @@ pub fn guard_soon(directory: &Path, wait: Duration) -> Result<Option<Guard>> {
     guard_soon_at(directory, &directory.join(TURN), wait)
 }
 /// [`guard_soon`], with its OS lock at `lock_path` as [`guard_at`] does.
-pub fn guard_soon_at(
-    directory: &Path,
-    lock_path: &Path,
-    wait: Duration,
-) -> Result<Option<Guard>> {
+pub fn guard_soon_at(directory: &Path, lock_path: &Path, wait: Duration) -> Result<Option<Guard>> {
     match guard_within(directory, lock_path, wait) {
         Err(refusal) if refusal.code == "Busy" => Ok(None),
         taken => taken.map(Some),
