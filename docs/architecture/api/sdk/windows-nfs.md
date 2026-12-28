@@ -84,11 +84,8 @@ The controller must capture the first answer with `--detail` privately.
    the last file access. Keep serving until a later reply before releasing
    the export. Otherwise the redirector can still be trying to reach its old
    port when the next share opens, even on a different loopback address.
-   The native tests allow 23 seconds for normal release. After deliberately
-   killing a process with a live export, the recovery test first verifies
-   the committed data. Its separate cleanup observation records a miss at
-   23 seconds and requires a reply within the existing 55-second idle
-   observation window. These are test bounds. A lost observation,
+   The native tests allow 23 seconds for either a normal release or the
+   recovery sequence below. A lost observation,
    uncertain closure or missing delivery proof means stop and keep the
    binding. Never resend a mutation or the close request.
 5. Run `unmount $ws --confirm-unc-closed --controller-stdin --json`.
@@ -107,6 +104,27 @@ The controller must capture the first answer with `--detail` privately.
    the exact Commit and bytes, then verify client closure, drain and unmount.
    A dead endpoint or a different instance reports `Unavailable`. Local
    overlays retained after a crash are evidence. They are never replayed.
+
+## If the foreground daemon dies
+
+The trusted Rust controller owns the original process and the private mount
+answer. After observing an abnormal exit on that child, call
+[`layerfs_nfs::LostUnc::after_exit`](../../../../engine/crates/layerfs-nfs/src/discovery/lost.rs)
+with `&mut child`, the original UNC root as a `&Path` and the original NFS
+port. This is a Windows library operation in the parent. The CLI cannot
+reconstruct the process handle or the association from a Workspace ID.
+Never use the control port, credentials from a log or a guessed address.
+If the process handle is unavailable, the exit uncertain, the child still
+running or the port busy, retain the failure. Do not take over the address.
+
+Keep the returned guard while a fresh daemon and Workspace reopen the
+published Commit. Verify its bytes, close the new clients and drain the
+new export independently. Then call `guard.wait()` to join the observer.
+It reports the [old client's two unmount calls](../../engine/kernel-routes/nfs.md#after-loss-of-a-windows-unc-daemon)
+on the old socket only. A failure to observe them cannot undo a new
+Commit or establish the state of a previous one. Dropping the guard
+cancels and joins the worker. No operation reattaches the lost Workspace,
+publishes pending writes, removes its overlay or proves a client flush.
 
 ## Renaming through Windows
 

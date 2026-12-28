@@ -169,12 +169,12 @@ after closing it. Any increase between samples has ambiguous order. It
 does not qualify. They keep serving to observe another matching reply.
 Withdrawing discovery too early can leave the redirector connecting to
 the retired endpoint and delay the first open on another share. The tests
-require an increase over the post-close count within 23 seconds for a
-normal release. The dirty-peer loss case deliberately kills the daemon
-while the export is active. After verifying the committed bytes in a new
-process, it records any miss of that ordinary deadline during cleanup and
-requires a later reply within the [idle observation window](../kernel-routes/nfs.md#windows-tcp-export)
-of 55 seconds. A change is not guaranteed. Neither a change nor a timeout
+require an increase over the post-close count within 23 seconds in both
+normal and recovery cases. After a deliberate abnormal exit, the external
+controller can [observe the old client's unmounts](../kernel-routes/nfs.md#after-loss-of-a-windows-unc-daemon)
+while it starts a fresh instance and verifies the committed bytes. The
+recovery tests also require both old replies and the new export drain
+within 23 seconds of confirming death. Neither a change nor a timeout
 authorizes a close or a Commit.
 
 The controller flushes and closes all writers and verifies delivery before

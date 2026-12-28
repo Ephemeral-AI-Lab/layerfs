@@ -89,18 +89,12 @@ impl Offered {
         println!("CHECK CLI Windows and NFS bytes {}", bytes.len());
     }
 
+    fn observe_client(&self, daemon: &Daemon, witness: &str) {
+        fixture::wait_for_late_umnt("CLI", &self.root.join(witness), || self.status(daemon));
+    }
+
     fn drain(&self, daemon: &Daemon, witness: &str) {
-        self.drain_observed(daemon, fixture::PreviousExport::Normal, witness);
-    }
-
-    fn observe_client(&self, daemon: &Daemon, previous: fixture::PreviousExport, witness: &str) {
-        fixture::wait_for_late_umnt(previous, "CLI", &self.root.join(witness), || {
-            self.status(daemon)
-        });
-    }
-
-    fn drain_observed(&self, daemon: &Daemon, previous: fixture::PreviousExport, witness: &str) {
-        self.observe_client(daemon, previous, witness);
+        self.observe_client(daemon, witness);
         let closed = daemon.run(
             &self.receipt,
             &["unmount", &self.ws, "--confirm-unc-closed"],
@@ -492,7 +486,7 @@ fn cli_unc_crash() {
     live.check("live", Some(b"export was open"));
     // Keep this export active and dirty. Separate the three-overlay
     // custody check from killing a redirector before its late UMNT below.
-    live.observe_client(&first, fixture::PreviousExport::Normal, "live");
+    live.observe_client(&first, "live");
     live.status(&first);
     let mut witness = client::Client::connect((live.host, live.port).into(), ANON, ANON);
     let parent = witness.mnt(&format!("/{}", live.share));
@@ -548,8 +542,15 @@ fn cli_unc_loss_before_idle_unmount() {
     live.check("live", Some(b"uncommitted"));
     live.status(&first);
     let old = first.process.0.id();
+    assert!(matches!(
+        layerfs_nfs::LostUnc::after_exit(&mut first.process.0, &live.root, live.port),
+        Err(error) if error.kind() == std::io::ErrorKind::Other
+    ));
     println!("CHECK CLI immediate loss with active Windows client");
     first.process.terminate();
+    let since = std::time::Instant::now();
+    let lost =
+        layerfs_nfs::LostUnc::after_exit(&mut first.process.0, &live.root, live.port).unwrap();
     {
         let _tcp = TcpListener::bind((live.host, 111)).unwrap();
         let _udp = UdpSocket::bind((live.host, 111)).unwrap();
@@ -568,7 +569,15 @@ fn cli_unc_loss_before_idle_unmount() {
     view.check("live", None);
     assert!(fs::read(&path).unwrap() == original);
     println!("CHECK CLI committed bytes verified before recovery drain");
-    view.drain_observed(&next, fixture::PreviousExport::Lost, "saved");
+    view.drain(&next, "saved");
+    lost.wait().unwrap();
+    let elapsed = since.elapsed();
+    println!(
+        "CHECK CLI old UMNT + UMNTALL and new drain in {} ms",
+        elapsed.as_millis()
+    );
+    assert!(elapsed < std::time::Duration::from_secs(23));
+    let _old_data = TcpListener::bind((live.host, live.port)).unwrap();
     view.end(&next);
     next.process.terminate();
     assert!(fs::read(&path).unwrap() == original);

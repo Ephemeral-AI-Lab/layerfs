@@ -500,12 +500,7 @@ mod live {
         assert!(observer.read_all(&file, 8192) == bytes);
         drop(observer);
         println!("CHECK SDK Windows and TCP bytes {}", bytes.len());
-        fixture::wait_for_late_umnt(
-            fixture::PreviousExport::Normal,
-            "SDK",
-            &root.join("via-sdk"),
-            || count(api),
-        );
+        fixture::wait_for_late_umnt("SDK", &root.join("via-sdk"), || count(api));
         assert_eq!(api.status(token).unwrap().activity, Activity::Attaching);
         assert!(
             matches!(api.commit(token).unwrap_err().cause,OperationCause::Remote(r) if r.code==ControlCode::Busy)

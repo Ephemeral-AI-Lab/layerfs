@@ -33,15 +33,6 @@ fn offer_unc(
     (reply.mount, path, ep)
 }
 fn release_unc(app: &mut Running, token: WorkspaceToken, mount: u64, witness: PathBuf) {
-    release_observed(app, token, mount, fixture::PreviousExport::Normal, &witness);
-}
-fn release_observed(
-    app: &mut Running,
-    token: WorkspaceToken,
-    mount: u64,
-    previous: fixture::PreviousExport,
-    witness: &Path,
-) {
     let observe = || {
         let Reply::WindowsNfs(reply) = app.call(direct(token, WindowsNfsStep::ObserveUnc(mount)))
         else {
@@ -51,7 +42,7 @@ fn release_observed(
         assert!(reply.endpoint.is_none());
         reply.unmount_replies.unwrap()
     };
-    fixture::wait_for_late_umnt(previous, "service", witness, observe);
+    fixture::wait_for_late_umnt("service", &witness, observe);
     let closed = app.call(direct(token, WindowsNfsStep::ClosedUnc(mount)));
     assert!(
         matches!(closed,Reply::WindowsNfs(r)if r.endpoint.is_none()&&r.token==token&&r.mount==mount)
@@ -260,6 +251,8 @@ fn system_unc_parallel_commit_and_loss_of_the_dirty_peer() {
     verify_file(y, &re, &b);
     println!("CHECK Windows peer survived Commit {:?}", record.id);
     app.process.terminate();
+    let since = std::time::Instant::now();
+    let lost = layerfs_nfs::LostUnc::after_exit(&mut app.process.0, &right, re.port).unwrap();
     drop(app);
     let kept = first.join(format!("{}.sqlite", y.namespace));
     let old = fs::read(&kept).unwrap();
@@ -279,13 +272,16 @@ fn system_unc_parallel_commit_and_loss_of_the_dirty_peer() {
     verify_file(reader, &ep, &a);
     assert!(fs::read(&kept).unwrap() == old);
     println!("CHECK committed bytes verified before recovery drain");
-    release_observed(
-        &mut fresh,
-        reader,
-        id,
-        fixture::PreviousExport::Lost,
-        &path.join("shared"),
+    release_unc(&mut fresh, reader, id, path.join("shared"));
+    lost.wait().unwrap();
+    let elapsed = since.elapsed();
+    println!(
+        "CHECK service old UMNT + UMNTALL and new drain in {} ms",
+        elapsed.as_millis()
     );
+    assert!(elapsed < std::time::Duration::from_secs(23));
+    let _old_data =
+        std::net::TcpListener::bind((WindowsNfsEndpoint::unc_host(y), re.port)).unwrap();
     fresh.close(reader, &second);
     fresh.process.terminate();
     assert!(fs::read(&kept).unwrap() == old);

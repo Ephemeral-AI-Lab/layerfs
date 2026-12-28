@@ -314,22 +314,12 @@ pub(super) fn getport(address: std::net::Ipv4Addr, program: u32, tcp: bool) -> u
     port
 }
 
-/// The recovery case kills the previous daemon with a dirty, live export.
-/// Its redirector can still be trying the dead address. Keep the ordinary
-/// deadline for normal releases and report any miss separately on recovery.
-#[derive(Clone, Copy)]
-pub(super) enum PreviousExport {
-    Normal,
-    Lost,
-}
-
 /// Only for isolated Windows Client for NFS tests. A path probe can send an
 /// early UMNT. After verifying data, hold a real read handle to a known
 /// file across the first sample. A reply that races the last close has
 /// an unknown order. Record the gap and require a new increment over the
 /// post-close sample. This proves neither a flush nor which client sent it.
 pub(super) fn wait_for_late_umnt(
-    previous: PreviousExport,
     caller: &str,
     witness: &std::path::Path,
     mut observe: impl FnMut() -> u64,
@@ -346,14 +336,7 @@ pub(super) fn wait_for_late_umnt(
     if before != held {
         println!("CHECK {caller} UMNT across close {held} -> {before}, ordering unknown");
     }
-    let ordinary = Duration::from_secs(23);
-    let limit = match previous {
-        PreviousExport::Normal => ordinary,
-        // Use the idle observation window from the Windows redirector test
-        // only after a deliberate daemon loss. Do not resend the close.
-        PreviousExport::Lost => Duration::from_secs(55),
-    };
-    let mut delayed = false;
+    let limit = Duration::from_secs(23);
     loop {
         assert!(
             start.elapsed() < limit,
@@ -362,10 +345,6 @@ pub(super) fn wait_for_late_umnt(
         let now = observe();
         let elapsed = start.elapsed();
         assert!(elapsed < limit, "no timely Windows UMNT for {caller}");
-        if !delayed && elapsed >= ordinary {
-            delayed = true;
-            println!("CHECK {caller} delayed UMNT after daemon loss, ordinary deadline missed");
-        }
         if now > before {
             println!(
                 "CHECK {caller} UMNT {before} -> {now} after {} ms",

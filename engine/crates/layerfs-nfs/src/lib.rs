@@ -27,6 +27,8 @@ mod server;
 #[cfg(windows)]
 mod windows_stream;
 
+#[cfg(windows)]
+pub use discovery::lost::LostUnc;
 pub use kernel::Released;
 pub use procedures::program::TRANSFER_WINDOW;
 pub use server::{Count, ExportConfig, Refresher, Server, CONNECTIONS_HELD};

@@ -203,6 +203,34 @@ closes, up to 55 seconds. An UMNT already counted at close can be from
 the initial mount probe. Only additional requests count during idle.
 A late UMNT or its absence grants no authority to drop dirty data.
 
+### After loss of a Windows UNC daemon
+
+When the foreground process dies with an active UNC client, the redirector
+can keep connecting to the retired NFS port and to port 111 before sending
+its idle unmount for a different export. The old connection attempts can
+outlast the new client's entire normal observation window.
+
+The [controller](../../api/sdk/windows-nfs.md#if-the-foreground-daemon-dies)
+can supply the original child handle and private offer to
+[`LostUnc`](../../../../engine/crates/layerfs-nfs/src/discovery/lost.rs).
+The controller owns the association. The helper checks for an unsuccessful
+exit on that handle and binds only the former high TCP port on its exact
+UNC loopback address. No portmapper, NFS server, mount grant, Store or
+Workspace is created. A bind conflict is final.
+
+Only the complete MOUNT v3 UMNT naming that export and a subsequent
+argument-free UMNTALL from the same loopback IP can complete the observer.
+Windows can use different connections for them. The latter has no name,
+so on its own it is never evidence of a specific release. The old observer
+has no mount table to clear. It cannot affect a live export's state or its
+reply counts. See [RFC 1813 sections 5.2.3–4](https://www.rfc-editor.org/rfc/rfc1813#section-5.2.3).
+
+The worker has one 23-second window. Failure, cancellation and timeout
+carry no release authority. The two replies do not authenticate a caller
+or decide the fate of dirty writes. The tests require a new post-close
+count on the fresh export as well as both old replies and rebind the old
+socket to check that the worker has stopped.
+
 ## Server (`server.rs`, `kernel.rs`, `read.rs`, `block.rs`)
 
 ```text

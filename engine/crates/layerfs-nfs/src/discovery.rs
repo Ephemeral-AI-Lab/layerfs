@@ -1,6 +1,8 @@
 //! Optional IPv4 loopback Portmapper v2 for a single unlisted NFS export.
 //! The two sockets publish only the export's TCP port. The mapper cannot
 //! register services, forward calls, access a Store or learn the export name.
+pub(crate) mod lost;
+
 use crate::{
     procedures::{mount, program as nfs},
     protocol::{

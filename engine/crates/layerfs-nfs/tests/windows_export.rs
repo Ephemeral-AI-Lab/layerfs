@@ -7,6 +7,8 @@ mod admission;
 #[allow(dead_code)]
 #[path = "support/client.rs"]
 mod client;
+#[path = "windows_export/lost.rs"]
+mod lost;
 
 use client::Client;
 use layerfs_nfs::{ExportConfig, Server};
