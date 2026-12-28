@@ -726,6 +726,7 @@ fn a_request_past_its_soft_budget_answers_what_it_has_and_says_so() {
 }
 
 #[test]
+#[ignore = "load: tools/run_tests.py load"]
 fn fifty_sandboxes_and_forty_stores_answer_inside_the_soft_budget() {
     let _turn = serial();
     let home = new_home("many");

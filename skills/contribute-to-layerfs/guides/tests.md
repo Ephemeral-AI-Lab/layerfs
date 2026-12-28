@@ -39,7 +39,8 @@ request; a maintainer can accept it.
    Run its whole test program, not only your test: a new test can break its
    neighbours.
 8. **No time or memory checks in tests.** Those belong in a
-   [mini benchmark](mini-bench.md).
+   [mini benchmark](mini-bench.md), or, when only heavy load shows the fault, in a
+   [load test](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/develop/test-speed.md#1-three-tiers), which is off by default.
 
 A test that is there to guard what already worked passes without your change
 too. Say so in its comment: a reviewer undoes your change and expects every

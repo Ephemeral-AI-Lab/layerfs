@@ -187,11 +187,12 @@ request's author.
 1. **Sync `main`** from upstream
    ([how](../develop-in-layerfs/references/deliver.md#sync-main-from-upstream)).
    The Store's `main` then holds the merge and names its upstream commit.
-2. **Run the slow tests.** Nothing starts them by itself: whoever moves
-   `main` runs the slow, mount and PostgreSQL sets once for the new `main`
-   ([test speed](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/develop/test-speed.md)).
+2. **Run the default tests if `main` moved** between their last run and the
+   merge: the two changes were never tested together
+   ([three tiers](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/develop/test-speed.md#1-three-tiers)).
    A failure there that comes back is fixed before the next merge; one
-   [by chance](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/develop/test-speed.md#what-holds-a-merge) holds nothing.
+   [by chance](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/develop/test-speed.md#what-holds-a-merge) holds nothing. Load tests run
+   before a release.
 3. **Close the work.** Follow the root `AGENTS.md` for a merged pull
    request that closes an issue: check the parent issue, and close it only
    when its own work is done.
