@@ -663,10 +663,12 @@ fn forced_unmount_refuses_a_workspace_without_a_connection_before_any_effect() {
     }
     // The SDK operation on a live binding carries the same logical success.
     let (live, _binding) = mount(&mut client, last, branch);
-    assert!(layerfs_sandbox::internal::workspace(&mut client)
-        .unmount(live, true)
-        .unwrap()
-        .is_none());
+    assert_eq!(
+        layerfs_sandbox::internal::workspace(&mut client)
+            .unmount(live, true)
+            .unwrap(),
+        layerfs_sandbox::Unmounted::Closed
+    );
     // A last live binding closes normally to end the worker loop.
     let (final_token, _snapshot) = mount(&mut client, last, branch);
     close(&mut client, final_token);

@@ -7,6 +7,8 @@ maintained design reference for contributors. To *use* LayerFS, read the
 [2.0.0 manual](../versioned/2.0.0/README.md). Terms are in the
 [glossary](glossary.md).
 
+[Shared parts](shared-parts.md) lists the implementations available to each caller.
+
 ## The four layers
 
 A layer may depend only on the layers below it. The boundary guard

@@ -101,7 +101,7 @@ pub fn committed(answer: &SdkValue) -> SdkValue {
     ])
 }
 
-/// `workspace.unmount`: `{ ok, outcome, abort, detach, cleanup }`, a forced
+/// `workspace.unmount`: preserve the Commit notice and render a forced
 /// unmount's three steps lowercase.
 pub fn unmounted(answer: &SdkValue) -> SdkValue {
     let forced = answer.get_text("kind") == Some("ForceUnmounted");
@@ -122,6 +122,14 @@ pub fn unmounted(answer: &SdkValue) -> SdkValue {
         ("abort", step("abort")),
         ("detach", step("detach")),
         ("cleanup", step("cleanup")),
+        ("commit", take(answer, "commit")),
+        (
+            "warning",
+            SdkValue::opt_text(
+                (answer.get_text("commit") == Some("unknown"))
+                    .then_some("Commit outcome unknown. It may have landed."),
+            ),
+        ),
     ])
 }
 

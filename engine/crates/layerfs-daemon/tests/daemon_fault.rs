@@ -313,7 +313,35 @@ fn post_publish_commit_panic_clears_committing_and_allows_force_unmount() {
         matches!(&forced, Failure::Kernel(k) if k.code == ControlCode::Unknown),
         "expected Unknown refusal, got: {forced:?}"
     );
-    let _ = overlay;
+    // A subsequent overlay failure permits discard, but cannot erase the
+    // publication that the original forced request had to leave in place.
+    let op = fixture.service.operation(token).unwrap();
+    op.overlay()
+        .call(
+            op.workspace().route(),
+            layerfs_daemon::ServiceClass::General,
+            None,
+            |_| -> Result<(), layerfs_overlay::OverlayError> { panic!("broken after publish") },
+        )
+        .unwrap_err();
+    drop(op);
+    let discarded = fixture
+        .service
+        .execute_control(&Request::Unmount(UnmountControl {
+            token,
+            discard: true,
+        }))
+        .unwrap();
+    assert_eq!(
+        discarded.reply,
+        Reply::UnmountedWithCommit(
+            token,
+            layerfs_protocol::daemon::CommitKnowledge::Published(Box::new(
+                state.published.unwrap()
+            ))
+        )
+    );
+    assert!(!overlay.exists());
     fixture.cleanup();
 }
 

@@ -193,7 +193,7 @@ fn serve_doctor_rows(home: &Path, rows: Vec<SdkValue>) -> JoinHandle<()> {
 }
 
 fn probe_workspace(home: &Path, name: &str) -> Verdict {
-    let node = Node::new(Id::new(Kind::Workspace, &format!("sb:{name}")));
+    let node = Node::new(Id::new(Kind::Workspace, format!("sb:{name}")));
     let options = Options::default();
     workspace::probe(&Probe {
         home,

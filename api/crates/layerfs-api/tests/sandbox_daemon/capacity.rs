@@ -193,8 +193,7 @@ fn home_records(home: &Path, worker: bool) {
     )
     .unwrap();
     if worker {
-        // the forward's machine answers: a forward with no recorded process is
-        // not checked against one
+        // the machine answers
         write_record(
             &paths::worker_record(home, layerfs_home::names::HOST_MACHINE),
             &map(&[("address", t("127.0.0.1:1")), ("secret", t("5e"))]),

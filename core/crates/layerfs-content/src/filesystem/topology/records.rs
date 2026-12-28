@@ -8,7 +8,7 @@ use crate::filesystem::construction::serial_state::{
 use crate::filesystem::root::{FilesystemRoot, FilesystemRootId};
 use crate::object::inode_leaf::{InodeKind, InodeValue};
 use crate::object::ObjectId;
-use crate::{ConstructionRecordChange, IndexedConstructionBacking};
+use crate::{EditRecordChange, IndexedEditBacking};
 
 const VERSION: u8 = 1;
 const PLAIN: usize = 18;
@@ -79,7 +79,7 @@ impl<'a, 'w> Records<'a, 'w> {
     /// Claims the scope for exactly one pass. Records of an earlier pass in
     /// the same scope refuse here; the caller owns acquisition and release.
     pub fn begin(
-        backing: &'a mut dyn IndexedConstructionBacking,
+        backing: &'a mut dyn IndexedEditBacking,
         id: FilesystemRootId,
         root: FilesystemRoot,
         work: &'w mut QualificationWork,
@@ -102,7 +102,7 @@ impl<'a, 'w> Records<'a, 'w> {
     pub fn work(&mut self) -> &mut QualificationWork {
         self.work
     }
-    pub fn insert(serial: u64, row: &Row) -> ConstructionRecordChange {
+    pub fn insert(serial: u64, row: &Row) -> EditRecordChange {
         change(QUALIFY_INODE, serial, None, row.encode())
     }
     /// The current row and its exact original bytes for a guarded replacement.
@@ -113,13 +113,13 @@ impl<'a, 'w> Records<'a, 'w> {
             .map(|bytes| Ok((Row::decode(&bytes)?, bytes)))
             .transpose()
     }
-    pub fn replace(serial: u64, old: Vec<u8>, row: &Row) -> ConstructionRecordChange {
+    pub fn replace(serial: u64, old: Vec<u8>, row: &Row) -> EditRecordChange {
         change(QUALIFY_INODE, serial, Some(old), row.encode())
     }
     /// Appends directories behind the inode changes of the same atomic batch.
     pub fn apply_with_queue(
         &mut self,
-        mut changes: Vec<ConstructionRecordChange>,
+        mut changes: Vec<EditRecordChange>,
         directories: &[u64],
     ) -> ContentResult<()> {
         let mut tail = self.tail;
@@ -136,7 +136,7 @@ impl<'a, 'w> Records<'a, 'w> {
         self.tail = tail;
         Ok(())
     }
-    pub fn apply(&mut self, changes: Vec<ConstructionRecordChange>) -> ContentResult<()> {
+    pub fn apply(&mut self, changes: Vec<EditRecordChange>) -> ContentResult<()> {
         let count = changes.len() as u64;
         self.work.record_batches = self.work.record_batches.saturating_add(1);
         self.work.record_changes = self.work.record_changes.saturating_add(count);

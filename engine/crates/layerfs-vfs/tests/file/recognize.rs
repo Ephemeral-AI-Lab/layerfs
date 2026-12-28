@@ -558,7 +558,6 @@ impl<'a> Writer<'a> {
             inherited_cutoff: self.base.fixture.bytes.len() as u64,
             born: 0,
             entries: 0,
-            subdirs: 0,
         };
         let changes = Changes {
             inodes: vec![inode],
@@ -701,7 +700,16 @@ impl Drop for Writer<'_> {
 /// from the cell before it, and the changed bytes read back as written.
 #[test]
 fn a_carried_chunk_reaches_back_only_over_a_claim_of_the_request_that_carried_it() {
-    let committed = noise(MIB, 61);
+    carried_chunk(61, 97);
+}
+
+#[test]
+fn seeded_chunk_boundary_overwrites() {
+    carried_chunk(507, 508);
+}
+
+fn carried_chunk(seed: u64, replacement: u64) {
+    let committed = noise(MIB, seed);
     let base = base(committed.clone());
     let bounds = bounds(&committed);
     // Chunk k begins at b, off a cell; p is the cell b lies in.
@@ -722,7 +730,7 @@ fn a_carried_chunk_reaches_back_only_over_a_claim_of_the_request_that_carried_it
     assert_eq!(last.offset + last.length, b as u64, "{first:?}");
     // R2: new bytes over [p, b), then the first half of chunk k unchanged.
     // Nothing in it is a whole chunk; chunk k is carried.
-    let new = noise(b - p, 97);
+    let new = noise(b - p, replacement);
     assert_ne!(new[..], committed[p..b]);
     let mut second = new.clone();
     second.extend_from_slice(&committed[b..b + h]);

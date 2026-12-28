@@ -11,10 +11,14 @@
 // process/trim.rs (glibc's malloc_trim, layerfs-project#352)
 #![deny(unsafe_code)]
 #![deny(missing_docs)]
+#[cfg(unix)]
+pub mod accept;
+pub mod clock;
 #[cfg(target_os = "macos")]
 pub(crate) mod mount_table;
 pub mod network;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod process;
+pub mod random;
 pub mod runtime;
 pub mod share;

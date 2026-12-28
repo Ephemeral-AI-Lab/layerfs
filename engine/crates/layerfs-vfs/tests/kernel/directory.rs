@@ -521,7 +521,7 @@ fn window_reads(files: u64) -> (u64, u64, u64, usize) {
         .find(|entry| entry.name == b"sub")
         .expect("the subdirectory");
     let sub = sub.stat.as_ref().unwrap();
-    assert_eq!((sub.kind, sub.subdirs), (InodeKind::Directory, 0));
+    assert_eq!(sub.kind, InodeKind::Directory);
     assert_eq!(listed.entries.len() as u64, files + 1);
     (
         after.0 - before.0,
@@ -533,27 +533,40 @@ fn window_reads(files: u64) -> (u64, u64, u64, usize) {
 #[test]
 fn a_window_that_shows_facts_reads_it_in_batches() {
     let small = window_reads(8);
+    let medium = window_reads(120);
     let large = window_reads(200);
-    assert_eq!((small.3, large.3), (9, 201), "every inherited name");
+    assert_eq!(
+        (small.3, medium.3, large.3),
+        (9, 121, 201),
+        "every inherited name"
+    );
     // One length demand for the whole window, and it is a batch: no entry
     // asks the provider for its own length.
-    assert_eq!((small.1, large.1), (1, 1), "one batch length demand");
-    assert_eq!((small.2, large.2), (0, 0), "no single length demand");
-    // The window's object batches do not grow with the names it lists: an
-    // inode tree level whose pages are resident costs no demand, and the rest
-    // come one batch per level, not one read per name. (What the count is
-    // here depends on the levels the visits before the window left unread: in
-    // this fixture they read the tree's upper level into the same cache, so
-    // this is not a fully cold window's count.) This fixture
-    // keeps every metadata root inline and builds its subdirectory's child
-    // count during construction, so neither costs a demand here; a tree whose
-    // metadata roots are objects, or a subdirectory counted by a scan, pays
-    // one read per entry that needs it, as before.
     assert_eq!(
-        small.0, large.0,
-        "the same object batches for 8 and 200 names"
+        (small.1, medium.1, large.1),
+        (1, 1, 1),
+        "one batch length demand"
     );
-    assert!(large.0 < 3, "{} object batches", large.0);
+    assert_eq!(
+        (small.2, medium.2, large.2),
+        (0, 0, 0),
+        "no single length demand"
+    );
+    // The window's object batches do not grow with the names it lists: an
+    // inode tree level whose pages are resident costs no demand (8 names fit
+    // on the single leaf OPENDIR already read, and `sub` reads no directory
+    // page now that live directories always project nlink = 1), and the rest
+    // come one batch per unread level (120 and 200 names both pay one batch),
+    // not one read per name.
+    assert_eq!(
+        small.0, 0,
+        "8 names fit on the cached leaf with no subdirs read"
+    );
+    assert_eq!(
+        medium.0, large.0,
+        "the same object batches for 120 and 200 names"
+    );
+    assert_eq!(large.0, 1, "{} object batches", large.0);
 }
 #[test]
 fn a_local_window_shows_its_rows_without_a_store_reader() {

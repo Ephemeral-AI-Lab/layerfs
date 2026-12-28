@@ -18,9 +18,9 @@ use std::collections::VecDeque;
 use super::changes::{DirtyNames, Plan};
 use super::climb::{bound_by, Recorded};
 use super::pages::READ_AHEAD_PAGES;
-use super::tree::{join, TreeTable};
 use crate::error::ContentResult;
 use crate::filesystem::name::path::PathName;
+use crate::filesystem::tree::entries::{join, TreeTable};
 use crate::filesystem::tree::inode::read::{lookup_tables, InodeReadWork};
 use crate::object::AuthenticatedObjects;
 

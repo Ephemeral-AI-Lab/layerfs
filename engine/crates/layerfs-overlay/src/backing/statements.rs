@@ -21,17 +21,17 @@ const _: () = assert!(
 /// its payload-layer columns: a job that publishes the serial reads no layer
 /// row again.
 pub(crate) const INODE_LOOKUP: &str =
-    "SELECT inode,kind,mode,mtime_seconds,mtime_nanoseconds,nlink,size,inherited_cutoff,born,entries,subdirs,generation,epoch,height,referenced,sequence
+    "SELECT inode,kind,mode,mtime_seconds,mtime_nanoseconds,nlink,size,inherited_cutoff,born,entries,generation,epoch,height,referenced,sequence
     FROM fs_inode WHERE inode=?1 AND generation<=?2 AND generation>?3 ORDER BY generation DESC LIMIT 1";
 /// The same row when the view is one generation: its key is known whole, so it
 /// is one seek without an order, and the serial and the generation are not read
 /// back.
 pub(crate) const INODE_ROW: &str = "SELECT kind,mode,mtime_seconds,mtime_nanoseconds,nlink,size,
-    inherited_cutoff,born,epoch,height,referenced,sequence,entries,subdirs
+    inherited_cutoff,born,epoch,height,referenced,sequence,entries
     FROM fs_inode WHERE inode=?1 AND generation=?2";
 pub(crate) const INODE_CAPTURE: &str =
     concat!(
-    "SELECT inode,kind,mode,mtime_seconds,mtime_nanoseconds,nlink,size,inherited_cutoff,born,entries,subdirs
+    "SELECT inode,kind,mode,mtime_seconds,mtime_nanoseconds,nlink,size,inherited_cutoff,born,entries
     FROM fs_inode INDEXED BY fs_inode_capture WHERE generation=?1 AND inode>?2 ORDER BY inode LIMIT ",
     page_limit!()
 );
@@ -39,7 +39,7 @@ pub(crate) const INODE_CAPTURE: &str =
 /// the two below: for a bare parameter SQLite plans the statement again each
 /// time that it is bound.
 pub(crate) const SEALED_INODES: &str =
-    "SELECT inode,kind,mode,mtime_seconds,mtime_nanoseconds,nlink,size,inherited_cutoff,born,entries,subdirs
+    "SELECT inode,kind,mode,mtime_seconds,mtime_nanoseconds,nlink,size,inherited_cutoff,born,entries
     FROM fs_inode INDEXED BY fs_inode_capture WHERE generation=?1 AND inode>?2 ORDER BY inode LIMIT ?3+0";
 /// The last row at or before cell ?4 in its slot, which starts at ?3. A row
 /// of one cell at ?4 returns its mask, and its bytes when it has one or ends
@@ -182,7 +182,7 @@ pub(crate) const NAME_LAYERS: &str = "SELECT generation,inode,inherited FROM fs_
 /// inode it binds, in the column order of `INODE_ROW` from the third on.
 pub(crate) const NAME_AND_INODE: &str = "SELECT e.inherited,e.inode,i.kind,i.mode,i.mtime_seconds,
     i.mtime_nanoseconds,i.nlink,i.size,i.inherited_cutoff,i.born,i.epoch,i.height,i.referenced,
-    i.sequence,i.entries,i.subdirs
+    i.sequence,i.entries
     FROM fs_entry e LEFT JOIN fs_inode i ON i.inode=e.inode AND i.generation=?3
     WHERE e.parent=?1 AND e.name=?2 AND e.generation=?3";
 pub(crate) const DIRECTORY_ENTRY_LOOKUP:&str="SELECT inode,inherited FROM fs_entry WHERE parent=?1 AND name=?2 AND generation<=?3 AND generation>?4 ORDER BY generation DESC LIMIT 1";
@@ -266,29 +266,29 @@ pub(crate) const LISTED_KINDS: [&str; 2] =
     [listed_names!(own "i.kind"), listed_names!(latest "i.kind")];
 pub(crate) const LISTED_FACTS: [&str; 2] = [
     listed_names!(own "i.kind,i.mode,i.mtime_seconds,i.mtime_nanoseconds,i.nlink,i.size,
-    i.inherited_cutoff,i.born,i.entries,i.subdirs"),
+    i.inherited_cutoff,i.born,i.entries"),
     listed_names!(latest "i.kind,i.mode,i.mtime_seconds,i.mtime_nanoseconds,i.nlink,i.size,
-    i.inherited_cutoff,i.born,i.entries,i.subdirs"),
+    i.inherited_cutoff,i.born,i.entries"),
 ];
 pub(crate) const CAPTURED_DIRECTORY_ENTRY: &str =
     "SELECT inode,inherited FROM fs_entry WHERE parent=?1 AND name=?2 AND generation=?3";
 /// The first row of a serial in a generation. A row that already exists is a
 /// constraint failure, never an update. A new layer holds no reference piece.
 pub(crate) const INODE_INSERT: &str = "INSERT INTO fs_inode
-    VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,0,?15)";
+    VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,0,?14)";
 /// Every value of a row that exists, with the parameters of the insert. The
 /// reference flag is not a value of the job: only a published piece sets it.
 pub(crate) const INODE_UPDATE: &str = "UPDATE fs_inode SET kind=?3,mode=?4,
     mtime_seconds=?5,mtime_nanoseconds=?6,nlink=?7,size=?8,inherited_cutoff=?9,
-    born=?10,entries=?11,subdirs=?12,epoch=?13,height=?14,sequence=?15
+    born=?10,entries=?11,epoch=?12,height=?13,sequence=?14
     WHERE inode=?1 AND generation=?2";
 /// The same for a row of which only these values changed: a file's mode, time,
-/// links and length, or a directory's time and counts. A value that is not
+/// links and length, or a directory's time and entry count. A value that is not
 /// set is not bound and its CHECK is not evaluated again.
 pub(crate) const INODE_UPDATE_FILE: &str = "UPDATE fs_inode SET mode=?3,mtime_seconds=?4,
     mtime_nanoseconds=?5,nlink=?6,size=?7,sequence=?8 WHERE inode=?1 AND generation=?2";
 pub(crate) const INODE_UPDATE_DIRECTORY: &str = "UPDATE fs_inode SET mtime_seconds=?3,
-    mtime_nanoseconds=?4,entries=?5,subdirs=?6,sequence=?7 WHERE inode=?1 AND generation=?2";
+    mtime_nanoseconds=?4,entries=?5,sequence=?6 WHERE inode=?1 AND generation=?2";
 /// One inode row. [`crate::Overlay::drop_inode`] runs it with the two below.
 /// Only a retired generation's rows go otherwise, by the page and by the same
 /// rules (`reclaim/garbage.rs`).

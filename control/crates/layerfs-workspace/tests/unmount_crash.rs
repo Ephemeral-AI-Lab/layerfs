@@ -269,7 +269,6 @@ fn host(home: &Path) -> Host {
         deploy: None,
         postgresql: None,
         message: Message::Absent,
-        started: None,
         reach_hint: None,
         others: Vec::new(),
     }

@@ -689,6 +689,8 @@ pub enum Reply {
     Status(Box<WorkspaceStatus>),
     /// Logical terminal close acknowledged; physical cleanup remains owner-driven.
     Unmounted(WorkspaceToken),
+    /// Logical close with outstanding Commit knowledge but no forced kernel facts.
+    UnmountedWithCommit(WorkspaceToken, crate::daemon::CommitKnowledge),
     /// [`Request::Drain`] finished: every page the kernel held dirty for a
     /// file open for writing reached the Workspace's overlay.
     Drained(WorkspaceToken),

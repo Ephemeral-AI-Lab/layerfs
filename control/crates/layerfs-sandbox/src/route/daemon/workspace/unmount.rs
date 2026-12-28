@@ -2,14 +2,18 @@
 use super::WorkspaceApi;
 use crate::OperationFailure;
 use layerfs_protocol::daemon::{
-    DirtyReport, ForcedOutcome, Reply, Request, UnmountControl, WorkspaceToken,
+    CommitKnowledge, DirtyReport, ForcedOutcome, Reply, Request, UnmountControl, WorkspaceToken,
 };
 
-/// The answer to a normal unmount.
+/// The answer to a normal or forced unmount.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Unmounted {
     /// Closed.
     Closed,
+    /// Logical close without a forced kernel receipt, preserving Commit knowledge.
+    ClosedWithCommit(CommitKnowledge),
+    /// A forced kernel teardown with its full receipt.
+    Forced(Box<ForcedOutcome>),
     /// Refused for uncommitted changes; nothing was closed.
     Dirty(Box<DirtyReport>),
 }
@@ -25,14 +29,11 @@ impl WorkspaceApi<'_> {
         &mut self,
         token: WorkspaceToken,
         force: bool,
-    ) -> Result<Option<ForcedOutcome>, Box<OperationFailure>> {
+    ) -> Result<Unmounted, Box<OperationFailure>> {
         if force {
             return self.force_unmount(token, false);
         }
-        match self.unmount_checked(token, true)? {
-            Unmounted::Closed => Ok(None),
-            Unmounted::Dirty(_) => unreachable!("a discarding unmount is never Dirty"),
-        }
+        self.unmount_checked(token, true)
     }
     /// One normal terminal unmount that refuses uncommitted changes, with
     /// their paths, unless `discard`.
@@ -44,31 +45,33 @@ impl WorkspaceApi<'_> {
         let request = Request::Unmount(UnmountControl { token, discard });
         match self.exchange(request.clone())? {
             Reply::Unmounted(_) => Ok(Unmounted::Closed),
+            Reply::UnmountedWithCommit(_, commit) => Ok(Unmounted::ClosedWithCommit(commit)),
             Reply::Dirty(report) if !discard => Ok(Unmounted::Dirty(report)),
             reply => Err(OperationFailure::unexpected(request, reply)),
         }
     }
     /// Requests one explicit forced terminal unmount. `relinquish_unknown` is
-    /// required and has no default: it alone permits the daemon to close over
-    /// stopped unknown Commit custody, which the outcome still reports as
-    /// unknown. Success returns the daemon's abort, detach, Commit-knowledge
-    /// and cleanup dispositions. A refusal before any effect is a remote
+    /// required for unknown custody unless the Workspace is broken. Any such
+    /// outcome stays unknown. A refusal before any effect is a remote
     /// cause; retained custody, with its forced facts, is its own typed cause.
     /// This facade signals no process and never replays the request.
     pub fn force_unmount(
         &mut self,
         token: WorkspaceToken,
         relinquish_unknown: bool,
-    ) -> Result<Option<ForcedOutcome>, Box<OperationFailure>> {
+    ) -> Result<Unmounted, Box<OperationFailure>> {
         let request = Request::ForceUnmount {
             token,
             relinquish_unknown,
         };
         match self.exchange(request.clone())? {
-            Reply::ForceUnmounted(closed) => Ok(Some(closed.outcome)),
+            Reply::ForceUnmounted(closed) => Ok(Unmounted::Forced(Box::new(closed.outcome))),
             // An entry with no kernel connection is only closed logically
             // (#538): there are no abort/detach facts to report.
-            Reply::Unmounted(closed) if closed == token => Ok(None),
+            Reply::Unmounted(closed) if closed == token => Ok(Unmounted::Closed),
+            Reply::UnmountedWithCommit(closed, commit) if closed == token => {
+                Ok(Unmounted::ClosedWithCommit(commit))
+            }
             reply => Err(OperationFailure::unexpected(request, reply)),
         }
     }

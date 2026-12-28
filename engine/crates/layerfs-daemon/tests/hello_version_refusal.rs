@@ -1,8 +1,5 @@
-//! Acceptance checks for the daemon's `hello:version` refusal: receiving a
-//! control frame of another protocol version (`LFSC\x01`, `LFSC\x99`) causes
-//! the daemon to send a readable `Failed` refusal at phase `hello:version`
-//! before closing the connection, while keeping the daemon healthy for valid
-//! clients.
+//! A mismatched Hello gets a current-format refusal before the close.
+//! The previous client needs the version mismatch to diagnose another build.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 #[allow(dead_code)]
@@ -35,13 +32,29 @@ fn connect(address: std::net::SocketAddr) -> duplex::Connection {
     .unwrap()
 }
 
+// The d7f57904 client's first Dial::hello_kept call and the corresponding
+// answer tested against that client's LFSA v2 decoder. Keep the exchange
+// independent of the current encoder and decoder.
+const OLD_HELLO: &[u8] = b"LFSC\x01\0\0\0\0\0\0\0\x01\x07\x01\
+        \x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\
+        \x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\x03\0";
+const VERSION_REFUSAL: &[u8] = b"LFSA\x03\0\0\0\0\0\0\0\x01\x07\x06\0\x0dhello:version\0\0\0\x46\
+        this daemon runs another LayerFS build, whose control protocol differs";
+
 #[test]
-fn daemon_sends_readable_hello_version_refusal_before_closing_on_mismatched_version() {
+fn daemon_sends_hello_version_refusal_before_closing_on_mismatched_version() {
     let dir = lifetime::directory("hello-version");
     let setup = lifetime::ready_setup(&dir, "hello-version");
     let command = lifetime::command(&dir, &setup, &[], false);
     let launched = lifetime::started(command, dir, true);
     let address = launched.address.expect("daemon listening address");
+
+    {
+        let mut previous = connect(address);
+        previous.send.send(OLD_HELLO).unwrap();
+        assert_eq!(previous.receive.receive().unwrap(), VERSION_REFUSAL);
+        assert!(previous.receive.receive().is_err());
+    }
 
     for (version_byte, id) in [(1u8, 77u64), (9u8, 88u64)] {
         let mut conn = connect(address);

@@ -8,8 +8,8 @@
 //! compared as `pinTo` and `pinFrom` (`pinned`), so a moved Branch does not
 //! change what the pages list.
 use crate::families::args::{project, text};
-use crate::filesystem::change::run;
 use crate::filesystem::compare::diff::{self, within, Request, Within};
+use crate::filesystem::path;
 use crate::filesystem::root::{self, Snap};
 use crate::filesystem::tree::visibility::Visibility;
 use crate::filesystem::tree::walk::Walker;
@@ -32,8 +32,8 @@ pub fn diff(service: &StoreService, args: &SdkValue) -> Answer {
     let store = &service.store;
     let stack = project(service, args)?;
     let (to, from) = sides(store, &stack, args)?;
-    let scope = args.get_text("path").map(run::path).transpose()?;
-    let after = args.get_text("after").map(run::path).transpose()?;
+    let scope = args.get_text("path").map(path::path).transpose()?;
+    let after = args.get_text("after").map(path::path).transpose()?;
     let request = Request {
         limit: listing::limit(args)?,
         cursor: after,

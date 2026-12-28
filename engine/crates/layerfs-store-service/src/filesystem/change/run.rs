@@ -10,28 +10,11 @@ use crate::lookup::{self as args, Answer, Arg};
 use crate::service::NamedBindFailure;
 use crate::store::{BindError, BindPhase};
 use crate::StoreService;
-use layerfs_content::compare::TreeTable;
+use layerfs_content::filesystem::tree::entries::TreeTable;
 use layerfs_content::filesystem::FilesystemRootId;
 use layerfs_history::{BranchRecord, CommitOutcome, CommitVia, LayerStackRecord, WorkspaceId};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::sync::Arc;
-
-pub fn path(value: &str) -> Result<String, SdkRefusal> {
-    if value.len() > 4096
-        || value.as_bytes().contains(&0)
-        || !(value == "/"
-            || (value.starts_with('/')
-                && !value.ends_with('/')
-                && value[1..]
-                    .split('/')
-                    .all(|s| !s.is_empty() && s != "." && s != "..")))
-    {
-        return Err(args::invalid(
-            "expected an absolute path without empty, dot or parent components",
-        ));
-    }
-    Ok(value.to_owned())
-}
 
 /// The changes of one call, pulled while they are applied, and the content
 /// of each streamed write among them. Only one change and one piece are held

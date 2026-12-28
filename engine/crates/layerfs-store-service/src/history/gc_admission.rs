@@ -173,28 +173,11 @@ pub fn project_removal_at(stack: LayerStackId, op: [u8; 16], project: Option<&st
 }
 
 /// A lowercase hex token, used to keep one process's owner tokens distinct.
-fn hex16(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
-}
+use layerfs_content::object::hex::hex as hex16;
 
 /// This process's PID-namespace inode, when the platform names one. A pid is
 /// only meaningful inside the namespace that wrote it.
-fn pid_namespace() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        let target = std::fs::read_link("/proc/self/ns/pid").ok()?;
-        let text = target.to_str()?;
-        text.strip_prefix("pid:[")?.strip_suffix(']')?.parse().ok()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
-}
+use layerfs_os::process::pid_namespace;
 
 /// The owner evidence every intent records: this process (`pid` and its start
 /// time, plus the PID namespace that makes the id meaningful) and this boot.

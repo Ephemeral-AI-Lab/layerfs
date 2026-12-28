@@ -323,6 +323,8 @@ fn replies_preserve_scoped_status_conflict_and_known_publication() {
             kernel: None,
         })),
         Reply::Unmounted(token),
+        Reply::UnmountedWithCommit(token, CommitKnowledge::Unknown),
+        Reply::UnmountedWithCommit(token, CommitKnowledge::Published(Box::new(outcome.clone()))),
         Reply::Drained(token),
         Reply::Refused(ControlRefusal {
             code: ControlCode::HeadMoved,

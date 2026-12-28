@@ -223,6 +223,15 @@ Force skips it. Source:
 
 ## Force
 
+A broken Workspace can close over a failed Commit on discard or force.
+Admission copies its original publication or unknown outcome before changing
+the activity. A logical close without forced kernel facts reports that
+knowledge in `UnmountedWithCommit` (reply tag 25). A mounted force carries it
+in the existing forced receipt. Closing never rechecks the Branch head.
+A failed close keeps that Commit knowledge for the next call. Once closed,
+a namespace retirement error retains the original reply with that knowledge.
+
+
 `ForceUnmount { token, relinquish_unknown }` closes one attached Workspace
 without waiting for the processes using its mount. It signals no process;
 each step is made once.

@@ -75,13 +75,7 @@ impl Binding {
     }
 }
 /// This moment in ms since the epoch (0 before it).
-pub(super) fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| {
-            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
-        })
-}
+pub(super) use layerfs_os::clock::now_ms;
 pub(super) enum Entry {
     Binding,
     Bound(Box<Binding>),

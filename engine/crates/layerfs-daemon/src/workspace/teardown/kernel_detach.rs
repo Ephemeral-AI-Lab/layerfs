@@ -19,9 +19,9 @@ use layerfs_protocol::daemon::{
 use layerfs_store_service::store::BoundWorkspace;
 use std::{fmt, sync::Arc};
 
-/// Abort effects after normal admission, which established no Commit custody
-/// and completed the one plain detach before attempting the write.
-pub(super) fn detached_abort_facts(forced: Option<Forced>) -> Option<ForcedFacts> {
+/// A discard may carry a broken Workspace's original Commit outcome even
+/// when the abort only happened after the plain detach.
+fn detached_abort_facts(forced: Option<Forced>, commit: &CommitKnowledge) -> Option<ForcedFacts> {
     forced.map(|forced| ForcedFacts {
         abort: match forced.abort {
             AbortWrite::Written => AbortDisposition::Written,
@@ -29,7 +29,7 @@ pub(super) fn detached_abort_facts(forced: Option<Forced>) -> Option<ForcedFacts
             AbortWrite::Failed(_) => AbortDisposition::Failed,
         },
         detach: DetachDisposition::Detached,
-        commit: CommitKnowledge::Absent,
+        commit: commit.clone(),
         fenced: forced.terminal_replies,
     })
 }
@@ -148,6 +148,26 @@ impl Drop for SessionGuard<'_> {
     }
 }
 
+/// Plain detach has no abort facts. Prefix the outcome so it survives
+/// truncation and repeated reads of custody, including after unwinding.
+pub(super) fn commit_detail(commit: &CommitKnowledge, detail: String) -> String {
+    match commit {
+        CommitKnowledge::Absent => detail,
+        CommitKnowledge::Unknown => {
+            format!("Commit outcome unknown, it may have landed. {detail}")
+        }
+        CommitKnowledge::Published(done) => match done.as_ref() {
+            layerfs_history::CommitOutcome::Committed { record, .. } => {
+                let id = layerfs_protocol::sdk::hex(record.id.as_slice());
+                format!("Commit {id} published. {detail}")
+            }
+            layerfs_history::CommitOutcome::UpToDate { .. } => {
+                format!("Commit was up to date. {detail}")
+            }
+        },
+    }
+}
+
 /// Retains a drained `KernelEvidence` (`Drained`) in `Kernel::Retained` if
 /// `kernel_revoke` or `workspace.close()` unwinds before settling it.
 pub(super) struct DrainedGuard<'a> {
@@ -157,7 +177,8 @@ pub(super) struct DrainedGuard<'a> {
     ready: Option<ReadyMount>,
     observer: Option<SessionObserver>,
     drained: Option<Box<Drained>>,
-    forced: Option<ForcedFacts>,
+    forced: Option<&'a ForcedFacts>,
+    commit: &'a CommitKnowledge,
 }
 
 impl<'a> DrainedGuard<'a> {
@@ -166,7 +187,8 @@ impl<'a> DrainedGuard<'a> {
         token: WorkspaceToken,
         stage: TeardownStage,
         drained: Box<Drained>,
-        forced: Option<ForcedFacts>,
+        forced: Option<&'a ForcedFacts>,
+        commit: &'a CommitKnowledge,
     ) -> Self {
         Self {
             service,
@@ -176,6 +198,7 @@ impl<'a> DrainedGuard<'a> {
             observer: None,
             drained: Some(drained),
             forced,
+            commit,
         }
     }
 
@@ -202,10 +225,10 @@ impl Drop for DrainedGuard<'_> {
                 Kept {
                     ready: self.ready.take(),
                     stage: self.stage,
-                    detail: "teardown panicked".into(),
+                    detail: commit_detail(self.commit, "teardown panicked".into()),
                     observer: self.observer.take(),
                     evidence: Evidence::Other(drained),
-                    forced: self.forced.take(),
+                    forced: self.forced.cloned(),
                 },
             );
         }
@@ -221,6 +244,7 @@ impl Service {
         workspace: Arc<BoundWorkspace>,
         mut session_guard: SessionGuard<'_>,
         prior: Activity,
+        commit: CommitKnowledge,
     ) -> Result<Success, Failure> {
         session_guard.mark_detach_attempted();
         let detached = session_guard.attached_mut().session.detach();
@@ -267,7 +291,7 @@ impl Service {
             Err(undrained) => match undrained.end_stalled() {
                 Ok(drained) => drained,
                 Err(undrained) => {
-                    let facts = detached_abort_facts(undrained.forced);
+                    let facts = detached_abort_facts(undrained.forced, &commit);
                     let (stopped, detail) = match undrained.forced.map(|forced| forced.abort) {
                         Some(AbortWrite::Failed(errno)) => (
                             TeardownStage::Abort,
@@ -294,27 +318,34 @@ impl Service {
                 }
             },
         };
-        let facts = detached_abort_facts(drained.forced);
-        let mut drained_guard =
-            DrainedGuard::new(self, token, TeardownStage::Revoke, drained, facts.clone())
-                .with_context(Some(ready), observer.clone());
+        let facts = detached_abort_facts(drained.forced, &commit);
+        let mut drained_guard = DrainedGuard::new(
+            self,
+            token,
+            TeardownStage::Revoke,
+            drained,
+            facts.as_ref(),
+            &commit,
+        )
+        .with_context(Some(ready), observer.clone());
         // Drain barrier holds: one fixed logical mark, then indexed retirement.
         let revoked = self.revoke_kernel(&workspace, mount);
         let drained = drained_guard.disarm();
+        drop(drained_guard);
         match revoked {
             Ok(()) => {}
             Err(failure) => {
                 return Err(self.retain(
                     token,
                     TeardownStage::Revoke,
-                    failure.wire().detail,
+                    commit_detail(&commit, failure.wire().detail),
                     Some(observer),
                     Box::new((failure, drained)),
                     facts,
                 ));
             }
         };
-        self.close(token, &workspace, Some(drained), None, true)
+        self.close(token, &workspace, Some(drained), facts, true, commit)
     }
     /// Describes the exact retained kernel owner for an operator. Observation
     /// only: nothing is transferred, released, retried or settled.

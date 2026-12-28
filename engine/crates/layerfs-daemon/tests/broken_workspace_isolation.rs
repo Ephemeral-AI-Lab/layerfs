@@ -4,6 +4,8 @@
 #[allow(dead_code)]
 #[path = "support/install/control_fixture.rs"]
 mod fixture;
+#[path = "support/gate/held_writer.rs"]
+mod held_writer;
 #[allow(dead_code)]
 #[path = "support/installed_store.rs"]
 mod installed;
@@ -453,10 +455,7 @@ fn non_space_maintenance_failure_breaks_only_that_workspace_without_mount_debt()
             max_pages: Some(600),
             ..ProfileConfig::default()
         },
-        OwnerConfig {
-            namespaces: 4,
-            ..OwnerConfig::default()
-        },
+        OwnerConfig { namespaces: 4 },
     )
     .unwrap();
     let service = Arc::new(Service::new(opened.store.clone(), &owner));
@@ -611,10 +610,7 @@ fn discard_and_force_end_broken_workspace_and_release_all_resources() {
     let owner = Owner::start(
         &base.directory.join("overlay.sqlite"),
         ProfileConfig::default(),
-        OwnerConfig {
-            namespaces: 1,
-            ..OwnerConfig::default()
-        },
+        OwnerConfig { namespaces: 1 },
     )
     .unwrap();
     let service = Arc::new(Service::new(opened.store.clone(), &owner));
@@ -758,13 +754,24 @@ fn discard_and_force_end_broken_workspace_and_release_all_resources() {
         "doctor store_custody_uncertain must exempt broken Workspaces"
     );
 
+    // Refuse GC intent release once. Losing a close race must not turn
+    // an earlier unknown Commit into an ordinary idle close on retry.
+    let writer = held_writer::HeldWriter::acquire(&base.config.path);
+    let force = Request::ForceUnmount {
+        token: token_b,
+        relinquish_unknown: true,
+    };
+    let failed = service.execute_control(&force).unwrap_err();
+    writer.release();
+    assert!(matches!(failed, Failure::Custody(ref refusal) if refusal.phase == "force:close"));
+
     let forced = service
-        .execute_control(&Request::ForceUnmount {
-            token: token_b,
-            relinquish_unknown: true,
-        })
+        .execute_control(&force)
         .expect("--force must end broken Workspace even with Uncertain Commit custody");
-    assert_eq!(forced.reply, Reply::Unmounted(token_b));
+    assert_eq!(
+        forced.reply,
+        Reply::UnmountedWithCommit(token_b, layerfs_protocol::daemon::CommitKnowledge::Unknown)
+    );
     drop(forced);
 
     assert!(

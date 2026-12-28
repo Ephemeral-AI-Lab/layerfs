@@ -50,9 +50,8 @@ pub fn due(shared: &Shared, state: &State) -> bool {
 /// engine that has broken since, or while an unmount holds the queue and no
 /// step would run. Any other failure broke the Workspace.
 pub fn ask_again(shared: &Shared, state: &mut State) {
-    let open = |db: &Overlay| !db.broken();
     if state.no_space_maintenance.is_some()
-        && state.db.as_deref().is_some_and(open)
+        && state.db.is_some()
         && shared.held.load(Ordering::Acquire) == 0
     {
         state.no_space_maintenance = None;
@@ -132,12 +131,12 @@ pub fn step(shared: &Shared, state: &mut State) -> (bool, OpenDisposals) {
             true
         }
         Ok(Ok(None)) => false,
-        Ok(Err(cause)) if cause.is_no_space() => {
+        Ok(Err(cause)) if cause.is_no_space() && !db.broken() => {
             state.no_space_maintenance = Some(Arc::new(cause));
             false
         }
         Ok(Err(cause)) => {
-            shared.break_with(Arc::new(OwnerError::Overlay(cause)));
+            shared.break_with(state, OwnerError::Overlay(cause));
             false
         }
         Err(panic) => {
@@ -154,15 +153,15 @@ fn step_locked(shared: &Shared, state: &mut State) -> (bool, OpenDisposals) {
     match catch_unwind(AssertUnwindSafe(|| step(shared, state))) {
         Ok(outcome) => outcome,
         Err(_) => {
-            stepping_panicked(shared);
+            stepping_panicked(shared, state);
             (false, OpenDisposals::default())
         }
     }
 }
 /// A panic outside the step's own guard breaks the Workspace.
-pub(super) fn stepping_panicked(shared: &Shared) {
+pub(super) fn stepping_panicked(shared: &Shared, state: &mut State) {
     let cause = OverlayError::Invalid("reclaim step panicked");
-    shared.break_with(Arc::new(OwnerError::Overlay(cause)));
+    shared.break_with(state, OwnerError::Overlay(cause));
 }
 
 /// Runs `body` under `shared.state` inside `catch_unwind` without releasing
@@ -187,7 +186,7 @@ fn guarded_step(
     let (keep_going, disposals) = match catch_unwind(AssertUnwindSafe(|| body(&mut state))) {
         Ok(outcome) => outcome,
         Err(_) => {
-            stepping_panicked(shared);
+            stepping_panicked(shared, &mut state);
             (false, OpenDisposals::default())
         }
     };

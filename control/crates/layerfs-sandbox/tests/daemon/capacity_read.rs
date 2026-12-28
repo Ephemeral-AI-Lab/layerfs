@@ -206,8 +206,7 @@ fn trickle(raw: &mut TcpStream, seen: &Seen) {
 }
 
 /// Sandbox `s1`'s folder in `home`, recording the daemon keys its queries
-/// read (`control.json`) and, with `forward`, the record that reaches its
-/// daemon through that forward.
+/// read (`control.json`).
 fn sandbox_folder(home: &Path, endpoint: SocketAddr, registered: bool) {
     let dir = paths::sandbox_dir(home, "s1");
     std::fs::create_dir_all(&dir).unwrap();
@@ -333,7 +332,6 @@ fn the_worker_s_side_reads_the_capacity_model() {
         deploy: None,
         postgresql: None,
         message: Message::Absent,
-        started: None,
         reach_hint: None,
         others: Vec::new(),
     };
@@ -406,7 +404,7 @@ fn a_process_ends_the_sessions_of_the_sandboxes_it_reached() {
     let (endpoint, seen) = daemon(Behavior::Model);
     let dial = dial(endpoint);
     let first = dial.open().unwrap();
-    // a forwarded Sandbox: its daemon is in a machine, never on this Mac
+    // a daemon this process reached
     let directory = tempdir("registry");
     let state = Arc::new(SandboxState {
         id: "s1".to_owned(),

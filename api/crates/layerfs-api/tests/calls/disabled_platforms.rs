@@ -81,7 +81,7 @@ fn every_new_work_route_refuses_before_writes_or_worker_and_daemon_connections()
                 "{name} dialed a worker/daemon"
             );
         }
-        // A forwarded Sandbox still carries its platform when its machine record is absent.
+        // A Sandbox still carries its platform when its machine record is absent.
         std::fs::remove_file(home.join("machine/legacy/record.json")).unwrap();
         let refusal = call(
             Some(crate::root::root_of(&home)),

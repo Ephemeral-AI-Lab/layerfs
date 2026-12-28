@@ -1,8 +1,7 @@
 //! Private SQLite temporary backing, outside the diagnosed Store.
 use layerfs_content::{
-    ConstructionRecordApply as Apply, ConstructionRecordChange as Change,
-    ConstructionRecordExpected as Expected, ConstructionRecordKey as Key, ContentError,
-    ContentResult, IndexedConstructionBacking,
+    ContentError, ContentResult, EditRecordApply as Apply, EditRecordChange as Change,
+    EditRecordExpected as Expected, EditRecordKey as Key, IndexedEditBacking,
 };
 use rusqlite::{Connection, OptionalExtension};
 
@@ -77,7 +76,7 @@ impl Scratch {
         Ok(())
     }
 }
-impl IndexedConstructionBacking for Scratch {
+impl IndexedEditBacking for Scratch {
     fn get(&mut self, key: Key) -> ContentResult<Option<Vec<u8>>> {
         self.0
             .query_row(

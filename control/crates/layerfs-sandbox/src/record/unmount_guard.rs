@@ -37,19 +37,12 @@ use std::{
     fs::{File, OpenOptions},
     os::unix::fs::OpenOptionsExt,
     path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 /// The record version this build writes and the newest one it forces.
 const VERSION: i64 = 1;
 
-fn millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
-}
+use layerfs_os::clock::now_ms as millis;
 fn record(state: &SandboxState, token: WorkspaceToken) -> PathBuf {
     discovery::workspace_file(state, token).with_extension("unmount")
 }

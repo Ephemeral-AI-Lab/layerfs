@@ -27,7 +27,7 @@ mod tombstone;
 pub mod unmount_guard;
 mod workspace;
 
-pub use daemon::{Carrier, DaemonRecord, Forward, Local};
+pub use daemon::{DaemonRecord, Local};
 pub use entry::DaemonEntry;
 pub use sandbox::{
     incomplete_create_refusal, lock, lock_in, mount_place, sandbox, sandboxes, SandboxRecord,

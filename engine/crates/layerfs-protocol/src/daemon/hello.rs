@@ -4,8 +4,8 @@ use crate::{
     wire::{Reader, Writer},
 };
 /// The answer in this build's protocol to a first control record of another
-/// version: a `Failed` refusal at phase `hello:version` before the close, so
-/// its client reads another build's answer rather than none.
+/// version. The previous client recognizes an unreadable answer as another
+/// build. It treats a refusal in its own format as temporary and EOF as busy.
 pub fn version_refusal(bytes: &[u8]) -> Option<Vec<u8>> {
     use crate::daemon::{Answer, ControlCode, ControlRefusal, Reply};
     let rest = bytes.strip_prefix(b"LFSC")?;

@@ -134,8 +134,13 @@ impl Drop for HandBack<'_> {
 impl Shared {
     /// Marks the Workspace broken with `cause` unless it already is, and
     /// answers the first cause.
-    pub fn break_with(&self, cause: Arc<OwnerError>) -> Arc<OwnerError> {
-        self.broken.get_or_init(|| cause).clone()
+    pub fn break_with(&self, state: &mut State, cause: OwnerError) -> Arc<OwnerError> {
+        // End the connection under the job lock. Only this cause survives the
+        // job, even if the caller kept the Workspace open for inspection.
+        let first = self.broken.get_or_init(|| Arc::new(cause));
+        state.no_space_maintenance = None;
+        drop(state.db.take());
+        first.clone()
     }
     /// Takes the lock as a foreground caller, counted in `waiting` while it
     /// waits, so the reclaim thread takes no step ahead of it. The caller

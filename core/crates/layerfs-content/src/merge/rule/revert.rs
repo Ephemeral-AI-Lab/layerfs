@@ -25,7 +25,7 @@ use crate::merge::plan::spill::{Resident, Spill};
 use crate::merge::serial::walk::built;
 use crate::object::{AuthenticatedObjects, FinalizedConsumer};
 use crate::policy::{ConstructionCapacities, ConstructionPolicy};
-use crate::IndexedConstructionBacking;
+use crate::IndexedEditBacking;
 
 /// The reverted side in the resolver, after the base.
 const SIDE: usize = 1;
@@ -72,7 +72,7 @@ pub fn revert_units(
     consumer: &mut dyn FinalizedConsumer,
     input: &RevertInput<'_>,
     fresh: &mut dyn FnMut() -> ContentResult<u64>,
-    records: Option<&mut dyn IndexedConstructionBacking>,
+    records: Option<&mut dyn IndexedEditBacking>,
     timing: &TimingScope<'_, Active>,
 ) -> ContentResult<Reverted> {
     let mut cross_links = vec![0; input.units.len()];
@@ -227,7 +227,7 @@ pub fn revert_units(
             writer.timing,
         )
     })?;
-    let reverted = crate::compare::tree::TreeTable::open(reader, root)?;
+    let reverted = crate::filesystem::tree::entries::TreeTable::open(reader, root)?;
     let serials: Vec<u64> = moved.iter().map(|(_, serial, _)| *serial).collect();
     for ((unit, _, before), value) in moved.iter().zip(reverted.values(reader, &serials)?) {
         if value.is_some_and(|value| value.namespace_ref_count > *before) {

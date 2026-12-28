@@ -66,9 +66,12 @@ gained `broken` and tag 13 (`Cleanup`) was removed (#469 steps 3–4): there
 is no compatibility period. A first record that is a control call of another
 version (`LFSC` with another version byte) is answered, before the
 connection closes, `Refused { Failed, phase: "hello:version" }` in this
-build's form (`version_refusal`); a client that cannot read its Hello answer
-reports a daemon of another build, with `layerfs home doctor` as the fix,
-before it sends anything else
+build's form (`version_refusal`). When reopening a Sandbox, the previous
+client rejects the `LFSA\x03` magic and reports `Failed` with
+`layerfs home doctor` as the fix. It would treat EOF as a busy daemon
+and a `Failed` reply encoded in its own format as a temporary refusal.
+The current client also reports an unreadable Hello or premature EOF
+before sending the requested operation
 ([`hello.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/hello.rs),
 [`pool.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/channel/pool.rs) `hello_failed`).
 

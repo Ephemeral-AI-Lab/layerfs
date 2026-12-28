@@ -15,6 +15,7 @@ use super::{
     super::fuse::dispatcher::{stage, work, Attached, Evidence, Leaving},
     detach_retry::Retried,
 };
+#[cfg(target_os = "linux")]
 use crate::store::BoundWorkspace;
 #[cfg(target_os = "linux")]
 use layerfs_fuse::{
@@ -33,6 +34,7 @@ use layerfs_protocol::daemon::{
 };
 #[cfg(target_os = "linux")]
 use nix::errno::Errno;
+#[cfg(target_os = "linux")]
 use std::sync::Arc;
 
 const ADMISSION: &str = "force:admission";
@@ -177,17 +179,12 @@ fn connection(kernel: &Kernel) -> Result<bool, Failure> {
     }
 }
 impl Service {
-    /// A forced terminal call over an entry with no kernel connection (an
-    /// export already torn down, or a crash before Close) can only close
-    /// logically. It runs the same before-effect admission as the guard, but
-    /// admits only `CommitKnowledge::Absent`: `Uncertain` and `LocalFailure`
-    /// are refused for both `relinquish_unknown` values because the logical
-    /// Close has no `ForcedFacts` channel to report their custody (#538
-    /// item 4). Returns `None` when the entry owns a connection.
-    pub(crate) fn admit_unattached(
+    /// Close a logical binding without inventing abort or detach facts.
+    /// An active kernel connection must instead pass the full force guard.
+    pub(crate) fn close_unattached(
         &self,
         token: WorkspaceToken,
-    ) -> Result<Option<Arc<BoundWorkspace>>, Failure> {
+    ) -> Result<Option<Success>, Failure> {
         let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
         let value = bound_mut(&mut entries, token)?;
         if !matches!(value.kernel, Kernel::Unattached) {
@@ -203,10 +200,6 @@ impl Service {
                 "Workspace control operation active",
             ));
         }
-        // The success short-circuit reports no ForcedFacts: a retained
-        // publication cannot travel through it, and an unknown custody is
-        // never relinquished here, but by a broken Workspace, which keeps
-        // nothing to settle.
         if value.activity != Activity::Idle && value.broken().is_none() {
             return Err(refused(
                 ControlCode::Unknown,
@@ -215,9 +208,14 @@ impl Service {
             ));
         }
         let workspace = value.workspace.clone();
+        let commit = value.closing_commit();
         value.enter(Activity::Closing);
         value.epoch = value.epoch.saturating_add(1);
-        Ok(Some(workspace))
+        drop(entries);
+        let mut custody = CustodyGuard::arm(self, token);
+        let outcome = self.close(token, &workspace, None, None, false, commit);
+        custody.disarm();
+        outcome.map(Some)
     }
 }
 #[cfg(not(target_os = "linux"))]
@@ -231,11 +229,8 @@ impl Service {
         if self.export.is_some() {
             return self.force_export(token, relinquish_unknown);
         }
-        if let Some(workspace) = self.admit_unattached(token)? {
-            let mut custody = CustodyGuard::arm(self, token);
-            let outcome = self.close(token, &workspace, None, None, false);
-            custody.disarm();
-            return outcome;
+        if let Some(done) = self.close_unattached(token)? {
+            return Ok(done);
         }
         let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
         let _ = guard(bound_mut(&mut entries, token)?, token, relinquish_unknown)?;
@@ -302,11 +297,8 @@ impl Service {
         if self.export.is_some() {
             return self.force_export(token, relinquish_unknown);
         }
-        if let Some(workspace) = self.admit_unattached(token)? {
-            let mut custody = CustodyGuard::arm(self, token);
-            let outcome = self.close(token, &workspace, None, None, false);
-            custody.disarm();
-            return outcome;
+        if let Some(done) = self.close_unattached(token)? {
+            return Ok(done);
         }
         // A forced detach the kernel refused `EBUSY`: its holder may be gone.
         if let Some(retry) = self.take_retryable(token)? {
@@ -512,7 +504,8 @@ impl Service {
             token,
             TeardownStage::Revoke,
             drained,
-            Some(facts.clone()),
+            Some(facts),
+            &facts.commit,
         )
         .with_context(None, observer.clone());
         let revoked = self.revoke_kernel(workspace, mount);
@@ -548,7 +541,14 @@ impl Service {
             ..observer.facts()
         });
         let drained = self.revoke(token, &workspace, mount, &observer, drained, &facts)?;
-        let kernel = self.closed(token, &workspace, Some(drained), Some(facts.clone()), true)?;
+        let kernel = self.closed(
+            token,
+            &workspace,
+            Some(drained),
+            Some(facts.clone()),
+            true,
+            &facts.commit,
+        )?;
         // One observation of the closed namespace; a failed one claims no
         // state. Its completion is read and dropped here.
         let (cleanup, observation_failure) = match self

@@ -660,6 +660,7 @@ impl Service {
         workspace: Arc<BoundWorkspace>,
         mut export_guard: ExportGuard<'_>,
         prior: Activity,
+        commit: layerfs_protocol::daemon::CommitKnowledge,
     ) -> Result<Success, Failure> {
         let (helper, ran) = self.detach_helper(export_guard.exported(), |m| &m.unmount);
         let helper_ended = ran.answered();
@@ -690,7 +691,7 @@ impl Service {
         }
         let exported = export_guard.disarm();
         self.teardown_export(token, &workspace, exported, None)?;
-        self.close(token, &workspace, None, None, true)
+        self.close(token, &workspace, None, None, true, commit)
     }
     /// Whether a failed or timed-out helper proves the client mount is gone:
     /// Attach saw the mount listed (`tracked`), the helper cannot detach
@@ -807,8 +808,8 @@ impl Service {
         token: WorkspaceToken,
         relinquish_unknown: bool,
     ) -> Result<Success, Failure> {
-        if let Some(workspace) = self.admit_unattached(token)? {
-            return self.guard_custody(token, || self.close(token, &workspace, None, None, false));
+        if let Some(done) = self.close_unattached(token)? {
+            return Ok(done);
         }
         let (workspace, exported, commit, prior) = {
             let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
@@ -864,7 +865,14 @@ impl Service {
             facts.detach = DetachDisposition::Detached;
             let exported = export_guard.disarm();
             let work = self.teardown_export(token, &workspace, exported, Some(facts.clone()))?;
-            let kernel = self.closed(token, &workspace, None, Some(facts.clone()), true)?;
+            let kernel = self.closed(
+                token,
+                &workspace,
+                None,
+                Some(facts.clone()),
+                true,
+                &facts.commit,
+            )?;
             let (cleanup, observation_failure) = match self
                 .owner
                 .observe_cleanup(None, token.namespace, token.workspace.to_bytes())

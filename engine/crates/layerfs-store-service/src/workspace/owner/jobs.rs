@@ -351,11 +351,16 @@ impl OwnerClient {
         let performed = catch_unwind(AssertUnwindSafe(|| action(db, route)));
         // A failure carries its receipt.
         let ended = job.count(observed || !matches!(performed, Ok(Ok(_))));
-        let broke = |state: &State| state.db.as_deref().is_some_and(Overlay::broken);
         let result = match performed {
-            // The failure that broke the engine is the Workspace's cause.
-            Ok(Err(cause)) if broke(&job.state) && shared.broken.get().is_none() => {
-                Err(OwnerError::Retained(shared.break_with(Arc::new(cause))))
+            Ok(result) if job.state.db.as_deref().is_some_and(Overlay::broken) => {
+                // A caller cannot turn a failed engine into a successful job
+                // by catching its error inside the action.
+                let cause = result
+                    .err()
+                    .unwrap_or(OwnerError::Overlay(OverlayError::Broken));
+                Err(OwnerError::Retained(
+                    shared.break_with(&mut job.state, cause),
+                ))
             }
             Ok(result) => result,
             Err(panic) => Err(OwnerError::Retained(retain_panic(
@@ -364,9 +369,6 @@ impl OwnerClient {
                 panic,
             ))),
         };
-        if broke(&job.state) {
-            shared.break_with(Arc::new(OwnerError::Overlay(OverlayError::Broken)));
-        }
         let backing = match &result {
             Ok(_) => None,
             Err(_) => job.state.backing.clone(),
@@ -400,7 +402,7 @@ impl OwnerClient {
         state.stopping = true;
         let result = match state.db.take().map(|db| db.close_database()) {
             Some(Err(cause)) => Err(OwnerError::Retained(
-                shared.break_with(Arc::new(OwnerError::Overlay(cause))),
+                shared.break_with(&mut state, OwnerError::Overlay(cause)),
             )),
             Some(Ok(())) | None => Ok(()),
         };
@@ -510,10 +512,16 @@ impl OwnerClient {
         while let Some(source) = inner.source() {
             inner = source;
         }
-        Some(match inner.downcast_ref::<OwnerError>() {
-            Some(OwnerError::WorkspacePanicked(panic)) => format!("{panic:?}"),
-            _ => inner.to_string(),
-        })
+        Some(
+            match inner.downcast_ref::<OwnerError>() {
+                Some(OwnerError::WorkspacePanicked(panic)) => format!("{panic:?}"),
+                _ => inner.to_string(),
+            }
+            .chars()
+            .take(512)
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect(),
+        )
     }
 }
 
@@ -629,6 +637,9 @@ impl<'a> Admitted<'a> {
                     .clone()
                     .map(OwnerError::MaintenanceStopped),
                 Ok(_) => None,
+                Err(cause) if db.broken() => Some(OwnerError::Retained(
+                    shared.break_with(&mut state, OwnerError::Overlay(cause)),
+                )),
                 Err(cause) => Some(OwnerError::Overlay(cause)),
             };
             if let Some(cause) = refused {
@@ -722,8 +733,10 @@ pub(super) fn retain_panic(
     state: &mut State,
     payload: Box<dyn std::any::Any + Send>,
 ) -> Arc<OwnerError> {
-    drop(state.db.take());
-    shared.break_with(Arc::new(OwnerError::WorkspacePanicked(WorkspacePanic {
-        payload: Mutex::new(payload),
-    })))
+    shared.break_with(
+        state,
+        OwnerError::WorkspacePanicked(WorkspacePanic {
+            payload: Mutex::new(payload),
+        }),
+    )
 }

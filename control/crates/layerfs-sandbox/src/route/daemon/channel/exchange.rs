@@ -240,7 +240,10 @@ fn matches_reply(request: &Request, reply: &Reply) -> bool {
             Reply::Committed(_) | Reply::MergeCommitted(_) | Reply::Conflict(_),
         ) => true,
         (Request::Status(token), Reply::Status(status)) => *token == status.token,
-        (Request::Unmount(control), Reply::Unmounted(closed)) => control.token == *closed,
+        (
+            Request::Unmount(control),
+            Reply::Unmounted(closed) | Reply::UnmountedWithCommit(closed, _),
+        ) => control.token == *closed,
         (Request::Unmount(control), Reply::Dirty(report)) => control.token == report.token,
         (
             Request::Attach(token)
@@ -255,7 +258,10 @@ fn matches_reply(request: &Request, reply: &Reply) -> bool {
         }
         // A logical Close of an entry with no kernel connection is the same
         // terminal success (#538).
-        (Request::ForceUnmount { token, .. }, Reply::Unmounted(closed)) => *token == *closed,
+        (
+            Request::ForceUnmount { token, .. },
+            Reply::Unmounted(closed) | Reply::UnmountedWithCommit(closed, _),
+        ) => *token == *closed,
         (
             Request::Attach(token)
             | Request::AttachNamed { token, .. }

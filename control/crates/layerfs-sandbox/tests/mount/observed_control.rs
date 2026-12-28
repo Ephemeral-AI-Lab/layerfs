@@ -234,7 +234,7 @@ fn unmount_force_selects_one_original_request_without_unknown_relinquishment() {
         layerfs_sandbox::internal::workspace(&mut control)
             .unmount(token(), false)
             .unwrap(),
-        None
+        layerfs_sandbox::Unmounted::Closed
     );
     let failure = layerfs_sandbox::internal::workspace(&mut control)
         .unmount(token(), true)

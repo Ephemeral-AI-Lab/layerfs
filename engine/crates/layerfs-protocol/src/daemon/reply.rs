@@ -1,7 +1,7 @@
 //! Exact known control results and explicitly scoped status observations.
 use crate::{
     daemon::{
-        forced::{facts, forced, put_facts, put_forced},
+        forced::{facts, forced, knowledge, put_facts, put_forced, put_knowledge},
         history::*,
         mount::{custody, mount, put_custody, put_mount, put_ready, ready},
     },
@@ -72,6 +72,11 @@ impl Answer {
             Reply::Drained(token) => {
                 out.byte(24)?;
                 put_token(&mut out, *token)?;
+            }
+            Reply::UnmountedWithCommit(token, commit) => {
+                out.byte(25)?;
+                put_token(&mut out, *token)?;
+                put_knowledge(&mut out, commit)?;
             }
             Reply::Unmounted(token) => {
                 out.byte(4)?;
@@ -150,6 +155,7 @@ impl Answer {
                 Reply::Status(Box::new(value))
             }
             4 => Reply::Unmounted(token(&mut input)?),
+            25 => Reply::UnmountedWithCommit(token(&mut input)?, knowledge(&mut input)?),
             24 => Reply::Drained(token(&mut input)?),
             22 => Reply::Dirty(Box::new(crate::daemon::unmount::dirty(&mut input)?)),
             7 => Reply::Refused(refusal(&mut input)?),

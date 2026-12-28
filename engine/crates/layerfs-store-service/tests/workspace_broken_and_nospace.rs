@@ -327,3 +327,30 @@ fn non_space_maintenance_failure_marks_broken_preserves_first_cause_and_allows_s
         .is_empty());
     fixture.cleanup();
 }
+
+#[test]
+fn catching_an_uncertain_engine_error_cannot_make_the_job_succeed() {
+    let fixture = quota_fixture("caught-engine-error");
+    let workspace = live::bind(&fixture, 0x94, "lane");
+    let route = workspace.route();
+    let file = fixture
+        .host
+        .directory
+        .join(format!("{}.sqlite", route.namespace()));
+    let link = file.with_extension("extra-link");
+    std::fs::hard_link(&file, &link).unwrap();
+    let client = fixture.owner.client();
+    let result = client.call(route, ServiceClass::General, None, |db| {
+        let _ = db.allocation();
+        Ok(())
+    });
+    std::fs::remove_file(link).unwrap();
+    result.expect_err("a caught allocation failure must still break the job");
+    assert!(workspace.broken().is_some());
+    workspace.close().unwrap();
+    drop(workspace);
+    client.retire_namespace(route.namespace()).unwrap();
+    assert!(!file.exists());
+    drop(client);
+    fixture.cleanup();
+}

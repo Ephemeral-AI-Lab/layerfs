@@ -109,6 +109,7 @@ pub(crate) fn reply_token(reply: &Reply) -> Option<WorkspaceToken> {
         Reply::Bound { token, .. } | Reply::Unmounted(token) | Reply::Drained(token) => {
             Some(*token)
         }
+        Reply::UnmountedWithCommit(token, _) => Some(*token),
         Reply::Status(value) | Reply::Located(value) => Some(value.token),
         Reply::Ready(value) => Some(value.token),
         Reply::Retained(value) => Some(value.token),

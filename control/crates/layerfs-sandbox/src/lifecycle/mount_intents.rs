@@ -84,8 +84,8 @@ enum ReclaimOpen {
 /// How the side that closed a daemon opens Store `store`: the call's own
 /// Store with the path it resolved, else that Store's record carried by
 /// [`Host::select`], else, for a local host call that resolved no path
-/// (`built_ins::forget_gone` under the home and Store locks, or a forwarded
-/// `direct::host` unmount), the local SQLite Store from its record alone —
+/// (`built_ins::forget_gone` under the home and Store locks), the local
+/// SQLite Store from its record alone —
 /// never a remote PostgreSQL round trip here. Any PostgreSQL Store with no
 /// resolved URL returns `HandBack` (`reclaim_daemon` discards it so
 /// `forget_gone` does no PostgreSQL I/O under locks, while

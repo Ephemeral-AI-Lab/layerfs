@@ -7,7 +7,7 @@ The `workspace` calls: list mounted Workspaces, mount a Branch as a writable tre
 | | |
 | --- | --- |
 | Source | [`crates/layerfs-api/src/families/workspace`](../../../../api/crates/layerfs-api/src/families/workspace) (one file per call), [`crates/layerfs-workspace/src`](../../../../control/crates/layerfs-workspace/src) (`calls.rs`, `answers.rs`, `exec.rs`, `list.rs`, `serve.rs`), [`layerfs-sandbox/src/exec`](../../../../control/crates/layerfs-sandbox/src/exec), [`daemon/refusal.rs`](../../../../control/crates/layerfs-sandbox/src/route/daemon/refusal.rs) |
-| Runs by default | records in the caller's process; `mount`, `commit`, `unmount`, `status` reach the Sandbox's daemon (directly when its port is forwarded, else through the machine: this process or its worker); `exec` and `cancel` run in the Sandbox's runtime on its machine, never in the daemon. `list` reads Workspace records and asks no daemon |
+| Runs by default | records in the caller's process; `mount`, `commit`, `unmount`, `status` reach the Sandbox's daemon through its machine (this process or its worker); `exec` and `cancel` run in the Sandbox's runtime on its machine, never in the daemon. `list` reads Workspace records and asks no daemon |
 | Design | [Sandboxes: daemon channel and exec](../../control/sandboxes/daemon-channel-and-exec.md), [Engine: daemon](../../engine/daemon/README.md), [Commit](../../engine/commit/README.md), [Workspace flow](../../flows/workspace.md), [Commit flow](../../flows/commit.md) |
 
 ## Calls
@@ -95,9 +95,9 @@ Node    await layerfs.workspace.list({ sandbox, project, by, limit, cursor })
 | call | pages by `limit` and `cursor`; writes one call-log line; MCP `work` |
 
 The handle of every mounted Workspace, to find one again. For a Sandbox on
-the host machine or one reached directly, the list reads the home's
-Workspace records; for every other ready machine it asks that machine's
-worker once for the records it keeps ([`src/list.rs`](../../../../control/crates/layerfs-workspace/src/list.rs)).
+the host machine, the list reads the home's Workspace records; for every
+other ready machine it asks that machine's worker once for the records it
+keeps ([`src/list.rs`](../../../../control/crates/layerfs-workspace/src/list.rs)).
 
 The long form adds the Workspace instance `id`, the one `workspace mount`
 and `sandbox get` answer. Mounting again under the same name gives a new
@@ -111,7 +111,7 @@ A Sandbox whose machine, or which itself, is not ready is named in
 `reason` (`timeout`, `busy`, `lost`, or `refused` with its refusal in
 `message`). With `--project` or `--by`, a Sandbox that is not ready is
 named only when it may hold a Workspace they select: one whose records the
-home keeps (on the host machine, or reached directly) and none of which
+home keeps (on the host machine) and none of which
 match is left out, so another caller's lost Sandbox does not appear; one
 whose records a worker keeps is still named, as its records were not read.
 `workspace list` with no filter and `sandbox list` name every one. Rows carry no state: `workspace status` and `sandbox get` ask
@@ -443,9 +443,7 @@ cancel it, makes `unmount` and `sandbox remove` refuse `Busy` unless
 `--force`, and is what `sandbox get` lists under the Workspace's `running`,
 with the call's log tag and the command's program; a non-detached record whose
 owner process is gone is ended and removed by the next call that finds it, while
-a `detached` record stays active while its descendants run (or on a
-`machine:<name>` route until `workspace.cancel`, `unmount --force` or
-`sandbox.remove` settles it on the worker)
+a `detached` record stays active while its descendants run
 ([`record/exec.rs`](../../../../control/crates/layerfs-sandbox/src/record/exec.rs)).
 There is no timeout, no implicit Commit and no automatic unmount.
 
@@ -651,8 +649,8 @@ Node    await layerfs.workspace.unmount(workspace, { discard, force })
 
 | Answer | Keys |
 | --- | --- |
-| short | `ok` |
-| long | `ok, outcome, abort, detach, cleanup` |
+| short | `ok`, plus `commit` and `warning` when present |
+| long | `ok, outcome, abort, detach, cleanup, commit, warning` |
 | call | writes one call-log line; MCP `admin` |
 
 Ends a Workspace: the daemon drains its requests, detaches the mount,
@@ -670,7 +668,10 @@ or not `--discard` is given
 ([`serve.rs`](../../../../control/crates/layerfs-workspace/src/machine/serve.rs)
 `unmount`). The long form's `outcome`
 is `unmounted` or `force_unmounted`, with a forced unmount's `abort`,
-`detach` and `cleanup`.
+`detach` and `cleanup`. When cleanup releases a retained Commit, both forms
+include `commit` with its original ID, `up_to_date` or `unknown`.
+For an unknown outcome, `warning` says that the Commit may have landed.
+Closing the Workspace never resends that Commit.
 
 The machine writes `workspace/<id>.unmount` before it calls the daemon and
 records the outcome after, so a repeated unmount answers what the first one

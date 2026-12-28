@@ -46,15 +46,17 @@ was merged in, is the **final checks**: the evidence lists every
 What the final checks run is the evidence your tier asks for
 ([review policy](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/policy/code-review.md#evidence-the-author-reports)),
 nothing more: formatting, the product boundary guard, the tests of a changed
-tool, and a Linux mount proof when a mount can reach the change (write
+tool, and for a Rust change the Linux mount proof (write
 `NOT_RUN` with the reason if you cannot run it). For a Rust change it is also the repository's one build shape
 over the warm build of `main`
 ([Rust example](../../develop-in-layerfs/examples/rust-layerfs.md#a-task)):
-the clippy line on the whole workspace, never narrowed, then the test
-executables the change reaches, built with `cargo +1.85.1 test --locked
---workspace --test <name> --no-run` (or `--lib`, `--bin <name>`), never with
-`-p`, each run under 120 s. Say in the pull request which tests you did not
-run. A small fix costs the files it rebuilds, not a fresh target: no git
+the clippy line on the whole workspace, never narrowed, then
+`python3 tools/run_tests.py default`, once, without and with `--mount` (with Docker,
+`python3 tools/test_container.py default` does both and sets up what they need): every
+test but the load tests
+([three tiers](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/develop/test-speed.md#1-three-tiers)).
+While you work, `run_tests.py quick` after each edit is enough. Say in the pull
+request which tests did not run; the command lists them. A small fix costs the files it rebuilds, not a fresh target: no git
 worktree, no new target per commit compared, no source copy next to the
 evidence.
 

@@ -94,6 +94,7 @@ impl std::error::Error for PortError {
 }
 /// One object's read in a per-object demand: its bytes or its own failure.
 pub type ObjectRead = Result<Vec<u8>, Arc<PortError>>;
+type VerifiedRead = Result<VerifiedObject, Arc<PortError>>;
 /// One regular file's length in a per-object demand, or its own failure.
 pub type LengthRead = Result<u64, Arc<PortError>>;
 /// Where a demand's read session is lent from: the Store's control reader,
@@ -472,6 +473,32 @@ impl AuthenticatedObjects for StorePorts {
     }
 }
 impl SiblingReads for StorePorts {
+    fn read_ahead_verified(
+        &self,
+        ids: &[ObjectId],
+    ) -> ContentResult<Vec<layerfs_content::object::AheadResult<VerifiedObject>>> {
+        let results = self.sibling_objects(ids)?;
+        Ok(results
+            .into_iter()
+            .map(|result| {
+                result.map_err(|cause| {
+                    let failure = self.failure.clone();
+                    let guesses = self.guesses;
+                    let raise: layerfs_content::object::DeferredError = Box::new(move || {
+                        if !guesses {
+                            failure
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get_or_insert_with(|| cause.clone());
+                        }
+                        cause.object_demand()
+                    });
+                    raise
+                })
+            })
+            .collect())
+    }
+
     fn guessing(&self) -> Option<Arc<CanonicalClient>> {
         Some(self.over_the_same(self.failure.clone(), true).client())
     }
@@ -486,22 +513,46 @@ impl SiblingReads for StorePorts {
         &self,
         ids: &[ObjectId],
     ) -> ContentResult<Vec<ContentResult<VerifiedObject>>> {
-        let results = self
-            .attempt(|| {
-                let results = each(ids.len(), self.reader()?.objects_each_verified(ids)?)?;
-                if let Some(Err(cause)) = results.first() {
-                    return Err(cause.clone());
-                }
-                Ok(results)
-            })
-            .map_err(|error| error.object_demand())?;
+        let results = self.sibling_objects(ids)?;
         Ok(results
             .into_iter()
             .map(|result| result.map_err(|error| error.object_demand()))
             .collect())
     }
 }
+impl StorePorts {
+    fn sibling_objects(&self, ids: &[ObjectId]) -> ContentResult<Vec<VerifiedRead>> {
+        self.attempt(|| {
+            let results = each(ids.len(), self.reader()?.objects_each_verified(ids)?)?;
+            if let Some(Err(cause)) = results.first() {
+                return Err(cause.clone());
+            }
+            Ok(results)
+        })
+        .map_err(|error| error.object_demand())
+    }
+}
 impl FileLengths for StorePorts {
+    fn sibling_lengths(
+        &self,
+        ids: &[ObjectId],
+        requested: ObjectId,
+    ) -> WorkspaceResult<Vec<Option<u64>>> {
+        self.attempt(|| {
+            let values = each(ids.len(), self.reader()?.sibling_lengths(ids)?)?;
+            ids.iter()
+                .zip(values)
+                .map(|(&id, value)| {
+                    if id == requested {
+                        value.map(Some)
+                    } else {
+                        Ok(value.ok())
+                    }
+                })
+                .collect()
+        })
+        .map_err(|e| WorkspaceError::Service(Box::new(e)))
+    }
     fn file_length(&self, id: ObjectId) -> WorkspaceResult<u64> {
         let values = self
             .file_lengths(&[id])

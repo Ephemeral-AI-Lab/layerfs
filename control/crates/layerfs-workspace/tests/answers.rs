@@ -695,3 +695,33 @@ fn a_refused_commit_says_what_the_workspace_holds_and_agrees_with_its_detail() {
     assert_eq!(left.detail.get("merged"), Some(&SdkValue::Bool(false)));
     assert_eq!(left.detail.get_int("markersWritten"), Some(0));
 }
+
+#[test]
+fn unmount_preserves_an_unknown_commit_with_or_without_kernel_facts() {
+    use layerfs_protocol::daemon::{
+        AbortDisposition, CommitKnowledge, DetachDisposition, ForcedCleanup, ForcedFacts,
+        ForcedOutcome, MountWork,
+    };
+    use layerfs_sandbox::Unmounted;
+    use layerfs_workspace::machine::values::unmounted;
+    for result in [
+        Unmounted::ClosedWithCommit(CommitKnowledge::Unknown),
+        Unmounted::Forced(Box::new(ForcedOutcome {
+            facts: ForcedFacts {
+                abort: AbortDisposition::Written,
+                detach: DetachDisposition::Detached,
+                commit: CommitKnowledge::Unknown,
+                fenced: 0,
+            },
+            work: MountWork::default(),
+            cleanup: ForcedCleanup::Gone,
+        })),
+    ] {
+        let answer = answers::unmounted(&unmounted(&result).unwrap());
+        assert_eq!(answer.get_text("commit"), Some("unknown"));
+        assert_eq!(
+            answer.get_text("warning"),
+            Some("Commit outcome unknown. It may have landed.")
+        );
+    }
+}

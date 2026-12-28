@@ -10,8 +10,10 @@ use layerfs_workspace::route::send::{unmount, UnmountRequest};
 
 const FORM: Form = Form::of(
     &["ok"],
-    &[],
-    &["ok", "outcome", "abort", "detach", "cleanup"],
+    &["commit", "warning"],
+    &[
+        "ok", "outcome", "abort", "detach", "cleanup", "commit", "warning",
+    ],
 );
 
 /// Its table entry.
