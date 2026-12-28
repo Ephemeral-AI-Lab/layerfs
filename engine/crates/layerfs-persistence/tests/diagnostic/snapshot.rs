@@ -161,7 +161,7 @@ fn concurrent_project_removal_preserves_pinned_history_and_retained_content() {
     reader
         .diagnose(Options::default(), &mut |o| {
             if o.id == "store.snapshot" {
-                writer.history.remove_layerstack(support::stack(1)).unwrap();
+                support::delete_project_rows(&path, support::stack(1));
             }
             result.push(o);
         })

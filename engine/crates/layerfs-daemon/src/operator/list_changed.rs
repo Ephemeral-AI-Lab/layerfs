@@ -1,5 +1,5 @@
 //! `backend.daemon.workspace.list_changed`: what a Commit would capture now.
-use super::list_changes::selected;
+use super::get_storage::selected;
 use crate::workspace::status::changed::{Changed, Page, Position, ROWS};
 use crate::workspace::Service;
 use layerfs_protocol::daemon::{Answer as ControlAnswer, Reply};

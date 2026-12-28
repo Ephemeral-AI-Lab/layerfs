@@ -182,7 +182,7 @@ impl<'r, 'c> Versions<'r, 'c> {
         };
         let resolved = {
             let mut memo = self.reader.memo();
-            across.resolve(&each, &roots, &mut memo, true, &mut AcrossWork::default())
+            across.resolve(&each, &roots, &mut memo, &mut AcrossWork::default())
         };
         match resolved {
             Ok(paths) => {

@@ -78,11 +78,6 @@ impl std::error::Error for OperationRecordInputRefusal {
 /// Independently usable short owner jobs. No Content/provider IO or operation
 /// acquire/release is performed here. Each result is one original attempt.
 pub trait OverlayOperationRecords {
-    fn operation_record_contains(
-        &self,
-        scope: IndexedOperationRecordScope,
-        key: IndexedOperationRecordKey,
-    ) -> WorkspaceResult<OperationRecordReply<bool>>;
     fn operation_record_get(
         &self,
         scope: IndexedOperationRecordScope,
@@ -114,12 +109,6 @@ pub trait OverlayOperationRecords {
         scope: IndexedOperationRecordScope,
         changes: Vec<IndexedOperationRecordChange>,
     ) -> WorkspaceResult<OperationRecordReply<OperationRecordApply>>;
-    fn operation_record_keys(
-        &self,
-        scope: IndexedOperationRecordScope,
-        kind: u32,
-        excluded: Option<[u8; 32]>,
-    ) -> WorkspaceResult<OperationRecordReply<Vec<[u8; 32]>>>;
     /// Non-destructive complete-key cursor, returning at most 64 sorted keys.
     /// None precedes all identities; Some excludes keys <= that full identity.
     /// A window of fewer than 64 keys holds every remaining key: a provider
@@ -171,15 +160,6 @@ pub trait OverlayOperationRecords {
 pub type OperationRecordWindow = (Vec<([u8; 32], Vec<u8>)>, bool);
 
 impl OverlayOperationRecords for Overlay {
-    fn operation_record_contains(
-        &self,
-        scope: IndexedOperationRecordScope,
-        key: IndexedOperationRecordKey,
-    ) -> WorkspaceResult<OperationRecordReply<bool>> {
-        self.indexed_operation_record_contains(scope, key)
-            .map(OperationRecordReply::owned)
-            .map_err(Into::into)
-    }
     fn operation_record_get(
         &self,
         scope: IndexedOperationRecordScope,
@@ -255,16 +235,6 @@ impl OverlayOperationRecords for Overlay {
                 })
             }
         }
-    }
-    fn operation_record_keys(
-        &self,
-        scope: IndexedOperationRecordScope,
-        kind: u32,
-        excluded: Option<[u8; 32]>,
-    ) -> WorkspaceResult<OperationRecordReply<Vec<[u8; 32]>>> {
-        self.indexed_operation_record_keys(scope, kind, excluded)
-            .map(OperationRecordReply::owned)
-            .map_err(Into::into)
     }
     fn operation_record_keys_after(
         &self,

@@ -1,6 +1,8 @@
 # Compact build strategy prototype
 
-`compact_build_prototype.py` measures the shipped SQLite Store-compaction
+The script itself, `compact_build_prototype.py`, was removed on 2026-12-28
+(last at commit `027094a771`); this page and [its results](RESULTS.md) stay as
+the record. It measured the shipped SQLite Store-compaction
 build (`VACUUM INTO` + delete + full `VACUUM`) against a clone + delete +
 `PRAGMA incremental_vacuum` prototype. It is a measurement tool, not a
 production path.
@@ -10,10 +12,8 @@ The synthetic database mirrors the physical tables a build rewrites:
 `store_totals` are proportional. The suite is small (256 MiB) and 10 GB;
 it never builds a 50 GB case.
 
-```sh
-python3 compact_build_prototype.py --suite --dir /tmp/compact-bench \
-  --small-mb 256 --large-gb 10 --dead 0.25 --out bench.json
-```
+The recorded suite ran with 25 % of the packs dead (`--small-mb 256
+--large-gb 10 --dead 0.25`).
 
 Each run is a fresh process. The input is `sync`ed and evicted with
 `posix_fadvise(POSIX_FADV_DONTNEED)` before the run, SQLite's page cache is

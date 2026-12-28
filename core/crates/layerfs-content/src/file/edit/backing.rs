@@ -50,8 +50,6 @@ pub type IndexedRecordPage = (Vec<([u8; 32], Vec<u8>)>, bool);
 /// terminal. Scope acquisition/release and actual consumer fences belong to the
 /// caller. Drop performs no release, retry or guessed cleanup.
 pub trait IndexedEditBacking {
-    /// Metadata-only exact membership.
-    fn contains(&mut self, key: EditRecordKey) -> ContentResult<bool>;
     /// One bounded original raw value.
     fn get(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>>;
     /// Original raw values of several keys, in the order asked, as one job
@@ -73,10 +71,6 @@ pub trait IndexedEditBacking {
     }
     /// One sorted unique guarded batch within a64KiB retained-capacity envelope.
     fn apply(&mut self, changes: Vec<EditRecordChange>) -> ContentResult<EditRecordApply>;
-    /// First at most64 keys, excluding only a root in this exact domain. None
-    /// excludes nothing; no sentinel identity or continuation cursor is used.
-    fn first_keys(&mut self, kind: u32, excluded: Option<[u8; 32]>)
-        -> ContentResult<Vec<[u8; 32]>>;
     /// Non-destructive sorted window of at most 64 complete keys strictly after
     /// `after`. None starts before every identity, including all-zero bytes.
     /// The caller seals membership before a pass; this is no snapshot across

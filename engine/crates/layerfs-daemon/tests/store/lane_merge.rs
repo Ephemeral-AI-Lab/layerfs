@@ -118,7 +118,6 @@ impl HistoryCatalog for Gated {
         commit(id: CommitId) -> HistoryResult<Option<CommitRecord>>;
         layer(id: LayerId) -> HistoryResult<Option<LayerRecord>>;
         commit_history(request: &CommitHistoryRequest) -> HistoryResult<PageResult<CommitRecord>>;
-        layer_history(request: &LayerHistoryRequest) -> HistoryResult<PageResult<LayerRecord>>;
         merge_base(left: NodeId, right: NodeId) -> HistoryResult<Option<NodeId>>;
         is_ancestor(ancestor: NodeId, descendant: NodeId) -> HistoryResult<bool>;
         overwritten(layer: LayerId, position: u64, limit: u16) -> HistoryResult<Vec<LayerId>>;

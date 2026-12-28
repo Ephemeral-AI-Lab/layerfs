@@ -114,12 +114,6 @@ impl HistoryCatalog for MemoryHistory {
     ) -> HistoryResult<PageResult<CommitRecord>> {
         Err(HistoryError::Unsupported("memory Init fixture operation"))
     }
-    fn layer_history(
-        &self,
-        _request: &LayerHistoryRequest,
-    ) -> HistoryResult<PageResult<LayerRecord>> {
-        Err(HistoryError::Unsupported("memory Init fixture operation"))
-    }
     fn fork(&self, _request: &ForkRequest) -> HistoryResult<BranchSnapshot> {
         Err(HistoryError::Unsupported("memory Init fixture operation"))
     }

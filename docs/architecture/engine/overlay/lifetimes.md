@@ -64,7 +64,7 @@ issue(rev) -> pending     reply sent or lost
 | Every published job issues one reply-attempt ticket; a job that does not commit withdraws it | [`connection.rs`](../../../../engine/crates/layerfs-overlay/src/backing/connection.rs), [`inode.rs`](../../../../engine/crates/layerfs-overlay/src/namespace/inode.rs) |
 | Tickets are a `Mutex<BTreeMap>` shared with replying threads; an attempt takes no Workspace job and no SQL | [`tickets.rs`](../../../../engine/crates/layerfs-overlay/src/generation/tickets.rs), [`jobs.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/jobs.rs) `reply_attempted` |
 | An attempt, including a lost reply, settles the ticket; it never removes published state or claims delivery | [`tickets.rs`](../../../../engine/crates/layerfs-overlay/src/generation/tickets.rs) |
-| Capture and terminal cleanup wait until no ticket is pending; `pending_publications` pages them for observation | [`capture.rs`](../../../../engine/crates/layerfs-overlay/src/generation/capture.rs), [`close.rs`](../../../../engine/crates/layerfs-overlay/src/backing/close.rs), [`capture.rs`](../../../../engine/crates/layerfs-overlay/src/generation/capture.rs) |
+| Capture and terminal cleanup wait until no ticket is pending | [`capture.rs`](../../../../engine/crates/layerfs-overlay/src/generation/capture.rs), [`close.rs`](../../../../engine/crates/layerfs-overlay/src/backing/close.rs), [`capture.rs`](../../../../engine/crates/layerfs-overlay/src/generation/capture.rs) |
 
 ## Orphans
 

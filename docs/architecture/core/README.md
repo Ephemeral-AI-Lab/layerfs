@@ -46,7 +46,7 @@ diagram leaves those edges out.
 | [Compare and merge](compare-and-merge/README.md) | `layerfs-content` `compare/`, `merge/` | Diffing two trees or files, and three-way merges with conflict markers, `.lww` and merge units. |
 | [Physical storage](physical-storage/README.md) | `layerfs-storage` | How objects become records in immutable packs: Saves, reads, delta encoding and the persistence ports. |
 | [History](history/README.md) | `layerfs-history` | LayerStacks, Branches, Commits and Layers, the history catalog contract and inode-serial allocation. |
-| [Telemetry](telemetry/README.md) | `layerfs-telemetry` | Bounded parent/child timing trees, waits, and optional platform sampling and output. |
+| [Telemetry](telemetry/README.md) | `layerfs-telemetry` | Bounded parent/child timing trees and waits. |
 
 ## Which root you hold
 

@@ -263,7 +263,7 @@ AC-51 does not depend on the projection alone.
   `/var/tmp`), rustc 1.85.1, `SqlitePersistenceProfile::Disposable`
   (WAL/OFF), `CARGO_TARGET_DIR=/tmp/target-t123c`.
 - Verified here: `sqlite_compact` `matrix` (1 test); the persistence suites
-  `sqlite_compact` (42), `sqlite_compact_crash` (24),
+  `sqlite_compact` (43), `sqlite_compact_crash` (24),
   `sqlite_compact_fixtures` (1), `admission` (31), `path_removal` (4),
   `branch_removal` (4), `project_delete` (4), `epoch_fence` (7),
   `gc_backfill` (5), `kept_objects` (11); the Store-service path suites

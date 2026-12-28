@@ -48,7 +48,7 @@ pub(crate) fn release(
     // Membership was sealed for the complete seed pass. New rows, including
     // lower serials, are now allowed; the later final pass starts from None.
     loop {
-        let keys = reducer.state.first_keys(wire::WORK)?;
+        let keys = reducer.state.keys_after(wire::WORK, None)?;
         let ordinals = keys
             .into_iter()
             .map(wire::serial)

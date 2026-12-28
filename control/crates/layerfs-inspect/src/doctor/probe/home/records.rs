@@ -11,7 +11,6 @@
 //! partial copy of a transfer or move) is swept by LayerFS and is no
 //! finding.
 use super::scan::Scanned;
-use crate::doctor::remedy::{Remedy, Safety, Step};
 use crate::doctor::verdict::{Status, Verdict};
 use layerfs_home::disk::paths;
 use layerfs_home::record::intent::{Op, Standing};
@@ -30,14 +29,6 @@ const INTENT: &str = "no proven remedy (D6): the call that settles an unresolved
 /// Why no call restores a reference.
 const REFERENCE: &str = "no proven remedy (D6): restoring the record it names, or removing what names it, is not yet proven by a test";
 
-/// A call that may one day repair a finding, emitted only once
-/// [`crate::doctor::remedy::PROOFS`] names its proof.
-pub(super) struct Candidate {
-    id: &'static str,
-    step: Step,
-    impact: String,
-}
-
 /// One finding: an error on the entity `kind` `name`.
 pub(super) struct Finding {
     kind: String,
@@ -45,7 +36,6 @@ pub(super) struct Finding {
     message: String,
     no_fix: &'static str,
     detail: Option<SdkValue>,
-    candidate: Option<Candidate>,
 }
 
 impl Finding {
@@ -57,32 +47,12 @@ impl Finding {
             message,
             no_fix,
             detail: None,
-            candidate: None,
         }
     }
 
     /// With `detail`: the values it rests on.
     pub(super) fn detail(mut self, detail: SdkValue) -> Self {
         self.detail = Some(detail);
-        self
-    }
-
-    /// With the destructive call `call` `{ key: value }` as its candidate
-    /// remedy `id`.
-    pub(super) fn candidate(
-        mut self,
-        id: &'static str,
-        call: &'static str,
-        key: &str,
-        value: &str,
-    ) -> Self {
-        let impact = format!("removes {key} {value} and what it holds");
-        let step = Step {
-            call,
-            args: SdkValue::map([(key, SdkValue::text(value))]),
-            safety: Safety::Destructive,
-        };
-        self.candidate = Some(Candidate { id, step, impact });
         self
     }
 
@@ -124,10 +94,8 @@ impl Findings {
             ("problems_count", SdkValue::Int(count as i64)),
             ("problems", SdkValue::List(shown)),
         ]);
-        let remedy = (first.candidate)
-            .and_then(|found| Remedy::proven(found.id, vec![found.step], found.impact));
         let verdict = Verdict::found(Status::Error, check, first.message).evidence(evidence);
-        Some(verdict.remedy(remedy, first.no_fix))
+        Some(verdict.remedy(None, first.no_fix))
     }
 }
 
@@ -195,18 +163,16 @@ fn sandboxes(scanned: &Scanned, findings: &mut Findings) {
         for store in sandbox.stores() {
             if !scanned.store_names.contains(store.as_str()) {
                 let message = format!("its record names Store {store}, which has no record");
-                let finding = Finding::new(entity, message, REFERENCE)
-                    .detail(reference("store", &store))
-                    .candidate("sandbox.remove_dangling", "sandbox.remove", "sandbox", name);
+                let finding =
+                    Finding::new(entity, message, REFERENCE).detail(reference("store", &store));
                 findings.add(finding);
             }
         }
         let machine = sandbox.machine();
         if !machine.is_empty() && !built_in(machine) && !scanned.machine_names.contains(machine) {
             let message = format!("its record names machine {machine}, which has no record");
-            let finding = Finding::new(entity, message, REFERENCE)
-                .detail(reference("machine", machine))
-                .candidate("sandbox.remove_dangling", "sandbox.remove", "sandbox", name);
+            let finding =
+                Finding::new(entity, message, REFERENCE).detail(reference("machine", machine));
             findings.add(finding);
         }
     }

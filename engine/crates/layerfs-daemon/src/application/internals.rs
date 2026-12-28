@@ -24,6 +24,3 @@ pub use super::startup::serving::service as serving_service;
 pub use super::table::Table;
 #[doc(hidden)]
 pub use layerfs_os::process::heap::{run as trim_after_quiet, Quiet};
-
-#[doc(hidden)]
-pub use crate::operator::list_changes::changes_of;

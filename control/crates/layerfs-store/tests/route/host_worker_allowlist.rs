@@ -476,5 +476,4 @@ fn postgresql_read_checks_and_all_file_writes_match_allowlist() {
             "PostgreSQL write::header should accept {file_write}"
         );
     }
-    let _ = read::route_counts();
 }

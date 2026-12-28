@@ -179,7 +179,7 @@ fn valid_forced_history_and_removed_project_retained_objects_pass() {
         ObjectRole::WholeFile,
         encode_whole_file_payload(b"retained after project removal").unwrap(),
     );
-    f.handles.history.remove_layerstack(s.branch.stack).unwrap();
+    support::delete_project_rows(&f.temp.join("store.sqlite"), s.branch.stack);
     let out = f.audit(false);
     clean(&out);
     assert!(out

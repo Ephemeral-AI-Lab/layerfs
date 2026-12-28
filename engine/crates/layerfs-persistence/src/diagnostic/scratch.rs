@@ -78,9 +78,6 @@ impl Scratch {
     }
 }
 impl IndexedConstructionBacking for Scratch {
-    fn contains(&mut self, key: Key) -> ContentResult<bool> {
-        Ok(self.get(key)?.is_some())
-    }
     fn get(&mut self, key: Key) -> ContentResult<Option<Vec<u8>>> {
         self.0
             .query_row(
@@ -122,30 +119,6 @@ impl IndexedConstructionBacking for Scratch {
         }
         tx.commit().map_err(error)?;
         Ok(Apply::Applied)
-    }
-    fn first_keys(
-        &mut self,
-        kind: u32,
-        excluded: Option<[u8; 32]>,
-    ) -> ContentResult<Vec<[u8; 32]>> {
-        let mut stmt = self
-            .0
-            .prepare(
-                "SELECT k FROM records WHERE kind=?1 AND (?2 IS NULL OR k!=?2) ORDER BY k LIMIT 64",
-            )
-            .map_err(error)?;
-        let rows = stmt
-            .query_map(
-                rusqlite::params![kind, excluded.as_ref().map(|v| v.as_slice())],
-                |r| r.get::<_, Vec<u8>>(0),
-            )
-            .map_err(error)?;
-        rows.map(|r| {
-            r.map_err(error)?
-                .try_into()
-                .map_err(|_| ContentError::InvalidRecord("diagnostic scratch key"))
-        })
-        .collect()
     }
     fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {
         let mut stmt = self
