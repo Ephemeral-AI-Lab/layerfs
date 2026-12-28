@@ -57,18 +57,7 @@ pub fn alive(pid: u32) -> bool {
 
 /// This process's PID-namespace inode, when the platform names one. A pid is
 /// meaningful only inside the namespace that recorded it.
-fn pid_namespace() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        let target = std::fs::read_link("/proc/self/ns/pid").ok()?;
-        let text = target.to_str()?;
-        text.strip_prefix("pid:[")?.strip_suffix(']')?.parse().ok()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
-}
+use layerfs_os::process::pid_namespace;
 
 /// Whether a compaction's recorded owner (`pid`, kernel start time, boot id
 /// and PID namespace) is provably a process this kernel still runs. Every fact

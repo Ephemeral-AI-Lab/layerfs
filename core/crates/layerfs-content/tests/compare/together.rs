@@ -8,8 +8,9 @@
 //! have ended before it.
 use crate::support;
 
-use layerfs_content::compare::{below, BindingHints, ChangeWalk, Memo, Pair, Plan, TreeTable};
+use layerfs_content::compare::{below, BindingHints, ChangeWalk, Memo, Pair, Plan};
 use layerfs_content::filesystem::name::path::PathName;
+use layerfs_content::filesystem::tree::entries::TreeTable;
 use layerfs_content::filesystem::FilesystemResources;
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_content::{AuthenticatedObjects, ContentError, ContentResult, ObjectId};

@@ -24,13 +24,13 @@ pub(crate) mod lima;
 pub use super::setup::find_tool;
 pub use super::setup::probe::{native_missing, probe, Probe, ANSWER as PROBE_ANSWER};
 pub use super::setup::spec::{
-    parse_size, search_path, tool_fallbacks, Bundle, Endpoint, Lasting, NameLimit,
-    Running, Spec, Tools, Volume, BUNDLE, DATA, IMAGE, STATE, WORKER_LOG, WORKER_PORT,
+    parse_size, search_path, tool_fallbacks, Bundle, Endpoint, Lasting, NameLimit, Running, Spec,
+    Tools, Volume, BUNDLE, DATA, IMAGE, STATE, WORKER_LOG, WORKER_PORT,
 };
 pub use super::setup::{
     cached_image, copy_in, copy_out, create, data_volume, load_image, loopback_hint, name_limit,
-    provider_state, provider_within, reach, remove, shares_loopback,
-    start, status, status_within, stop, stop_force, worker_port, State, Status,
+    provider_state, provider_within, reach, remove, shares_loopback, start, status, status_within,
+    stop, stop_force, worker_port, State, Status,
 };
 pub use super::table::options::{OptKind, OptSpec};
 pub use super::table::profile::{ExecutorKind, HostOs, How, Platform, Profile, Route};

@@ -25,9 +25,9 @@ pub(crate) mod worker;
 pub(crate) use super::platform::dispatch::with_worker;
 #[cfg(all(feature = "machine", unix))]
 pub use super::platform::dispatch::{
-    cached_image, copy_in, copy_out, create, data_volume, load_image,
-    loopback_hint, name_limit, provider_state, provider_within, reach, remove, shares_loopback,
-    start, status, status_within, stop, stop_force, worker_port, State, Status,
+    cached_image, copy_in, copy_out, create, data_volume, load_image, loopback_hint, name_limit,
+    provider_state, provider_within, reach, remove, shares_loopback, start, status, status_within,
+    stop, stop_force, worker_port, State, Status,
 };
 #[cfg(all(feature = "machine", unix))]
 pub use tool::find_tool;

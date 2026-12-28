@@ -4,6 +4,7 @@ layerfs-api	inspect	list_live::list_and_get_answer_the_records_then_the_live_sta
 layerfs-api	machine_power	force::force_stop_bypasses_in_use_and_dead_worker_preserving_disk_store_and_records	10.1
 layerfs-api	open_cache	a_running_call_holds_the_host_stop_and_an_idle_copy_does_not	0.6
 layerfs-api	open_cache	a_running_call_keeps_its_store_open_against_a_move_or_remove	0.6
+layerfs-api	postgres	export::postgresql_large_export_and_historical_copy	3.5
 layerfs-api	postgres	settle::postgresql_torn_init_reads_do_not_settle_and_writes_forward_fork_or_remove	0.6
 layerfs-api	project	export::warm_cargo_rebuilds_when_exporting_an_older_snapshot_for_build	0.6
 layerfs-api	project	stats::budget_exhaustion_returns_partial_counts	0.8
@@ -40,7 +41,7 @@ layerfs-cli	host_worker	postgresql::worker_writes_and_reads_overlap_on_one_store
 layerfs-cli	host_worker_load	calls::a_caller_behind_a_wedged_worker_is_refused_before_sending	6.2
 layerfs-cli	host_worker_load	calls::callers_queued_behind_slow_calls_wait_past_the_hello_deadline	12.1
 layerfs-cli	host_worker_load	writes::a_stalled_input_is_refused_after_its_waiting_bound_despite_keepalives	3.1
-layerfs-cli	host_worker_load	writes::a_write_past_the_free_space_is_a_definite_capacity_refusal	1.3
+layerfs-cli	host_worker_load	writes::a_write_past_the_free_space_is_a_definite_capacity_refusal	1.7
 layerfs-cli	host_worker_writes	postgresql::a_refused_new_session_is_said_plainly_with_nothing_sent	0.6
 layerfs-cli	host_worker_writes	postgresql::a_server_drop_is_unknown_only_for_writes_in_flight	1.1
 layerfs-cli	host_worker_writes	postgresql::a_worker_killed_after_the_end_leaves_its_write_unknown_and_never_resent	1.7
@@ -105,7 +106,7 @@ layerfs-daemon	install	installed_store::direct_reads_finish_under_another_proces
 layerfs-daemon	install	survival::r5_5_a_commit_at_each_parked_step_of_a_writer_is_exact_on_the_same_and_a_fresh_mount	0.6
 layerfs-daemon	kernel	custody::kernel_forget_arrives_on_a_live_connection_with_its_exact_decrement	1.6
 layerfs-daemon	kernel	forget_underflow::fp31_a_kernel_forget_of_two_against_a_row_of_one_underflows_and_the_row_keeps_exactly_one	1.2
-layerfs-daemon	kernel	negative_entries::a_missing_name_is_asked_once_and_every_namespace_change_shows_at_once	0.6
+layerfs-daemon	kernel	negative_entries::every_namespace_change_shows_at_once_after_a_missing_name	0.6
 layerfs-daemon	kernel	negative_entries::a_name_another_workspace_added_shows_after_the_merged_install	0.6
 layerfs-daemon	kernel	reader_health::fp27_a_quarantined_pool_reader_is_excluded_and_later_reads_borrow_healthy_ones	0.6
 layerfs-daemon	kernel	rename_predecessor::a_chain_of_renames_before_a_commit_ends_at_the_base_file	0.7
@@ -157,9 +158,8 @@ layerfs-daemon	writeback_faults	drain_paths::many_open_writable_files	0.5
 layerfs-daemon	writeback_faults	hostile::commit_while_writer_saturates_dirty_limit	0.8
 layerfs-daemon	writeback_faults	stale::a_flushed_file_s_later_failure_is_reported_after_removal	0.6
 layerfs-daemon	writeback_faults2	concurrency::two_writeback_workspaces_merge_each_other	3.1
-layerfs-daemon	writeback_faults2	latency::small_commits_have_no_unexplained_wait	2.1
-layerfs-daemon	writeback_faults2	memory::rss_after_20k_lookups_writeback_vs_default	7.4
 layerfs-daemon	writeback_faults2	signals::kill_writer_mid_burst_then_commit	0.7
+layerfs-daemon	writeback_faults2	small_commits::small_commits_publish_and_a_merged_file_shows_its_published_size	0.6
 layerfs-daemon	writeback_faults3	concurrency::commit_drain_status_loops_with_writers	8.8
 layerfs-daemon	writeback_faults3	concurrency::writeback_beside_default_30_rounds	2.5
 layerfs-daemon	writeback_faults3	fsync::fsynced_prefixes_in_following_commits	1.1
@@ -495,7 +495,6 @@ layerfs-project	init	postgresql::a_folder_inits_into_postgresql_with_the_root_sq
 layerfs-project	init	sqlite::selected_profiles_init_100_and_1000_pass_the_full_namespace_oracle	0.5
 layerfs-sandbox	daemon	capacity_read::a_trickling_daemon_is_fenced_at_the_deadline	2.3
 layerfs-sandbox	daemon	pool_recovery::a_lowered_limit_recovers_after_a_spike	2.9
-layerfs-sandbox	full_pool	many_callers_at_once_are_all_served	0.8
 layerfs-sandbox	image	copy::a_stopped_image_load_releases_its_lock_and_next_copy_sweeps_and_finishes	0.7
 layerfs-sandbox	image	copy::the_last_send_is_done_equals_total_whatever_the_estimate	0.9
 layerfs-sandbox	image	lock::a_copy_waits_for_a_prune_under_way	0.5
@@ -759,6 +758,7 @@ layerfs-store-service	commit_fused_sizes_seeded	spread_rewrites_sqlite	3.8
 layerfs-store-service	commit_model	differential_faults::faulted_postgresql_matches_sqlite_commit_by_commit	16.5
 layerfs-store-service	commit_model	edge_commits::edge_commits_agree_on_both_backends	10.1
 layerfs-store-service	commit_model	history_readback::every_fused_version_reads_back_through_its_chains	4.5
+layerfs-store-service	commit_model	random_model::seeded_moves_merges_and_hidden_paths	0.7
 layerfs-store-service	commit_model	random_model::seeded_workloads_match_the_model_on_both_backends	6.9
 layerfs-store-service	commit_model	similar_tiny_files::postgresql_similar_tiny_file_commits	0.7
 layerfs-store-service	commit_model	stress::several_sessions_commit_in_short_loops	3.5

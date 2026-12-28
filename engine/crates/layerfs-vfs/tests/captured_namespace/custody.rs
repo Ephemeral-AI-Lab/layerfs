@@ -10,9 +10,10 @@ use crate::oracle;
 use crate::producer;
 use harness::Bench;
 use layerfs_content::{ContentError, ObjectRole};
-use layerfs_overlay::OverlayError;
+use layerfs_overlay::{IndexedOperationRecordKey, IndexedOperationRecordScope, OverlayError};
 use layerfs_vfs::{
-    CapturedNamespaceAttempt, OperationRecordRefusal, OverlayCapturedNamespace, WorkspaceError,
+    CapturedNamespaceAttempt, OperationRecordRefusal, OverlayCapturedNamespace,
+    OverlayOperationRecords, WorkspaceError,
 };
 use oracle::value;
 use producer::{
@@ -393,12 +394,18 @@ fn a_released_reader_is_the_original_stale_refusal_of_the_engine() {
     let log = recording.log.borrow();
     assert_eq!(log.count(Call::NamePage), 1);
     assert_eq!(log.count(Call::InodePage) + log.count(Call::InodePoint), 0);
-    assert_eq!(
-        b.overlay
-            .retained_operation(taken.operation_request)
-            .unwrap(),
-        Some(taken.operation)
-    );
+    OverlayOperationRecords::operation_record_get(
+        &b.overlay,
+        IndexedOperationRecordScope {
+            owner: taken.operation,
+            file_scope: 0,
+        },
+        IndexedOperationRecordKey {
+            kind: 0,
+            key: [0; 32],
+        },
+    )
+    .unwrap();
     drop(log);
     drop(attempt);
     b.overlay.release_operation(taken.operation).unwrap();

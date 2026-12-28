@@ -7,9 +7,9 @@ use std::collections::BTreeSet;
 use super::names::{Listing, Mode, PathSlot};
 use super::settle::Place;
 use super::walk::{built, is_directory, listing, Ctx};
-use crate::compare::tree::{join, list_directory, locate};
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::name::path::PathName;
+use crate::filesystem::tree::entries::{join, list_directory, locate};
 use crate::merge::decide::entries::{BASE, THEIRS};
 use crate::merge::plan::rows::ChangeWriter;
 use crate::merge::plan::spill::{

@@ -455,12 +455,7 @@ pub(crate) struct At {
 /// Starts a call on `ws`: a status (`reads`) is not refused while an
 /// intent holds the Sandbox. `scope` is the Workspaces a folder scope binds
 /// it to (D4), sent to the worker that keeps its record.
-pub(crate) fn at(
-    home: &Path,
-    ws: &str,
-    reads: bool,
-    scope: Option<&WorkspaceScope>,
-) -> Result<At> {
+pub(crate) fn at(home: &Path, ws: &str, reads: bool, scope: Option<&WorkspaceScope>) -> Result<At> {
     let home = home.to_path_buf();
     let ws = WorkspaceRef::parse(ws)?;
     // every Workspace has a name: the path form of the handle is gone

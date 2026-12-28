@@ -32,6 +32,7 @@
 use crate::fusectl;
 use crate::installed;
 use crate::mounted;
+use crate::reclaim::kept;
 #[allow(dead_code)]
 #[path = "../support/gate/store.rs"]
 mod store_gate;
@@ -560,6 +561,7 @@ impl Staged {
 fn unmount_is_busy_beside_a_read_inside_its_store_read_and_completes_after_its_reply() {
     let name = "STORE-READ unmount(busy)";
     let mut checks = Checks::default();
+    let _kept = kept();
     let mut staged = Staged::new("store-read-busy", "direct");
     let token = staged.ready.token;
     let held = staged.hold(name, &mut checks);
@@ -667,6 +669,7 @@ fn unmount_apart(harness: &Harness, token: WorkspaceToken) -> (Receiver<Left>, J
 fn a_detached_unmount_drains_behind_a_read_inside_its_store_read_before_it_revokes() {
     let name = "STORE-READ unmount(drain)";
     let mut checks = Checks::default();
+    let _kept = kept();
     let mut staged = Staged::new("store-read-drain", "buffered");
     let token = staged.ready.token;
     let held = staged.hold(name, &mut checks);
@@ -775,6 +778,7 @@ fn force_beside_a_read_inside_its_store_read_stops_at_requests_and_revokes_nothi
     let mut checks = Checks::default();
     // The drain window is waited out here, so it is short.
     let window = Duration::from_millis(400);
+    let _kept = kept();
     let mut staged = Staged::with_drain_wait("store-read-force", "direct", window);
     let token = staged.ready.token;
     let held = staged.hold(name, &mut checks);
@@ -981,6 +985,7 @@ fn force_apart(harness: &Harness, token: WorkspaceToken) -> (Receiver<Forced>, J
 fn force_completes_when_the_read_inside_its_store_read_returns_inside_the_drain_window() {
     let name = "STORE-READ force(released)";
     let mut checks = Checks::default();
+    let _kept = kept();
     let mut staged = Staged::new("store-read-force-released", "direct");
     let token = staged.ready.token;
     let held = staged.hold(name, &mut checks);

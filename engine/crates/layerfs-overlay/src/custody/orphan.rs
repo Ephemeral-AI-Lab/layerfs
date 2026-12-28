@@ -4,8 +4,7 @@ use crate::{
     inode,
     layers::Layer,
     reclaim::{ORPHAN, SERIAL_RETIRE},
-    sql, FileRead, Inode, LocalRead, Overlay, OverlayError, OverlayResult, StatementKind,
-    WorkspaceState,
+    sql, Inode, LocalRead, Overlay, OverlayError, OverlayResult, StatementKind, WorkspaceState,
 };
 pub(crate) const DOMAIN: i64 = -1;
 /// Hard per-Workspace cap on deferred inode payloads, including payloads
@@ -102,7 +101,6 @@ impl Overlay {
                 &0_i64,
                 &0_i64,
                 &0_i64,
-                &0_i64,
                 &(state.revision + 1),
             ],
             128,
@@ -130,7 +128,7 @@ impl Overlay {
             return Ok(Some(inode.clone()));
         }
         drop(open);
-        self.query(StatementKind::Inode,"SELECT inode,kind,mode,mtime_seconds,mtime_nanoseconds,nlink,size,inherited_cutoff,born,entries,subdirs
+        self.query(StatementKind::Inode,"SELECT inode,kind,mode,mtime_seconds,mtime_nanoseconds,nlink,size,inherited_cutoff,born,entries
             FROM fs_inode WHERE inode=?1 AND generation=-1",&[&serial],16,inode::decode).map(|mut rows|rows.pop())
     }
     /// After a transaction deleted orphan rows: the engine's exact count of
@@ -163,7 +161,7 @@ impl Overlay {
         }
         // Every reference, and the ones that can read or write the file.
         let refs = self.open.borrow().references(serial);
-        let (holders, users) = (refs.total(), refs.opens + refs.readers);
+        let (holders, users) = (refs.total(), refs.opens);
         if holders == 0 {
             // Nothing holds the file: its active layer retires directly.
             return self.enqueue(SERIAL_RETIRE, serial, state.active.0);
@@ -193,10 +191,9 @@ impl Overlay {
             return Ok(());
         }
         self.insert_orphan_inode(serial, inode, state)?;
-        // Migration serves a descriptor or a reader. Under kernel lookups
-        // alone (including cap overflow) nothing is queued: the last lookup's
-        // release queues the orphan's item and an earlier open or read queues
-        // it then.
+        // Migration serves a descriptor. Under kernel lookups alone (including
+        // cap overflow) nothing is queued: the last lookup's release queues
+        // the orphan's item, or an earlier open does.
         if users != 0 {
             self.enqueue(ORPHAN, serial, DOMAIN)?;
         }
@@ -241,21 +238,6 @@ impl Overlay {
         orphan.top = next;
         state.orphans.owners.put(serial, orphan);
         Ok(())
-    }
-    /// One current descriptor-read window. Its independent reader/source
-    /// reference survives descriptor close and protects base demand outside SQL.
-    pub fn read_file(
-        &self,
-        read: FileRead,
-        offset: u64,
-        length: u32,
-    ) -> OverlayResult<Option<LocalRead>> {
-        self.check_file_read(read)?;
-        let serial = integer(read.serial)?;
-        let Some(orphan) = self.orphan(serial)? else {
-            return self.source_read(read.source, read.serial, offset, length);
-        };
-        self.orphan_read(serial, &orphan, offset, length, false)
     }
     pub(crate) fn orphan_read(
         &self,

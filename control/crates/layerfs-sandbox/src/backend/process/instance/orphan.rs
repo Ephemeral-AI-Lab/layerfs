@@ -78,9 +78,7 @@ pub(crate) fn reclaim(paths: &LocalPaths) -> Result<(), RuntimeError> {
             }
             process.signal(signal)?;
             let deadline = Instant::now() + wait;
-            while process.alive() && Instant::now() < deadline {
-                std::thread::sleep(PAUSE);
-            }
+            layerfs_os::process::wait_while(deadline, PAUSE, || process.alive());
         }
         if process.alive() {
             return Err(RuntimeError::Protocol(

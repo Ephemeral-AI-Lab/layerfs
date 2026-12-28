@@ -91,12 +91,7 @@ pub fn stop(stop: &Stop, grace: Duration) -> Result<Outcome> {
 /// removed ([`stale`]); a live one is marked under the Sandbox lock, then
 /// ended through its stop handle here.
 /// One whose stop handle is not known yet is ended by its owner at spawn.
-pub fn cancel(
-    dir: &Path,
-    sandbox: &str,
-    file: &Path,
-    grace: Duration,
-) -> Result<Outcome> {
+pub fn cancel(dir: &Path, sandbox: &str, file: &Path, grace: Duration) -> Result<Outcome> {
     let record = {
         let _sandbox = lock_in(dir, sandbox)?;
         let Some(mut record) = exec::read(file)? else {
@@ -211,12 +206,7 @@ fn logged(dir: &Path, found: &ExecRecord, outcome: Outcome, kept: bool) {
 /// `sandbox`'s folder `dir`: stale ones are ended and removed ([`stale`]);
 /// live ones refuse it `Busy`, or with `force` are each
 /// cancelled first, with the default grace.
-pub fn settle(
-    dir: &Path,
-    sandbox: &str,
-    workspace: Option<&str>,
-    force: bool,
-) -> Result<()> {
+pub fn settle(dir: &Path, sandbox: &str, workspace: Option<&str>, force: bool) -> Result<()> {
     let mut live = Vec::new();
     for (file, found) in exec::listed(dir, workspace)? {
         if found.detached {

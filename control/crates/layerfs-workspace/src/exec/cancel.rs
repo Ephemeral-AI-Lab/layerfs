@@ -49,10 +49,7 @@ pub fn every(
     }
     let mut commands = Vec::new();
     for (file, found) in exec::listed(dir, Some(workspace))? {
-        commands.push((
-            found.id.clone(),
-            cancel(dir, sandbox, &file, grace)?,
-        ));
+        commands.push((found.id.clone(), cancel(dir, sandbox, &file, grace)?));
     }
     Ok(commands)
 }

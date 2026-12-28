@@ -112,11 +112,7 @@ pub fn call(host: Host, call: Call) -> Outcome {
         ),
         Call::ExecCancel {
             exec_id, grace_ms, ..
-        } => crate::exec::cancel::call(
-            &host,
-            path.as_deref(),
-            (exec_id.as_deref(), grace_ms),
-        ),
+        } => crate::exec::cancel::call(&host, path.as_deref(), (exec_id.as_deref(), grace_ms)),
         _ => layerfs_sandbox::route::machine::dispatch::call(
             host,
             call,

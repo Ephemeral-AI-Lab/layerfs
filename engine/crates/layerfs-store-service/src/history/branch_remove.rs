@@ -15,7 +15,6 @@ use crate::store::Store;
 use layerfs_history::{GcScopeKind, LayerStackRecord};
 use layerfs_protocol::sdk::SdkValue;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// `branch.remove(project, branch)`: `{kind: "Removed", project, branch, removed_ms}`.
 pub fn remove(store: &Arc<Store>, stack: &LayerStackRecord, name: &str) -> Answer {
@@ -80,8 +79,4 @@ pub fn remove(store: &Arc<Store>, stack: &LayerStackRecord, name: &str) -> Answe
     ]))
 }
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis() as i64)
-}
+use layerfs_os::clock::wrapping_ms as now_ms;

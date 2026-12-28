@@ -16,6 +16,7 @@ use layerfs_api::Client;
 use layerfs_home::names::HOST_MACHINE;
 use layerfs_os::process::LocalProcess;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_sandbox::record::reopen::recorded_process;
 use layerfs_sandbox::record::{discovery, WorkspaceRecord};
 use layerfs_sandbox::route::machine::{send, Deploy, Host, Message};
 use layerfs_sandbox::route::place;
@@ -67,8 +68,17 @@ pub(crate) struct Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
+        // the daemon of a call (`callable`) runs from the build's folder, which this
+        // host does not name: its reclaim leaves that process, so it is ended here
+        let record = discovery::daemon_record(&self.folder, "shop");
+        let record = record.ok().flatten();
+        let daemon = record.and_then(|record| recorded_process(&record).ok());
         let host = self.host();
         let _ = layerfs_sandbox::lifecycle::serve::reclaim_daemon(&host, "shop");
+        if let Some(daemon) = daemon.filter(|daemon| daemon.alive()) {
+            let pid = nix::unistd::Pid::from_raw(daemon.pid as i32);
+            let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
+        }
         let _ = std::fs::remove_dir_all(&self.scratch);
         layerfs_api::close();
     }

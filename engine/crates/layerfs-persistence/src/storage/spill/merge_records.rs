@@ -5,7 +5,7 @@
 //! [`RESIDENT_BYTES`], every record is in memory, so reads, guards and key
 //! windows run no statement and touch no file (#364). Past that bound they
 //! move to a private SQLite file of this one merge in the process's spill
-//! directory ([`MergeScratch::local`], `merge_spill.rs`), created then, and
+//! directory ([`MergeScratch::local`], `merge_rows.rs`), created then, and
 //! from then on guarded batches apply to a write-back buffer of at most
 //! [`BUFFER_BYTES`]; a full buffer, and every key enumeration, flushes it to
 //! the file in one local transaction. Reads answer from the buffer first,
@@ -18,7 +18,7 @@
 //! Records are only ever used on the calling thread (`MergeRecords` is
 //! `Send`, not `Sync`).
 
-use crate::storage::merge_spill::{self, Spill};
+use crate::storage::spill::merge_rows::{self, Spill};
 use layerfs_content::{
     ContentError, ContentResult, EditRecordApply, EditRecordChange, EditRecordExpected,
     EditRecordKey, IndexedEditBacking,
@@ -147,7 +147,7 @@ impl MergeScratch {
     /// directory removes nothing.
     pub fn sweep(&self) {
         if let Ok(directory) = &self.directory {
-            merge_spill::sweep(directory);
+            merge_rows::sweep(directory);
         }
     }
 
@@ -160,7 +160,7 @@ impl MergeScratch {
     }
 
     /// Where a Save spills the packs it drops from memory (#414): this
-    /// scratch's folder, one private file per Save (`pack_spill.rs`); `None`
+    /// scratch's folder, one private file per Save (`packs.rs`); `None`
     /// without a usable folder, so a Save keeps no pack past memory.
     pub fn pack_spills(&self) -> Option<Arc<dyn layerfs_storage::port::PackSpills>> {
         self.pack_spills_within(layerfs_storage::policy::SPILL_PROCESS_BYTES)
@@ -174,7 +174,7 @@ impl MergeScratch {
         process_bytes: usize,
     ) -> Option<Arc<dyn layerfs_storage::port::PackSpills>> {
         let directory = self.directory.as_ref().ok()?.clone();
-        Some(Arc::new(crate::storage::pack_spill::PackSpillFolder {
+        Some(Arc::new(crate::storage::spill::packs::PackSpillFolder {
             directory,
             process_bytes,
         }))

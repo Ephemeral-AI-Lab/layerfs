@@ -51,7 +51,6 @@ Commit acquires them, one capture at a time, so it is unique.
   5 seal     CONTEXT record with totals
   6 update   Cursor over sealed records -> Content
              update_filesystem_streamed_backed -> new FilesystemRootId
-  7 counts   remember_constructed_counts (cache fill only)
 ```
 
 | Inode row | Value built | Content entry point | Source |
@@ -256,15 +255,13 @@ in their existing custody.
 
 ### Base directory reads (#810 F3)
 
-Step 6 rewrites every changed base directory from its stored root page, and
-step 7 reads the new root page of each remembered directory. Neither reads
-one page at a time:
+Step 6 rewrites every changed base directory from its stored root page,
+without reading one page at a time:
 
 | Read | Grouping | Bound | Source |
 | --- | --- | --- | --- |
 | Base root pages the update rewrites | Content's directories phase takes rows a window of whole base-read batches at a time (`batch × max(1, 256 / batch)`; 256 at the default batch 32). One inode demand per level resolves the existing parents of the window; the base roots of its rewritten directories are then read in row order in grouped demands of at most `PAGES_AHEAD` = 256 ids, and each row decodes the page handed to it (`Engine::fetched_root`) instead of a point read | 256 pages of at most 8,192 bytes (2 MiB) and one window of rows; deeper pages of a large directory are still read as the merge reaches them | [`directory/read_ahead.rs`](../../../../core/crates/layerfs-content/src/filesystem/tree/directory/read_ahead.rs), [`operation.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/operation.rs), [`pages/finish.rs`](../../../../core/crates/layerfs-content/src/filesystem/tree/pages/finish.rs) |
 | Chains of a grouped demand's stored objects | The Save's read (`Save::read_objects`) locates the chains of the stored objects of a demand of more than one a level at a time, one locate per level for all of them (`read::prefetch::chains`, as the Store's own reads do), before rebuilding each object. Where the Store's reads page (hints trusted, and batched group reads as on PostgreSQL, or known chains) it pages them as they do (#272 P1b): by physical place, one `read_groups` of at most 2 MiB per page, each pack planned as its acquisition would be (PostgreSQL takes packs up to 256 KiB whole, so the Save's later demands find them cached), that page's chains walked and its objects rebuilt before the next page is read, so a page's packs cost one trip instead of one each. Once the rest of a demand is compact inode rows alone, it pages nothing and keeps the one prefetch. When several paged objects fail, the Save's remembered failure is the first in physical order; objects not paged fail in demand order, as before | The Save's pack cache | [`save/provider.rs`](../../../../core/crates/layerfs-storage/src/save/provider.rs) |
-| Remembered directories' new root pages (step 7) | One grouped demand (`directory::root_shapes`) | `REMEMBERED_DIRECTORIES` = 256 pages | [`base/link_counts.rs`](../../../../engine/crates/layerfs-vfs/src/base/link_counts.rs) |
 
 A grouped demand runs once. On failure it returns the provider's original
 error at the group's first row and ends construction before history

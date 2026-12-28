@@ -513,15 +513,9 @@ pub fn assert_kernel(expected: &Flat, table: &Kernel, what: &str) {
             }
             DIRECTORY => {
                 directories += 1;
-                // R7 update, 2026-10-09: this pinned the projected 2 for
-                // every directory. The count is exact now: 2 plus the
-                // child directories, as a kernel filesystem reports it.
+                // Every live directory reports st_nlink == 1.
                 let children = below.get(name).copied().unwrap_or(0);
-                assert_eq!(
-                    stat.nlink,
-                    2 + children,
-                    "{what}: directory count of {path:?}"
-                );
+                assert_eq!(stat.nlink, 1, "{what}: directory link count of {path:?}");
                 nested += usize::from(children != 0);
             }
             _ => {

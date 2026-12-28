@@ -109,21 +109,7 @@ pub fn walk(
                 let (up, up_attr) = client.lookup(&handle, b"..").unwrap();
                 assert_eq!(up_attr.fileid, parent, "{relative:?} LOOKUP ..");
                 drop(up);
-                // Subdirectory link counts: two plus child directories.
-                let subdirectories = names
-                    .iter()
-                    .filter(|name| {
-                        matches!(
-                            oracle.get(&relative.join(std::ffi::OsStr::from_bytes(name))),
-                            Some(Node::Directory { .. })
-                        )
-                    })
-                    .count();
-                assert_eq!(
-                    attr.nlink as usize,
-                    subdirectories + 2,
-                    "{relative:?} nlink"
-                );
+                assert_eq!(attr.nlink, 1, "{relative:?} nlink");
                 for name in names {
                     let (child, child_attr) = client.lookup(&handle, name).unwrap();
                     let child_path = relative.join(std::ffi::OsStr::from_bytes(name));

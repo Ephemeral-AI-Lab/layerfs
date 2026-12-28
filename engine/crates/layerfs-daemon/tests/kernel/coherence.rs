@@ -532,6 +532,8 @@ fn size_never_shrinks_under_concurrent_append_and_refusals_stay_refused() {
     assert!(samples.load(Ordering::Relaxed) > 0);
 
     // FP-10: a read of bytes the kernel already holds asks the daemon nothing.
+    // It holds them only while no test beside this one reclaims.
+    let kept = crate::reclaim::kept();
     let cached = File::open(&path).unwrap();
     let mut bytes = vec![0; all.len()];
     cached.read_exact_at(&mut bytes, 0).unwrap();
@@ -543,7 +545,7 @@ fn size_never_shrinks_under_concurrent_append_and_refusals_stay_refused() {
         before,
         "a cached read sent a request"
     );
-    drop(cached);
+    drop((cached, kept));
 
     // FP-18. The refusals, twice: nothing changed the first time, and the
     // second extended-attribute and preallocation calls never reach the daemon.

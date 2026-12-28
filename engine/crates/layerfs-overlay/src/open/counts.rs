@@ -6,7 +6,9 @@ pub struct OpenStateCounts {
     pub kernel_entries: u64,
     pub directory_parents: u64,
     pub file_handles: u64,
+    /// Always 0: kept so that observations keep their fields and order.
     pub file_reads: u64,
+    /// Always 0, as above.
     pub lookup_owners: u64,
     pub file_custody: u64,
     pub orphan_files: u64,
@@ -48,8 +50,8 @@ impl OpenState {
             kernel_entries: self.kernel.rows.len() as u64,
             directory_parents: self.parents.rows.len() as u64,
             file_handles: self.files.len() as u64,
-            file_reads: self.reads.len() as u64,
-            lookup_owners: self.lookups.len() as u64,
+            file_reads: 0,
+            lookup_owners: 0,
             file_custody: self.referenced_files(),
             orphan_files: self.orphans.owners.rows.len() as u64,
             generation_waits: self.waits.rows.len() as u64,

@@ -284,8 +284,7 @@ fn settle_recheck_does_not_treat_newly_detached_record_as_stale() {
     // unlocked in listed(), then waits on lock_in() while we flip it to detached: true.
     let guard = lock_in(&dir, "s1").unwrap();
     let dir_bg = dir.clone();
-    let handle =
-        std::thread::spawn(move || settle(&dir_bg, "s1", Some(WORKSPACE), false));
+    let handle = std::thread::spawn(move || settle(&dir_bg, "s1", Some(WORKSPACE), false));
     std::thread::sleep(Duration::from_millis(50));
     record.detached = true;
     layerfs_home::disk::write_entity(&file, &record.encode()).unwrap();

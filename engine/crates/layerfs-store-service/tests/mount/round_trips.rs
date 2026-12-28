@@ -553,6 +553,10 @@ fn sqlite_merge_commit_validates_through_the_reader() {
 fn postgresql_merge_commit_validates_through_the_reader() {
     if let Some(measured) = on_postgresql("postgresql-merge", "merge", merge_scenarios) {
         check_merge("postgresql", &measured);
+        // Writer, control and Workspace reader trips, including prepares.
+        let trips = |m: &Measured| m.counts.map(|counts| counts[1]);
+        assert_eq!(trips(&measured[0]), [52, 4, 4], "commit.merge");
+        assert_eq!(trips(&measured[1]), [2, 0, 0], "commit.after_merge");
     }
 }
 

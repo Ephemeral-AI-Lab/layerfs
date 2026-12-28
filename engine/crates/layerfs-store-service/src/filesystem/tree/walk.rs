@@ -4,10 +4,8 @@ use super::super::root;
 use crate::lookup as args;
 use crate::store::StorePorts;
 use layerfs_content::{
-    compare::{
-        memo::{Ahead, Memo},
-        EntryFacts,
-    },
+    compare::memo::{Ahead, Memo},
+    filesystem::tree::entries::EntryFacts,
     filesystem::{
         name::path::PathName,
         tree::{
@@ -170,7 +168,7 @@ impl<'a> Walker<'a> {
                 break;
             };
             frame.after = Some(name.clone());
-            current = layerfs_content::compare::tree::join(&current, &name);
+            current = layerfs_content::filesystem::tree::entries::join(&current, &name);
             let entry = root::find(&walker.memo, &snap.tree, &current)?;
             match entry {
                 Some(entry) if entry.value.kind == InodeKind::Directory => {
@@ -291,7 +289,7 @@ impl<'a> Walker<'a> {
                 break;
             };
             frame.after = Some(name.clone());
-            current = layerfs_content::compare::tree::join(&current, &name);
+            current = layerfs_content::filesystem::tree::entries::join(&current, &name);
             let found = root::find(&walker.memo, &snap.tree, &current)?;
             if idx == last_idx && inclusive {
                 if let Some(entry) = found {
@@ -356,7 +354,7 @@ impl<'a> Walker<'a> {
                 self.stack.pop();
                 continue;
             };
-            let path = layerfs_content::compare::tree::join(&frame.path, &name);
+            let path = layerfs_content::filesystem::tree::entries::join(&frame.path, &name);
             let value = value.ok_or_else(|| args::failed("missing bound inode"))?;
             let entry = EntryFacts { serial, value };
             if value.kind == InodeKind::Directory
@@ -521,7 +519,7 @@ impl<'a> Walker<'a> {
                 let Some(value) = value.filter(|value| value.kind == InodeKind::Directory) else {
                     continue;
                 };
-                let path = layerfs_content::compare::tree::join(path, name);
+                let path = layerfs_content::filesystem::tree::entries::join(path, name);
                 if self.within.as_deref().is_some_and(|w| !agrees(w, &path)) || excluded(&path) {
                     continue;
                 }
