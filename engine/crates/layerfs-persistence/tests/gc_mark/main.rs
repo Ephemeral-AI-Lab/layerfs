@@ -1,3 +1,5 @@
+mod delta_base_children;
+mod delta_base_random;
 mod kept_node;
 mod kept_node_closure;
 mod kept_objects;
