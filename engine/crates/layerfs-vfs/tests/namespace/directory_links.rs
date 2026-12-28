@@ -775,8 +775,8 @@ fn remembered_counts_are_bounded_and_an_evicted_one_is_derived_again() {
     b.overlay.revoke_kernel_mount(mount).unwrap();
 }
 
-/// Shared page, different inode scopes. Mutate a linked file through both names
-/// while alternating projects, then remove a directory from each project.
+/// Shared page, different inode scopes. Mutate a linked file of one project
+/// through both names, and check the folder counts of both after each step.
 #[test]
 fn seeded_project_counts_and_link_edits() {
     for seed in [31u8, 79] {

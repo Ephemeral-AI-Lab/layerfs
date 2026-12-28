@@ -23,7 +23,7 @@ fn postgresql_export_folder_trips() {
     );
 }
 
-/// The large cases share one Store and are selected only by the slow suite.
+/// The large cases share one Store. The default tier runs them, quick does not.
 #[test]
 fn postgresql_large_export_and_historical_copy() {
     check_export(

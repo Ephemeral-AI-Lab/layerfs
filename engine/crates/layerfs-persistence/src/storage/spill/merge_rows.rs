@@ -57,7 +57,7 @@ pub(crate) struct Spill {
     connection: Connection,
     directory: Arc<Path>,
     /// What its refusals name: `merge spill`, or `pack spill` for a Save's
-    /// spilled packs (`pack_spill.rs`).
+    /// spilled packs (`packs.rs`).
     what: &'static str,
     /// Full-scan steps, sorts and automatic indexes of its statements since
     /// the last [`Spill::take_plan`]: each stays 0 while every statement
@@ -179,7 +179,7 @@ impl Spill {
 
     /// The stored value of `(kind, key)` for key bytes of any length, by
     /// the same index and statement: records that are not a merge's (a
-    /// Save's spilled packs, `pack_spill.rs`).
+    /// Save's spilled packs, `packs.rs`).
     pub(crate) fn get_raw(
         &mut self,
         kind: u32,

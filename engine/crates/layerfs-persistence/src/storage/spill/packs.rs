@@ -1,5 +1,5 @@
 //! A Save's spilled packs (#414, `layerfs_storage::port::PackSpill`) in the
-//! merge spill's container (`merge_spill.rs`): one private SQLite file per
+//! merge spill's container (`merge_rows.rs`): one private SQLite file per
 //! Save in the same folder, created under a fresh name and unlinked at once,
 //! with the same settings, the same `record(kind, key, value)` table and
 //! the same sweep of names a killed process left. A pack is one record:
@@ -37,7 +37,7 @@ pub(crate) const PACK_KIND: u32 = 0x5041_434b;
 static SPILLED: AtomicUsize = AtomicUsize::new(0);
 
 /// The budget a pack of `len` bytes takes: at least the file bytes its
-/// record adds. The container's pages are 4 KiB (`merge_spill.rs` sets and
+/// record adds. The container's pages are 4 KiB (`merge_rows.rs` sets and
 /// reads back `page_size`). A value past what its leaf cell keeps goes to
 /// overflow pages of 4,092 usable bytes (the page less its 4-byte next
 /// pointer), so its overflow pages take at most `len / 1023` bytes more

@@ -59,9 +59,9 @@ to show: **before a merge that changes Commit, publication, storage, upgrade or
 removal, run all five turns.** `all` takes every case in one run, for one test at a
 time: a long sweep then passes the 120 s ceiling.
 
-The Commit model checks one SQLite seed in the quick tier. Its original eight
-seeds share a Store, so each turn of a default run replays the first 2, 3, 4, 6
-or 8 seeds in order. Starting in the middle can change a root. Use
+The Commit model checks one SQLite seed in the quick tier, when the change reaches
+it. Its original eight seeds share a Store, so each turn of a default run replays
+the first 2, 3, 4, 6 or 8 seeds in order. Starting in the middle can change a root. Use
 `LAYERFS_TEST_TURN=all` to check all 120 saved roots on both backends. The move
 and merge cases use fresh Stores and can rotate independently.
 
