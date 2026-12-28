@@ -88,7 +88,7 @@ fn observe(
     let demand = b.demand();
     let outcome = visit.perform(&b.overlay);
     assert_eq!(b.demand(), demand, "an owner visit asked the provider");
-    assert!(matches!(outcome.result, Ok(None)), "{:?}", outcome.result);
+    assert!(matches!(outcome.result, Ok(())), "{:?}", outcome.result);
     assert!(outcome.open_candidate.is_none());
     assert!(outcome.directory_candidate.is_none());
     match outcome.decision {
@@ -123,7 +123,7 @@ fn open(
     let demand = b.demand();
     let outcome = visit.perform(&b.overlay);
     assert_eq!(b.demand(), demand, "an owner visit asked the provider");
-    assert!(matches!(outcome.result, Ok(None)), "{:?}", outcome.result);
+    assert!(matches!(outcome.result, Ok(())), "{:?}", outcome.result);
     assert!(outcome.directory_candidate.is_none());
     let seen = match outcome.decision {
         Some(KernelReadDecision::Needs(needs)) => Seen::Needs(needs),
@@ -220,7 +220,7 @@ fn install(b: &Bench, changes: Vec<(PathName, Option<u64>)>) {
 #[test]
 fn a_read_visit_decides_in_one_job_from_resident_objects_or_names_the_facts_it_needs() {
     let b = Bench::new("kernel-visit-read");
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     let base = b.workspace.base().unwrap();
     let wanted = vec![Need::Inode(1), Need::Name(1, name(".git"))];
 
@@ -395,7 +395,7 @@ fn a_read_visit_decides_in_one_job_from_resident_objects_or_names_the_facts_it_n
 #[test]
 fn an_open_visit_decides_a_regular_file_and_records_its_descriptor_alone() {
     let b = Bench::new("kernel-visit-open");
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     let base = b.workspace.base().unwrap();
     let file = reference(&b, mount, "file");
     let directory = reference(&b, mount, ".git");
@@ -596,7 +596,7 @@ fn writeback_rename_watches_the_inode_until_its_last_writable_handle_closes() {
 #[test]
 fn facts_of_another_base_are_ignored_and_read_again_for_the_present_one() {
     let b = Bench::new("kernel-visit-rebase");
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     let first = b.workspace.base().unwrap();
     let root = first.identity().0.to_bytes();
     let wanted = vec![Need::Inode(1), Need::Name(1, name("file"))];
@@ -665,7 +665,7 @@ fn facts_of_another_base_are_ignored_and_read_again_for_the_present_one() {
     // visits are undecided instead of answering from a base that is gone.
     let demand = b.demand();
     let outcome = made_before.perform(&b.overlay);
-    assert!(matches!(outcome.result, Ok(None)));
+    assert!(matches!(outcome.result, Ok(())));
     assert!(matches!(
         outcome.decision,
         Some(KernelReadDecision::Needs(ref needs)) if *needs == wanted
@@ -736,7 +736,7 @@ fn facts_of_another_base_are_ignored_and_read_again_for_the_present_one() {
 fn a_mutation_visit_publishes_once_with_its_reply_custody_and_holds_no_source() {
     let b = Bench::new("kernel-visit-mutation");
     b.route();
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     let directory = b.workspace.next_serial(&b.allocator).unwrap();
     let making = |facts: &VisitFacts| named(mount, 7, mkdir(1, "made"), Some(directory), T1, facts);
 
@@ -829,6 +829,7 @@ fn a_mutation_visit_publishes_once_with_its_reply_custody_and_holds_no_source() 
     assert_eq!((inode.serial, inode.kind), (serial, InodeKind::File));
     let file = outcome.file.expect("the created file is open");
     assert_eq!((file.serial(), file.writable()), (serial, true));
+    b.overlay.check_file(file, true).unwrap();
     let after = snapshot(&b);
     assert_eq!(after.2, before.2 + 1);
     assert_eq!((after.0.base_readers, after.1.source_rows), (0, 0));
@@ -971,7 +972,7 @@ fn a_mutation_visit_publishes_once_with_its_reply_custody_and_holds_no_source() 
 #[test]
 fn a_visit_through_a_read_only_descriptor_is_refused_and_changes_nothing() {
     let b = Bench::new("kernel-visit-read-only");
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     // The root's objects become resident through the ordinary client.
     VisitFacts::default()
         .supply(
@@ -1185,7 +1186,7 @@ fn a_resident_client_answers_only_from_memory_and_only_small_objects() {
 #[test]
 fn a_refused_lookup_answers_the_directory_its_job_read() {
     let b = Bench::new("kernel-read-refused-directory");
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     let mut facts = VisitFacts::default();
     // The name binds nothing: the job still read the root's own row, and its
     // refusal carries that row, so a reply's directory attributes need no

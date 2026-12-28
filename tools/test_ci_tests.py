@@ -56,7 +56,7 @@ class SelectionAgainstTheTree(unittest.TestCase):
         self.assertIn(("layerfs-sandbox", "kernel_application"), mount)
         self.assertIn(("layerfs-sandbox", "observed_application"), mount)
         self.assertIn(("layerfs-inspect", "doctor_747"), mount)
-        self.assertIn(("layerfs-daemon", "unmount", "forced_unavailable"), mount)
+        self.assertIn(("layerfs-daemon", "unmount", "forced_smoke"), mount)
         self.assertIn(("layerfs-daemon", "unmount_stalled"), mount)
         self.assertIn(("layerfs-daemon", "daemon_fault_fuse"), mount)
         # a portable module of a mixed area binary stays out of the mount lane
@@ -69,8 +69,8 @@ class SelectionAgainstTheTree(unittest.TestCase):
         self.assertTrue(fast.startswith("not ("))
         slow = ci_tests.tests_filter(ci_tests.nightly_tests(self.meta))
         self.assertIn(slow, fast)
-        self.assertIn("(binary_id(layerfs-daemon::unmount) & test(/^forced_unavailable::/))", fast)
-        self.assertNotIn("forced_unavailable", nightly)
+        self.assertIn("(binary_id(layerfs-daemon::unmount) & test(/^forced_smoke::/))", fast)
+        self.assertNotIn("forced_smoke", nightly)
         self.assertEqual(slow.count("test(="), len(ci_tests.nightly_tests(self.meta)))
         self.assertLess(nightly.count("test(="), slow.count("test(="))
         # One argument of a Linux command holds 128 KiB.

@@ -14,7 +14,7 @@ One place decides which tests run on every change and which once per new `main`
            (`LAYERFS_TEST_TURN`). The name is the removed nightly CI run's
   mount    daemon targets and the control and doctor mount targets that are Linux-only (`#![cfg(target_os =
            "linux")]`): they mount FUSE and need /dev/fuse, SYS_ADMIN and a
-           fresh container each (forced_unavailable needs fusectl unmounted)
+           fresh container each
 
 Usage (from the repository root):
   ci_tests.py filter fast|nightly    nextest filterset expression

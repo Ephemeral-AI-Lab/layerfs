@@ -231,7 +231,7 @@ fn rows_an_orphan_reads_part_the_page_and_stay_for_its_release() {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([5; 32]).unwrap();
-    let mount = db.create_kernel_mount(1).unwrap();
+    let mount = db.create_kernel_mount_named(1, false).unwrap();
     let source = db.acquire_base_source(1).unwrap();
     // More files that orphans read than one page holds, among as many others.
     let read = |serial: u64| serial % 2 == 0 || (140..220).contains(&serial);

@@ -43,7 +43,9 @@ impl Fixture {
             )
             .unwrap();
             db.open_workspace([8; 32]).unwrap();
-            mounts.push(MountRequests::new(db.create_kernel_mount(1).unwrap()));
+            mounts.push(MountRequests::new(
+                db.create_kernel_mount_named(1, false).unwrap(),
+            ));
             dbs.push(db);
         }
         Self {

@@ -51,7 +51,7 @@ fn decide(b: &Bench, mount: KernelMount, request: u64, serial: u64) -> Option<Ke
         let before = b.demand();
         let outcome = visit.perform(&b.overlay);
         assert_eq!(b.demand(), before, "owner made provider demand");
-        assert!(matches!(outcome.result, Ok(None)), "{:?}", outcome.result);
+        assert!(matches!(outcome.result, Ok(())), "{:?}", outcome.result);
         match outcome.decision {
             Some(KernelReadDecision::Needs(needs)) => facts
                 .supply(&b.workspace.base().unwrap(), &needs, None)
@@ -110,7 +110,7 @@ fn batch(b: &Bench, window: KernelDirectoryWindow) -> KernelDirectoryBatch {
 #[test]
 fn a_window_outside_its_bounds_is_refused() {
     let b = Bench::new("kernel-directory-window-bounds");
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     let directory = open(&b, mount, 1, 1);
     let read = |names| {
         let read = KernelDirectoryRead {
@@ -170,7 +170,7 @@ fn empty_whiteout_pages_continue_and_only_accepted_names_become_resume_cookies()
         b.applied(unlink(1, &format!("!{n:04}")), T1);
     }
     let local = b.applied(create(1, "zz-local"), T2).unwrap().serial;
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     let directory = open(&b, mount, 1, 1);
     // READDIR needs inode kinds, not file lengths or portable attributes.
     // Make the otherwise valid fixture's length provider unavailable here.
@@ -254,7 +254,7 @@ fn empty_whiteout_pages_continue_and_only_accepted_names_become_resume_cookies()
 fn a_reply_listed_from_offset_0_again_is_published_afresh_and_earlier_offsets_list_nothing() {
     let b = Bench::new("kernel-directory-rewind");
     b.applied(create(1, "zz-local"), T1);
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     let directory = open(&b, mount, 1, 1);
     let publish = |listed: &KernelDirectoryBatch, accepted: usize| {
         let names: Vec<_> = listed.entries.iter().map(|e| e.name.clone()).collect();
@@ -309,7 +309,7 @@ fn a_reply_listed_from_offset_0_again_is_published_afresh_and_earlier_offsets_li
 fn opened_directory_retains_parent_and_metadata_after_forget_and_rmdir() {
     let b = Bench::new("kernel-directory-removed");
     let serial = b.applied(mkdir(1, "empty"), T1).unwrap().serial;
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     assert_eq!(decide(&b, mount, 0, 0), None);
     let directory = open(&b, mount, 2, serial);
     b.overlay.kernel_forget(mount, serial, 1).unwrap();
@@ -337,7 +337,7 @@ fn opened_directory_retains_parent_and_metadata_after_forget_and_rmdir() {
 fn next_directory_read_observes_parent_moved_by_the_atomic_namespace_job() {
     let b = Bench::new("kernel-directory-moved");
     let serial = b.applied(mkdir(1, "moving"), T1).unwrap().serial;
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     assert_eq!(decide(&b, mount, 0, 1), None);
     let directory = open(&b, mount, 2, serial);
     b.overlay.kernel_forget(mount, serial, 1).unwrap();
@@ -360,7 +360,7 @@ fn next_directory_read_observes_parent_moved_by_the_atomic_namespace_job() {
 #[test]
 fn a_re_sent_reply_reads_no_fact_of_a_name_it_does_not_send() {
     let b = Bench::over("kernel-directory-resend", window_fixture(8), 4 << 20);
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     let directory = open(&b, mount, 1, 1);
     let first = batch(&b, visit(&b, directory, 2, None).unwrap());
     assert_eq!(first.entries.len(), 9, "eight names and the subdirectory");
@@ -491,7 +491,7 @@ fn window_reads(files: u64) -> (u64, u64, u64, usize) {
         window_fixture(files),
         4 << 20,
     );
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     let directory = open(&b, mount, 1, 1);
     // The cache starts empty, so the window's names and facts come from the
     // Store; the OPENDIR and reading visit below fill the inode table's upper
@@ -560,7 +560,7 @@ fn a_local_window_shows_its_rows_without_a_store_reader() {
     use std::sync::atomic::Ordering;
     let b = Bench::new("kernel-directory-local-facts");
     let made = b.applied(mkdir(1, "all-local"), T1).unwrap().serial;
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     // The kernel's own first LOOKUP of the name records the directory's
     // parent, which its OPENDIR reads.
     let lookup = b

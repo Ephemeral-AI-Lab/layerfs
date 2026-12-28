@@ -25,8 +25,8 @@ impl Overlay {
             .map(|(file, _)| file)
             .ok_or(OverlayError::Stale)
     }
-    /// Close the exact handle once. Existing independently acquired sources/read
-    /// windows survive; foreign or reused encoded handles are rejected.
+    /// Close the exact handle once. Independently acquired sources
+    /// survive; foreign or reused encoded handles are rejected.
     pub fn kernel_close_file(
         &self,
         mount: KernelMount,
