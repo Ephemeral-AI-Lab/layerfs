@@ -8,8 +8,8 @@ mod counted_short;
 mod depth_counts;
 mod inode_pages;
 mod lazy_candidate_ring;
-mod mapped_admission_flag;
 mod losing_chunk_bases;
+mod mapped_admission_flag;
 #[path = "../support/memory_metadata.rs"]
 mod metadata;
 mod program_pages;

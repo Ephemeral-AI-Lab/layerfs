@@ -58,10 +58,19 @@ impl State<'_> {
             // would propose is no object pending here; selection loads it if
             // its fallback needs it (#352 record 034, S1-b). A declared base
             // that selection acquires is tried before the ring, so skip
-            // computing a signature that declared-base winners never use.
+            // computing a signature that declared-base winners never use. A
+            // role whose depth cap is zero stores FULL before selection probes
+            // any declared base (select_after_trial), so the preflight would
+            // both do work selection never reads and, being fallible, refuse a
+            // Save a depth-capped role completes; skip it for that role.
+            let depth_cap = self
+                .storage
+                .capacities()
+                .delta_depth_for_role(object.role());
             let (sig, mut proposed) = if self.candidates.needs_load()
                 || base.is_some()
-                || self.declared_acquired(object.role(), &advisory[..declared])?
+                || (depth_cap > 0
+                    && self.declared_acquired(object.role(), &advisory[..declared])?)
             {
                 (None, None)
             } else {
@@ -372,6 +381,11 @@ impl State<'_> {
         };
         let capacities = self.storage.capacities();
         let mut counters = crate::encoding::delta::select::DeltaCounters::default();
+        // A scratch profile: this probe's wall is charged again when selection
+        // probes the same candidates, so counting it into the Save's real profile
+        // here would double-count it for every such object. The probe answers a
+        // yes/no; its timing belongs to selection's own probe.
+        let mut scratch = SaveProfile::default();
         let mut input = SelectInput {
             connection: &view,
             capacities: &capacities,
@@ -386,7 +400,7 @@ impl State<'_> {
             signature: None,
             full: None,
             counters: &mut counters,
-            profile: &mut self.profile,
+            profile: &mut scratch,
         };
         acquires(&mut input, role, advisory)
     }
