@@ -29,15 +29,18 @@ use std::path::Path;
 pub const UNKNOWN: &str = "unknown";
 
 /// The section of `format` of Store `store`, with its fix: `layerfs store
-/// upgrade <store>` when outdated, `store remove` (sqlite) or `store
-/// disconnect` (PostgreSQL) when unsupported, none when current or newer.
+/// upgrade <store>` when outdated, `store disconnect` (which keeps the data)
+/// for an unsupported PostgreSQL Store, else none. An unsupported sqlite
+/// Store has none: `store remove` would delete a file another LayerFS
+/// version can still read (#1706).
 pub fn section(format: &Format, store: &str, postgresql: bool) -> SdkValue {
     let fix = |call: &str| SdkValue::text(format!("layerfs store {call} {}", shell_word(store)));
     let fix = match (format.status, postgresql) {
         (FormatStatus::Outdated, _) => fix("upgrade"),
         (FormatStatus::Unsupported, true) => fix("disconnect"),
-        (FormatStatus::Unsupported, false) => fix("remove"),
-        (FormatStatus::Current | FormatStatus::Newer, _) => SdkValue::Null,
+        (FormatStatus::Unsupported, false) | (FormatStatus::Current | FormatStatus::Newer, _) => {
+            SdkValue::Null
+        }
     };
     SdkValue::map([
         (

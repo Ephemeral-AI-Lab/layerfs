@@ -327,7 +327,6 @@ fn the_format_section_reads_each_status_from_the_header_alone() {
     // plain get and list answer no format
     let plain = ok(&home, "store.get", &[("store", t("fx")), DETAIL]);
     assert!(plain.get("format").is_none(), "{plain:?}");
-    let remove = "layerfs store remove fx";
     let cases: [(i64, SdkValue); 9] = [
         (
             36,
@@ -345,9 +344,9 @@ fn the_format_section_reads_each_status_from_the_header_alone() {
             84,
             section(Some(4), 5, "outdated", Some("layerfs store upgrade fx")),
         ),
-        (16, section(Some(1), 5, "unsupported", Some(remove))),
-        (45, section(None, 5, "unsupported", Some(remove))),
-        (5, section(None, 5, "unsupported", Some(remove))),
+        (16, section(Some(1), 5, "unsupported", None)),
+        (45, section(None, 5, "unsupported", None)),
+        (5, section(None, 5, "unsupported", None)),
         (102, section(Some(5), 5, "current", None)),
         (122, section(None, 5, "newer", None)),
     ];
@@ -419,6 +418,49 @@ fn the_format_section_reads_each_status_from_the_header_alone() {
         ]))
     );
     layerfs_api::close_idle(std::time::Duration::ZERO);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+/// #1706: no answer about a SQLite Store too old to open names a call that
+/// deletes it, and none changes it; the refused upgrade says to keep the file.
+#[test]
+fn a_store_too_old_to_open_is_kept() {
+    let home = tempdir("keep").join("home");
+    crate::root::made(&home);
+    ok(&home, "home.init", &[]);
+    ok(&home, "store.create", &[("name", t("fx"))]);
+    if !built(&home, "fx") {
+        return;
+    }
+    let file = home.join("store").join("fx").join("store.sqlite");
+    // format 1 of both kinds, a transient one, and one no build recognizes
+    for version in [16, 22, 45, 50] {
+        set_user_version(&home, "fx", version);
+        let before = std::fs::read(&file).unwrap();
+        let store = ("store", t("fx"));
+        let upgrade = call(&home, "store.upgrade", &[store.clone()]).unwrap_err();
+        assert_eq!(upgrade.code, "Unsupported", "{version}: {upgrade:?}");
+        assert!(
+            upgrade
+                .message
+                .ends_with("; keep its file for a LayerFS version that reads it"),
+            "{version}: {upgrade:?}"
+        );
+        let opened = call(&home, "store.get", &[store, with(&["stats"])]).unwrap_err();
+        let listed = ok(&home, "store.list", &[with(&["format"]), DETAIL]);
+        let doctor = call(&home, "store.doctor", &[("store", t("fx")), DETAIL]);
+        for answer in [
+            format!("{upgrade:?}"),
+            format!("{opened:?}"),
+            format!("{:?}", format(&home)),
+            format!("{listed:?}"),
+            format!("{doctor:?}"),
+        ] {
+            assert!(!answer.contains("store remove"), "{version}: {answer}");
+        }
+        layerfs_api::close_idle(std::time::Duration::ZERO);
+        assert_eq!(std::fs::read(&file).unwrap(), before, "{version}");
+    }
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
 }
 

@@ -104,18 +104,16 @@ fn an_old_format_store_is_named_by_its_version_refusal() {
     assert_eq!(outdated_status(&other), None);
     // schema version 2 has a step (#804): its fix is the upgrade
     assert_eq!(
-        outdated_fix("shop", false, version),
-        "layerfs store upgrade shop"
+        outdated_fix("shop", false, version).as_deref(),
+        Some("layerfs store upgrade shop")
     );
-    // a refusal no step takes keeps remove / disconnect
+    // a refusal no step takes: no fix deletes a sqlite Store (#1706), and a
+    // PostgreSQL one is disconnected, which keeps its data
     let none = "SQLite Store schema version 1: not supported by this release";
+    assert_eq!(outdated_fix("shop", false, none), None);
     assert_eq!(
-        outdated_fix("shop", false, none),
-        "layerfs store remove shop"
-    );
-    assert_eq!(
-        outdated_fix("my pg", true, none),
-        "layerfs store disconnect 'my pg'"
+        outdated_fix("my pg", true, none).as_deref(),
+        Some("layerfs store disconnect 'my pg'")
     );
 }
 

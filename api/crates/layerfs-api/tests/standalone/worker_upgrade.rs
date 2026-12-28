@@ -426,10 +426,8 @@ fn the_format_section_names_each_status_and_its_fix() {
         Some("layerfs store upgrade 'my shop'")
     );
     let unsupported = section(&format(Some(1), FormatStatus::Unsupported), "shop", false);
-    assert_eq!(
-        unsupported.get_text("fix"),
-        Some("layerfs store remove shop")
-    );
+    // no fix: `store remove` would delete a file another version reads (#1706)
+    assert_eq!(unsupported.get("fix"), Some(&SdkValue::Null));
     let unsupported = section(&format(None, FormatStatus::Unsupported), "pg", true);
     assert_eq!(unsupported.get("version"), Some(&SdkValue::Null));
     assert_eq!(
