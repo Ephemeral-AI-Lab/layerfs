@@ -33,6 +33,16 @@ pub fn unresolved(store: &str, name: &str) -> State {
     State::broken(Reason::Unresolved, Some(&fix))
 }
 
+/// `broken` `unresolved` for project `store`/`name` with no fix: the Store
+/// still lists the project, so its files and Branches are readable and
+/// `layerfs project delete` would destroy them (#1709). The record is what
+/// is out of step; re-run the operation that owns it to settle it against
+/// the Store, which read calls leave untouched.
+pub fn unresolved_listed(store: &str, name: &str) -> State {
+    let _ = (store, name);
+    State::broken(Reason::Unresolved, None)
+}
+
 /// The state the project's record's own operation gives it, if it holds
 /// one that still means something: `busy` while its owner lives; `broken`
 /// `unresolved` for an Init whose owner is gone (an Init ends by writing
@@ -84,8 +94,19 @@ pub fn derive(
     listing: Listing<'_>,
 ) -> Option<State> {
     let store_name = store.name();
+    // the Store's own list decides whether a delete is safe: a project it
+    // still lists has readable files and Branches, so `layerfs project
+    // delete` would destroy them (#1709). A listed project's broken state
+    // names no delete; an unlisted one keeps it.
+    let listed = matches!(listing, Listing::Listed(_));
     if let Some(state) = held(store_name, name, record) {
-        return Some(state);
+        return Some(match state {
+            State::Broken {
+                reason: Reason::Unresolved,
+                ..
+            } if listed => unresolved_listed(store_name, name),
+            other => other,
+        });
     }
     if let Some(block) = block {
         return Some(block.clone());
@@ -96,13 +117,24 @@ pub fn derive(
         Listing::Skipped | Listing::Listed(_) => {
             // a record this build cannot use is `broken` `failed` (c7),
             // after the Store's block and before the delete intent: the
-            // record exists, so its entry (not a bare folder) is the fix
+            // record exists, so its entry (not a bare folder) is the fix.
+            // A project the Store still lists keeps no delete fix (#1709).
             if let Err(refusal) = record.ready(home, store) {
-                let fix = refusal.detail.get_text(FIX);
+                let fix = if listed {
+                    None
+                } else {
+                    refusal.detail.get_text(FIX)
+                };
                 return Some(State::broken(Reason::Failed, fix));
             }
             Some(match intent_left(home, store_name, name) {
-                true => unresolved(store_name, name),
+                true => {
+                    if listed {
+                        unresolved_listed(store_name, name)
+                    } else {
+                        unresolved(store_name, name)
+                    }
+                }
                 false => State::Ready,
             })
         }

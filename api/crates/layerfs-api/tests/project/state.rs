@@ -623,11 +623,15 @@ pre-release",
         let got = ok(&home, "project.get", &[("project", t("shop/api"))]);
         assert_eq!(got.get_text("state"), Some("broken"), "{got:?}");
         assert_eq!(got.get_text("reason"), Some("failed"));
-        assert_eq!(got.get_text("fix"), Some("layerfs project delete shop/api"));
+        // #1709: the Store still lists shop/api, so its files and Branches
+        // are readable and `project get` names no delete; the record is what
+        // is out of step.
+        assert_eq!(got.get_text("fix"), None, "{got:?}");
         let list = ok(&home, "project.list", &[]);
         let row = &items(&list)[0];
         assert_eq!(row.get_text("state"), Some("broken"), "{row:?}");
         assert_eq!(row.get_text("reason"), Some("failed"));
+        assert_eq!(row.get_text("fix"), None, "{row:?}");
 
         let report = ok(
             &home,
@@ -657,6 +661,66 @@ pre-release",
         // `lifecycle::installed`) is `Failed` with that delete, and
         // create keeps the fix instead of naming the machine doctor: the
         // store test `restored_records.rs` holds that read's own case
+        layerfs_api::close_idle(std::time::Duration::ZERO);
+        std::fs::remove_dir_all(home).unwrap();
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// #1709: a project the Store still lists is never told to be deleted.
+    /// A broken home record of a listed project (a left-behind Init, or a
+    /// lost manifest) names no `layerfs project delete`, because the Store
+    /// holds its files and Branches and the delete would destroy them; a
+    /// project the Store does not list keeps the delete, which removes the
+    /// bare entry.
+    #[test]
+    fn a_listed_project_is_never_told_to_delete_itself() {
+        let (home, folder, _) = shop_with_api("listed-1709");
+        let record = || {
+            layerfs_store::data::project::record::project::ProjectRecord::read(&home, "shop", "api")
+                .unwrap()
+                .expect("a record")
+        };
+
+        // 1. a left-behind Init whose owner is gone, on a listed project:
+        // broken unresolved, and no delete fix.
+        record()
+            .with("op", op("project.init", "install", 0, true))
+            .write(&home)
+            .unwrap();
+        let got = ok(&home, "project.get", &[("project", t("shop/api"))]);
+        assert_eq!(got.get_text("state"), Some("broken"), "{got:?}");
+        assert_eq!(got.get_text("reason"), Some("unresolved"), "{got:?}");
+        assert_eq!(
+            got.get_text("fix"),
+            None,
+            "a listed project must not be told to delete itself: {got:?}"
+        );
+
+        // 2. a lost manifest, on a listed project: broken failed, and no
+        // delete fix.
+        record()
+            .without("op")
+            .without("manifest")
+            .without("installed")
+            .write(&home)
+            .unwrap();
+        let got = ok(&home, "project.get", &[("project", t("shop/api"))]);
+        assert_eq!(got.get_text("state"), Some("broken"), "{got:?}");
+        assert_eq!(got.get_text("reason"), Some("failed"), "{got:?}");
+        assert_eq!(
+            got.get_text("fix"),
+            None,
+            "a listed project must not be told to delete itself: {got:?}"
+        );
+        let list = ok(&home, "project.list", &[]);
+        let row = &items(&list)[0];
+        assert_eq!(row.get_text("state"), Some("broken"), "{row:?}");
+        assert_eq!(
+            row.get_text("fix"),
+            None,
+            "the listing must not name a delete either: {row:?}"
+        );
+
         layerfs_api::close_idle(std::time::Duration::ZERO);
         std::fs::remove_dir_all(home).unwrap();
         std::fs::remove_dir_all(folder).unwrap();
