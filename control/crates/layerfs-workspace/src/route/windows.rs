@@ -184,7 +184,22 @@ pub fn rename(source: &str, ws: &str, path: &str, name: &str) -> Outcome {
     let token = who.binding(ws)?;
     let mount = who.mount()?;
     who.run(|api| {
-        api.rename_unc_sibling(token, mount, path, name)?;
+        if path.as_bytes().get(1) == Some(&b':') {
+            use std::path::Path;
+            // Preserve the exact spelling, including invalid dot components.
+            // Do not normalize a caller-selected path or expose a UNC root.
+            let expanded;
+            let to = match path.rsplit_once('\\') {
+                Some((parent, _)) if !name.contains(['\\', '/', ':']) => {
+                    expanded = format!("{parent}\\{name}");
+                    &expanded
+                }
+                _ => name,
+            };
+            api.rename_unc_paths(token, mount, Path::new(path), Path::new(to))?;
+        } else {
+            api.rename_unc_sibling(token, mount, path, name)?;
+        }
         Ok(SdkValue::map([("outcome", SdkValue::text("renamed"))]))
     })
 }

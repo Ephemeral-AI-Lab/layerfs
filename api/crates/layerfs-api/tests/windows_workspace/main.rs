@@ -13,6 +13,8 @@ mod controller;
 #[allow(dead_code)]
 mod fixture;
 mod live;
+#[path = "../../../../../control/crates/layerfs-sandbox/tests/support/windows_alias.rs"]
+mod windows_alias;
 
 fn directory() -> PathBuf {
     use std::sync::atomic::{AtomicU32, Ordering};

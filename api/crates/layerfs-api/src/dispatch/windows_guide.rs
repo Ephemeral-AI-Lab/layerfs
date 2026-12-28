@@ -27,10 +27,10 @@ pub fn arg(call: &str, name: &str) -> Option<&'static str> {
         }
         ("workspace.commit", "message") => "the Commit message",
         ("workspace.rename", "relative") => {
-            "ASCII path relative to this mount, separated by / or \\"
+            "ASCII path relative to this mount or absolute on its verified DOS alias"
         }
         ("workspace.rename", "new_name") => {
-            "a free ASCII name or relative path in the exact same directory"
+            "a free ASCII name or a path in the same directory using the same root"
         }
         (_, "controller") => "read the private controller JSON only from stdin, once per call",
         (_, "workspace") => "the exact host:<id> returned by this mount",

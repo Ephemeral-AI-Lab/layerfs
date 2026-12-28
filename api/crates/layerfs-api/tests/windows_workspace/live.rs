@@ -192,6 +192,16 @@ fn cli_unc_commit_restart() {
 #[test]
 #[ignore = "needs ordinary Windows NFS, isolated PostgreSQL, loopback 111 and the CLI/daemon build"]
 fn cli_unc_rename_restart() {
+    rename_restart(false);
+}
+
+#[test]
+#[ignore = "requires the CLI rename fixtures and an isolated logon with Y: exclusively reserved"]
+fn cli_unc_alias_rename_restart() {
+    rename_restart(true);
+}
+
+fn rename_restart(alias: bool) {
     assert_eq!(
         std::env::var("LAYERFS_TEST_WINDOWS_UNC").as_deref(),
         Ok("default-ids")
@@ -310,25 +320,66 @@ fn cli_unc_rename_restart() {
         );
     }
     assert!(wire.lookup(&old_folder, b"budget.txt").unwrap().0 == old_file);
-    let renamed = first.run(
-        &a.receipt,
-        &["rename", &a.ws, from, r"ordinary\draft\forecast report.txt"],
-        None,
-    );
+    if alias {
+        // The same share is insufficient when the mapping names a child.
+        let nested = super::windows_alias::Alias::attach(&native);
+        first.run(
+            &a.receipt,
+            &["rename", &a.ws, r"Y:\draft\budget.txt", "unrelated.txt"],
+            Some("InvalidInput"),
+        );
+        assert!(wire.lookup(&old_folder, b"budget.txt").unwrap().0 == old_file);
+        assert_eq!(wire.lookup(&old_folder, b"unrelated.txt").err(), Some(2));
+        drop(nested);
+        println!("CHECK CLI refused an alias below the export root");
+    }
+    let letter = alias.then(|| super::windows_alias::Alias::attach(&a.root));
+    let (file_from, file_to, dir_from, dir_to) = if alias {
+        let path = r"Y:\ordinary\draft\budget.txt";
+        for wrong in [
+            r"Y:\ordinary\elsewhere",
+            r"Z:\ordinary\draft\wrong",
+            r"Y:\ordinary\draft\..\wrong",
+            r"Y:wrong",
+            r"ordinary\draft\other",
+        ] {
+            first.run(
+                &a.receipt,
+                &["rename", &a.ws, path, wrong],
+                Some("InvalidInput"),
+            );
+        }
+        assert!(wire.lookup(&old_folder, b"budget.txt").unwrap().0 == old_file);
+        (
+            path,
+            r"Y:\ordinary\draft\forecast report.txt",
+            r"Y:\ordinary\draft",
+            "final",
+        )
+    } else {
+        (
+            from,
+            r"ordinary\draft\forecast report.txt",
+            r"ordinary\draft",
+            "ordinary/final",
+        )
+    };
+    let renamed = first.run(&a.receipt, &["rename", &a.ws, file_from, file_to], None);
     assert_eq!(renamed.get_text("outcome"), Some("renamed"));
     assert_eq!(wire.lookup(&old_folder, b"budget.txt").err(), Some(2));
     assert!(wire.lookup(&old_folder, b"forecast report.txt").unwrap().0 == old_file);
-    let folder_move = first.run(
-        &a.receipt,
-        &["rename", &a.ws, r"ordinary\draft", "ordinary/final"],
-        None,
-    );
+    let folder_move = first.run(&a.receipt, &["rename", &a.ws, dir_from, dir_to], None);
     assert_eq!(folder_move.get_text("outcome"), Some("renamed"));
     assert_eq!(wire.lookup(&top, b"draft").err(), Some(2));
     assert!(wire.lookup(&top, b"final").unwrap().0 == old_folder);
     assert!(wire.read_all(&old_file, 8192) == b"secure contents");
     assert!(fs::read(native.join(r"final\forecast report.txt")).unwrap() == b"secure contents");
-    println!("CHECK CLI two relative Windows paths preserved file and directory handles");
+    if alias {
+        drop(letter);
+        println!("CHECK CLI verified DOS paths preserved file and directory handles");
+    } else {
+        println!("CHECK CLI two relative Windows paths preserved file and directory handles");
+    }
     for (old, new) in [("stage/note", "receipt 7.txt"), ("stage", "renamed")] {
         let answer = first.run(&a.receipt, &["rename", &a.ws, old, new], None);
         assert_eq!(answer.get_text("outcome"), Some("renamed"));

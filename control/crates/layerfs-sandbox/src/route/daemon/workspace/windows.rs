@@ -47,12 +47,13 @@ impl WorkspaceApi<'_> {
         name: &str,
     ) -> Result<(), SdkRefusal> {
         let pair = sibling(path, name, true)?;
-        self.rename_in_mount(token, mount, |_| Ok(pair))
+        self.rename_in_mount(token, mount, None, |_| Ok(pair))
     }
 
-    /// Rename between ordinary paths below the exact live UNC root this
-    /// controller received. Both paths must be absolute and in the same
-    /// directory. Select this operation before attempting the mutation.
+    /// Choose this operation before attempting a mutation. Both paths
+    /// must be in the same directory on the live UNC root, or use the
+    /// same controller-held DOS alias to that exact root. The controller
+    /// must reserve its letter through the result. Never opens via a drive.
     pub fn rename_unc_paths(
         &mut self,
         token: WorkspaceToken,
@@ -60,8 +61,15 @@ impl WorkspaceApi<'_> {
         from: &Path,
         to: &Path,
     ) -> Result<(), SdkRefusal> {
-        self.rename_in_mount(token, mount, |offer| {
-            let root = offer.unc_root().map_err(|_| invalid_paths())?;
+        let drive = match from.as_os_str().as_encoded_bytes() {
+            [letter @ b'D'..=b'Z', b':', b'\\', ..] => Some(*letter),
+            _ => None,
+        };
+        self.rename_in_mount(token, mount, drive, |offer| {
+            let root = match drive {
+                Some(letter) => format!("{}:", char::from(letter)),
+                None => offer.unc_root().map_err(|_| invalid_paths())?,
+            };
             sibling(below(from, &root)?, below(to, &root)?, false)
         })
     }
@@ -70,6 +78,7 @@ impl WorkspaceApi<'_> {
         &mut self,
         token: WorkspaceToken,
         mount: u64,
+        drive: Option<u8>,
         select: impl FnOnce(&WindowsNfsReply) -> Result<(String, String), SdkRefusal>,
     ) -> Result<(), SdkRefusal> {
         let reply = self
@@ -88,6 +97,21 @@ impl WorkspaceApi<'_> {
             })
             .ok_or_else(invalid_paths)?;
         let (path, name) = select(&reply)?;
+        let alias = if let Some(letter) = drive {
+            let root = reply.unc_root().map_err(|_| invalid_paths())?;
+            let expected = root.strip_prefix(r"\\").ok_or_else(invalid_paths)?;
+            let target = drive_target(letter)?;
+            let unc = target
+                .to_str()
+                .and_then(|s| s.strip_prefix(r"\??\UNC\"))
+                .ok_or_else(invalid_paths)?;
+            if unc.strip_suffix('\\').unwrap_or(unc) != expected {
+                return Err(invalid_paths());
+            }
+            Some((letter, target))
+        } else {
+            None
+        };
         let host = WindowsNfsEndpoint::unc_host(token);
         let share = endpoint.path.strip_prefix('/').ok_or_else(invalid_paths)?;
         let source = Source::open(host, share, &path, &name).map_err(access_error)?;
@@ -95,6 +119,13 @@ impl WorkspaceApi<'_> {
         // token and mount are still active. Never open a replacement source.
         self.windows_nfs(token, WindowsNfsStep::ObserveUnc(mount))
             .map_err(rename_failure)?;
+        // The drive selects a spelling, never an authority or an open
+        // path. A changed mapping cancels this operation before mutation.
+        if let Some((letter, original)) = alias {
+            if drive_target(letter)? != original {
+                return Err(invalid_paths());
+            }
+        }
         source.rename().map_err(|status| {
             let code = match status {
                 0xc0000035 => "Exists",
@@ -108,6 +139,12 @@ impl WorkspaceApi<'_> {
             )
         })
     }
+}
+
+fn drive_target(letter: u8) -> Result<std::ffi::OsString, SdkRefusal> {
+    layerfs_os::windows_drive::target(letter)
+        .map_err(|_| refused("Unavailable", "cannot verify the Windows drive mapping"))?
+        .ok_or_else(invalid_paths)
 }
 
 fn invalid_paths() -> SdkRefusal {

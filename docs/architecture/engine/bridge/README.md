@@ -211,6 +211,15 @@ the first returned name describes the current mapping. The raw target stays
 private to the controller and can contain an export capability. The query
 cannot reserve a slot or pin it across a later filesystem operation.
 
+For an existing DOS alias, the rename controller admits only
+`\??\UNC\<host>\<share>` with at most one final separator. The host and
+entire share must match the authenticated writable UNC offer. After the
+controller opens the source by UNC and checks the live attachment, it
+queries the same letter again and compares the original target including
+its spelling. An unknown or changed target prevents the rename. This
+check cannot detect a transient change between observations. The caller
+holds the letter exclusively and no file is opened through the alias.
+
 The Windows daemon reuses the authenticated duplex channel. The
 [private attachment record](../../../../engine/crates/layerfs-protocol/src/daemon/windows_nfs.rs)
 carries a Workspace token and an explicit access mode or a nonzero mount

@@ -188,6 +188,17 @@ fn full_paths_require_the_original_root_and_the_same_parent() {
     let offer = unc(false);
     let root = offer.unc_root().unwrap();
     for (old, new) in [
+        (r"Y:\reports\item".into(), r"Z:\reports\new".into()),
+        (r"Y:\reports\item".into(), r"y:\reports\new".into()),
+        (r"Y:\reports\item".into(), r"Y:\else\new".into()),
+        (r"Y:\reports\item".into(), r"Y:\reports\..\new".into()),
+        (r"Y:\reports\item".into(), r"Y:\reports\\new".into()),
+        (r"Y:\reports\item".into(), "leaf".into()),
+        (r"Y:item".into(), r"Y:new".into()),
+        (r"Y:\reports\item".into(), format!(r"{root}\reports\new")),
+        (format!(r"{root}\reports\item"), r"Y:\reports\new".into()),
+        (r"\\?\Y:\reports\item".into(), r"\\?\Y:\reports\new".into()),
+        (r"Y:/reports/item".into(), r"Y:/reports/new".into()),
         (format!(r"{root}x\file"), format!(r"{root}x\new")),
         (format!(r"{root}\dir\file"), format!(r"{root}\new")),
         (format!(r"{root}\dir\file"), format!(r"{root}\other\new")),
@@ -338,6 +349,9 @@ fn a_retained_reply_belongs_to_exactly_one_binding() {
 mod client;
 #[path = "../../../../engine/crates/layerfs-daemon/tests/windows_nfs/fixture.rs"]
 mod fixture;
+
+#[path = "support/windows_alias.rs"]
+mod windows_alias;
 
 mod live {
     use super::{client::Client, fixture, *};
@@ -581,13 +595,19 @@ mod live {
     #[test]
     #[ignore = "requires opt-in, ordinary Windows session, Client for NFS with default IDs and delayed UMNT, loopback TCP/UDP 111 and private PostgreSQL"]
     fn system_unc_sdk_observes_and_commits_after_close() {
-        system_reopen(false);
+        system_reopen(false, false);
+    }
+
+    #[test]
+    #[ignore = "requires the live SDK fixtures and an isolated logon with Y: exclusively reserved"]
+    fn system_unc_sdk_alias_rename_restart() {
+        system_reopen(false, true);
     }
 
     #[test]
     #[ignore = "requires opt-in, ordinary Windows session, Client for NFS with default IDs and delayed UMNT, loopback TCP/UDP 111 and private PostgreSQL"]
     fn system_unc_sdk_lists_every_directory_across_restart() {
-        system_reopen(true);
+        system_reopen(true, false);
     }
 
     fn paged_names(root: &Path, create: bool) {
@@ -619,6 +639,7 @@ mod live {
         mount: u64,
         root: &Path,
         ep: &WindowsNfsEndpoint,
+        alias: bool,
     ) {
         use std::io::Write;
         let dir = root.join("reports");
@@ -670,19 +691,58 @@ mod live {
         assert!(wire.lookup(&child, b"occupied").unwrap().0 == kept);
         assert!(wire.read_all(&kept, 8192) == b"preserve me");
         assert!(wire.lookup(&child, b"item.txt").unwrap().0 == file);
-        api.rename_unc_paths(token, mount, &source, &target)
+        let letter = alias.then(|| windows_alias::Alias::attach(root));
+        let (old_file, new_file, old_dir, new_dir) = if alias {
+            let dir = Path::new(r"Y:\reports\draft");
+            let old = dir.join("item.txt");
+            let occupied = dir.join("occupied");
+            let err = api
+                .rename_unc_paths(token, mount, &occupied, &old)
+                .unwrap_err();
+            assert_eq!(err.code, "Exists");
+            assert!(wire.lookup(&child, b"occupied").unwrap().0 == kept);
+            assert!(wire.lookup(&child, b"item.txt").unwrap().0 == file);
+            (
+                old,
+                dir.join("final report.txt"),
+                dir.to_owned(),
+                PathBuf::from(r"Y:\reports\ready"),
+            )
+        } else {
+            (source, target, before, after.clone())
+        };
+        api.rename_unc_paths(token, mount, &old_file, &new_file)
             .unwrap();
         assert_eq!(wire.lookup(&child, b"item.txt").err(), Some(2));
         assert!(wire.lookup(&child, b"final report.txt").unwrap().0 == file);
-        api.rename_unc_paths(token, mount, &before, &after).unwrap();
+        api.rename_unc_paths(token, mount, &old_dir, &new_dir)
+            .unwrap();
         assert_eq!(wire.lookup(&parent, b"draft").err(), Some(2));
         assert!(wire.lookup(&parent, b"ready").unwrap().0 == child);
         assert!(wire.read_all(&file, 8192) == b"saved bytes");
         assert!(fs::read(after.join("final report.txt")).unwrap() == b"saved bytes");
-        println!("CHECK SDK full Windows paths preserved file, folder and occupied handles");
+        if alias {
+            drop(letter);
+            let err = api
+                .rename_unc_paths(
+                    token,
+                    mount,
+                    Path::new(r"Y:\reports\ready\final report.txt"),
+                    Path::new(r"Y:\reports\ready\stale.txt"),
+                )
+                .unwrap_err();
+            assert_eq!(err.code, "InvalidInput");
+            assert!(!format!("{err:?}").contains(&ep.path[1..]));
+            assert!(wire.lookup(&child, b"final report.txt").unwrap().0 == file);
+            assert_eq!(wire.lookup(&child, b"stale.txt").err(), Some(2));
+            println!("CHECK SDK refused a released letter");
+            println!("CHECK SDK verified DOS paths preserved file, folder and occupied handles");
+        } else {
+            println!("CHECK SDK full Windows paths preserved file, folder and occupied handles");
+        }
     }
 
-    fn system_reopen(wide: bool) {
+    fn system_reopen(wide: bool, alias: bool) {
         use std::io::Write;
         assert!(std::env::var("LAYERFS_TEST_WINDOWS_UNC").is_ok_and(|v| v == "default-ids"));
         let url = std::env::var("LAYERFS_TEST_POSTGRES_URL").unwrap();
@@ -717,7 +777,7 @@ mod live {
         if wide {
             paged_names(&root, true);
         } else {
-            rename_windows_paths(&mut api, x, a, &root, &export);
+            rename_windows_paths(&mut api, x, a, &root, &export, alias);
         }
         check_windows_read(&mut api, x, a, export, &root, &bytes);
         let CommitOutcome::Committed {

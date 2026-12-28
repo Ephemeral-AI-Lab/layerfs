@@ -72,6 +72,7 @@ The controller must capture the first answer with `--detail` privately.
    `rename $ws stage/note receipt.txt --controller-stdin --json`. It needs
    the exact live, writable UNC attachment. Both arguments can be ASCII
    paths relative to the mount. Use a slash or backslash between names.
+   Both can also use an [existing, verified drive alias](#renaming-through-windows).
    The destination may also be a single free leaf in the source directory.
    The parent spelling must match exactly, apart from the separators.
    Devices, traversal, reparse points, case-only
@@ -147,11 +148,23 @@ let dir = root.join("reports").join("draft");
 api.rename_unc_paths(token, mount, &dir.join("item.txt"), &dir.join("final report.txt"))?;
 ```
 
-Both paths must begin with the exact host and share returned by the live
-writable attachment. The controller compares the original components before
-opening anything on the share. It keeps the root off the command line.
-Absolute paths belong only in the typed call. The CLI accepts relative
-paths. Both routes issue one rename on the opened source handle.
+Both paths can also use the same uppercase drive alias to that exact
+writable UNC root. The controller that supplied the alias must hold the
+letter exclusively until the call returns. For example, with an existing
+`Y:` alias, the CLI accepts either a new name or a full sibling path.
+
+```powershell
+layerfs workspace rename $ws 'Y:\reports\draft\item.txt' 'Y:\reports\draft\final report.txt' --controller-stdin --json
+```
+
+The CLI never needs an absolute UNC path. Keep the private host/share in
+the typed call. A [drive check](../../engine/bridge/README.md#windows-attachment-records)
+reads the current target before opening the source and again before the
+rename. Neither command creates or releases a mapping. A network drive
+created with `mount.exe`, a local disk and an alias to a subdirectory are
+outside this contract. The controller opens through its original UNC
+root, and sends just the new leaf on the opened handle. No Shell extension
+or global keyboard handler is installed.
 
 Explorer and ordinary filesystem calls such as `std::fs::rename` can report
 [ERROR_NOT_SAME_DEVICE (17)](https://learn.microsoft.com/en-us/windows/win32/debug/system-error-codes--0-499-)
@@ -219,3 +232,15 @@ and a separate NFSv3 client read both files through the read-only export.
 These calls do not provide a drive mapping, a standalone installation,
 a general machine or Sandbox backend, an OS-wide rename fix or automatic
 recovery of unpublished edits. They do not change Unix call availability.
+
+### Optional drive checks
+
+The ignored `cli_unc_alias_rename_restart` and `system_unc_sdk_alias_rename_restart`
+cases require the same isolated Windows fixtures as their UNC counterparts.
+In addition, reserve an unused `Y:` exclusively in the non-elevated logon,
+exclude local, network and persistent assignments and explicitly set
+`LAYERFS_TEST_WINDOWS_ALIAS=isolated-Y` in that test process. The test
+checks temporary DOS aliases to its own export, including a refusal
+for an alias to a subdirectory and another for a released letter. It
+checks each target before removal and confirms slot release. Run each case
+on a fresh Store. Check the release evidence even after a failure.
