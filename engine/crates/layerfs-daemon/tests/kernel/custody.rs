@@ -4,6 +4,7 @@
 #![cfg(target_os = "linux")]
 use crate::fixture;
 use crate::mounted;
+use crate::reclaim::Reclaim;
 use layerfs_daemon::workspace::Failure;
 use layerfs_history::BranchId;
 use layerfs_protocol::daemon::{
@@ -11,19 +12,7 @@ use layerfs_protocol::daemon::{
 };
 use layerfs_vfs::Route;
 use mounted::{mount_entry, until, Harness};
-use std::{
-    collections::BTreeMap,
-    fs,
-    io::{Read, Write},
-    os::unix::fs::MetadataExt,
-    path::Path,
-    process::Command as Process,
-};
-
-/// Reclaim scoped to this container's own memory cgroup: the kernel evicts
-/// unreferenced dentries and inodes charged to it, which is what makes it send
-/// FORGET on a connection that stays mounted. No system-wide cache is dropped.
-const RECLAIM: &str = "/sys/fs/cgroup/memory.reclaim";
+use std::{collections::BTreeMap, fs, io::Read, os::unix::fs::MetadataExt, path::Path};
 
 fn harness(label: &str) -> (fixture::Fixture, Harness) {
     let f = fixture::Fixture::labeled(fixture::Shape::Mixed, label);
@@ -60,16 +49,7 @@ fn walk(f: &fixture::Fixture, root: &Path) -> (BTreeMap<u64, u64>, u64) {
 
 #[test]
 fn kernel_forget_arrives_on_a_live_connection_with_its_exact_decrement() {
-    // Declared precondition, not a product effect: the cgroup interface of
-    // this container must be writable so reclaim can be requested for it.
-    let remount = Process::new("mount")
-        .args(["-o", "remount,rw", "/sys/fs/cgroup"])
-        .output()
-        .unwrap();
-    assert!(
-        remount.status.success() && Path::new(RECLAIM).exists(),
-        "precondition: container-scoped {RECLAIM} is required: {remount:?}"
-    );
+    let reclaim = Reclaim::own();
     let (f, h) = harness("-forget");
     let helper = h.bind(1);
     let ready = h.mount(2);
@@ -110,10 +90,7 @@ fn kernel_forget_arrives_on_a_live_connection_with_its_exact_decrement() {
     let mut requests = 0;
     until("every lookup owner returned by FORGET", || {
         requests += 1;
-        let _ = fs::OpenOptions::new()
-            .write(true)
-            .open(RECLAIM)
-            .and_then(|mut file| file.write_all(b"1G"));
+        reclaim.request();
         quiet() && details(&h, token) == baseline
     });
     let after = work();
