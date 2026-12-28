@@ -2,6 +2,7 @@ mod changed_login;
 mod connect;
 #[path = "../support/env.rs"]
 mod env;
+mod export;
 mod login;
 mod one_connection;
 #[path = "../support/postgres_url.rs"]

@@ -27,22 +27,19 @@
 //!
 //! The answers are exactly the per-version walk's: every page is still read
 //! through the caller's authenticated reader and checked where it was found,
-//! as [`lookup_many`] and the point directory lookup check it, and a version's
+//! as [`lookup_tables`] and the point directory lookup check it, and a version's
 //! answer is taken only from its own bindings, never from a prediction.
-//! A provider without round-trip cost keeps today's per-version reads: pass
-//! `batched = false` (the read port's `batched_chain_reads()`), and each
-//! version is opened and walked alone, as the store service's strict path
-//! walk does it.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use super::tree::{EntryFacts, TreeTable, DIRECTORY_WINDOW};
+use super::tree::DIRECTORY_WINDOW;
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::limits::{MAXIMUM_PAGE_BYTES, MAXIMUM_TREE_LEVEL};
 use crate::filesystem::name::path::PathName;
 use crate::filesystem::root::{FilesystemRoot, FilesystemRootId};
-use crate::filesystem::tree::directory::read::{lookup_counted, DirectoryReadWork};
-use crate::filesystem::tree::inode::read::{lookup_many, lookup_tables, InodeReadWork, InodeTable};
+use crate::filesystem::tree::directory::read::DirectoryReadWork;
+use crate::filesystem::tree::entries::{EntryFacts, TreeTable};
+use crate::filesystem::tree::inode::read::{lookup_tables, InodeReadWork, InodeTable};
 use crate::filesystem::tree::pages::decoded::{self, Role};
 use crate::filesystem::tree::pages::format::{CompactDirectory, Format, Wire};
 use crate::filesystem::tree::pages::DirectoryRoot;
@@ -97,7 +94,7 @@ pub struct AcrossWork {
     pub inodes: InodeReadWork,
     /// Directory reads; `read_waves` counts their demands.
     pub directories: DirectoryReadWork,
-    /// Evaluation rounds of the batched path.
+    /// Evaluation rounds.
     pub rounds: u64,
 }
 
@@ -217,40 +214,24 @@ impl PathAcross {
 
     /// Resolves the path in each of `roots`, answers in the same order.
     ///
-    /// With `batched` (the read port reports that each demand costs a round
-    /// trip) the window is resolved level by level as the module describes;
-    /// pass at most 128 roots for the stated demand bound (a larger window
-    /// splits each wave into demands of at most 128 objects). Without it each
-    /// root is opened and walked alone, the same reads in the same order as a
-    /// per-version strict walk, except that bindings `memo` holds are not
-    /// read again (a `DirectoryMemo::new(0)` reads every one).
+    /// The window is resolved level by level as the module describes; pass at
+    /// most 128 roots for the stated demand bound (a larger window splits each
+    /// wave into demands of at most 128 objects).
     ///
     /// Bindings read are added to `memo` while it has room. Nothing else is
     /// kept: the values and bindings of the window are dropped on return, so
     /// memory is bounded by the window, the path depth and the memo.
     ///
     /// An error fails the whole window. Integrity failures are those of the
-    /// per-version walk, but in a batched window they surface for any version
+    /// per-version walk, but they surface for any version
     /// of it, also one after the version where the caller would have stopped.
     pub fn resolve(
         &mut self,
         reader: &dyn AuthenticatedObjects,
         roots: &[FilesystemRootId],
         memo: &mut DirectoryMemo,
-        batched: bool,
         work: &mut AcrossWork,
     ) -> ContentResult<Vec<VersionPath>> {
-        if !batched {
-            return roots
-                .iter()
-                .map(|root| {
-                    let tree = TreeTable::open(reader, *root)?;
-                    work.root_demands = work.root_demands.saturating_add(1);
-                    let answer = self.walk(reader, &tree, memo, work)?;
-                    Ok(VersionPath { tree, answer })
-                })
-                .collect();
-        }
         let trees = open_roots(reader, roots, work)?;
         let mut window = Window {
             path: self,
@@ -274,57 +255,6 @@ impl PathAcross {
             self.chain = chain;
         }
         Ok(answers)
-    }
-
-    /// One version walked alone: the store service's strict or lenient walk.
-    fn walk(
-        &self,
-        reader: &dyn AuthenticatedObjects,
-        tree: &TreeTable,
-        memo: &mut DirectoryMemo,
-        work: &mut AcrossWork,
-    ) -> ContentResult<PathAnswer> {
-        let value = |serial: u64, work: &mut AcrossWork| -> ContentResult<Option<InodeValue>> {
-            Ok(
-                lookup_many(reader, tree.table, &[serial], &mut work.inodes)?
-                    .pop()
-                    .flatten(),
-            )
-        };
-        let mut serial = tree.root_serial();
-        for (index, name) in self.names.iter().enumerate() {
-            let child = match value(serial, work)? {
-                Some(directory) if directory.kind == InodeKind::Directory => {
-                    let root = DirectoryRoot(directory.content_root);
-                    match memo.get(root, name) {
-                        Some(binding) => binding,
-                        None => {
-                            let binding =
-                                lookup_counted(reader, root, name, &mut work.directories)?;
-                            memo.insert(root, name.clone(), binding);
-                            binding
-                        }
-                    }
-                }
-                _ => None,
-            };
-            let Some(child) = child else {
-                return Ok(PathAnswer::Absent);
-            };
-            serial = child;
-            if self.strict && index + 1 < self.names.len() {
-                match value(serial, work)? {
-                    None => return Ok(PathAnswer::Unbound { component: index }),
-                    Some(value) if value.kind == InodeKind::Symlink => {
-                        return Ok(PathAnswer::Symlink { component: index })
-                    }
-                    Some(_) => {}
-                }
-            }
-        }
-        Ok(value(serial, work)?.map_or(PathAnswer::Absent, |value| {
-            PathAnswer::Entry(EntryFacts { serial, value })
-        }))
     }
 }
 

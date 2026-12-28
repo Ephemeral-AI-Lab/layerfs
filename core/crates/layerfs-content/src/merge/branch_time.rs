@@ -15,16 +15,17 @@ use crate::compare::{
     bytes::same_content,
     changes::{ChangeWalk, Pair},
     pages::{Difference, ReadAhead},
-    tree::{binding_changes, inode_differences, EntryFacts, TreeTable},
+    tree::{binding_changes, inode_differences},
     DifferenceWork,
 };
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::tree::attribute::{portable_root, read_portable, AttributeReadWork};
+use crate::filesystem::tree::entries::{EntryFacts, TreeTable};
 use crate::filesystem::tree::pages::format::CompactInodes;
 use crate::filesystem::{FilesystemObjects, FilesystemRootId};
 use crate::object::inode_leaf::{InodeKind, InodeMetadata, InodeValue};
 use crate::object::{AuthenticatedObjects, DiscardingConsumer, FinalizedConsumer};
-use crate::IndexedConstructionBacking;
+use crate::IndexedEditBacking;
 
 /// The destination-relative result of stamping the merge.
 pub struct BranchMergeTime {
@@ -65,7 +66,7 @@ pub fn stamp_branch_merge(
     after: FilesystemRootId,
     time: (i64, u32),
     context: Option<MergeTimeContext<'_>>,
-    records: &mut dyn IndexedConstructionBacking,
+    records: &mut dyn IndexedEditBacking,
     timing: &TimingScope<'_, Active>,
 ) -> ContentResult<BranchMergeTime> {
     stamp(
@@ -89,7 +90,7 @@ pub fn stamp_publication(
     before: FilesystemRootId,
     after: FilesystemRootId,
     time: (i64, u32),
-    records: &mut dyn IndexedConstructionBacking,
+    records: &mut dyn IndexedEditBacking,
     timing: &TimingScope<'_, Active>,
 ) -> ContentResult<FilesystemRootId> {
     Ok(stamp(
@@ -243,7 +244,7 @@ fn stamp(
     after: FilesystemRootId,
     clock: Clock,
     context: Option<MergeTimeContext<'_>>,
-    records: &mut dyn IndexedConstructionBacking,
+    records: &mut dyn IndexedEditBacking,
     timing: &TimingScope<'_, Active>,
 ) -> ContentResult<BranchMergeTime> {
     let (time, keep_replacement_time) = match clock {

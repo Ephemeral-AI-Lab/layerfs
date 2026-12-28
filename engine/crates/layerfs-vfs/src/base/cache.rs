@@ -17,13 +17,13 @@ use std::{
 
 pub(crate) struct State {
     pub(crate) cache: Cache,
-    /// Derived child-directory counts of base directories, by content root.
-    pub(crate) counts: crate::base::link_counts::DirectoryCounts,
     pub(crate) work: crate::ClientWork,
     /// Sequential read streams its clients follow, for read-ahead.
     pub(crate) streams: crate::base::streams::Streams,
     /// Walks of base directories its clients follow, for theirs.
     pub(crate) walks: crate::base::walk::Walks,
+    /// Sequential scans of multi-leaf directories, for bounded leaf read-ahead.
+    pub(crate) scans: crate::base::walk::DirScans,
 }
 impl State {
     /// `ids`, counted as one demand, when they are a batch for `root`: itself
@@ -68,9 +68,9 @@ impl CanonicalCache {
         Self {
             state: Mutex::new(State {
                 cache: Cache::new(bytes),
-                counts: Default::default(),
                 streams: Default::default(),
                 walks: Default::default(),
+                scans: Default::default(),
                 work: crate::ClientWork::default(),
             }),
             decoded: layerfs_content::filesystem::tree::pages::decoded::DecodedPages::new(decoded),
@@ -97,7 +97,6 @@ impl CanonicalCache {
         work.charged_cache_bytes = state.cache.charged();
         work.cached_objects = state.cache.entries();
         work.speculative_unused_evictions = state.cache.speculative_unused_evictions;
-        work.directory_counts = state.counts.len();
         work.file_lengths = state.cache.lengths();
         work.portable_metadata = state.cache.portables();
         work.decoded = self.decoded.work();

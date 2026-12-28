@@ -10,7 +10,7 @@ The wire contract between a controller and a Workspace daemon: the authenticated
 | Crates | `layerfs-protocol` (the wire), `layerfs-os` (process identity, host-name resolution) |
 | Source | [`engine/crates/layerfs-protocol/src`](../../../../engine/crates/layerfs-protocol/src), [`duplex/`](../../../../engine/crates/layerfs-protocol/src/duplex), [`layerfs-os/src`](../../../../engine/crates/layerfs-os/src), [`process/`](../../../../engine/crates/layerfs-os/src/process) |
 | Uses | [Core: History](../../core/history/README.md) (ids, Branch and Commit records), [Core: Objects](../../core/objects/README.md) (node ids) |
-| Used by | [Daemon](../daemon/README.md) (responder), [Project Init](../project-init/README.md) (installer), [Store calls](../store-calls/README.md) (values, record window), [Control: Sandboxes](../../control/sandboxes/README.md) (initiator, `DaemonSetup`), [Control: Home](../../control/home/README.md) (keys, process identity), [Control: Stores and projects](../../control/stores-and-projects/README.md) (manifest, resolver), [Control: Doctor](../../control/doctor/README.md) (channel probe, capacity model) |
+| Used by | [Daemon](../daemon/README.md) (responder), [Project Init](../project-init/README.md) (installer), [Store calls](../store-calls/README.md) (values, record window), [Control: Sandboxes](../../control/sandboxes/README.md) (initiator, `DaemonSetup`), [Store](../store/README.md) (process identity of GC intent owners), [Control: Home](../../control/home/README.md) (keys, process identity), [Control: Stores and projects](../../control/stores-and-projects/README.md) (manifest, resolver), [Control: Doctor](../../control/doctor/README.md) (channel probe, capacity model) |
 | Flows | [A call, end to end](../../flows/call.md), [A Workspace session](../../flows/workspace.md), [Project Init](../../flows/init.md) |
 
 This is the only page that defines the controller–daemon wire. The machine
@@ -76,7 +76,7 @@ Answer = "LFSA\x02" | id u64 BE           | reply kind          | fields
 | 8 | `EndSession` | `SessionEnded` |
 | 20 | `Sdk(SdkCall { method, args })` | `Sdk(value)` or `SdkRefused` |
 | 12 / 21 | `Observed { scope, request, traced }` | the inner reply; traced (21) wraps it in `Observed { reply, telemetry }` |
-| 5, 6, 14 | `Fork`, `History`, `Branches` | records kept; the daemon refuses them (Store calls) |
+| 5, 6, 14 | retired (`Fork`, `History`, `Branches`; removed 2026-12-28) | refused as unknown; their reply kinds 5, 6 and 17 are retired too; never reuse either |
 
 Any operation may also be answered `Refused(ControlRefusal)` or, after an
 effect, `Retained(TeardownCustody)`. Source:
@@ -95,7 +95,6 @@ effect, `Retained(TeardownCustody)`. Source:
 | `ConflictReport`, `MergedCommit` | Text fields carry up to `TEXT_FIELD_LIMIT` (4,096 bytes). The conflict report always fits one control record: it keeps the leading conflicts whose headers fit, then each one's leading hunks, whole, while they fit beside the headers still to come. It sets `truncated` when conflicts or hunks are omitted or a hunk line is clipped. | [`commit.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/commit.rs) |
 | `DirtyReport` | Carries the token, changed paths while they fit, inode and entry counts, and `pending_merge`. Omitted or clipped paths set `truncated`. | [`unmount.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/unmount.rs) |
 | `HelloRequest`, `DaemonStatus` | `expected_instance` (never zero), `wait_for_store`; status = instance, `DaemonPhase` (`InstallPending` 1, `Installing` 2, `Retained` 3, `ControlReady` 4, `Recovery` 5: ready, on the reserved slot), overlay and Store SQLite versions (both required at `ControlReady` and `Recovery`), then one trailing `StoreSession` byte (`Unknown` 0, `NotOpen` 1, `Open` 2, `Quarantined` 3, `Uncertain` 4, `Stale` 5; an answer that ends before it reads `Unknown`, a larger byte is refused; [Daemon](../daemon/README.md#phases-and-hello)) | [`hello.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/hello.rs), [`hello.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/hello.rs) |
-| History pages | `HISTORY_WINDOW` 32 per page | [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs) |
 
 ### SDK values
 
@@ -176,9 +175,9 @@ files are not removed. Source:
 
 | Item | Rule | Source |
 | --- | --- | --- |
-| `LocalProcess` | `observe` reads pid, kernel start time and boot once; `alive` needs all three to match and the process not a zombie; `signal` sends once, only to an observed live process, never to one recorded without a boot | [`process/identity.rs`](../../../../engine/crates/layerfs-os/src/process/identity.rs) |
+| `LocalProcess` | `observe` reads pid, kernel start time and boot once; `alive` needs all three to match and the process not a zombie; `gone` is true only on proof (another boot, no process under the id, or another start or an ended one; a start of 0 is unknown, so only absence or an end proves it); `signal` sends once, only to an observed live process, never to one recorded without a boot | [`process/identity.rs`](../../../../engine/crates/layerfs-os/src/process/identity.rs) |
 | Linux | `/proc/<pid>/stat`, `/proc/sys/kernel/random/boot_id`, the `/proc` table | [`process/linux.rs`](../../../../engine/crates/layerfs-os/src/process/linux.rs) |
-| macOS | `proc_pidinfo` and `proc_listallpids` (not `ps`, which Seatbelt may refuse); `kern.bootsessionuuid`, else `kern.boottime`, read with `sysctlbyname` (no `sysctl` process is started). One of the crate's two `unsafe` files | [`process/darwin.rs`](../../../../engine/crates/layerfs-os/src/process/darwin.rs), [`lib.rs`](../../../../engine/crates/layerfs-os/src/lib.rs) |
+| macOS | `proc_pidinfo` and `proc_listallpids` (not `ps`, which Seatbelt may refuse); `kern.bootsessionuuid`, else `kern.boottime`, read with `sysctlbyname` (no `sysctl` process is started); `kern.boottime` moves when the clock is set, so `boots_comparable` compares only two `kern.bootsessionuuid` ids and a boot time never proves another boot. One of the crate's two `unsafe` files | [`process/darwin.rs`](../../../../engine/crates/layerfs-os/src/process/darwin.rs), [`lib.rs`](../../../../engine/crates/layerfs-os/src/lib.rs) |
 | `close_inherited` | marks every descriptor above stderr close-on-exec in a spawned child between fork and exec (Linux `close_range(3, ~0, CLOSE_RANGE_CLOEXEC)`, else `fcntl` over the descriptors `/proc/self/fd` or `/dev/fd` listed before the fork), so a long-lived host worker keeps no pipe its starter was given (#833). The crate's other `unsafe` file | [`process/inherit.rs`](../../../../engine/crates/layerfs-os/src/process/inherit.rs) |
 
 It lives here so `layerfs-home` and the Sandbox driver share it without

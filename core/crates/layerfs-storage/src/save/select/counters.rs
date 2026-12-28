@@ -258,40 +258,21 @@ pub struct IndexProfile {
 /// A Save's own published packs and its Store pack reads (#414).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OwnPacksProfile {
-    /// Packs kept in memory, and their bytes.
-    pub kept: u64,
-    /// Their bytes.
-    pub kept_bytes: u64,
     /// Kept packs dropped, least recently used first, past the bound.
     pub dropped: u64,
-    /// Of the kept packs, those kept again after a Store read.
-    pub kept_again: u64,
     /// Reads a kept pack answered.
     pub hits: u64,
-    /// Store pack reads by call site: statements, and packs asked.
-    pub sites: LocateSites,
     /// Store reads of packs this Save published, by lane: metadata, chunk,
     /// whole-file, singleton.
     pub own_reads: [u64; 4],
-    /// Store reads of packs other Saves published.
-    pub other_reads: u64,
-    /// Store reads of a pack this Save had already read.
-    pub repeats: u64,
-    /// Kept-pack hits by age, in packs the Save published since: below 64,
-    /// 256, 1,024, 4,096, 16,384, and above.
-    pub hit_ages: [u64; 6],
     /// Store reads of the Save's own packs by the same ages.
     pub read_ages: [u64; 6],
     /// The most bytes kept at once.
     pub peak_bytes: u64,
     /// Packs dropped from memory and written to the Save's spill.
     pub spilled: u64,
-    /// Their bytes.
-    pub spilled_bytes: u64,
     /// Reads the spill answered.
     pub spill_hits: u64,
-    /// Their bytes.
-    pub spill_read_bytes: u64,
     /// Saves whose spill reached a bound (its bytes or packs, or the
     /// process's bytes) and took no more packs.
     pub spill_over: u64,
@@ -303,18 +284,9 @@ pub struct OwnPacksProfile {
 }
 impl OwnPacksProfile {
     fn add(&mut self, other: Self) {
-        self.kept += other.kept;
-        self.kept_bytes += other.kept_bytes;
         self.dropped += other.dropped;
-        self.kept_again += other.kept_again;
         self.hits += other.hits;
-        self.sites.add(other.sites);
         for (sum, more) in self.own_reads.iter_mut().zip(other.own_reads) {
-            *sum += more;
-        }
-        self.other_reads += other.other_reads;
-        self.repeats += other.repeats;
-        for (sum, more) in self.hit_ages.iter_mut().zip(other.hit_ages) {
             *sum += more;
         }
         for (sum, more) in self.read_ages.iter_mut().zip(other.read_ages) {
@@ -322,9 +294,7 @@ impl OwnPacksProfile {
         }
         self.peak_bytes = self.peak_bytes.max(other.peak_bytes);
         self.spilled += other.spilled;
-        self.spilled_bytes += other.spilled_bytes;
         self.spill_hits += other.spill_hits;
-        self.spill_read_bytes += other.spill_read_bytes;
         self.spill_over += other.spill_over;
         self.spill_off += other.spill_off;
         self.spill_peak_bytes = self.spill_peak_bytes.max(other.spill_peak_bytes);

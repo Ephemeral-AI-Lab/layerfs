@@ -468,7 +468,7 @@ fn an_orphan_project_folder_is_an_error_whose_delete_is_not_proven() {
         listed[0].2.contains("project shop/orphan has no record"),
         "{found:?}"
     );
-    // the candidate call is named, never emitted until a proof exists
+    // the call is named, never emitted until a proof exists
     assert!(found.remedy.is_none());
     assert!(found
         .no_fix_reason

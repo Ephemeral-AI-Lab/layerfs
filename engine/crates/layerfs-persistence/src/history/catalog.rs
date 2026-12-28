@@ -365,21 +365,6 @@ impl HistoryCatalog for HistoryProvider {
         self.read_statement(|tx| layerstack::published_source(tx, branch, commit))
     }
 
-    fn layer_history(
-        &self,
-        request: &LayerHistoryRequest,
-    ) -> HistoryResult<PageResult<LayerRecord>> {
-        self.read(|tx| {
-            layerstack::layer_history(
-                tx,
-                self.catalog_id,
-                self.incarnation,
-                &self.cursor_key,
-                request,
-            )
-        })
-    }
-
     fn merge_base(&self, left: NodeId, right: NodeId) -> HistoryResult<Option<NodeId>> {
         self.read(|tx| ancestry::merge_base(tx, left, right))
     }
@@ -405,10 +390,6 @@ impl HistoryCatalog for HistoryProvider {
 
     fn fork(&self, request: &ForkRequest) -> HistoryResult<BranchSnapshot> {
         self.write(|tx| branch::fork(tx, request))
-    }
-
-    fn remove_layerstack(&self, stack: LayerStackId) -> HistoryResult<()> {
-        self.write(|tx| super::graph::removal::remove_layerstack(tx, stack))
     }
 
     fn mark_stack_deleted(&self, stack: LayerStackId, deleted_ms: i64) -> HistoryResult<()> {
@@ -460,6 +441,13 @@ impl HistoryCatalog for HistoryProvider {
         }
     }
 
+    fn gc_release_lost(&self, op_id: &[u8; 16]) -> HistoryResult<()> {
+        match &self.engine {
+            crate::backend::Engine::Sqlite(_) => Err(HistoryError::Unsupported("lost replies")),
+            crate::backend::Engine::Postgres(session) => Ok(session.release_lost(op_id)?),
+        }
+    }
+
     fn commit_branch(&self, request: &CommitRequest) -> HistoryResult<CommitOutcome> {
         self.write(|tx| commit::commit_branch(tx, request))
     }
@@ -499,29 +487,6 @@ impl HistoryCatalog for HistoryProvider {
             }
         }
         self.write(|tx| allocation::reserve_inodes(tx, self.catalog_id, request))
-    }
-
-    fn mark_path_removed(
-        &self,
-        stack: LayerStackId,
-        path: &[u8],
-        frontier_serial: u64,
-        removed_ms: i64,
-    ) -> HistoryResult<()> {
-        self.write(|tx| {
-            super::index::paths::mark(
-                tx,
-                stack,
-                path,
-                &self.trace_salt,
-                frontier_serial,
-                removed_ms,
-            )
-        })
-    }
-
-    fn remove_path(&self, request: &PathRemovalRequest) -> HistoryResult<PathRemovalOutcome> {
-        self.write(|tx| super::index::paths::remove_path(tx, request, &self.trace_salt))
     }
 
     fn path_removals(&self, stack: LayerStackId) -> HistoryResult<Vec<PathRemovalRecord>> {
@@ -570,20 +535,6 @@ impl HistoryCatalog for HistoryProvider {
         node: NodeId,
     ) -> HistoryResult<Option<(u64, Vec<PathRemovalRecord>)>> {
         self.read_statement(|tx| super::index::paths::node_markers(tx, stack, node))
-    }
-
-    fn retained_roots(&self, stack: LayerStackId) -> HistoryResult<Vec<NodeId>> {
-        self.read(|tx| super::super::gc::mark::history::retained_roots(tx, stack))
-    }
-
-    fn get_retained_roots(&self, stack: LayerStackId) -> HistoryResult<Vec<NodeId>> {
-        self.read(|tx| super::super::gc::mark::history::kept_roots(tx, stack))
-    }
-
-    fn remove_unreachable(&self, stack: LayerStackId, dry_run: bool) -> HistoryResult<u64> {
-        // The mark and the prune share one write transaction and one lane:
-        // reachability can never be older than the rows it is about to delete.
-        self.write(|tx| super::super::gc::mark::history::remove_unreachable(tx, stack, dry_run))
     }
 
     fn gc_register(&self, intent: &GcIntent) -> HistoryResult<()> {

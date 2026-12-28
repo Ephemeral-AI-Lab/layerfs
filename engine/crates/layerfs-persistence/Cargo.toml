@@ -32,6 +32,8 @@ blake3 = { version = "=1.8.5", default-features = false }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 nix = { version = "=0.31.3", default-features = false, features = ["fs"] }
+# A GC intent owner's boot and process, read as the writer recorded them.
+layerfs-os = { path = "../layerfs-os" }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 nix = { version = "=0.31.3", default-features = false, features = ["fs", "pthread", "signal"] }

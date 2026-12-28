@@ -46,15 +46,16 @@ was merged in, is the **final checks**: the evidence lists every
 What the final checks run is the evidence your tier asks for
 ([review policy](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/policy/code-review.md#evidence-the-author-reports)),
 nothing more: formatting, the product boundary guard, the tests of a changed
-tool, and a Linux mount proof when a mount can reach the change (write
+tool, and for a Rust change the Linux mount proof (write
 `NOT_RUN` with the reason if you cannot run it). For a Rust change it is also the repository's one build shape
 over the warm build of `main`
 ([Rust example](../../develop-in-layerfs/examples/rust-layerfs.md#a-task)):
-the clippy line on the whole workspace, never narrowed, then the test
-executables the change reaches, built with `cargo +1.85.1 test --locked
---workspace --test <name> --no-run` (or `--lib`, `--bin <name>`), never with
-`-p`, each run under 120 s. Say in the pull request which tests you did not
-run. A small fix costs the files it rebuilds, not a fresh target: no git
+the clippy line on the whole workspace, never narrowed, then
+`python3 tools/run_tests.py default`, once, without and with `--mount`: every
+test but the load tests
+([three tiers](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/develop/test-speed.md#1-three-tiers)).
+While you work, `run_tests.py quick` after each edit is enough. Say in the pull
+request which tests did not run; the command lists them. A small fix costs the files it rebuilds, not a fresh target: no git
 worktree, no new target per commit compared, no source copy next to the
 evidence.
 
@@ -86,7 +87,7 @@ Nothing is posted without their yes.
 ## Commit and write the body
 
 1. **One git commit** in `<dir>`, its message ending in the trailers, as
-   the last paragraph. A `{refactor}` may put its moves in a commit before it. A LayerFS repository's message also carries the
+   the last paragraph. A `refactor` may put its moves in a commit before it. A LayerFS repository's message also carries the
    `Production LOC:` block its `AGENTS.md` asks for.
 
    ```bash
@@ -127,7 +128,7 @@ Nothing is posted without their yes.
 
    ```bash
    # from the repository itself: --head gh-<n>-<slug>
-   gh pr create --repo Ephemeral-AI-Lab/<repo> --base main --head <your login>:gh-<n>-<slug> --title '<topic>: <what>' --body-file <scratch>/body.md
+   gh pr create --repo Ephemeral-AI-Lab/<repo> --base main --head <your login>:gh-<n>-<slug> --title '<type>(<area>): <what>' --body-file <scratch>/body.md
    ```
 
 3. **Check it:** `evidence.py check --pr <number> --repo Ephemeral-AI-Lab/<repo>`
@@ -141,7 +142,9 @@ check reads only the head commit. A small conflict with a newer `main` needs
 no round of yours when maintainers may push to your branch: they solve it when
 landing the change.
 
-1. **Fix it on `<task>`** under the same tag, and run the final checks again.
+1. **Fix it on `<task>`** under the same tag, and run the
+   [checks the fix reaches](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/develop/test-speed.md#what-holds-a-merge) again.
+   Name the earlier full round, and the commit it ran on, under Tests.
 2. **Deliver to `<task>-pub-2`** (then `-3`, never the old one), as
    develop-in-layerfs [review rounds](../../develop-in-layerfs/references/deliver.md#review-rounds-and-newer-main)
    steps 1 and 2 show. Take a new `U` if you synced `main`.
@@ -159,8 +162,8 @@ landing the change.
    git -C <dir> merge -s ours -F <scratch>/commit.txt FETCH_HEAD || exit
    ```
 
-4. **[Agent review](../../maintain-layerfs/agent-review.md#start-one) of the new head,** at
-   least of what changed. Replace the report and the evidence block in the
+4. **[Agent review](../../maintain-layerfs/agent-review.md#start-one) of the new head:** the
+   same reviewer reads what changed. Replace the report and the evidence block in the
    body, and show both to the person.
 5. **On their yes,** push `HEAD` to the same branch, `workspace commit` and
    unmount `<task>-pub-2`, and update the body with

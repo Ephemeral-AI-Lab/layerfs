@@ -35,8 +35,8 @@ There is no `postgresql` cargo feature: every build serves both Store kinds.
 | Pack bodies | one `bytea` per pack, `STORAGE EXTERNAL` (uncompressed, out of line) for ranged `substring` reads; no `pack_unit` table; beside it `directory`, the pack's header and group directory (`body[0..body_offset)`, `STORAGE PLAIN`), which a CHECK holds to the body's prefix (see [delta chains](#delta-chains)) | same |
 | Object locations | narrow rows; a unique key `object_location_object_id` on the id (schema 7, #389), the one index every id lookup and the mark's walk use (schema 8 dropped the 8-byte-prefix index `object_location_prefix`, #1417); a location is inserted with `ON CONFLICT (object_id) DO NOTHING`, so the first writer of an id keeps it and a later one is answered lost; each row also carries `ancestors`, its record's delta chain as a physical list (see [delta chains](#delta-chains)) | [`objects/publish.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/objects/publish.rs), [`metadata/locations.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/metadata/locations.rs) |
 | Short values | bounded `bytea`/`text` columns and both block bodies are `STORAGE PLAIN` (column storage in `CREATE TABLE`, PostgreSQL 16 or newer), so those tables have no TOAST relation | [`store.sql`](../../../../engine/crates/layerfs-persistence/sql/postgresql/schema/store.sql) |
-| Merge records | none on the server: a merge's records stay in the merging process and spill to a private local file ([Store: merge records](README.md#merge-records)); a merge sends no record statement | [`merge_records.rs`](../../../../engine/crates/layerfs-persistence/src/storage/merge_records.rs) |
-| Schema version | `SCHEMA_VERSION = 8` (version 8, #1417: no `object_location_prefix` index; version 7, #389: the unique `object_location_object_id` key, the `history_serial_seq` and `binding_hint_seq` sequences and 64 `store_totals` shards; version 3's ancestor lists and pack directories, #758, plus each Commit's attempt, `commit.attempt` with the partial unique index `commit_attempt`, #776 R1, plus each Commit's author of #1104 renamed its caller, `commit.caller`, null or 1 to 255 bytes); 27 tables, or 30 with acquisition; version 1 is refused (`Integrity`); versions 2 to 7 are refused as `Refused`, each by its own name ("PostgreSQL Store schema version 2 …: not supported by this release and not migrated; create a new Store", and "… 3 …" to "… 7 …: not opened by this release; upgrade it in place with `layerfs store upgrade <store>`") by the Full, Light and diagnostic checks before any source comparison; an open converts nothing (only `store upgrade` converts versions 3 to 7, see [Format upgrade](#format-upgrade)), and runs no in-place migration first, so a version 2 Store that predates the GC, `kept_node` or position additions gets the same named refusal (#776); the checks read `store_policy.trace_salt` through the row's JSON form, so a Store without that column still reaches the version check | [`schema.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/schema.rs) |
+| Merge records | none on the server: a merge's records stay in the merging process and spill to a private local file ([Store: merge records](README.md#merge-records)); a merge sends no record statement | [`merge_records.rs`](../../../../engine/crates/layerfs-persistence/src/storage/spill/merge_records.rs) |
+| Schema version | `SCHEMA_VERSION = 8` (version 8, #1417: no `object_location_prefix` index; version 7, #389: the unique `object_location_object_id` key, the `history_serial_seq` and `binding_hint_seq` sequences and 64 `store_totals` shards; version 3's ancestor lists and pack directories, #758, plus each Commit's attempt, `commit.attempt` with the partial unique index `commit_attempt`, #776 R1, plus each Commit's author of #1104 renamed its caller, `commit.caller`, null or 1 to 255 bytes); 27 tables, or 30 with acquisition; version 1 is refused (`Integrity`); versions 2 to 7 are refused as `Refused`, each by its own name ("PostgreSQL Store schema version 2 …: not supported by this release and not migrated; create a new Store", "… 3 …" to "… 5 …: written before LayerFS 2.0.0 and not opened by this release; keep it, unmount its Workspaces and run `layerfs store upgrade <store>` on it once with …", and "… 6 …" and "… 7 …: not opened by this release; upgrade it in place with `layerfs store upgrade <store>`") by the Full, Light and diagnostic checks before any source comparison; an open converts nothing (only `store upgrade` converts versions 6 and 7, see [Format upgrade](#format-upgrade)), and runs no in-place migration first, so a version 2 Store that predates the GC, `kept_node` or position additions gets the same named refusal (#776); the checks read `store_policy.trace_salt` through the row's JSON form, so a Store without that column still reaches the version check | [`schema.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/schema.rs) |
 | File operations | none: no seal, snapshot, heads digest, checkpoint or reclamation (`Handles::file` is `None`) | [`selection.rs`](../../../../engine/crates/layerfs-persistence/src/config/selection.rs) |
 
 ## Authority and access
@@ -186,7 +186,7 @@ compaction holds one already and never retains the URL.
 | The guard `SELECT` itself refused with another definite error (a `statement_timeout`, a cancel) | The server skipped the `COMMIT` and left the transaction aborted: the session sends `ROLLBACK` and answers that error, definite. After a refused `COMMIT` (a deferred constraint) the same `ROLLBACK` finds no transaction and only warns. A failed `ROLLBACK` quarantines. Not covered by a test: neither error can be made to hit the instant `SELECT 1` deterministically | [`transaction.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/transaction.rs) |
 | `round_trips` | each exchange that waits for the server; the handshake is not one | same |
 | `prepares`, `connects` | statement-cache misses and COPY statements; new connections (session and lane, a reopen included) | same |
-| `connect_ns`, `probe_connects`, `returned_bytes` | connection handshake wall time, `Connector::one_row` pooler-probe connections (separate from `connects`), and wire column payload bytes returned (layerfs-project#290 R0) | [`connection.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/connection.rs), [`rows.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/rows.rs) |
+| `connect_ns`, `probe_connects`, `returned_bytes` | connection handshake wall time, `Connector::ask` connections (the pooler probe, and those that end a lost reply's backend; separate from `connects`), and wire column payload bytes returned (layerfs-project#290 R0) | [`connection.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/connection.rs), [`rows.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/rows.rs) |
 | `reopens`, `last_reopen_ms` | writer reopens that settled and served (a failed attempt is not counted), and the wall-clock time of the last one in ms since the Unix epoch ([Writer reopen](#writer-reopen)) | [`reopen.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/reopen.rs) |
 
 The ordinary driver is a tokio-postgres client on a current-thread runtime
@@ -370,7 +370,7 @@ order, before the new connection serves anything:
 
 | Step | What it does | A failure |
 | --- | --- | --- |
-| 1. End the old backends | One statement ends every recorded lost backend by pid and start (`pg_terminate_backend` bounded by `lock_timeout`, 30 s when unset) and reads which are gone. One whose start is unknown (the role could not read it) is never ended: the pid alone may name another client's backend | A backend not proven gone stays recorded and the reopen proceeds; a later `pass_lane` ends it before any resolution concludes "not committed". Only a lost reply fails the reopen |
+| 1. End the old backends | One message ends every recorded lost backend by pid and start (`pg_terminate_backend` bounded by `lock_timeout`, 30 s when unset), then reads the list of backends anew: one no longer listed is gone, also when it exited by itself before the signal. One whose start is unknown (the role could not read it) is never ended: the pid alone may name another client's backend | A backend not proven gone stays recorded and the reopen proceeds; a later `pass_lane` ends it before any resolution concludes "not committed". Only a lost reply fails the reopen |
 | 2. Read the new backend | The Store's generation, `pg_backend_pid()` and the backend start in one statement | a moved generation `Stale` |
 | 3. Take held keys again | The advisory keys of every intent the session still holds (`held_ops`: its live mounts) went with the old connection. They are taken again, all or none, in the statement a registration uses (`gc_lock_session`, generation and backend checked) | a refused key `Busy`, a moved generation `Stale`, a key on another backend (a transaction-pooling proxy) `Integrity`: the new connection is closed, the writer stays quarantined and the call fails. The intent rows were never touched, so they kept refusing removals and compaction |
 | 4. Release orphaned rows | Two kinds of intent row no caller will release: a mount whose admission reply was lost (it may have committed its row and never reached its caller), and an op whose release found the writer quarantined and could not be sent (its owner has closed; the closed connection gave its keys back, so it left `held_ops` and step 3 does not take them again). Each was recorded inside the turn that found it; its row is deleted by the owner release's generation-checked statement, by op id (token `reopen`). This step runs only when step 1 proved every closed connection's backend gone, so no admission `COMMIT` can land after the delete; otherwise every orphan waits for a later reopen | An orphan whose delete was answered is forgotten (a definite refusal leaves the row). One whose delete may not have run (a lost reply, its prepare's included) stays, with those not yet attempted, and the reopen fails. The delete names one op and is a no-op once the row is gone, so sending it at a later reopen never touches another op's row |
@@ -433,8 +433,48 @@ the backend's FATAL and close reach it, and that statement's reply is lost.
 
 Retained uncertain Commits are not resolved inside the reopen: the Store
 service keeps no Workspace registry, and an owner job run from inside the
-writer's turn could wait on that turn. Each is resolved by its Workspace's
-next Commit (`resolve_retained`, [Fused Commit](#fused-commit)): the
+writer's turn could wait on that turn. A file call's private Workspace has
+no next Commit: when its publication's reply is lost, the call runs
+`Session::release_lost` once: on one new connection it ends the lost backends,
+as the first step of `pass_lane` does, and once all are proven gone deletes the
+mount intent's row. It takes no lane, so it holds no other writer up; it may
+wait for the statement another thread runs on the same session. The dial, the
+login and both steps share the connect limit (5 s, or the URL's
+`connect_timeout`), of which the server waits at most half for the backends to
+exit, and the rest of the call reopens neither session. Then the call closes the
+Workspace, without reading the outcome; the answer stays `Unknown`. A file call
+whose bind loses the reply gives up that intent the same way, and so does a
+merge, a `branch.publish` or a `branch.remove` that loses the reply to its own
+row's registration or release (`gc_admission.rs`). A merge's or publish's row
+refuses every removal in the project; a removal's row refuses every other
+removal of its Branch, and those of the whole project. A file call that ends
+any other way, its change published or refused, does so only when the release
+of its intent loses the reply; its own answer stands.
+
+**A server that cannot be reached at that moment, falls silent, or refuses or
+loses the one release, leaves the hold.** Nothing is tried again, and the Branch
+counts as mounted (`MountsActive`); the row of a merge, a publish or a removal
+keeps refusing what it refused (`Busy`). Where another connection of the call
+still answers, a lost release marks the row uncertain instead (`Unresolved`),
+and only an operator ends that hold, as below. What ends any other hold
+depends on where the owning process ran (for the CLI the host worker, which
+ends 60 s after its last call; an SDK program itself); a lost bind's hold goes
+earlier, at the same session's next file write or mount:
+
+- Linux: once that process has ended, `branch remove` from the same boot and
+  PID namespace finds it gone and settles the hold. From another container or
+  computer it stays.
+- macOS: it stays after the process has ended too, because no PID namespace is
+  recorded there and nothing proves the owner gone.
+
+Where it stays, an operator who knows that the process has ended runs `store
+repair-mount-holders`: `preview`, `settle --op OP --force` (the holder still
+looks `live`), then `release --op OP`. The cleanup above does not cover an
+unmount's release, that of a file call whose bind was refused after it
+registered, or a lost reply in `project.init` or `project.delete`.
+
+A mounted
+Workspace's Commit is resolved by its next Commit (`resolve_retained`, [Fused Commit](#fused-commit)): the
 `pass_lane` that resolution runs first ends any lost backend still recorded,
 then the attempt lookup installs it or folds it back. Nothing is resent.
 `SqlWork.reopens` counts reopens that served and `last_reopen_ms` records
@@ -1001,9 +1041,10 @@ the writer before its delete was sent (the reply to a prepare in that
 flight lost, after a full statement cache cleared its statements): the op
 left `held_ops` before the flight, so it is recorded as an orphan directly
 (`writer_reopen_release.rs`). A release whose delete was sent and whose
-outcome is unknown is not an orphan: the row stays, marked uncertain by
-`release_or_mark`, and no reopen deletes it a second time (the documented
-limit below).
+outcome is unknown is not an orphan: no reopen deletes it a second time (the
+documented limit below). The row of a merge, a publish or a removal is given
+up once ([Writer reopen](#writer-reopen)); any other row stays, marked
+uncertain by `release_or_mark`.
 
 `postgresql_gc_sessions` pins the counts of one warm mount register and
 release: register 1 round trip since step B (the one message; 6 before it,
@@ -1944,9 +1985,9 @@ session's backend pid and start with the other meta columns (no extra round
 trip), and `Session::pass_lane` first runs
 `pg_terminate_backend(pid, lock_timeout)` on every closed connection's
 backend still recorded as lost (the session quarantined, or reopened while
-one was not yet proven gone), if it is still listed, which answers true
-only once the process has exited; a backend proven gone is no longer
-recorded, and one not proven gone is `Busy`, and a pid a session lock showed on another backend (a
+one was not yet proven gone), if it is still listed, which returns once the
+process has exited, and then reads the list anew; a backend no longer listed
+is proven gone and no longer recorded, and one not proven gone is `Busy`, and a pid a session lock showed on another backend (a
 transaction-pooling proxy) is `Unknown`. A start the check could not read
 (hidden from a role set with `-c role=`, or not decoded) is also `Unknown`,
 with nothing sent: the pid alone may since name another client's backend
@@ -2266,34 +2307,27 @@ nothing.
 
 ## Format upgrade
 
-`upgrade_postgresql` (#804 §5.2, #389, #1417) brings a schema-3 to schema-7
-Store to schema 8 in place, through step 3 → 4 (below), step 4 → 5 (#1104:
-`ADD COLUMN author` with its 1 to 255 byte CHECK, the version CHECKs and
-rows moved to 5, the frozen schema-5 source and definition recorded; it
-recognizes a fresh schema-4 Store, variant `4`, and one step 3 → 4 left,
-variant `4-upgraded`, whose `attempt` ends the `commit` columns) and step
-5 → 6 (`RENAME COLUMN author TO caller` and `RENAME CONSTRAINT
-commit_author_check TO commit_caller_check`; `RENAME COLUMN` keeps its
-position, so a fresh schema-6 Store and an upgraded one carry the same
-`commit_caller_check`; then the version CHECKs and rows moved to 6 and the
-frozen schema-6 source and definition recorded; it recognizes a fresh
-schema-5 Store, variant `5`, and one the chain brought to schema 5 through
-step 3 → 4, variant `5-upgraded`), step 6 → 7 (#389: the unique
+`upgrade_postgresql` (#804 §5.2, #389, #1417) brings a schema-6 or schema-7
+Store to schema 8 in place, through step 6 → 7 (#389: the unique
 `object_location_object_id` key, the `history_serial_seq` and
 `binding_hint_seq` sequences started from the rows, 64 `store_totals` shards;
-variants `6` and `6-upgraded`) and step 7 → 8 (#1417: `DROP INDEX IF EXISTS
+variants `6`, a fresh schema-6 Store, and `6-upgraded`, one an earlier build
+brought to schema 6) and step 7 → 8 (#1417: `DROP INDEX IF EXISTS
 object_location_prefix`, the 8-byte-prefix index the unique key made
-redundant; variants `7`, a fresh schema-7 Store, and `7-upgraded`, one the
-chain brought to schema 7 through step 3 → 4). Each step moves the version
-CHECKs and rows and records its frozen source and definition. The run is ([`backend/postgresql/upgrade/`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/upgrade)).
+redundant; variants `7` and `7-upgraded`). Each step moves the version CHECKs
+and rows and records its frozen source and definition. Schemas 3 to 5 were
+written before LayerFS 2.0.0: the run refuses them with the words their open
+is refused with, which name [an earlier release that upgrades
+them](README.md#a-store-written-before-layerfs-200).
+The run is ([`backend/postgresql/upgrade/`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/upgrade)).
 It uses one raw client from the connector's `connect_raw` (not a Session,
-whose open refuses version 3) and simple-protocol text only: one connect
+whose open refuses an older version) and simple-protocol text only: one connect
 and two messages, so no prepared statement and no lock across a round trip.
 
 | Message | Phase | What runs |
 | --- | --- | --- |
-| 1 | `check` | one `SELECT`, no transaction, no locks, every `history_meta` and `store_policy` cell read through the row's JSON form (so a version 1 or 2 Store missing a column is still refused by its version name): `server_version_num`, both version cells, the recorded source's sha256, the recorded and live column definitions, `catalog_id`, the binding, `catalog_incarnation` G, the `gc_op` row count, whether `commit_attempt` exists and the two version CHECKs. Rust matches them against the frozen list: version 8 answers `current` (no second message), anything but 3 to 7 is `Unsupported` by name, an unsettled `gc_op` is `Busy` |
-| 2 | `convert` | one text: `BEGIN`; `search_path`, `lock_timeout` (2 s) and `synchronous_commit=on` for the transaction; `pg_try_advisory_xact_lock` of the Store-wide GC key (compaction's and mounts' key) or 55P03; `LOCK TABLE "commit", history_meta, store_policy IN ACCESS EXCLUSIVE MODE NOWAIT`; `store_lane FOR UPDATE NOWAIT` in a `DO` that refuses a missing lane row (`LFU02`); a `DO` assert that nothing message 1 read changed (`LFU01`), which also stores the heads, Commit count and totals in `layerfs.before`; step 3 → 4 (`ADD COLUMN attempt`, `CREATE UNIQUE INDEX commit_attempt`, each version CHECK dropped, its row updated and the CHECK re-added, `catalog_incarnation + 1` so a session opened before fails `Stale`, the frozen schema-4 source and target definition recorded), then each later step of the chain (4 → 5, 5 → 6, 6 → 7, 7 → 8) in the same transaction; a `DO` verify (`LFU02`: before values, live columns equal the frozen target, the schema-8 record, `pg_index` and `pg_constraint` for `commit_attempt`, `object_location_object_id` and the CHECKs, both sequences, the 64 `store_totals` shards, and no `object_location_prefix`; only when the chain ran step 6 → 7, i.e. it started below 7, that `history_serial_seq` starts at `next_history_serial`: from schema 7 on the sequence is the serial's authority and the column no longer advances); `COMMIT` |
+| 1 | `check` | one `SELECT`, no transaction, no locks, every `history_meta` and `store_policy` cell read through the row's JSON form (so a version 1 to 5 Store missing a column is still refused by its version name): `server_version_num`, both version cells, the recorded source's sha256, the recorded and live column definitions, `catalog_id`, the binding, `catalog_incarnation` G, the `gc_op` row count, whether `commit_attempt` exists and the two version CHECKs. Rust matches them against the frozen list: version 8 answers `current` (no second message), anything but 6 and 7 is `Unsupported` by name, an unsettled `gc_op` is `Busy` |
+| 2 | `convert` | one text: `BEGIN`; `search_path`, `lock_timeout` (2 s) and `synchronous_commit=on` for the transaction; `pg_try_advisory_xact_lock` of the Store-wide GC key (compaction's and mounts' key) or 55P03; `LOCK TABLE "commit", history_meta, store_policy IN ACCESS EXCLUSIVE MODE NOWAIT`; `store_lane FOR UPDATE NOWAIT` in a `DO` that refuses a missing lane row (`LFU02`); a `DO` assert that nothing message 1 read changed (`LFU01`), which also stores the heads, Commit count and totals in `layerfs.before`; step 6 → 7 when the Store is below 7, then step 7 → 8, each with the version CHECKs dropped, their rows updated and the CHECKs re-added, `catalog_incarnation + 1` (so a session opened before fails `Stale`) and its frozen source and target definition recorded, all in the same transaction; a `DO` verify (`LFU02`: before values, live columns equal the frozen target, the schema-8 record, `pg_index` and `pg_constraint` for `commit_attempt`, `object_location_object_id` and the CHECKs, both sequences, the 64 `store_totals` shards, and no `object_location_prefix`; only when the chain ran step 6 → 7, i.e. it started below 7, that `history_serial_seq` starts at `next_history_serial`: from schema 7 on the sequence is the serial's authority and the column no longer advances); `COMMIT` |
 
 An `Ok` reply is `upgraded`, even if a cancel request was sent meanwhile
 (the answer follows the server). A reply with a SQLSTATE means the server

@@ -24,8 +24,9 @@
 
 use crate::filesystem::change::mutation::Mutation;
 use crate::store::{BoundWorkspace, CommitError, PortError, Store};
-use layerfs_content::compare::tree::join;
-use layerfs_content::compare::{list_directory, same_value, EntryFacts, TreeTable};
+use layerfs_content::compare::same_value;
+use layerfs_content::filesystem::tree::entries::join;
+use layerfs_content::filesystem::tree::entries::{list_directory, EntryFacts, TreeTable};
 use layerfs_content::filesystem::{
     update_filesystem_backed, DirectoryUpdate, FilesystemInput, FilesystemObjects,
     FilesystemResources, FilesystemRootId, PathName,
@@ -439,10 +440,18 @@ pub(crate) fn materialize_commit(
     derived(store, save, save, candidate, &selected)
 }
 
+/// The names left to compare in one folder, each with the serial it binds.
+type Names = std::vec::IntoIter<(PathName, u64)>;
+
 /// Collects the entries of `path` that `next` inherited unchanged from
 /// `base`: the whole entry when serial and value are equal, else the equal
 /// children below two directories. A changed file or a new inode is a
 /// re-creation and stays.
+///
+/// Both trees are walked down together once, in a loop: a call per folder had
+/// no stack for a deep tree, and looking each entry up from the root took time
+/// with the square of its depth (#1691). Each open folder keeps the names left
+/// in it; what they bind is read when their turn comes.
 fn inherited(
     reader: &dyn AuthenticatedObjects,
     base: &TreeTable,
@@ -450,30 +459,50 @@ fn inherited(
     path: &str,
     remove: &mut Vec<String>,
 ) -> Result<(), ContentError> {
-    let Some(base_entry) = entry(reader, base, path)? else {
-        return Ok(());
-    };
-    let Some(next_entry) = entry(reader, next, path)? else {
-        return Ok(());
-    };
-    if base_entry.serial == next_entry.serial && same_value(&base_entry.value, &next_entry.value) {
-        remove.push(path.to_owned());
-        return Ok(());
+    let mut open: Vec<(String, u64, Names)> = Vec::new();
+    let mut at = (entry(reader, base, path)?)
+        .zip(entry(reader, next, path)?)
+        .map(|(base, next)| (path.to_owned(), base, next));
+    loop {
+        if let Some((path, before, after)) = at.take() {
+            if before.serial == after.serial && same_value(&before.value, &after.value) {
+                remove.push(path);
+            } else if before.value.kind == InodeKind::Directory
+                && after.value.kind == InodeKind::Directory
+            {
+                let mut names = Vec::new();
+                list_directory(reader, before.value.content_root, |name, serial| {
+                    names.push((name.clone(), serial));
+                    Ok(true)
+                })?;
+                open.push((path, after.serial, names.into_iter()));
+            }
+        }
+        let Some((folder, there, names)) = open.last_mut() else {
+            return Ok(());
+        };
+        let Some((name, serial)) = names.next() else {
+            open.pop();
+            continue;
+        };
+        let Some(there) = next.lookup(reader, *there, &name)? else {
+            continue;
+        };
+        let values = (base.value(reader, serial)?).zip(next.value(reader, there)?);
+        at = values.map(|(before, after)| {
+            (
+                join(folder, &name),
+                EntryFacts {
+                    serial,
+                    value: before,
+                },
+                EntryFacts {
+                    serial: there,
+                    value: after,
+                },
+            )
+        });
     }
-    if base_entry.value.kind != InodeKind::Directory
-        || next_entry.value.kind != InodeKind::Directory
-    {
-        return Ok(());
-    }
-    let mut children = Vec::new();
-    list_directory(reader, base_entry.value.content_root, |name, _| {
-        children.push(join(path, name));
-        Ok(true)
-    })?;
-    for child in children {
-        inherited(reader, base, next, &child, remove)?;
-    }
-    Ok(())
 }
 
 impl BoundWorkspace {

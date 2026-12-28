@@ -54,11 +54,11 @@ DOC_SUFFIXES = (".md", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp")
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
 # The label rules of docs/policy/code-review.md#labels.
 PRIORITIES = ("P0", "P1", "P2", "P3")
-TYPES = ("correctness", "feat", "change", "perf", "docs", "refactor", "setting")
+TYPES = ("fix", "feat", "change", "perf", "docs", "refactor", "setting")
 # Nothing is built for these before an approval, so their issues need no evidence.
 APPROVED_FIRST = ("feat", "change")
 # The type names used before; a body that proposes one is read as its new name.
-OLD_TYPES = {"bug": "correctness", "new feature": "feat", "optimization": "perf"}
+OLD_TYPES = {"correctness": "fix", "bug": "fix", "new feature": "feat", "optimization": "perf"}
 RETIRED = ("enhancement", "document", "documentation")
 # Set only by the triage workflow, never proposed.
 TRIAGE = ("needs-evidence", "cannot-run", "awaiting-approval")
@@ -78,6 +78,19 @@ FULL_SHA = re.compile(r"\b[0-9a-f]{40}\b")
 MAINTAINER_FIX = re.compile(r"^[ \t]*(?:[-*][ \t]*)?\**maintainer fix\b", re.IGNORECASE)
 FINDINGS = re.compile(r"^[ \t]*(?:[-*]|#{3,6})?[ \t]*\**(?:no[ \t]+)?findings\b", re.IGNORECASE | re.MULTILINE)
 CODE_SPAN = re.compile(r"`[^`\n]*`")
+# What render and check read from evidence.json, by kind.
+FIELDS = {
+    "issue": {"tag": str, "environment": dict, "summary": dict, "failures": list},
+    "pr": {
+        "tag": str,
+        "environment": dict,
+        "summary": dict,
+        "work": dict,
+        "last_change_at": str,
+        "final_checks": list,
+        "files": dict,
+    },
+}
 # The report placeholders of templates/pr-body.md, by their opening words, in
 # lower case: the report is lowered before it is searched.
 PLACEHOLDERS = (
@@ -285,6 +298,11 @@ def final_checks(lines, project, branch):
     return lines[last].get("logged_at"), runs
 
 
+def ran(runs):
+    """The final checks that ran to an exit code: a refused `workspace exec` ran nothing."""
+    return [run for run in runs if type(run.get("exit_code")) is int]
+
+
 def failures(lines):
     rows = []
     for line in lines:
@@ -309,20 +327,30 @@ def git_blob(path):
 
 
 def changed_files(caller, project, branch, base, tree):
-    rows, _ = pages(caller, "commit", "diff", project, branch, "--from", base)
+    rows, _ = pages(caller, "commit", "diff", project, branch, "--from", base, "--detail")
     files = {}
     for row in rows:
         rel = row["path"].lstrip("/")
         # the same bytes: a new time (`mtime`) or a new inode (`identity`, #1233)
         if row.get("change") in ("mtime", "identity") or rel == ".git" or rel.startswith(".git/"):
             continue
-        local = tree / rel
-        if local.is_dir() and not local.is_symlink():
+        if "type" not in row:
+            raise Refused(f"commit diff --detail answered no type for {rel}: update layerfs")
+        # Git lists no folders: an added or removed one is no changed file. A
+        # folder's own content is never compared, so a folder row with changed
+        # content was a file or symlink before: git sees that one removed (#1639).
+        if row["type"] == "dir":
+            if row.get("change") == "modified" and row.get("content"):
+                files[rel] = None
             continue
+        # A removed path is never looked up in the tree: a folder above it may
+        # now be a symlink, and the name would resolve through it.
+        if row.get("change") in ("removed", "deleted"):
+            files[rel] = None
+            continue
+        local = tree / rel
         if local.exists() or local.is_symlink():
             files[rel] = git_blob(local)
-        elif row.get("change") in ("removed", "deleted"):
-            files[rel] = None
         else:
             raise Refused(f"{rel} is in the diff but not under {tree}: mount the Branch there")
     return dict(sorted(files.items()))
@@ -517,8 +545,10 @@ def make(args):
         last_change, runs = final_checks(lines, args.project, args.branch)
         if last_change is None:
             raise Refused(f"no tagged call changed {args.project} {args.branch}")
-        if not runs:
-            raise Refused("no `workspace exec` ran on the Branch after its last change: run the final checks")
+        if not ran(runs):
+            raise Refused(
+                "no `workspace exec` ran to an exit code on the Branch after its last change: run the final checks"
+            )
         evidence["work"] = {"project": args.project, "branch": args.branch, "head": head["commit"]}
         evidence["last_change_at"] = last_change
         evidence["final_checks"] = runs
@@ -540,6 +570,34 @@ def make(args):
 # ---------------------------------------------------------------- checking
 
 
+def shape_problems(evidence):
+    """What keeps render and check from reading evidence.json; empty when they can (#1639, #1654)."""
+    if not isinstance(evidence, dict) or not isinstance(evidence.get("kind"), str) or evidence["kind"] not in FIELDS:
+        return ["evidence.json is not the evidence of an issue or a pull request"]
+    wrong = [name for name, kind in FIELDS[evidence["kind"]].items() if not isinstance(evidence.get(name), kind)]
+    if evidence["kind"] == "pr" and isinstance(evidence.get("work"), dict):
+        work = evidence["work"]
+        wrong += [f"work.{name}" for name in ("project", "branch", "head") if not isinstance(work.get(name), str)]
+    if not wrong and not TAG.match(evidence["tag"]):
+        wrong.append("tag")
+    if wrong:
+        return [f"evidence.json lacks, or holds the wrong kind of value in: {', '.join(wrong)}"]
+    try:
+        render(evidence).encode()
+    except (
+        AttributeError,
+        IndexError,
+        KeyError,
+        OverflowError,
+        RecursionError,
+        TypeError,
+        UnicodeEncodeError,
+        ValueError,
+    ) as error:
+        return [f"evidence.json cannot be rendered: {type(error).__name__} {error}"]
+    return []
+
+
 def read_block(body):
     """The evidence in a body and what is wrong with the block itself."""
     body = body.replace("\r\n", "\n")
@@ -555,13 +613,26 @@ def read_block(body):
         return None, ["the block holds no evidence.json"]
     try:
         evidence = json.loads(fence.group(1))
-    except json.JSONDecodeError as error:
+    except (ValueError, RecursionError) as error:
         return None, [f"evidence.json does not parse: {error}"]
     problems = []
-    if int(found.group(1)) != FORMAT or evidence.get("format") != FORMAT:
-        problems.append(f"format {found.group(1)} is not {FORMAT}")
-    if digest(evidence) != found.group(2):
+    if not isinstance(evidence, dict):
+        return None, ["evidence.json is not the evidence of an issue or a pull request"]
+    version = found.group(1)
+    if version != str(FORMAT):
+        shown_version = version if len(version) <= 20 else f"{version[:16]}... ({len(version)} digits)"
+        problems.append(f"format {shown_version} is not {FORMAT}")
+    elif type(evidence.get("format")) is not int or evidence.get("format") != FORMAT:
+        problems.append(f"evidence.json format is not {FORMAT}")
+    try:
+        actual = digest(evidence)
+    except (UnicodeEncodeError, RecursionError) as error:
+        return None, problems + [f"evidence.json cannot be hashed: {type(error).__name__} {error}"]
+    if actual != found.group(2):
         problems.append("evidence.json was edited: its sha256 is not the one in the marker")
+    shape = shape_problems(evidence)
+    if shape:
+        return None, problems + shape
     shown = " ".join(inside[: inside.find("<details>")].split())
     if " ".join(render(evidence).split()) != shown:
         problems.append("the readable part was edited: it is not what evidence.json renders")
@@ -604,8 +675,7 @@ def check_evidence(body, message, changed):
             problems.append(f"{path} is changed by the pull request but not in the evidence")
         elif files[path] != changed[path]:
             problems.append(f"{path} differs from the content the evidence hashed")
-    runs = evidence.get("final_checks") or []
-    if not runs:
+    if not ran(evidence["final_checks"]):
         problems.append("no final checks ran after the last change")
     return problems
 
@@ -686,9 +756,11 @@ def review_problems(body, head):
 def notes_on(evidence):
     """What a reviewer should look at even when the checks pass."""
     notes = []
-    for number, run in enumerate(evidence.get("final_checks") or [], 1):
+    runs = evidence.get("final_checks") if evidence.get("kind") == "pr" else []
+    for number, run in enumerate(runs, 1):
         if run.get("exit_code") != 0:
-            notes.append(f"final check {number} on {run['workspace']} ended {run.get('exit_code', run['outcome'])}")
+            ended = run.get("outcome") if run.get("exit_code") is None else run["exit_code"]
+            notes.append(f"final check {number} on {run['workspace']} ended {ended}")
     return notes
 
 
@@ -814,7 +886,7 @@ def judge_issue(body, repo, number, existing):
     else:
         problems = [
             (
-                "no layerfs-evidence block: every issue but a {feat} or a {change} carries one, made under the tag "
+                "no layerfs-evidence block: every issue but a `feat` or a `change` carries one, made under the tag "
                 f"gh:{repo.rsplit('/', 1)[-1]}:{number}; if LayerFS will not install or start, "
                 "the first line is `Cannot run LayerFS`; a feature request proposes the type `feat`, a change request `change`"
             )

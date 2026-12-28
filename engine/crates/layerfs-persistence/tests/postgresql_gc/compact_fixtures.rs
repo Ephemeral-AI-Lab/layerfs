@@ -1955,10 +1955,10 @@ fn a_marker_write_bumps_the_epoch_and_the_fence_refuses_a_racing_write() {
         path: NormalizedPath::new("file-1").unwrap().as_bytes().to_vec(),
         removed_ms: 2_000,
     };
-    let outcome = f.handles.history.remove_path(&removal()).unwrap();
+    let outcome = support::hide_path(&f.handles.history, &removal()).unwrap();
     assert_eq!(outcome.kind, PathRemovalKind::Removed);
     assert_eq!(epoch(&f.schema, stack.id), 2);
-    let repeat = f.handles.history.remove_path(&removal()).unwrap();
+    let repeat = support::hide_path(&f.handles.history, &removal()).unwrap();
     assert_eq!(repeat.kind, PathRemovalKind::UpToDate);
     assert_eq!(
         epoch(&f.schema, stack.id),

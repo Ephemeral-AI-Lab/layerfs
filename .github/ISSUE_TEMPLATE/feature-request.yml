@@ -1,6 +1,6 @@
 name: Feature request
 description: Propose a capability; nothing is built before an Implementation approval.
-title: "{feat} "
+title: "feat(area): "
 labels:
   - feat
 body:

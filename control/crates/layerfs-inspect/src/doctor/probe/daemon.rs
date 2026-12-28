@@ -51,9 +51,9 @@ use layerfs_protocol::duplex::{initiate_observed, ChannelError};
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_sandbox::record::SandboxRecord;
 use layerfs_sandbox::route::daemon::channel::exchange::Control;
-use std::net::{Shutdown, SocketAddr, TcpStream};
+use layerfs_sandbox::route::daemon::channel::fence::Fence;
+use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
-use std::sync::mpsc;
 use std::time::Instant;
 
 /// `daemon.ended`.
@@ -283,44 +283,6 @@ fn cause(word: &str) -> SdkValue {
     SdkValue::map([("cause", SdkValue::text(word))])
 }
 
-/// A socket clone shuts the shared socket at an absolute deadline, a
-/// trickling handshake or reply included. Drop cancels and joins it.
-struct Fence {
-    stop: mpsc::Sender<()>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Fence {
-    fn new(socket: &TcpStream, deadline: Instant) -> std::io::Result<Self> {
-        let socket = socket.try_clone()?;
-        let (stop, wait) = mpsc::channel();
-        // one the OS refuses is the error: nothing was sent to the daemon
-        let thread = std::thread::Builder::new()
-            .name("layerfs-doctor-fence".into())
-            .spawn(move || {
-                if matches!(
-                    wait.recv_timeout(deadline.saturating_duration_since(Instant::now())),
-                    Err(mpsc::RecvTimeoutError::Timeout)
-                ) {
-                    let _ = socket.shutdown(Shutdown::Both);
-                }
-            })?;
-        Ok(Self {
-            stop,
-            thread: Some(thread),
-        })
-    }
-}
-
-impl Drop for Fence {
-    fn drop(&mut self) {
-        let _ = self.stop.send(());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
 /// One authenticated control session with a daemon that answered Hello,
 /// bounded by its deadline (its socket is shut then).
 pub(crate) struct Session {
@@ -458,7 +420,10 @@ pub(crate) fn open(
         }
         Err(_) => return Err(Box::new(late("while its daemon was dialled"))),
     };
-    let Ok(fence) = Fence::new(&socket, deadline) else {
+    let Ok(fence) = socket
+        .try_clone()
+        .and_then(|copy| Fence::on(copy, deadline))
+    else {
         return Err(Box::new(lost(
             "the doctor's own socket deadline could not be set",
         )));

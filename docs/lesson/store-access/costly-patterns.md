@@ -50,7 +50,7 @@ and these calls ran 57–419× slower than on SQLite (5–33× locally) (measure
 
 - **What it looks like.** After the Save, a walk over the old and new roots reads
   each changed directory version with its own locate and value read:
-  `collect_new_bindings` (`engine/crates/layerfs-store-service/src/workspace/commit/hints.rs`)
+  `record_new_bindings` (`engine/crates/layerfs-store-service/src/workspace/commit/hints.rs`)
   over `new_bindings` (`core/crates/layerfs-content/src/compare/tree.rs`).
 - **Cost seen.** C4s4 (10,000 files added in 3,942 directories): 15,570 locates and
   1,558 value reads at `ca4be0bf3c`, about 15 s (estimated). After F1 the

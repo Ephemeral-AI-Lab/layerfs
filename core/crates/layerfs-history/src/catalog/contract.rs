@@ -22,10 +22,9 @@ use crate::identity::{BranchId, CatalogId, CommitId, HistoryName, LayerId, Layer
 use crate::records::{
     AddLayerOutcome, AddLayerRequest, BranchMergeRequest, BranchRecord, BranchSnapshot,
     CommitHistoryRequest, CommitOutcome, CommitRecord, CommitRequest, ForkRequest, GcAuditAfter,
-    GcAuditPage, GcBranchAuditPage, GcDeletion, GcIntent, GcReconcile, GcScopeKind,
-    LayerHistoryRequest, LayerRecord, LayerStackRecord, Page, PageResult, PathRemovalOutcome,
-    PathRemovalRecord, PathRemovalRequest, Publication, Relation, Reservation, ReserveRequest,
-    StackInitialization,
+    GcAuditPage, GcBranchAuditPage, GcDeletion, GcIntent, GcReconcile, GcScopeKind, LayerRecord,
+    LayerStackRecord, Page, PageResult, PathRemovalOutcome, PathRemovalRecord, PathRemovalRequest,
+    Publication, Relation, Reservation, ReserveRequest, StackInitialization,
 };
 /// Checked inputs that establish one catalog binding.
 #[derive(Clone, Eq, PartialEq)]
@@ -415,12 +414,6 @@ pub trait HistoryCatalog: Send + Sync {
         request: &CommitHistoryRequest,
     ) -> HistoryResult<PageResult<CommitRecord>>;
 
-    /// Publication chain of one stack, newest first, one bounded page at a time.
-    fn layer_history(
-        &self,
-        request: &LayerHistoryRequest,
-    ) -> HistoryResult<PageResult<LayerRecord>>;
-
     /// The newest common ancestor of two history nodes, through Commit parents
     /// (including second parents), base Layers, Layer parents and the Commit
     /// each Layer was published from. Absent when the two share no ancestor.
@@ -518,18 +511,6 @@ pub trait HistoryCatalog: Send + Sync {
     /// Creates one Branch sharing the selected ancestry.
     fn fork(&self, request: &ForkRequest) -> HistoryResult<BranchSnapshot>;
 
-    /// Removes one LayerStack (a project) in one write transaction: its
-    /// Layers, Branches, Commits and their lineage, and their logical bytes
-    /// from the Store totals. Store-wide packs, objects and file digests stay,
-    /// and so does the stack's allocator scope; reclaiming packs no stack
-    /// reaches is separate (#411). An unknown stack is `Missing(LayerStack)`.
-    /// A provider that cannot remove stacks refuses as `Unsupported`.
-    fn remove_layerstack(&self, _stack: LayerStackId) -> HistoryResult<()> {
-        Err(crate::error::HistoryError::Unsupported(
-            "LayerStack removal",
-        ))
-    }
-
     /// Holds the Store's publication lane for the calling thread until the
     /// returned value is dropped: no other publication, in this process or
     /// another, can interleave with the caller's read of a head and its
@@ -565,6 +546,21 @@ pub trait HistoryCatalog: Send + Sync {
     /// caller gave up (an in-process SQLite file, a test double) has none.
     fn pass_publication_lane(&self) -> HistoryResult<()> {
         Ok(())
+    }
+
+    /// [`Self::gc_release`] of a call that is over, after the provider lost a
+    /// reply (the publication's, or this intent's own registration or
+    /// release): `Ok` only once nothing it lost can still commit and the row
+    /// is gone; it does not say whether one did. It takes no lane and asks the server once, within
+    /// the connect limit; before that it may wait for the statement another
+    /// thread runs on the same session. The default, a SQLite Store's too,
+    /// refuses: nothing is proven.
+    ///
+    /// # Errors
+    ///
+    /// Any error: the intent stays, or its release is unknown.
+    fn gc_release_lost(&self, _op_id: &[u8; 16]) -> HistoryResult<()> {
+        Err(crate::error::HistoryError::Unsupported("lost replies"))
     }
 
     /// Publishes one saved candidate as a Commit against the expected Branch
@@ -647,33 +643,6 @@ pub trait HistoryCatalog: Send + Sync {
         ))
     }
 
-    /// Records a `project.hide_path` marker. The default refuses.
-    ///
-    /// # Errors
-    ///
-    /// The default returns [`crate::error::HistoryError::Unsupported`]
-    /// because it keeps no path removal markers; an implementation returns its own
-    /// [`crate::error::HistoryError`] when the marker cannot be recorded.
-    fn mark_path_removed(
-        &self,
-        _stack: LayerStackId,
-        _path: &[u8],
-        _frontier_serial: u64,
-        _removed_ms: i64,
-    ) -> HistoryResult<()> {
-        Err(crate::error::HistoryError::Unsupported(
-            "path removal marker",
-        ))
-    }
-
-    /// Applies one `project.hide_path` marker in one write transaction:
-    /// reads the Store high-water as the new frontier, returns `UpToDate`
-    /// when the path's marker already covers every project node, otherwise
-    /// advances the marker and the project epoch. The default refuses.
-    fn remove_path(&self, _request: &PathRemovalRequest) -> HistoryResult<PathRemovalOutcome> {
-        Err(crate::error::HistoryError::Unsupported("path removal"))
-    }
-
     /// Every `path_removed` marker of one Stack. The default refuses.
     fn path_removals(&self, _stack: LayerStackId) -> HistoryResult<Vec<PathRemovalRecord>> {
         Err(crate::error::HistoryError::Unsupported(
@@ -703,48 +672,6 @@ pub trait HistoryCatalog: Send + Sync {
             return Ok(None);
         };
         Ok(Some((serial, self.path_removals(stack)?)))
-    }
-
-    /// The retained history roots of one Stack. The default refuses.
-    ///
-    /// # Errors
-    ///
-    /// The default returns [`crate::error::HistoryError::Unsupported`]
-    /// because it retains no roots; an implementation returns its own
-    /// [`crate::error::HistoryError`] when the roots cannot be read.
-    fn retained_roots(&self, _stack: LayerStackId) -> HistoryResult<Vec<NodeId>> {
-        Err(crate::error::HistoryError::Unsupported("retained roots"))
-    }
-
-    /// The retained history roots of one Stack, for a caller that resolves
-    /// them separately. The default refuses.
-    ///
-    /// # Errors
-    ///
-    /// The default returns [`crate::error::HistoryError::Unsupported`]
-    /// because it retains no roots; an implementation returns its own
-    /// [`crate::error::HistoryError`] when the roots cannot be read.
-    fn get_retained_roots(&self, _stack: LayerStackId) -> HistoryResult<Vec<NodeId>> {
-        Err(crate::error::HistoryError::Unsupported("retained roots"))
-    }
-
-    /// Removes the unreachable history rows of one Stack, or reports how many
-    /// a dry run would remove. The mark that decides reachability runs in the
-    /// same write transaction as the removal (a dry run runs it too), so a
-    /// node created after an earlier mark is never collected. The returned
-    /// count covers that Stack's Commit, Layer, Branch and LayerStack rows;
-    /// the orphaned lineage rows the cleanup also drops are not included. The
-    /// default refuses.
-    ///
-    /// # Errors
-    ///
-    /// The default returns [`crate::error::HistoryError::Unsupported`]
-    /// because it removes nothing; an implementation returns its own
-    /// [`crate::error::HistoryError`] when the rows cannot be removed.
-    fn remove_unreachable(&self, _stack: LayerStackId, _dry_run: bool) -> HistoryResult<u64> {
-        Err(crate::error::HistoryError::Unsupported(
-            "unreachable history removal",
-        ))
     }
 
     /// Registers one admission intent (§5) in its own write transaction.
@@ -865,16 +792,15 @@ pub trait HistoryCatalog: Send + Sync {
     /// them ([`crate::error::HistoryError::Conflict`], nothing written), so
     /// no head the marker hides the path at went unchecked. A Branch removed
     /// since, or forked since at a checked head, is accepted. Only the heads
-    /// are checked, not the older nodes below the frontier. The default is
-    /// the unadmitted [`Self::remove_path`], which ignores `checked`: a
-    /// catalog that implements `remove_path` implements this too.
+    /// are checked, not the older nodes below the frontier. The
+    /// default refuses.
     fn gc_remove_path(
         &self,
-        request: &PathRemovalRequest,
+        _request: &PathRemovalRequest,
         _checked: &[NodeId],
         _intent: &GcIntent,
     ) -> HistoryResult<PathRemovalOutcome> {
-        self.remove_path(request)
+        Err(crate::error::HistoryError::Unsupported("path removal"))
     }
 
     /// The live intents recorded at one scope, for `store.status` and tests.

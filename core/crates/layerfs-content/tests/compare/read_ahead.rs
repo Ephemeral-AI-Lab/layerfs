@@ -8,7 +8,8 @@
 use crate::support;
 
 use layerfs_content::compare::pages::READ_AHEAD_PAGES;
-use layerfs_content::compare::{binding_changes, inode_differences, DifferenceWork, TreeTable};
+use layerfs_content::compare::{binding_changes, inode_differences, DifferenceWork};
+use layerfs_content::filesystem::tree::entries::TreeTable;
 use layerfs_content::{AuthenticatedObjects, ContentResult, ObjectId};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;

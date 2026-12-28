@@ -34,6 +34,10 @@ mod mutating;
 mod mutation;
 mod negative_entries;
 mod reader_health;
+#[cfg(target_os = "linux")]
+#[path = "../support/kernel/reclaim.rs"]
+mod reclaim;
+mod remove_dir_all;
 mod rename_predecessor;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]

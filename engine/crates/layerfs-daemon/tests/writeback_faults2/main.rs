@@ -33,12 +33,12 @@ mod support;
 
 mod concurrency;
 mod drain_hostile;
-mod latency;
 mod memory;
 mod names;
 mod published;
 mod release;
 mod signals;
+mod small_commits;
 
 use layerfs_daemon::workspace::{Failure, Success};
 use layerfs_history::CommitOutcome;

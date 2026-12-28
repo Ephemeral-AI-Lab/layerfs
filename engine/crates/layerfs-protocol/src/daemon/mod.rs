@@ -30,6 +30,6 @@ pub use mount::{
 pub use request::{checked_mount_name, checked_mount_target, MOUNT_NAME_LIMIT};
 pub use request::{
     Activity, Answer, Call, CleanupObservation, ControlCode, ControlRefusal, LocalObservation,
-    MountPlace, Reply, Request, WorkspaceStatus, WorkspaceToken, HISTORY_WINDOW,
+    MountPlace, Reply, Request, WorkspaceStatus, WorkspaceToken,
 };
 pub use unmount::{DirtyReport, UnmountControl};

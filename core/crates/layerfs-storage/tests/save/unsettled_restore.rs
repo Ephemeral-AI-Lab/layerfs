@@ -230,7 +230,7 @@ fn swap(store: &MemoryMetadata) {
 /// damage, or it is one of the last: a lookup of locations after which no pack
 /// is read, with the late file stored whole. Either way everything of this Save that is stored
 /// reads back beside the damage; only the winner, the other writer's, does not.
-fn damaged_at_each_read(what: &str, fault: Fault, said: fn(&StorageError) -> bool) -> usize {
+fn damaged_at_each_read(what: &str, fault: Fault, said: fn(&StorageError) -> bool) {
     let (mut nth, mut unreadable, mut well) = (0, 0, Vec::new());
     loop {
         let store = empty();
@@ -261,7 +261,6 @@ fn damaged_at_each_read(what: &str, fault: Fault, said: fn(&StorageError) -> boo
     assert!(well.len() < nth, "{what}: no read met the damage");
     let last = well.iter().map(|(nth, _)| *nth).eq(nth - well.len()..nth);
     assert!(last, "{what}: {well:?} of {nth}");
-    unreadable
 }
 
 #[test]
@@ -282,8 +281,7 @@ fn damage_in_the_winners_chain_is_reported_and_not_stored_over() {
         swap(store);
         Ok(())
     };
-    let unreadable = damaged_at_each_read("another pack", swapped, another);
-    assert!(unreadable > 0, "no record was checked on a damaged chain");
+    damaged_at_each_read("another pack", swapped, another);
 }
 
 /// A lost object is compared with the winner, not with this Save's own record

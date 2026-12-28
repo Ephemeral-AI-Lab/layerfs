@@ -1182,7 +1182,10 @@ fn another_boot_stays_conservatively_live_on_a_shared_store() {
     let binding = binding("other_boot");
     let handles = schema.create(&binding, CURSOR);
     let (project_id, branch, _genesis) = project(&handles.history, 1);
-    let mount = mount(project_id, branch, 50).owned(Some("pid:1@1@ns:1"), Some("boot:0:test:50"));
+    let mount = mount(project_id, branch, 50).owned(
+        Some("pid:1@1@ns:1"),
+        Some(&format!("boot:{:032x}:test:50", u128::MAX)),
+    );
     handles.history.gc_register(&mount).unwrap();
     let refusal = handles
         .history
@@ -1465,7 +1468,7 @@ fn this_namespace() -> u64 {
 /// A runtime token whose pid cannot exist: the admission can prove it gone.
 #[cfg(target_os = "linux")]
 fn dead_runtime() -> String {
-    format!("pid:4294967295@0@ns:{}", this_namespace())
+    format!("pid:{}@0@ns:{}", i32::MAX, this_namespace())
 }
 
 /// This boot with the real retry suffix shape (`op:<hex16(op)>`).

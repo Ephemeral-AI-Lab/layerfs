@@ -14,9 +14,8 @@ use layerfs_content::filesystem::{
 };
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::{
-    ConstructionRecordApply, ConstructionRecordChange, ConstructionRecordExpected,
-    ConstructionRecordKey, ContentError, ContentResult, IndexedConstructionBacking, ObjectId,
-    ObjectRole,
+    ContentError, ContentResult, EditRecordApply, EditRecordChange, EditRecordExpected,
+    EditRecordKey, IndexedEditBacking, ObjectId, ObjectRole,
 };
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -32,7 +31,7 @@ const PROVISIONAL: u32 = CONTEXT + 0x31;
 const CERTIFIED: u32 = CONTEXT + 0x32;
 #[derive(Default)]
 struct Records {
-    values: BTreeMap<ConstructionRecordKey, Vec<u8>>,
+    values: BTreeMap<EditRecordKey, Vec<u8>>,
     calls: usize,
     after_failure: usize,
     terminal: bool,
@@ -52,7 +51,7 @@ struct Records {
     binding_pages: [usize; 2],
     binding_writes: [usize; 2],
     spare_binding_capacity: bool,
-    original: Option<Vec<ConstructionRecordChange>>,
+    original: Option<Vec<EditRecordChange>>,
 }
 impl Records {
     fn enter(&mut self) -> ContentResult<()> {
@@ -72,12 +71,8 @@ impl Records {
         }
     }
 }
-impl IndexedConstructionBacking for Records {
-    fn contains(&mut self, key: ConstructionRecordKey) -> ContentResult<bool> {
-        self.enter()?;
-        Ok(self.values.contains_key(&key))
-    }
-    fn get(&mut self, key: ConstructionRecordKey) -> ContentResult<Option<Vec<u8>>> {
+impl IndexedEditBacking for Records {
+    fn get(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
         self.enter()?;
         if self.fail_get == Some(key.kind) {
             return Err(self.fail());
@@ -145,10 +140,7 @@ impl IndexedConstructionBacking for Records {
         Ok(Some((page, ended)))
     }
 
-    fn apply(
-        &mut self,
-        changes: Vec<ConstructionRecordChange>,
-    ) -> ContentResult<ConstructionRecordApply> {
+    fn apply(&mut self, changes: Vec<EditRecordChange>) -> ContentResult<EditRecordApply> {
         self.enter()?;
         assert!(changes.windows(2).all(|p| p[0].key < p[1].key));
         // Serial state and reference rows, plus the validation's topology
@@ -158,13 +150,13 @@ impl IndexedConstructionBacking for Records {
             .all(|c| (CONTEXT..=CONTEXT + 9).contains(&c.key.kind)
                 || (CONTEXT + 0x20..=LENGTHS).contains(&c.key.kind)
                 || matches!(c.key.kind, PROVISIONAL | CERTIFIED)));
-        let bytes = changes.capacity() * std::mem::size_of::<ConstructionRecordChange>()
+        let bytes = changes.capacity() * std::mem::size_of::<EditRecordChange>()
             + changes
                 .iter()
                 .map(|change| {
                     let old = match &change.expected {
-                        ConstructionRecordExpected::Missing => 0,
-                        ConstructionRecordExpected::ExactBytes(bytes) => bytes.capacity(),
+                        EditRecordExpected::Missing => 0,
+                        EditRecordExpected::ExactBytes(bytes) => bytes.capacity(),
                     };
                     old + change.value.as_ref().map_or(0, Vec::capacity)
                 })
@@ -185,14 +177,12 @@ impl IndexedConstructionBacking for Records {
         for (index, change) in changes.iter().enumerate() {
             let actual = self.values.get(&change.key);
             let valid = match (&change.expected, actual) {
-                (ConstructionRecordExpected::Missing, None) => true,
-                (ConstructionRecordExpected::ExactBytes(expected), Some(actual)) => {
-                    expected == actual
-                }
+                (EditRecordExpected::Missing, None) => true,
+                (EditRecordExpected::ExactBytes(expected), Some(actual)) => expected == actual,
                 _ => false,
             };
             if !valid || self.refuse_apply == Some(change.key.kind) {
-                let result = ConstructionRecordApply::NotApplied {
+                let result = EditRecordApply::NotApplied {
                     index,
                     key: change.key,
                     actual: actual.cloned(),
@@ -209,34 +199,15 @@ impl IndexedConstructionBacking for Records {
                 self.values.remove(&change.key);
             }
         }
-        Ok(ConstructionRecordApply::Applied)
-    }
-    fn first_keys(
-        &mut self,
-        kind: u32,
-        excluded: Option<[u8; 32]>,
-    ) -> ContentResult<Vec<[u8; 32]>> {
-        self.enter()?;
-        assert_eq!(
-            kind,
-            CONTEXT + 7,
-            "only the destructive release FIFO uses first_keys"
-        );
-        Ok(self
-            .values
-            .keys()
-            .filter(|key| key.kind == kind && excluded != Some(key.key))
-            .take(64)
-            .map(|key| key.key)
-            .collect())
+        Ok(EditRecordApply::Applied)
     }
     fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {
         self.enter()?;
-        // The rooted proof enumerates the placements classification sealed.
-        assert_eq!(
-            kind,
-            CONTEXT + 0x20,
-            "only sealed placements use this cursor: rows and roots are paged"
+        // The rooted proof enumerates the placements classification sealed; the
+        // destructive release FIFO always asks from the start.
+        assert!(
+            kind == CONTEXT + 0x20 || (kind == CONTEXT + 7 && after.is_none()),
+            "rows and roots are paged"
         );
         Ok(self
             .values
@@ -688,7 +659,7 @@ fn stale_serial_state_refuses_its_missing_guard_and_file_editor_kinds_remain_sep
     let mut records = Records::default();
     records
         .values
-        .insert(ConstructionRecordKey { kind: 1, key }, vec![7]);
+        .insert(EditRecordKey { kind: 1, key }, vec![7]);
     let mut sink = TreeStore::new();
     build(
         &fixture,
@@ -698,7 +669,7 @@ fn stale_serial_state_refuses_its_missing_guard_and_file_editor_kinds_remain_sep
     )
     .unwrap();
     assert_eq!(
-        records.values.get(&ConstructionRecordKey { kind: 1, key }),
+        records.values.get(&EditRecordKey { kind: 1, key }),
         Some(&vec![7])
     );
     let mut stale = Records::default();
@@ -706,7 +677,7 @@ fn stale_serial_state_refuses_its_missing_guard_and_file_editor_kinds_remain_sep
     value.extend_from_slice(&999u64.to_be_bytes());
     stale
         .values
-        .insert(ConstructionRecordKey { kind: COUNT, key }, value.clone());
+        .insert(EditRecordKey { kind: COUNT, key }, value.clone());
     let mut sink = TreeStore::new();
     assert_eq!(
         build(
@@ -720,9 +691,7 @@ fn stale_serial_state_refuses_its_missing_guard_and_file_editor_kinds_remain_sep
         })
     );
     assert_eq!(
-        stale
-            .values
-            .get(&ConstructionRecordKey { kind: COUNT, key }),
+        stale.values.get(&EditRecordKey { kind: COUNT, key }),
         Some(&value)
     );
     assert!(sink.is_empty());
@@ -1240,7 +1209,8 @@ fn canonical_logical_transitions_count_dropped_descendants_and_skip_unchanged_va
 
 #[test]
 fn certified_bindings_match_canonical_order_inside_a_large_directory() {
-    use layerfs_content::compare::{new_bindings, TreeTable};
+    use layerfs_content::compare::new_bindings;
+    use layerfs_content::filesystem::tree::entries::TreeTable;
     let mut session = Session::new(1).unwrap();
     let child = session.allocate();
     session
@@ -1312,8 +1282,9 @@ fn certified_bindings_match_canonical_order_inside_a_large_directory() {
 
 #[test]
 fn supplied_directory_root_without_a_merge_uses_authoritative_bindings() {
-    use layerfs_content::compare::{new_bindings, TreeTable};
+    use layerfs_content::compare::new_bindings;
     use layerfs_content::filesystem::tree::directory::update::build_directory;
+    use layerfs_content::filesystem::tree::entries::TreeTable;
     let mut session = Session::new(1).unwrap();
     let child = session.allocate();
     session

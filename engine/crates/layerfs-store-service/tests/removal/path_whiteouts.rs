@@ -368,6 +368,41 @@ fn a_removed_directory_is_absent_and_can_be_recreated() {
     fixture.cleanup();
 }
 
+/// A folder moved to a hidden name, both 400 folders deep: what only the
+/// hidden one held stays absent. The Commit compares the two on a small stack,
+/// which a call per folder overflowed (#1691).
+#[test]
+fn a_deep_folder_moved_to_a_hidden_name_replaces_it() {
+    let fixture = Fixture::new("t55-deep", |source| {
+        for top in ["a", "b"] {
+            let deep = source.join(top).join(vec!["d"; 400].join("/"));
+            fs::create_dir_all(&deep).unwrap();
+            fs::write(source.join(top).join("d").join(top), top).unwrap();
+        }
+        2 * 402
+    });
+    fixture.fork("work");
+    remove(&fixture, "/a");
+    // Only the move: making and removing the folders calls itself per folder.
+    // From 512 KiB up, glibc may hand out the 2 MiB stack of an ended thread.
+    let small = std::thread::Builder::new().stack_size(384 * 1024);
+    let moved = small.spawn(move || {
+        fixture.call(
+            "file.mv",
+            vec![
+                ("branch", text("work")),
+                ("from", text("/b")),
+                ("to", text("/a")),
+            ],
+        );
+        fixture
+    });
+    let fixture = moved.unwrap().join().unwrap();
+    assert_eq!(visible(&fixture, "work", "/a/d/b"), "b");
+    absent(&fixture, "work", "/a/d/a");
+    fixture.cleanup();
+}
+
 #[test]
 fn a_mount_keeps_its_markers_for_every_commit_it_makes() {
     // A Workspace bound below the frontier keeps the markers its mount read

@@ -1,7 +1,7 @@
 //! Atomic filesystem calls over a private, indexed Workspace. One capture and
 //! canonical construction publishes the whole change list; validation failures
-//! close only that private overlay. An uncertain Commit keeps its Workspace in
-//! the StoreService with its failure.
+//! close only that private overlay. An uncertain Commit is answered `Unknown`
+//! and leaves its Workspace to `StoreService::retain`.
 use super::copy_at::Sources;
 use super::mutation::{unpublished, Mutation};
 use super::preview::Preview;
@@ -10,28 +10,11 @@ use crate::lookup::{self as args, Answer, Arg};
 use crate::service::NamedBindFailure;
 use crate::store::{BindError, BindPhase};
 use crate::StoreService;
-use layerfs_content::compare::TreeTable;
+use layerfs_content::filesystem::tree::entries::TreeTable;
 use layerfs_content::filesystem::FilesystemRootId;
 use layerfs_history::{BranchRecord, CommitOutcome, CommitVia, LayerStackRecord, WorkspaceId};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::sync::Arc;
-
-pub fn path(value: &str) -> Result<String, SdkRefusal> {
-    if value.len() > 4096
-        || value.as_bytes().contains(&0)
-        || !(value == "/"
-            || (value.starts_with('/')
-                && !value.ends_with('/')
-                && value[1..]
-                    .split('/')
-                    .all(|s| !s.is_empty() && s != "." && s != "..")))
-    {
-        return Err(args::invalid(
-            "expected an absolute path without empty, dot or parent components",
-        ));
-    }
-    Ok(value.to_owned())
-}
 
 /// The changes of one call, pulled while they are applied, and the content
 /// of each streamed write among them. Only one change and one piece are held
@@ -184,13 +167,9 @@ pub fn commit(
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(failure) => {
-            if failure.locally_settled
-                && failure.local_error.is_none()
-                && failure
-                    .namespace
-                    .as_ref()
-                    .is_none_or(|held| !held.retained())
-            {
+            // Nothing was published, so no outcome depends on the Workspace,
+            // even when its overlay broke and still holds the capture.
+            if failure.unpublished() {
                 let code = match &failure.error {
                     crate::store::CommitError::History(
                         layerfs_history::HistoryError::HeadMoved(_),
@@ -213,11 +192,20 @@ pub fn commit(
                     }
                     _ => "Failed",
                 };
-                let refusal = match &failure.error {
+                let mut refusal = match &failure.error {
                     crate::store::CommitError::Storage(error) => args::spill_refusal(error),
                     _ => None,
                 }
                 .unwrap_or_else(|| args::refuse(code, failure.to_string(), SdkValue::Null));
+                let settled = failure.locally_settled
+                    && failure.local_error.is_none()
+                    && (failure.namespace.as_ref()).is_none_or(|held| !held.retained());
+                if !settled {
+                    refusal.message = format!(
+                        "the call failed in its Commit. Nothing was committed; retrying the call is safe ({})",
+                        refusal.message
+                    );
+                }
                 close(service, &workspace);
                 return Err(refusal);
             }
@@ -379,10 +367,10 @@ fn workspace_id() -> Result<WorkspaceId, SdkRefusal> {
 /// The private Workspace on Branch `branch` of `project`, bound by name
 /// (#818 W2) with the refusals [`resolve`] gives, in its order: a refusal
 /// the call meets before the bind reads the project and Branch (no
-/// Workspace key, SQLite's deferred writer refused, overlay maintenance
-/// stopped or its start failed, call capacity full, a reader that did not
-/// open) comes after the lookups, as before, and is `Failed` (the writer's
-/// own refusal for the writer) when they pass.
+/// Workspace key, SQLite's deferred writer refused, the overlay owner's
+/// start failed, call capacity full, a reader that did not open) comes after
+/// the lookups, as before, and is `Failed` (the writer's own refusal for the
+/// writer) when they pass.
 fn bind_named(
     service: &StoreService,
     project: &str,

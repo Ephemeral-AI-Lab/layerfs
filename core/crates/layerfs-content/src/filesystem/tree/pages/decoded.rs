@@ -324,10 +324,8 @@ pub(crate) fn page(
     id: ObjectId,
     role: Role,
 ) -> ContentResult<Arc<Decoded>> {
-    if let Some(cache) = reader.decoded_pages() {
-        if let Some(page) = cache.get(id, role)? {
-            return Ok(page);
-        }
+    if let Some(page) = cached_page(reader, id, role)? {
+        return Ok(page);
     }
     pages(reader, &[id], role)?
         .pop()
@@ -335,6 +333,77 @@ pub(crate) fn page(
             requested: 1,
             returned: 0,
         })
+}
+
+type PageAhead = (Arc<Decoded>, Vec<(ObjectId, crate::object::DeferredError)>);
+
+/// Decodes `demanded` and warms missing `ahead` pages in one per-object
+/// demand; returns `demanded` plus any speculative per-page errors so callers
+/// avoid retrying failed pages.
+pub(crate) fn page_ahead(
+    reader: &dyn AuthenticatedObjects,
+    demanded: ObjectId,
+    ahead: &[ObjectId],
+    role: Role,
+) -> ContentResult<PageAhead> {
+    if let Some(page) = cached_page(reader, demanded, role)? {
+        return Ok((page, Vec::new()));
+    }
+    let cache = reader.decoded_pages();
+    let decode = |id: ObjectId, canonical: &[u8]| -> ContentResult<Arc<Decoded>> {
+        if canonical.len() > MAXIMUM_PAGE_BYTES {
+            return Err(ContentError::ObjectLimitExceeded {
+                limit: MAXIMUM_PAGE_BYTES,
+                actual: canonical.len(),
+            });
+        }
+        let page = Arc::new(role.decode(canonical)?);
+        if let Some(cache) = cache {
+            cache.put(id, page.clone())?;
+        }
+        Ok(page)
+    };
+    let mut missing = Vec::new();
+    if cache.is_some() && reader.batches_read_ahead() {
+        for &id in ahead {
+            if id != demanded && !missing.contains(&id) && cached_page(reader, id, role)?.is_none()
+            {
+                missing.push(id);
+            }
+        }
+    }
+    let (first_bytes, rest) = reader.read_canonical_shared_ahead(demanded, &missing)?;
+    if rest.len() != missing.len() {
+        return Err(ContentError::BatchCardinality {
+            requested: missing.len(),
+            returned: rest.len(),
+        });
+    }
+    let first = decode(demanded, &first_bytes)?;
+    let mut failed = Vec::new();
+    for (id, outcome) in missing.into_iter().zip(rest) {
+        let Some(outcome) = outcome else {
+            continue;
+        };
+        if let Err(error) =
+            outcome.and_then(|bytes| decode(id, &bytes).map_err(crate::object::deferred))
+        {
+            failed.push((id, error));
+        }
+    }
+    Ok((first, failed))
+}
+
+/// The decoded page of `id` already held in `reader`'s decoded-page cache,
+/// without reading from `reader`.
+pub(crate) fn cached_page(
+    reader: &dyn AuthenticatedObjects,
+    id: ObjectId,
+    role: Role,
+) -> ContentResult<Option<Arc<Decoded>>> {
+    reader
+        .decoded_pages()
+        .map_or(Ok(None), |cache| cache.get(id, role))
 }
 
 /// Mapping page `id` from its authenticated `canonical` bytes, decoded with

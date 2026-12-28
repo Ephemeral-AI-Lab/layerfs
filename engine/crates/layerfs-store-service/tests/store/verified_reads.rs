@@ -875,3 +875,33 @@ fn a_complete_chunk_pack_batch_is_refused_by_the_changed_objects_identity() {
     service.close().unwrap();
     fixture.cleanup();
 }
+
+#[test]
+fn speculative_errors_become_store_failures_only_when_demanded() {
+    use layerfs_vfs::FileLengths;
+    let (fixture, snapshot) = committed("deferred-directory-errors");
+    let service = open(&fixture, "overlay-deferred.sqlite");
+    let (base, ports) = view(&service, &snapshot);
+    let (_, files) = small_files(&base, base.root().root_inode().serial());
+    let good = files[0].1;
+    let missing = ObjectId::for_bytes(b"absent sibling");
+    let lengths = ports.sibling_lengths(&[missing, good], good).unwrap();
+    assert_eq!(lengths, vec![None, Some(small(0).len() as u64)]);
+    assert!(ports.failure().unwrap().is_none());
+    let mut batch = ports.read_ahead_verified(&[good, missing]).unwrap();
+    assert!(batch[0].is_ok());
+    let raise = batch.pop().unwrap().err().unwrap();
+    assert!(ports.failure().unwrap().is_none());
+    assert_eq!(raise(), ContentError::MissingObject);
+    let failure = ports.failure().unwrap().unwrap();
+    assert_eq!(failure.object_demand(), ContentError::MissingObject);
+    assert!(ports.read_siblings_verified(&[good]).is_err());
+    assert!(Arc::ptr_eq(&failure, &ports.failure().unwrap().unwrap()));
+    let demanded = service.store.ports(snapshot.scope);
+    assert!(demanded.sibling_lengths(&[good, missing], missing).is_err());
+    assert_eq!(
+        demanded.failure().unwrap().unwrap().object_demand(),
+        ContentError::MissingObject
+    );
+    service.close().unwrap();
+}

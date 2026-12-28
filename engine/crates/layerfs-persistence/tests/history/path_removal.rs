@@ -69,13 +69,12 @@ fn remove(
     path: &str,
     at: i64,
 ) -> layerfs_history::PathRemovalOutcome {
-    history
-        .remove_path(&PathRemovalRequest {
-            stack,
-            path: NormalizedPath::new(path).unwrap().as_bytes().to_vec(),
-            removed_ms: at,
-        })
-        .unwrap()
+    let request = PathRemovalRequest {
+        stack,
+        path: NormalizedPath::new(path).unwrap().as_bytes().to_vec(),
+        removed_ms: at,
+    };
+    support::hide_path(history, &request).unwrap()
 }
 
 #[test]
@@ -203,8 +202,10 @@ fn a_raw_marker_frontier_also_yields_up_to_date() {
     let temp = Temp::new("path-removal-raw");
     let history = support::create(&temp.join("store"));
     let (shop, _branch) = project(&history, 1, "shop");
-    history
-        .mark_path_removed(shop, b"old", 42, REMOVED_AT)
+    remove(&history, shop, "old", REMOVED_AT);
+    rusqlite::Connection::open(temp.join("store"))
+        .unwrap()
+        .execute("UPDATE path_removed SET frontier_serial=42", [])
         .unwrap();
     let stored = history.path_removals(shop).unwrap();
     assert_eq!(stored.len(), 1);
@@ -220,11 +221,14 @@ fn an_unknown_project_is_missing() {
     let temp = Temp::new("path-removal-missing");
     let history = support::create(&temp.join("store"));
     assert_eq!(
-        history.remove_path(&PathRemovalRequest {
-            stack: stack(9),
-            path: b"a".to_vec(),
-            removed_ms: REMOVED_AT,
-        }),
+        support::hide_path(
+            &history,
+            &PathRemovalRequest {
+                stack: stack(9),
+                path: b"a".to_vec(),
+                removed_ms: REMOVED_AT,
+            }
+        ),
         Err(HistoryError::Missing(Missing::LayerStack))
     );
 }

@@ -23,10 +23,6 @@ impl Overlay {
             Ok(value)
         })
     }
-    pub fn retained_operation(&self, request: u64) -> OverlayResult<Option<OperationOwner>> {
-        self.state()?;
-        Ok(self.open.borrow().operations.retained(integer(request)?))
-    }
     pub(crate) fn check_operation(&self, owner: OperationOwner) -> OverlayResult<()> {
         self.state()?;
         self.operation_custody(owner)

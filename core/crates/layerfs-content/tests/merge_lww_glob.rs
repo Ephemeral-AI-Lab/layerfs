@@ -121,6 +121,60 @@ fn an_admitted_include_can_win_after_the_rule_file_budget_is_full() {
     );
 }
 
+/// An include path drops empty and `.` names; a path with no name left or a
+/// name no tree can hold is read nowhere and stays a rule. Names are checked
+/// one by one, as a lookup does, so a deep path is still read.
+#[test]
+fn include_paths_are_normalized_and_unnamable_ones_are_rules() {
+    let (name, long) = ("n".repeat(255), "n".repeat(256));
+    let deep = vec!["d"; 300].join("/");
+    let root = format!(
+        "%include ./.gitignore\n%include dir/\n%include a//b\n%include ../x\n\
+         %include a/../b\n%include .\n%include ///\n%include ././\n%include a\\b\n\
+         %include ./.lww\n%include {name}\n%include {long}\n%include {deep}\n"
+    );
+    let mut reads = Vec::new();
+    let rules = Rules::load(&mut |path| {
+        reads.push(path.to_owned());
+        Ok(match path {
+            "/.lww" => Some(root.clone()),
+            "/.gitignore" => Some("*.gen\n".to_owned()),
+            _ => None,
+        })
+    })
+    .unwrap();
+    let expected = ["/.lww", "/.gitignore", "/dir", "/a/b"].map(str::to_owned);
+    let expected = [&expected[..], &[format!("/{name}"), format!("/{deep}")]].concat();
+    assert_eq!(reads, expected);
+    let decides = |path| rules.matching(path).map(|rule| rule.pattern.as_str());
+    assert_eq!(decides("/x.gen"), Some("*.gen"));
+    assert_eq!(decides("/%include ."), Some("%include ."));
+}
+
+/// Spellings of one include path are one file: it is read once, and its
+/// last occurrence decides, after a negation between the first two.
+#[test]
+fn include_spellings_of_one_path_are_one_file() {
+    let mut reads = Vec::new();
+    let rules = Rules::load(&mut |path| {
+        reads.push(path.to_owned());
+        Ok(match path {
+            "/.lww" => {
+                Some("%include foo\n%include ./foo\n!x.gen\n%include /foo/\n%include //foo\n")
+            }
+            "/foo" => Some("*.gen\n"),
+            _ => None,
+        }
+        .map(str::to_owned))
+    })
+    .unwrap();
+    assert_eq!(reads, ["/.lww", "/foo"]);
+    assert_eq!(
+        rules.matching("/x.gen").map(|rule| rule.pattern.as_str()),
+        Some("*.gen")
+    );
+}
+
 #[test]
 fn nested_repeated_includes_keep_one_copy_of_each_source_rule() {
     let mut reads = 0;

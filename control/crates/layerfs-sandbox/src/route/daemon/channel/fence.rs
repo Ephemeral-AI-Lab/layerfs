@@ -5,9 +5,8 @@
 //! inside the timeout can hold the reader, its connection and its pool slot
 //! far past the time the caller promised. A fence instead holds a clone of
 //! the connection's socket and shuts both directions down at one absolute
-//! deadline, which ends the blocked call immediately. The doctor's bounded
-//! observation (`doctor/sandbox_channel.rs` outside this crate) uses the same
-//! pattern.
+//! deadline, which ends the blocked call immediately. The doctor uses this fence for its bounded
+//! observation too.
 use layerfs_protocol::duplex::CloseHandle;
 use std::io;
 use std::net::{Shutdown, TcpStream};

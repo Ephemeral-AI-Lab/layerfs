@@ -290,8 +290,10 @@ root with the root manifest:
 
 ```sh
 cargo +1.85.1 test --locked --workspace --tests --no-run
-# Run the compiled test executables the change reaches, each under an explicit
-# timeout <=120 s (docs/develop/test-speed.md).
+# after each edit `quick`; once, on the final version, both of these, the second
+# as root in a Linux container of its own:
+python3 tools/run_tests.py default
+python3 tools/run_tests.py default --mount
 cargo +1.85.1 clippy --locked --workspace --all-targets -- -D warnings
 cargo +1.85.1 fmt --all -- --check
 python3 -B tools/check_product_boundary.py
@@ -300,12 +302,11 @@ python3 -B -m unittest discover -s tools -p 'test_*.py'
 ```
 
 - **One build shape, scoped builds.** Clippy runs exactly as above, on the
-  whole workspace (`--all-targets`: examples and benches too). The test build
-  may name the targets the change reaches (`--workspace` with `--test
-  <target>`, `--lib` or `--bin <name>`) in place of `--tests`; say which tests
-  you did not run. Nobody runs them before the merge, and after it only a
-  builder of `main` does, without those that need a kernel mount or
-  PostgreSQL: run these yourself when the change may reach them. Both use the
+  whole workspace (`--all-targets`: examples and benches too). `quick` builds only
+  the test programs it runs (`--workspace` with `--test <target>`). Say which
+  tests did not run: nobody runs them before the merge. The tests that need a
+  kernel mount run with `--mount`, those that need PostgreSQL with a server
+  ([how](../tools/run_tests.py)). Both use the
   repository profile (`Cargo.toml`) and never `-p` or `--exclude`: those
   resolve features differently and leave a second variant of crates in the
   target (#1344). Inside LayerFS the build starts from the warm build of
@@ -325,11 +326,11 @@ python3 -B -m unittest discover -s tools -p 'test_*.py'
   semantics or runtime. Review macros, helpers, dependency and target
   declarations and generated inputs; extend scanners for new shipped formats.
   A package left out of the workspace is not exercised by passing tests.
-- **Test lanes:** [tools/ci_tests.py](../tools/ci_tests.py): the quick set runs
-  on every change, the slow and mount sets once per new `main`
-  ([when](../docs/develop/test-speed.md#1-two-kinds-of-run)). A new test of
+- **Test tiers:** [tools/run_tests.py](../tools/run_tests.py): `quick` after
+  each edit, `default` once before a merge, `load` before a release
+  ([when](../docs/develop/test-speed.md#1-three-tiers)). A new test of
   0.5 s or more gets a line in `tools/test_seconds.tsv`; Linux-only daemon
-  targets and the named API mount targets go to the nightly mount lane. Do not disable discovery. Report exact checks, failures and
+  targets and the named API mount targets run with `--mount`. Do not disable discovery. Report exact checks, failures and
   gaps; a scan or proposal alone establishes no implementation.
 - **Build flags are part of the check.** aarch64 binaries keep the repository
   ARMv8 AEAD inputs (`--cfg aes_armv8 --cfg polyval_armv8 --cfg

@@ -11,6 +11,7 @@ mod retired_docker;
 mod root;
 mod run_root_live;
 mod settle;
+mod stopped_mount_get;
 mod sweep_points;
 mod workspace_names;
 

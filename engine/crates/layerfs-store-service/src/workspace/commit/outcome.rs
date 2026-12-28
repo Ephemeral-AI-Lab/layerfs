@@ -273,6 +273,11 @@ impl CommitFailure {
             _ => self.error.locally_uncertain(),
         }
     }
+    /// Whether it is known that nothing was published: it failed before the
+    /// Publish phase, or the publication was refused. What is left is local.
+    pub fn unpublished(&self) -> bool {
+        self.published.is_none() && (self.phase != CommitPhase::Publish || !self.error.uncertain())
+    }
 }
 impl fmt::Display for CommitFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

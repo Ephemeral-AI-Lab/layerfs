@@ -15,13 +15,17 @@
 //! there on that walk reads ahead. What a window reads is cached like any
 //! other object, and a walk that ends leaves one window at most that nothing
 //! used.
-use crate::base::streams::Sibling;
+use crate::base::streams::{Binding, Sibling, SIBLING_PREFETCH_MIN_CACHE};
 use crate::{BaseView, CanonicalClient, WorkspaceResult};
-use layerfs_content::filesystem::tree::directory::{list_after, root_shapes, DirectoryReadWork};
+use layerfs_content::filesystem::limits::MINIMUM_INODE_LEAF_ROWS;
+use layerfs_content::filesystem::tree::directory::{
+    list_after, root_shape, root_shapes, visit_after_bytes, DirectoryReadWork,
+};
+use layerfs_content::filesystem::tree::inode::{visit_many, InodeReadWork};
 use layerfs_content::filesystem::{DirectoryRoot, PathName, Resolved};
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_content::{ContentError, ContentResult, ObjectId};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
 /// Directories in a walk's first window and in every later one.
@@ -40,6 +44,92 @@ const SEARCHED: usize = 32;
 /// and their encoded bytes. One row is at most 265 bytes.
 const LISTED_ENTRIES: usize = 256;
 const LISTED_BYTES: usize = 64 * 1024;
+/// Multi-leaf directory scans tracked across all Workspaces (at most ~19 KiB).
+const DIR_SCANS: usize = 32;
+/// Most serials one bounded inode-leaf prefetch wave examines from cached
+/// directory leaves (matches 32 directory leaves of ~256 entries).
+const PREFETCH_INODE_SERIALS: usize = 8_192;
+/// Most distinct `serial / MINIMUM_INODE_LEAF_ROWS` spans one inode-leaf
+/// prefetch wave covers, keeping scattered serials within one bounded wave.
+const MAX_INODE_SPANS: usize = 160;
+/// Most inode pages demanded per wave when warming cached directory entries
+/// (at most 2 MiB of 8 KiB pages).
+const PREFETCH_INODE_PAGES: usize = 256;
+
+/// Bounded per-directory sequential scan state for multi-leaf sibling reads.
+#[derive(Default)]
+pub(crate) struct DirScans(VecDeque<DirScan>);
+
+struct DirScan {
+    dir: Binding,
+    last_end: Option<Vec<u8>>,
+    expected_next: Option<Vec<u8>>,
+    streak: u8,
+    prefetched_until: Option<Vec<u8>>,
+}
+
+/// How a sibling miss in a multi-leaf directory relates to the last window.
+pub(crate) enum SiblingScan {
+    /// Exact continuation at the entry immediately after the previous window.
+    Sequential {
+        streak: u8,
+        prefetched_until: Option<Vec<u8>>,
+    },
+    /// Forward of the previous window end; caller checks a short cached prefix
+    /// to allow intervening subdirectories or symlinks without extra I/O.
+    CheckAfter {
+        last_end: Vec<u8>,
+        streak: u8,
+        prefetched_until: Option<Vec<u8>>,
+    },
+    /// First miss or non-sequential jump.
+    Reset,
+}
+
+impl DirScans {
+    pub(crate) fn check_sibling_miss(&self, dir: Binding, name: &[u8]) -> SiblingScan {
+        let Some(scan) = self.0.iter().rev().find(|scan| scan.dir == dir) else {
+            return SiblingScan::Reset;
+        };
+        if scan.expected_next.as_deref() == Some(name) {
+            return SiblingScan::Sequential {
+                streak: scan.streak.saturating_add(1),
+                prefetched_until: scan.prefetched_until.clone(),
+            };
+        }
+        if let Some(last_end) = scan.last_end.as_deref().filter(|end| name > *end) {
+            return SiblingScan::CheckAfter {
+                last_end: last_end.to_vec(),
+                streak: scan.streak.saturating_add(1),
+                prefetched_until: scan.prefetched_until.clone(),
+            };
+        }
+        SiblingScan::Reset
+    }
+
+    pub(crate) fn record_sibling_window(
+        &mut self,
+        dir: Binding,
+        streak: u8,
+        last_end: Option<Vec<u8>>,
+        expected_next: Option<Vec<u8>>,
+        prefetched_until: Option<Vec<u8>>,
+    ) {
+        if let Some(at) = self.0.iter().position(|scan| scan.dir == dir) {
+            self.0.remove(at);
+        }
+        if self.0.len() == DIR_SCANS {
+            self.0.pop_front();
+        }
+        self.0.push_back(DirScan {
+            dir,
+            last_end,
+            expected_next,
+            streak,
+            prefetched_until,
+        });
+    }
+}
 
 /// The walks one cache allowance follows, the one heard of last at the end.
 /// They live with the cache and not with a client, as its read streams do.
@@ -54,6 +144,9 @@ struct Walk {
     last: u64,
     /// The directories it has still to come to, the next one at the end.
     ahead: Vec<u64>,
+    /// Where the bottom of `ahead` continues in its parent when memory or the
+    /// listing window stopped before that directory's end.
+    more: Option<(u64, PathName)>,
     /// Which of [`WINDOWS`] it reads next: the first until it is known.
     window: usize,
     looks_at_files: bool,
@@ -66,6 +159,7 @@ impl Walk {
             root,
             last: 0,
             ahead: Vec::new(),
+            more: None,
             window: 0,
             looks_at_files: false,
             unmeasured: Vec::new(),
@@ -96,6 +190,7 @@ impl Walks {
             .filter_map(|walk| Some((passed(walk)?, walk)))
             .min_by_key(|(passed, _)| *passed);
         let mut walk = nearest.map_or_else(|| Walk::new(root), |(_, walk)| walk.clone());
+        walk.more = None;
         walk.window = 0;
         walk.unmeasured.clear();
         (walk, false)
@@ -105,6 +200,9 @@ impl Walks {
         // Without what it comes to last.
         if walk.ahead.capacity() > KEPT {
             let drop = walk.ahead.len().saturating_sub(KEPT);
+            if drop > 0 {
+                walk.more = None;
+            }
             walk.ahead = walk.ahead.split_off(drop);
         }
         if self.0.len() == WALKS {
@@ -162,10 +260,13 @@ impl BaseView {
             Some(at) => walk.ahead.truncate(at + 1),
             None => {
                 // As far as memory says what follows it in its parent.
-                let after = self.in_memory().directories(parent, Some(name));
-                let after = after.unwrap_or_default().into_iter().rev();
-                walk.ahead.extend(after);
+                let empty = walk.ahead.is_empty();
+                let (after, more) = self.in_memory().directories_in_memory(parent, name);
+                walk.ahead.extend(after.into_iter().rev());
                 walk.ahead.push(found);
+                if empty {
+                    walk.more = more.map(|cursor| (parent, cursor));
+                }
             }
         }
         walk.last = found;
@@ -180,9 +281,67 @@ impl BaseView {
     }
 
     /// This view, of what is in memory alone.
-    fn in_memory(&self) -> Self {
+    pub(crate) fn in_memory(&self) -> Self {
         let cache = self.client().cache.clone();
         self.with_client(Arc::new(CanonicalClient::resident(cache)))
+    }
+
+    /// Warms inode pages for cached directory entries past `after` in one
+    /// bounded guessing wave per level without reading directory pages or
+    /// touching `InodeMemo`. Returns the last warmed name.
+    pub(crate) fn warm_directory_inodes(
+        &self,
+        parent: u64,
+        after: Option<&[u8]>,
+    ) -> Option<Vec<u8>> {
+        let client = self.client();
+        if client.is_resident() || client.cache_capacity() < SIBLING_PREFETCH_MIN_CACHE {
+            return None;
+        }
+        let in_memory = self.in_memory();
+        let directory = in_memory.inode(parent).ok()?.value;
+        if directory.kind != InodeKind::Directory {
+            return None;
+        }
+        let dir_root = DirectoryRoot(directory.content_root);
+        if !root_shape(in_memory.client().as_ref(), dir_root).is_ok_and(|(level, _)| level > 0) {
+            return None;
+        }
+        let mut serials = Vec::new();
+        let mut spans = BTreeSet::new();
+        let mut last_name: Option<Vec<u8>> = None;
+        let _ = visit_after_bytes(
+            in_memory.client().as_ref(),
+            dir_root,
+            after,
+            &mut DirectoryReadWork::default(),
+            |name, serial| {
+                let span = serial / MINIMUM_INODE_LEAF_ROWS;
+                if serials.len() >= PREFETCH_INODE_SERIALS
+                    || (!spans.contains(&span) && spans.len() >= MAX_INODE_SPANS)
+                {
+                    return Ok(false);
+                }
+                spans.insert(span);
+                serials.push(serial);
+                last_name = Some(name.as_bytes().to_vec());
+                Ok(true)
+            },
+        );
+        if serials.is_empty() {
+            return None;
+        }
+        let guessing = client.guessing();
+        visit_many(
+            guessing.as_ref(),
+            self.table(),
+            &serials,
+            PREFETCH_INODE_PAGES,
+            &mut InodeReadWork::default(),
+            |_, _| {},
+        )
+        .ok()?;
+        last_name
     }
 
     fn read_window(&self, walk: &mut Walk) -> WorkspaceResult<()> {
@@ -190,7 +349,16 @@ impl BaseView {
         walk.window = (walk.window + 1).min(WINDOWS.len() - 1);
         let in_memory = self.in_memory();
         let mut cold = Vec::new();
+        let mut refilled = false;
         for _ in 0..2 * size {
+            if walk.ahead.is_empty() && !refilled {
+                refilled = true;
+                if let Some((parent, after)) = walk.more.take() {
+                    let (dirs, next_after) = self.directories_after(parent, Some(&after))?;
+                    walk.more = next_after.map(|cursor| (parent, cursor));
+                    walk.ahead.extend(dirs.into_iter().rev());
+                }
+            }
             let Some(serial) = walk.ahead.pop() else {
                 break;
             };
@@ -262,17 +430,77 @@ impl BaseView {
         Ok(())
     }
 
+    /// Directories following `after` in `directory` that are already in memory,
+    /// plus the last checked name when the parent continues past what is cached.
+    fn directories_in_memory(
+        &self,
+        directory: u64,
+        after: &PathName,
+    ) -> (Vec<u64>, Option<PathName>) {
+        let mut page = None;
+        for limit in [LISTED_ENTRIES, 64, 16, 4, 1] {
+            if let Ok(found) = self.list(directory, Some(after), limit, LISTED_BYTES) {
+                page = Some(found);
+                break;
+            }
+        }
+        let Some(page) = page else {
+            return (Vec::new(), None);
+        };
+        let mut dirs = Vec::new();
+        let mut last_checked = None;
+        let mut truncated = false;
+        for (name, serial) in &page.entries {
+            match self.inode(*serial) {
+                Ok(resolved) => {
+                    last_checked = Some(name.clone());
+                    if resolved.value.kind == InodeKind::Directory {
+                        dirs.push(*serial);
+                    }
+                }
+                Err(_) => {
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+        let more = if truncated {
+            last_checked.or_else(|| Some(after.clone()))
+        } else {
+            page.continuation
+        };
+        (dirs, more)
+    }
+
+    /// The directories among the next entries of `directory` after `after`,
+    /// in listing order, with the continuation name when more entries follow.
+    fn directories_after(
+        &self,
+        directory: u64,
+        after: Option<&PathName>,
+    ) -> ContentResult<(Vec<u64>, Option<PathName>)> {
+        let page = self.list(directory, after, LISTED_ENTRIES, LISTED_BYTES)?;
+        let serials: Vec<u64> = page.entries.iter().map(|(_, serial)| *serial).collect();
+        let values = self.values(&serials)?;
+        let table = self.table().root;
+        let client = self.client();
+        let mut dirs = Vec::new();
+        for (serial, value) in serials.into_iter().zip(values) {
+            if let Some(value) = value {
+                client.remember_inode(table, serial, value);
+                if value.kind == InodeKind::Directory {
+                    dirs.push(serial);
+                }
+            }
+        }
+        Ok((dirs, page.continuation))
+    }
+
     /// The directories among the next entries of `directory` after `after`,
     /// in listing order.
     fn directories(&self, directory: u64, after: Option<&PathName>) -> ContentResult<Vec<u64>> {
-        let page = self.list(directory, after, LISTED_ENTRIES, LISTED_BYTES)?;
-        let mut serials: Vec<u64> = page.entries.iter().map(|(_, serial)| *serial).collect();
-        let mut values = self.values(&serials)?.into_iter();
-        serials.retain(|_| {
-            let value = values.next().flatten();
-            value.is_some_and(|value| value.kind == InodeKind::Directory)
-        });
-        Ok(serials)
+        self.directories_after(directory, after)
+            .map(|(dirs, _)| dirs)
     }
 
     /// The inodes of `serials`, their values in one wave.
@@ -292,7 +520,6 @@ impl BaseView {
     /// All entries of `directories`, [`WINDOW_ENTRIES`] at most: their pages
     /// in one demand, the entries' values in one wave. Then the serials of
     /// those there was no room for; one that no window holds is in neither.
-    /// Remembers the child-directory counts as [`Self::subdirs`] derives them.
     fn listed(&self, directories: &[u64]) -> ContentResult<(Vec<Listed>, Vec<u64>)> {
         let client = self.client();
         let table = self.table().root;
@@ -321,20 +548,17 @@ impl BaseView {
                 return Err(ContentError::InvalidRecord("directory entry count"));
             }
             serials.extend(page.entries.iter().map(|(_, serial)| *serial));
-            pages.push((directory.serial, root, page.entries));
+            pages.push((directory.serial, page.entries));
         }
         let mut found = self.resolved(&serials)?.into_iter();
         let mut listed = Vec::with_capacity(pages.len());
-        for (serial, root, names) in pages {
+        for (serial, names) in pages {
             let mut entries = Vec::with_capacity(names.len());
             for ((name, _), entry) in names.into_iter().zip(found.by_ref()) {
                 client.remember_inode(table, entry.serial, entry.value);
                 entries.push((name, entry));
             }
-            let directory = Listed { serial, entries };
-            let count = directory.of(InodeKind::Directory).count() as u64;
-            client.remember_directory_count(root.0, count)?;
-            listed.push(directory);
+            listed.push(Listed { serial, entries });
         }
         Ok((listed, left))
     }

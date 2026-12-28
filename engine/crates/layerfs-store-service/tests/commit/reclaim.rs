@@ -18,6 +18,7 @@ use layerfs_store_service::store::{
 };
 use layerfs_store_service::{MaintenanceHold, OwnerError, OwnerWork, ServiceClass};
 use layerfs_vfs::{Operation, Outcome, Position, Time, ViewStat};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -190,6 +191,13 @@ fn drained(workspace: &BoundWorkspace) {
 /// The reclaim thread held on another Workspace: a job of `other` keeps that
 /// lock, and `other` is handed to the thread first, so it waits there and
 /// serves no one else. Released, or dropped by a failing test.
+///
+/// A Commit's own jobs hand its Workspace over too, and the thread may still
+/// have that turn ahead of it, or be about to run it. It would then take a
+/// step the test counts as the next call's. So `other` first gets a queue of
+/// several steps: the thread serves the Workspaces in turn, one step each, and
+/// has passed all such turns once that queue is empty. They queue nothing
+/// again: a Commit leaves its queue for the next job.
 struct Pin {
     release: mpsc::Sender<()>,
     job: std::thread::JoinHandle<()>,
@@ -197,6 +205,10 @@ struct Pin {
 
 impl Pin {
     fn hold(fixture: &support::Fixture, other: &BoundWorkspace) -> Self {
+        static PINS: AtomicU64 = AtomicU64::new(0);
+        let pin = PINS.fetch_add(1, Ordering::Relaxed);
+        churn(other, 9600 + pin, &format!("pin{pin}.bin"));
+        drained(other);
         let (entered, inside) = mpsc::channel();
         let (release, released) = mpsc::channel::<()>();
         let client = fixture.owner.client();
@@ -277,11 +289,14 @@ fn a_commit_answers_before_its_reclamation_and_the_idle_thread_drains_it_once() 
     });
     drained(&workspace);
     assert_eq!(work(&fixture).maintenance_caller_jobs, 0);
-    // Nothing is left queued: a second handover runs no step.
+    // Nothing is left queued: a second handover reclaims nothing. The thread
+    // may still owe the one empty turn that tells it so.
     let reclaimed = maintenance(&fixture);
     workspace.reclaim().unwrap();
     std::thread::sleep(Duration::from_millis(20));
-    assert_eq!(maintenance(&fixture), reclaimed);
+    let again = maintenance(&fixture);
+    assert_eq!(again.1, reclaimed.1);
+    assert!(again.0 <= reclaimed.0 + 1, "{again:?} after {reclaimed:?}");
     assert!(fixture
         .owner
         .client()
@@ -302,6 +317,59 @@ fn a_commit_answers_before_its_reclamation_and_the_idle_thread_drains_it_once() 
     assert_eq!(read.get_int("size"), Some(bytes.len() as i64));
     assert_eq!(read.get_text("text"), Some("0099999\n0100000\n0100001\n"));
     workspace.close().unwrap();
+    fixture.cleanup();
+}
+
+/// The release of the captured reader is what frees a Commit's retired rows,
+/// and it often changes memory only. The thread, handed the Workspace by the
+/// install before it, still leaves them for later. The order is fixed: the
+/// thread is held elsewhere until the release is done, then takes its turn
+/// here before the one `other` asks for last.
+#[test]
+fn releasing_the_captured_reader_leaves_the_rows_it_frees_for_later() {
+    std::env::set_var("TMPDIR", env!("CARGO_TARGET_TMPDIR"));
+    let fixture = fixture("commit-release-reader");
+    let other = bound(&fixture, 90);
+    let workspace = bound(&fixture, 91);
+    mutate(&workspace, 9700, |root, apply| {
+        let serial = create(apply, root, "retired.bin");
+        for index in 0..SMALL {
+            apply(Operation::Write {
+                serial,
+                position: Position::At((index * WRITE) as u64),
+                data: vec![5; WRITE].into(),
+            });
+        }
+    });
+    let (client, route) = (fixture.owner.client(), workspace.route());
+    let capture = client.capture(route).unwrap();
+    let reader = client
+        .acquire_captured_reader(route, capture, 9701)
+        .unwrap();
+    let pin = Pin::hold(&fixture, &other);
+    client
+        .call(route, ServiceClass::General, None, move |db| {
+            db.install(capture, capture.base_root)
+        })
+        .unwrap();
+    client.release_captured_reader(route, reader).unwrap();
+    let released = own(&fixture, &workspace).maintenance_rows;
+    pin.release();
+    churn(&other, 9702, "last.bin");
+    drained(&other);
+    assert_eq!(own(&fixture, &workspace).maintenance_rows, released);
+    // As the daemon does after the answer. Observing the Workspace before the
+    // thread gets there does not take that back.
+    let pin = Pin::hold(&fixture, &other);
+    workspace.reclaim().unwrap();
+    client.observe_state(route).unwrap();
+    pin.release();
+    until("the rows go", || {
+        own(&fixture, &workspace).maintenance_rows - released >= SMALL as u64 * ROWS
+    });
+    drained(&workspace);
+    workspace.close().unwrap();
+    other.close().unwrap();
     fixture.cleanup();
 }
 
@@ -409,12 +477,11 @@ fn rewriting_while_the_reclaim_thread_is_held_elsewhere_keeps_the_queue_bounded(
     assert!(most <= 256 + 2 * 32, "{most} rows queued at once");
     pin.release();
     // Handed back by nothing but the writer's earlier jobs: the freed thread
-    // drains both Workspaces while they are idle.
+    // drains it while it is idle.
     until("the drain after the load", || {
         own(&fixture, &writer).maintenance_rows >= 32 * 32
     });
     drained(&writer);
-    drained(&other);
     assert_eq!(
         writer
             .operation()

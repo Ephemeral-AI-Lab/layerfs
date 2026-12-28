@@ -185,10 +185,6 @@ impl Service {
             }),
             Request::Drain(token) => self.drain_request(*token),
             Request::Locate(workspace) => self.locate(*workspace),
-            // History calls are Store calls: they run in the SDK's process.
-            Request::Fork(_) | Request::Branches { .. } | Request::History(_) => Err(
-                Failure::Rejected(ControlCode::Invalid, "Store calls are not served by the daemon"),
-            ),
         }
     }
     /// Binds one new Workspace of the Branch `intent` selects. A named bind

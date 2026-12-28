@@ -1,34 +1,22 @@
-//! A missing name is answered as a negative entry (#359 R4): the kernel asks
-//! once per entry lifetime instead of once per probe. Every namespace change
-//! through the mount makes the name visible at once, and a merged install
-//! makes a name another Workspace added visible after its Commit returns.
+//! A missing name is answered as a negative entry (#359 R4), which the kernel
+//! keeps. Every namespace change through the mount makes the name visible at
+//! once, and a merged install makes a name another Workspace added visible
+//! after its Commit returns. How often the kernel asks again is not tested: it
+//! drops kept names whenever anything on the machine makes it free memory.
 #![cfg(target_os = "linux")]
 use crate::mounted;
 use crate::rig;
-use layerfs_fuse::request::Opcode;
 use layerfs_protocol::daemon::Reply;
 use mounted::COMMAND;
 use rig::{bash_in, passed, root, Rig};
 
-/// The opcode counts in a drain receipt's `OpcodeWork`.
-fn opcodes(receipt: &str) -> Vec<u64> {
-    let key = "OpcodeWork { opcodes: [";
-    let at = receipt.find(key).unwrap_or_else(|| panic!("{receipt}")) + key.len();
-    let end = at + receipt[at..].find(']').unwrap();
-    receipt[at..end]
-        .split(", ")
-        .map(|count| count.parse().unwrap())
-        .collect()
-}
-
 #[test]
-fn a_missing_name_is_asked_once_and_every_namespace_change_shows_at_once() {
+fn every_namespace_change_shows_at_once_after_a_missing_name() {
     let rig = Rig::new("issue359-negative-entries");
     let a = rig.mount(1);
-    // 200 probes of one missing name, then each kind of change that binds a
-    // name the kernel holds as missing; each must be visible immediately.
+    // Each kind of change that binds a name the kernel holds as missing; each
+    // must be visible immediately.
     let script = "set -e
-        for i in $(seq 200); do ! stat absent-name 2>/dev/null; done
         ! stat new-file 2>/dev/null; printf one > new-file; test \"$(cat new-file)\" = one
         ! stat new-dir 2>/dev/null; mkdir new-dir; test -d new-dir
         ! stat new-dir/inner 2>/dev/null; printf two > new-dir/inner; test -f new-dir/inner
@@ -40,15 +28,7 @@ fn a_missing_name_is_asked_once_and_every_namespace_change_shows_at_once() {
         rm new-file; ! stat new-file 2>/dev/null; printf four > new-file; test \"$(cat new-file)\" = four
         ! stat absent-name 2>/dev/null";
     passed(&bash_in(COMMAND, root(&a), script), "probes and changes");
-    let receipt = rig.unmount(&a);
-    let counts = opcodes(&receipt);
-    let lookups = counts[Opcode::Lookup as usize];
-    println!("NEGATIVE_ENTRIES lookups={lookups} receipt={receipt}");
-    // ENOENT answers would be re-asked: at least the 201 probes of one name.
-    assert!(
-        lookups < 60,
-        "repeated misses reached the daemon: {lookups}"
-    );
+    rig.unmount(&a);
     rig.finish();
 }
 

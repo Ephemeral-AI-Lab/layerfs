@@ -1,6 +1,6 @@
 //! The four `store upgrade` guards (#804 §11). Each fails when its rule is
 //! broken: the schema guard when the current schema text differs from the
-//! last step's frozen target (a schema change without a step), the coverage
+//! frozen source of the latest schema (a schema change without a step), the coverage
 //! guard when a version from the floor to latest−1 or an accepted variant
 //! has no fixture, the frozen guard when a committed fixture or manifest
 //! changed, and the chain guard when the steps have a gap or a step changes
@@ -23,7 +23,7 @@ fn schema_guard_current_schema_is_the_last_steps_frozen_target() {
         assert!(
             target == current,
             "SQLite user_version {user_version}: the schema changed without an upgrade step \
-             (current source differs from step 4->5's frozen target)"
+             (current source differs from the frozen source of the latest schema)"
         );
     }
     for acquisition in [true, false] {
@@ -31,7 +31,7 @@ fn schema_guard_current_schema_is_the_last_steps_frozen_target() {
         assert!(
             target == current,
             "PostgreSQL (acquisition {acquisition}): the schema changed without an upgrade step \
-             (current source differs from step 5->6's frozen target)"
+             (current source differs from the last step's frozen target)"
         );
     }
 }

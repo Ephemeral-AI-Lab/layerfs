@@ -3,7 +3,7 @@ use crate::harness;
 use common::name;
 use harness::*;
 use layerfs_content::filesystem::SymlinkTarget;
-use layerfs_overlay::{Inode, InodeKind, MaintenanceCursor};
+use layerfs_overlay::{InodeKind, KernelDecision, MaintenanceCursor};
 use layerfs_vfs::Operation;
 fn drain(b: &Bench) {
     let mut cursor = MaintenanceCursor::default();
@@ -15,9 +15,6 @@ fn drain(b: &Bench) {
         cursor = step.cursor;
     }
     panic!("maintenance stalled");
-}
-fn local(b: &Bench, serial: u64) -> Inode {
-    b.overlay.inode(serial).unwrap().unwrap()
 }
 #[test]
 fn linked_symlink_targets_follow_effective_layers_through_repeated_failed_captures() {
@@ -47,9 +44,13 @@ fn linked_symlink_targets_follow_effective_layers_through_repeated_failed_captur
         b.window(|view| assert_eq!(view.readlink(&b.overlay, sym.serial).unwrap(), target));
     }
 }
+
+/// A symlink and a directory that only the kernel still references keep their
+/// target and metadata after their names go, through repeated failed captures.
 #[test]
-fn non_file_lookup_and_processing_owners_preserve_removed_metadata_and_target() {
-    let b = Bench::new("nonfile-owners");
+fn looked_up_symlink_and_directory_outlive_their_names_and_failed_captures() {
+    let b = Bench::new("nonfile-lookups");
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     let target = SymlinkTarget::new(b"target\nbytes".to_vec()).unwrap();
     let sym = b
         .applied(
@@ -60,68 +61,59 @@ fn non_file_lookup_and_processing_owners_preserve_removed_metadata_and_target() 
             },
             T1,
         )
-        .unwrap();
-    let directory = b.applied(mkdir(1, "retained-dir"), T1).unwrap();
-    let (lookup, dir_lookup, root_lookup) = b.window(|view| {
-        let lookup = b
-            .overlay
-            .acquire_lookup(view.source(), 1, &local(&b, sym.serial), 1)
-            .unwrap();
-        let dir = b
-            .overlay
-            .acquire_lookup(view.source(), 2, &local(&b, directory.serial), 1)
-            .unwrap();
-        let root = local(&b, 1);
-        assert_eq!((root.kind, root.nlink), (InodeKind::Directory, 0));
-        let root = b
-            .overlay
-            .acquire_lookup(view.source(), 3, &root, 1)
-            .unwrap();
-        (lookup, dir, root)
-    });
-    assert_eq!(b.overlay.retained_lookup(1).unwrap(), Some(lookup));
+        .unwrap()
+        .serial;
+    let directory = b.applied(mkdir(1, "retained-dir"), T1).unwrap().serial;
+    for (serial, child) in [(sym, "retained-link"), (directory, "retained-dir")] {
+        let inode = b.overlay.inode(serial).unwrap().unwrap();
+        let seen =
+            b.overlay
+                .observe_kernel_visit(mount, 1, None, Some(child.as_bytes()), |_, _| {
+                    Ok(KernelDecision::Finished {
+                        inode: Some(inode.clone()),
+                        value: (),
+                    })
+                });
+        seen.result.unwrap();
+    }
     b.applied(unlink(1, "retained-link"), T2);
     b.applied(rmdir(1, "retained-dir"), T2);
     drain(&b);
-    b.window(|view| {
-        assert_eq!(view.readlink(&b.overlay, sym.serial).unwrap(), target);
-        assert_eq!(
-            view.stat(&b.overlay, directory.serial)
-                .unwrap()
-                .namespace_refs,
-            0
-        );
-        // Root zero count never detaches it into an orphan.
-        assert_eq!(
-            b.overlay
-                .source_read(view.source(), 1, 0, 0)
-                .unwrap()
-                .unwrap()
-                .base_root,
-            None
-        );
-    });
-    for _ in 0..12 {
+    let root = b.overlay.inode(1).unwrap().unwrap();
+    assert_eq!((root.kind, root.nlink), (InodeKind::Directory, 0));
+    let kept = |round: usize| {
+        b.window(|view| {
+            let read = view.readlink(&b.overlay, sym).unwrap();
+            assert_eq!(read, target, "round {round}");
+            let stat = view.stat(&b.overlay, directory).unwrap();
+            assert_eq!(stat.namespace_refs, 0, "round {round}");
+            // The root's zero count never detaches it into an orphan.
+            let root = b.overlay.source_read(view.source(), 1, 0, 0).unwrap();
+            assert_eq!(root.unwrap().base_root, None, "round {round}");
+        });
+    };
+    kept(0);
+    for round in 1..=12 {
         let capture = b.overlay.capture().unwrap();
         b.overlay.resolve_failed_capture(capture).unwrap();
         drain(&b);
+        kept(round);
     }
-    let read = b.window(|view| {
-        b.overlay
-            .acquire_lookup_read(view.source(), lookup, 100)
-            .unwrap()
-    });
-    b.overlay.release_lookup(lookup).unwrap();
-    assert!(b.overlay.check_lookup(lookup).is_err());
+    assert_eq!(b.overlay.resources().unwrap().open.orphan_files, 2);
+    b.overlay.kernel_forget(mount, sym, 1).unwrap();
     drain(&b);
+    assert_eq!(b.overlay.resources().unwrap().open.orphan_files, 1);
     b.overlay.close().unwrap();
-    b.overlay.release_file_read(read).unwrap();
-    b.overlay.release_lookup(dir_lookup).unwrap();
-    b.overlay.release_lookup(root_lookup).unwrap();
+    b.overlay.kernel_forget(mount, directory, 1).unwrap();
+    assert_eq!(
+        b.overlay.cleanup_state().unwrap(),
+        layerfs_overlay::CleanupState::Held
+    );
+    b.overlay.revoke_kernel_mount(mount).unwrap();
     drain(&b);
     assert_eq!(
         b.overlay.cleanup_state().unwrap(),
-        layerfs_overlay::CleanupState::Queued,
+        layerfs_overlay::CleanupState::Queued
     );
 }
 

@@ -20,8 +20,8 @@ use layerfs_history::error::{
 };
 use layerfs_history::identity::{CatalogId, HistoryName, LayerId, LayerStackId};
 use layerfs_history::records::{
-    AddLayerOutcome, AddLayerRequest, LayerHistoryRequest, LayerRecord, LayerStackRecord, Page,
-    PageResult, Publication, StackInitialization,
+    AddLayerOutcome, AddLayerRequest, LayerRecord, LayerStackRecord, Page, PageResult, Publication,
+    StackInitialization,
 };
 
 use super::super::statement::rows::{cell, layer_column, layer_row, many, one, sql, stack_row};
@@ -320,78 +320,6 @@ pub(crate) fn verify_layer(tx: &Transaction<'_>, expected: &LayerRecord) -> Hist
             }
         }
     }
-}
-
-/// Walks one stack's publication chain from an immutable start, newest first.
-pub(crate) fn layer_history(
-    tx: &Transaction<'_>,
-    catalog: CatalogId,
-    incarnation: u64,
-    key: &[u8; 32],
-    request: &LayerHistoryRequest,
-) -> HistoryResult<PageResult<LayerRecord>> {
-    let stack =
-        layer_stack(tx, request.stack)?.ok_or(HistoryError::Missing(Missing::LayerStack))?;
-    let capacity = query::capacity(request.limit, LayerRecord::MAXIMUM_ENCODED_BYTES)?;
-    let context = Context {
-        key,
-        catalog,
-        incarnation,
-        range: Range::LayerChain,
-        subject: request.stack.as_slice(),
-    };
-    let cursor = request
-        .cursor
-        .as_ref()
-        .map(|bytes| query::decode(context, bytes))
-        .transpose()?;
-    let (start, mut current) = if let Some(cursor) = cursor {
-        let anchor = LayerId::from_slice(&cursor.anchor)?;
-        if request.start.is_some_and(|start| start != anchor) {
-            return Err(HistoryError::InvalidInput("page cursor anchor"));
-        }
-        let position = LayerId::from_slice(&cursor.position)?;
-        // Authentication attests to the immutable anchor/position relationship
-        // established by the page traversal that issued this cursor.
-        let last = layer(tx, position)?.ok_or(HistoryError::Integrity("Layer chain"))?;
-        if last.stack != request.stack {
-            return Err(HistoryError::Integrity("Layer ownership"));
-        }
-        (anchor, last.parent)
-    } else {
-        let start = request.start.unwrap_or(stack.head_layer);
-        (start, Some(start))
-    };
-    if layer(tx, start)?
-        .ok_or(HistoryError::Missing(Missing::Layer))?
-        .stack
-        != request.stack
-    {
-        return Err(HistoryError::Integrity("Layer ownership"));
-    }
-    let mut records = Vec::new();
-    while let Some(id) = current {
-        if records.len() > capacity {
-            break;
-        }
-        let record = layer(tx, id)?.ok_or(HistoryError::Integrity("Layer chain"))?;
-        if record.stack != request.stack {
-            return Err(HistoryError::Integrity("Layer ownership"));
-        }
-        current = record.parent;
-        records.push(record);
-    }
-    let more = records.len() > capacity;
-    query::page(records, capacity, more, |record| {
-        query::encode(
-            context,
-            &Cursor {
-                anchor: start.as_slice().to_vec(),
-                position: record.id.as_slice().to_vec(),
-            },
-        )
-        .map(Some)
-    })
 }
 
 /// What [`add_layer`] reads when its request holds: the Commit is its

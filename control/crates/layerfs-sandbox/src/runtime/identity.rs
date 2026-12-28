@@ -38,14 +38,9 @@ impl ContainerId {
     /// Sandbox like a container.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn random() -> Result<Self, RuntimeError> {
-        use std::{fs::File, io::Read};
         let mut bytes = [0u8; 32];
-        File::open("/dev/urandom")?.read_exact(&mut bytes)?;
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let text: String = (bytes.iter())
-            .flat_map(|b| [HEX[usize::from(b >> 4)], HEX[usize::from(b & 15)]])
-            .map(char::from)
-            .collect();
+        layerfs_os::random::fill(&mut bytes)?;
+        let text = layerfs_protocol::sdk::hex(&bytes);
         Self::parse(&text)
     }
 }

@@ -1,6 +1,6 @@
 # Perf scenarios
 
-Seven common kinds of `{perf}` change. Find yours, copy its diagram, and put
+Seven common kinds of `perf` change. Find yours, copy its diagram, and put
 your own numbers in. Every number here is an example.
 
 | What is slow or heavy | Scenario | Main count | Often [pays with](trade-offs.md) |

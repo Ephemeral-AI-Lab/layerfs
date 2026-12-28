@@ -86,7 +86,7 @@ Nothing is posted without their yes.
 ## Commit and write the body
 
 1. **One git commit** in `<dir>`, its message ending in the trailers, as
-   the last paragraph. A `{refactor}` may put its moves in a commit before it. A LayerFS repository's message also carries the
+   the last paragraph. A `refactor` may put its moves in a commit before it. A LayerFS repository's message also carries the
    `Production LOC:` block its `AGENTS.md` asks for.
 
    ```bash
@@ -127,7 +127,7 @@ Nothing is posted without their yes.
 
    ```bash
    # from the repository itself: --head gh-<n>-<slug>
-   gh pr create --repo Ephemeral-AI-Lab/<repo> --base main --head <your login>:gh-<n>-<slug> --title '<topic>: <what>' --body-file <scratch>/body.md
+   gh pr create --repo Ephemeral-AI-Lab/<repo> --base main --head <your login>:gh-<n>-<slug> --title '<type>(<area>): <what>' --body-file <scratch>/body.md
    ```
 
 3. **Check it:** `evidence.py check --pr <number> --repo Ephemeral-AI-Lab/<repo>`

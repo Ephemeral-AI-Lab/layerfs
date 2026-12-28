@@ -6,7 +6,10 @@
 use super::check::{self, Check, LIVE_COLUMNS};
 use super::frozen::{self, VERSION_CHECKS};
 use super::step::{self, literal, Context, FLOOR};
-use crate::backend::error::{BackendError, MULTI_HOST};
+use crate::backend::error::{
+    BackendError, MULTI_HOST, POSTGRES_SCHEMA_2, POSTGRES_SCHEMA_3, POSTGRES_SCHEMA_4,
+    POSTGRES_SCHEMA_5,
+};
 use crate::backend::postgresql::session::connection::{Connector, Dial};
 use crate::upgrade::{
     run as run_chain, Format, FormatEvidence, FormatStatus, UpgradeError, UpgradeOutcome,
@@ -78,7 +81,7 @@ fn read(client: &mut postgres::Client, schema: &str) -> Result<Check, UpgradeErr
 fn format_of(version: i64) -> Format {
     let status = match version {
         POSTGRESQL_LATEST => FormatStatus::Current,
-        3..=7 => FormatStatus::Outdated,
+        FLOOR..POSTGRESQL_LATEST => FormatStatus::Outdated,
         v if v > POSTGRESQL_LATEST => FormatStatus::Newer,
         _ => FormatStatus::Unsupported,
     };
@@ -118,12 +121,6 @@ pub(crate) fn evidence(url: &str, schema: &str) -> Result<FormatEvidence, Upgrad
         };
     }
     let variant = match checked.meta_version {
-        3 => [true, false]
-            .iter()
-            .any(|&a| checked.source_sha256 == frozen::sha256_hex(&frozen::source_v3(a)))
-            .then(|| frozen::VARIANT.to_owned()),
-        4 => step::variant_4(&checked).map(|(variant, ..)| variant.to_owned()),
-        5 => step::variant_5(&checked).map(|(variant, ..)| variant.to_owned()),
         6 => step::variant_6(&checked).map(|(variant, ..)| variant.to_owned()),
         7 => step::variant_7(&checked).map(|(variant, ..)| variant.to_owned()),
         _ => None,
@@ -140,9 +137,7 @@ pub(crate) fn evidence(url: &str, schema: &str) -> Result<FormatEvidence, Upgrad
 fn refusal(checked: &Check) -> Option<UpgradeError> {
     let version = checked.meta_version;
     let text = match version {
-        3 | 4 | 5 | 6 | 7 | POSTGRESQL_LATEST if checked.policy_version == Some(version) => {
-            return None
-        }
+        FLOOR..=POSTGRESQL_LATEST if checked.policy_version == Some(version) => return None,
         _ if checked.policy_version != Some(version) => format!(
             "the Store's version cells disagree (history_meta {version}, store_policy {:?})",
             checked.policy_version
@@ -151,7 +146,10 @@ fn refusal(checked: &Check) -> Option<UpgradeError> {
             "PostgreSQL Store schema version {v} is {NEWER}, which writes \
              schema version {POSTGRESQL_LATEST}"
         ),
-        2 => crate::backend::error::POSTGRES_SCHEMA_2.to_owned(),
+        5 => POSTGRES_SCHEMA_5.to_owned(),
+        4 => POSTGRES_SCHEMA_4.to_owned(),
+        3 => POSTGRES_SCHEMA_3.to_owned(),
+        2 => POSTGRES_SCHEMA_2.to_owned(),
         1 => "PostgreSQL Store schema version 1: this build has no upgrade for it".to_owned(),
         v => format!("PostgreSQL Store schema version {v} is not a format this build recognizes"),
     };
@@ -339,9 +337,6 @@ fn message(schema: &str, key: i64, context: &Context) -> Result<String, UpgradeE
     let from = check.meta_version;
     let latest = POSTGRESQL_LATEST;
     let before_columns = literal(&match from {
-        3 => frozen::columns_v3(acquisition),
-        4 => frozen::columns_v4_of(acquisition, context.upgraded),
-        5 => frozen::columns_v5(acquisition, context.upgraded),
         6 => frozen::columns_v6(acquisition, context.upgraded),
         _ => frozen::columns_v7(acquisition, context.upgraded),
     })?;
@@ -454,12 +449,4 @@ fn server_words(e: &postgres::Error) -> String {
     }
 }
 
-fn unhex(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 {
-        return None;
-    }
-    (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok())
-        .collect()
-}
+use layerfs_content::object::hex::unhex;

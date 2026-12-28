@@ -288,9 +288,6 @@ impl<'r> Spill<'r> {
 pub(super) struct Shared<'s, 'r>(&'s Spill<'r>);
 
 impl IndexedEditBacking for Shared<'_, '_> {
-    fn contains(&mut self, key: EditRecordKey) -> ContentResult<bool> {
-        self.0.records.borrow_mut().contains(key)
-    }
     fn get(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
         self.0.records.borrow_mut().get(key)
     }
@@ -299,13 +296,6 @@ impl IndexedEditBacking for Shared<'_, '_> {
     }
     fn apply(&mut self, changes: Vec<EditRecordChange>) -> ContentResult<EditRecordApply> {
         self.0.records.borrow_mut().apply(changes)
-    }
-    fn first_keys(
-        &mut self,
-        kind: u32,
-        excluded: Option<[u8; 32]>,
-    ) -> ContentResult<Vec<[u8; 32]>> {
-        self.0.records.borrow_mut().first_keys(kind, excluded)
     }
     fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {
         self.0.records.borrow_mut().keys_after(kind, after)
@@ -317,9 +307,6 @@ impl IndexedEditBacking for Shared<'_, '_> {
 pub(crate) struct Resident(BTreeMap<EditRecordKey, Vec<u8>>);
 
 impl IndexedEditBacking for Resident {
-    fn contains(&mut self, key: EditRecordKey) -> ContentResult<bool> {
-        Ok(self.0.contains_key(&key))
-    }
     fn get(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
         Ok(self.0.get(&key).cloned())
     }
@@ -345,17 +332,6 @@ impl IndexedEditBacking for Resident {
             };
         }
         Ok(EditRecordApply::Applied)
-    }
-    fn first_keys(
-        &mut self,
-        kind: u32,
-        excluded: Option<[u8; 32]>,
-    ) -> ContentResult<Vec<[u8; 32]>> {
-        Ok(self
-            .window(kind, None)
-            .filter(|key| Some(*key) != excluded)
-            .take(64)
-            .collect())
     }
     fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {
         Ok(self.window(kind, after).take(64).collect())

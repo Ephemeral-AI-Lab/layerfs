@@ -11,11 +11,11 @@ before you report it.
 
    | The author says | but the diff | so it is |
    | --- | --- | --- |
-   | `{refactor}` or `{perf}` | changes a result, a refusal or a message | also `{correctness}`, `{feat}` or `{change}`: split it. If it cannot be split, it has the type that comes first in the [list](../contribute-to-layerfs/SKILL.md#pick-the-type), and brings what both ask |
-   | `{correctness}` | adds an option, a call or a new behaviour | `{feat}`: it needs approval first |
-   | `{correctness}` | gives the same results, only faster or with less memory | `{perf}`: it needs a script and a gain. Memory that grew without a limit stays `{correctness}` |
-   | any other type | makes something work differently that worked as the docs say, and nothing was wrong | `{change}`: it needs the owner's approval first |
-   | `{docs}` or `{setting}` | changes shipped code | the type of that code |
+   | `refactor` or `perf` | changes a result, a refusal or a message | also `fix`, `feat` or `change`: split it. If it cannot be split, it has the type that comes first in the [list](../contribute-to-layerfs/SKILL.md#pick-the-type), and brings what both ask |
+   | `fix` | adds an option, a call or a new behaviour | `feat`: it needs approval first |
+   | `fix` | gives the same results, only faster or with less memory | `perf`: it needs a script and a gain. Memory that grew without a limit stays `fix` |
+   | any other type | makes something work differently that worked as the docs say, and nothing was wrong | `change`: it needs the owner's approval first |
+   | `docs` or `setting` | changes shipped code | the type of that code |
 
 2. **Check for a public change,** at any type. Compare the
    [command table](tests.md#by-what-the-change-touches) before and after, and
@@ -43,8 +43,8 @@ before you report it.
       v
  S1, S2 or S3, by this change ----> holds the change
  S1 or S2, only suspected ---------> holds it until someone has tried it
- S1, S2 or S3, already on main ----> does not hold it, but the merge
-                                    waits until it has its own issue
+ S1, S2 or S3, already on main ----> does not hold it: open its own issue
+                                    and go on
 a security finding ----------------> never in public: see below
  S4 -------------------------------> the author decides
 ```
@@ -94,9 +94,9 @@ for a finding too:
 
 | | This change | Already on `main` |
 | --- | --- | --- |
-| **S1** | fixed, with a test. No exception | its own issue at once, and tell the owner. A secret or a scope: [privately](#a-security-finding) |
-| **S2** | fixed, with a test; only the owner may accept it open | its own issue before the merge |
-| **S3** | fixed; or a maintainer accepts an issue for it | its own issue before the merge |
+| **S1** | fixed, with a test. No exception | its own issue at once, and tell the owner; the merge goes on. A secret or a scope: [privately](#a-security-finding) |
+| **S2** | fixed, with a test; only the owner may accept it open | its own issue; the merge goes on |
+| **S3** | fixed; or a maintainer accepts an issue for it | its own issue; the merge goes on |
 | **S4** | the author decides, in one line | nothing |
 
 ### A security finding
@@ -131,7 +131,9 @@ one open:
   test;
 - a check or a test that was removed, loosened or skipped, with nothing in
   its place;
-- a test that fails now and then: one failure in 20 runs is a failure;
+- a test this change adds or changes that fails now and then: one failure in
+  20 runs is a failure. It gets one fix, then it is deleted. An older test that
+  also fails on `main` [holds nothing](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/develop/test-speed.md#what-holds-a-merge);
 - a [test you must run](tests.md) that nobody ran;
 - a cost the author did not name, or a buffer, cache or queue without a
   limit;

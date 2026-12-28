@@ -13,8 +13,7 @@
 //! The PostgreSQL test below proves the pinned keys answer: it creates a
 //! Store, commits and publishes, then reads it back through every
 //! one-statement catalog read: `branch_any`, `branch_named`, `path_removals`,
-//! `published_layer`,
-//! `node_history_serial`, `layer` (layer.get), `layer_history` (layer.list),
+//! `published_layer`, `node_history_serial`, `layer` (layer.get),
 //! `branch_snapshot`/`branch_snapshot_named` (the saved heads),
 //! `commit_history` (a historical read), the project lookup and `statistics`.
 //! It reports NOT_RUN without `LAYERFS_TEST_POSTGRES_URL`.
@@ -23,8 +22,8 @@
 use crate::support;
 
 use layerfs_history::{
-    CommitHistoryRequest, ContextTarget, HistoryCatalog, HistoryName, LayerHistoryRequest,
-    NamedSnapshot, NodeId, NodeRecord, ReadContext,
+    CommitHistoryRequest, ContextTarget, HistoryCatalog, HistoryName, NamedSnapshot, NodeId,
+    NodeRecord, PathRemovalRequest, ReadContext,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -607,12 +606,14 @@ fn postgresql_one_statement_reads_answer() {
             .expect("no markers yet"),
         Some((serial, Vec::new()))
     );
-    history
-        .mark_path_removed(stack, b"b/gone", serial, 7)
-        .expect("a marker");
-    history
-        .mark_path_removed(stack, b"a", serial, 8)
-        .expect("a second marker");
+    for (path, removed_ms) in [(b"b/gone".as_slice(), 7), (b"a", 8)] {
+        let request = PathRemovalRequest {
+            stack,
+            path: path.to_vec(),
+            removed_ms,
+        };
+        support::hide_path(history, &request).expect("a marker");
+    }
     let (found, markers) = history
         .node_path_removals(stack, NodeId::Commit(record.id))
         .expect("the markers")
@@ -658,15 +659,6 @@ fn postgresql_one_statement_reads_answer() {
             .source_branch,
         Some(branch)
     );
-    let list = history
-        .layer_history(&LayerHistoryRequest {
-            stack,
-            start: None,
-            cursor: None,
-            limit: 8,
-        })
-        .expect("layer.list");
-    assert!(list.records.iter().any(|found| found.id == layer.id));
 
     // The saved heads: branch.get and the by-name lookup.
     let snapshot = history

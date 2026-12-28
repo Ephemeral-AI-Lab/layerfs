@@ -19,8 +19,8 @@ use crate::admin::route::executor::{self, Executor};
 use layerfs_home::disk::paths;
 use layerfs_home::reply::outcome::shell_word;
 use layerfs_persistence::upgrade::{
-    postgresql_format, sqlite_format, Format, FormatStatus, UpgradeError, POSTGRESQL_LATEST,
-    SQLITE_LATEST,
+    postgresql_format, sqlite_format, Format, FormatStatus, UpgradeError, POSTGRESQL_BEFORE_2_0,
+    POSTGRESQL_LATEST, SQLITE_LATEST,
 };
 use layerfs_protocol::sdk::SdkValue;
 use std::path::Path;
@@ -29,15 +29,22 @@ use std::path::Path;
 pub const UNKNOWN: &str = "unknown";
 
 /// The section of `format` of Store `store`, with its fix: `layerfs store
-/// upgrade <store>` when outdated, `store remove` (sqlite) or `store
-/// disconnect` (PostgreSQL) when unsupported, none when current or newer.
+/// upgrade <store>` when outdated, `store disconnect` (which keeps the data)
+/// for an unsupported PostgreSQL Store, else none. An unsupported sqlite
+/// Store has none, as `store remove` would delete a file another LayerFS
+/// version can still read (#1706), and neither has a Store written before
+/// LayerFS 2.0.0, which an earlier release upgrades (#1704).
 pub fn section(format: &Format, store: &str, postgresql: bool) -> SdkValue {
     let fix = |call: &str| SdkValue::text(format!("layerfs store {call} {}", shell_word(store)));
+    let before_2_0 = |version| POSTGRESQL_BEFORE_2_0.contains(&version);
     let fix = match (format.status, postgresql) {
         (FormatStatus::Outdated, _) => fix("upgrade"),
-        (FormatStatus::Unsupported, true) => fix("disconnect"),
-        (FormatStatus::Unsupported, false) => fix("remove"),
-        (FormatStatus::Current | FormatStatus::Newer, _) => SdkValue::Null,
+        (FormatStatus::Unsupported, true) if !format.version.is_some_and(before_2_0) => {
+            fix("disconnect")
+        }
+        (FormatStatus::Unsupported | FormatStatus::Current | FormatStatus::Newer, _) => {
+            SdkValue::Null
+        }
     };
     SdkValue::map([
         (
