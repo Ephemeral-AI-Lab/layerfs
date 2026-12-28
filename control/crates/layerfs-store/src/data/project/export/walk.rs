@@ -62,6 +62,9 @@ pub(super) struct PinnedSnapshot {
     comparison: Option<Comparison>,
     /// The exported entry: the root, or the one `path` names.
     start: Start,
+    /// Single-file export opens the file for the progress total. Move that
+    /// same authenticated view into the stream before writing its metadata.
+    file: Option<FileView>,
 }
 
 /// The entry an export starts from.
@@ -172,17 +175,16 @@ pub(super) fn pin_snapshot(
         }
         _ => None,
     };
+    let mut file = None;
     let total = match value.kind {
         _ if prefix.is_empty() => Some(logical),
         InodeKind::Directory => None,
         InodeKind::Symlink => Some(0),
         InodeKind::RegularFile => {
-            let canonical = objects
-                .read_canonical(value.content_root)
-                .map_err(lookup::content)?;
-            let view =
-                FileView::from_canonical(value.content_root, canonical).map_err(lookup::content)?;
-            Some(view.logical_len())
+            let view = open_file(objects, &value)?;
+            let len = view.logical_len();
+            file = Some(view);
+            Some(len)
         }
     };
     Ok(PinnedSnapshot {
@@ -194,6 +196,7 @@ pub(super) fn pin_snapshot(
         tree,
         visibility,
         comparison,
+        file,
         start: Start {
             prefix,
             value,
@@ -339,11 +342,12 @@ impl Comparison {
 /// Walks the pinned snapshot depth-first through `Cached` + `Memo`, encoding
 /// `tree::Record`s into bounded parts and passing each part to `on_part`.
 pub(super) fn stream_snapshot(
-    pinned: &PinnedSnapshot,
+    pinned: &mut PinnedSnapshot,
     on_part: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<Counts> {
     let cached = Cached::new(&pinned.reader)?;
     let memo = Memo::new(&cached);
+    let file = pinned.file.take();
     let start = &pinned.start;
     let mut part = Vec::with_capacity(PART_LIMIT.min(256 << 10));
     let mut counts = Counts::default();
@@ -353,6 +357,7 @@ pub(super) fn stream_snapshot(
             rel: name,
             value: &start.value,
             prior: start.prior,
+            file,
         };
         emit_leaf(
             pinned,
@@ -366,16 +371,6 @@ pub(super) fn stream_snapshot(
         flush_part(&mut part, on_part)?;
         return Ok(counts);
     }
-    // hidden-path checks see each entry's path from the root
-    let from_root = |rel: &[u8]| -> Vec<u8> {
-        if start.prefix.is_empty() {
-            return rel.to_vec();
-        }
-        let mut full = start.prefix.clone();
-        full.push(b'/');
-        full.extend_from_slice(rel);
-        full
-    };
     let mut stack = vec![DirFrame {
         rel: Vec::new(),
         value: start.value,
@@ -434,22 +429,32 @@ pub(super) fn stream_snapshot(
             continue;
         };
         let value = value.ok_or_else(|| lookup::failed("missing bound inode"))?;
-        let mut rel = frame.rel.clone();
+        let mut rel = Vec::with_capacity(frame.rel.len() + 1 + name.as_bytes().len());
+        rel.extend_from_slice(&frame.rel);
         if !rel.is_empty() {
             rel.push(b'/');
         }
         rel.extend_from_slice(name.as_bytes());
         // A hidden entry is omitted; a hidden directory's subtree with it, as
         // the read surface omits it and the marker hides everything below it.
-        let full = from_root(&rel);
-        if pinned.visibility.hidden_relative(&full).is_some() {
+        let mut prefixed;
+        let full = if start.prefix.is_empty() {
+            rel.as_slice()
+        } else {
+            prefixed = Vec::with_capacity(start.prefix.len() + 1 + rel.len());
+            prefixed.extend_from_slice(&start.prefix);
+            prefixed.push(b'/');
+            prefixed.extend_from_slice(&rel);
+            prefixed.as_slice()
+        };
+        if pinned.visibility.hidden_relative(full).is_some() {
             continue;
         }
         let prior = prior.filter(|_| {
             pinned
                 .comparison
                 .as_ref()
-                .is_some_and(|comparison| comparison.visibility.hidden_relative(&full).is_none())
+                .is_some_and(|comparison| comparison.visibility.hidden_relative(full).is_none())
         });
         if value.kind == InodeKind::Directory {
             counts.directories += 1;
@@ -468,6 +473,7 @@ pub(super) fn stream_snapshot(
             rel: &rel,
             value: &value,
             prior,
+            file: None,
         };
         emit_leaf(
             pinned,
@@ -488,6 +494,7 @@ struct Leaf<'a> {
     rel: &'a [u8],
     value: &'a InodeValue,
     prior: Option<InodeValue>,
+    file: Option<FileView>,
 }
 
 /// Writes one file or symlink and its metadata, and counts it.
@@ -500,7 +507,12 @@ fn emit_leaf(
     part: &mut Vec<u8>,
     on_part: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
-    let Leaf { rel, value, prior } = leaf;
+    let Leaf {
+        rel,
+        value,
+        prior,
+        file,
+    } = leaf;
     match value.kind {
         InodeKind::Directory => return Err(lookup::failed("a folder is not a leaf")),
         InodeKind::Symlink => {
@@ -520,7 +532,11 @@ fn emit_leaf(
         }
         InodeKind::RegularFile => {
             counts.files += 1;
-            counts.bytes += emit_file(cached, rel, value, part, on_part)?;
+            let view = match file {
+                Some(view) => view,
+                None => open_file(cached, value)?,
+            };
+            counts.bytes += emit_file(cached, rel, view, part, on_part)?;
         }
     }
     emit_entry_meta(pinned, memo, rel, value, prior, part, on_part)
@@ -576,17 +592,20 @@ fn emit_meta(
     )
 }
 
-fn emit_file(
-    reader: &dyn AuthenticatedObjects,
-    rel: &[u8],
-    value: &InodeValue,
-    part: &mut Vec<u8>,
-    on_part: &mut dyn FnMut(&[u8]) -> Result<()>,
-) -> Result<u64> {
+fn open_file(reader: &dyn AuthenticatedObjects, value: &InodeValue) -> Result<FileView> {
     let canonical = reader
         .read_canonical(value.content_root)
         .map_err(lookup::content)?;
-    let view = FileView::from_canonical(value.content_root, canonical).map_err(lookup::content)?;
+    FileView::from_canonical(value.content_root, canonical).map_err(lookup::content)
+}
+
+fn emit_file(
+    reader: &dyn AuthenticatedObjects,
+    rel: &[u8],
+    view: FileView,
+    part: &mut Vec<u8>,
+    on_part: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<u64> {
     let len = view.logical_len();
     if len == 0 {
         push_record(

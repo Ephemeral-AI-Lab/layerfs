@@ -181,13 +181,13 @@ fn export_in_process(
         return Err(stopped(Some("prepare"), false, None));
     }
     crate::admin::open::service::with_service(open_args, |service| {
-        let pinned = pin_snapshot(service, project, pin.branch, pin.at, pin.path, pin.build)?;
+        let mut pinned = pin_snapshot(service, project, pin.branch, pin.at, pin.path, pin.build)?;
         if context.stopped() {
             return Err(stopped(Some("prepare"), false, None));
         }
         let entry = pinned.entry().map(<[u8]>::to_vec);
         let mut writer = LocalWriter::start(context, owner, dest, pinned.total, entry)?;
-        let counts = stream_snapshot(&pinned, &mut |part| {
+        let counts = stream_snapshot(&mut pinned, &mut |part| {
             if context.stopped() {
                 return Err(stopped(Some("export"), false, None));
             }
@@ -318,7 +318,7 @@ pub fn in_worker(
             .as_ref()
             .map(|(against, time)| (against.as_str(), *time));
         let at = request.at.as_deref();
-        let pinned = pin_snapshot(service, project, branch, at, path.as_deref(), build)?;
+        let mut pinned = pin_snapshot(service, project, branch, at, path.as_deref(), build)?;
         let total = pinned.total.map_or(SdkValue::Null, |total| {
             SdkValue::Int(i64::try_from(total).unwrap_or(i64::MAX))
         });
@@ -329,7 +329,7 @@ pub fn in_worker(
                 .map(|name| ("entry", SdkValue::Bytes(name.to_vec()))),
         );
         events(map_of(prepare))?;
-        let counts = stream_snapshot(&pinned, &mut |part| {
+        let counts = stream_snapshot(&mut pinned, &mut |part| {
             events(SdkValue::map([("part", SdkValue::Bytes(part.to_vec()))]))
         })?;
         let mut answer = vec![

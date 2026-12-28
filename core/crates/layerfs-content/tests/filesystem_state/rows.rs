@@ -110,6 +110,23 @@ fn spool(
     (path, spool)
 }
 
+#[test]
+fn fresh_positions_and_cursors_are_independent_in_the_spool() {
+    let (_path, rows) = spool("positions", &[], &[], &[2, 5, 9]);
+    let mut left = rows.new_inodes().unwrap();
+    let mut right = rows.new_inodes().unwrap();
+    for key in 1..=10 {
+        let expected = [2, 5, 9].binary_search(&key).ok();
+        assert_eq!(rows.new_position(key).unwrap(), expected);
+        if expected.is_some() {
+            assert_eq!(left.next_row().unwrap(), Some(key));
+        }
+    }
+    assert_eq!(left.next_row().unwrap(), None);
+    assert_eq!(right.next_row().unwrap(), Some(2));
+    assert_eq!(left.next_row().unwrap(), None);
+}
+
 /// Applies one prepared update and returns the root it published.
 fn apply(
     store: &mut TreeStore,

@@ -156,3 +156,29 @@ fn patterns_must_be_globs_and_do_not_combine_with_a_numbered_page() {
     assert_eq!(refusal.code, "InvalidInput", "{refusal:?}");
     fixture.cleanup();
 }
+
+#[test]
+fn anchored_glob_resumes_inside_a_nested_folder_before_its_sibling() {
+    let fixture = Fixture::new("anchored-glob-resume", |source| {
+        for dir in ["a/b/c", "a/b/copy", "a/bb"] {
+            std::fs::create_dir_all(source.join(dir)).unwrap();
+            for name in ["one.md", "two.md"] {
+                std::fs::write(source.join(dir).join(name), b"text").unwrap();
+            }
+        }
+        11
+    });
+    fixture.fork("work");
+    let page = glob(
+        &fixture,
+        vec![
+            ("pattern", t("a/b/**/*.md")),
+            ("afterPath", t("/a/b/c/one.md")),
+        ],
+    );
+    assert_eq!(
+        paths(&page),
+        ["/a/b/c/two.md", "/a/b/copy/one.md", "/a/b/copy/two.md"]
+    );
+    fixture.cleanup();
+}

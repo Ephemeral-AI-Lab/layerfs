@@ -5,9 +5,9 @@ use crate::error::{ContentError, ContentResult};
 use crate::filesystem::name::path::PathName;
 use crate::filesystem::root::{FilesystemRoot, FilesystemRootId};
 use crate::filesystem::tree::directory::read::{
-    list_after, lookup_directories, visit_after, DirectoryReadWork,
+    lookup_directories, visit_after, DirectoryReadWork,
 };
-use crate::filesystem::tree::inode::read::{lookup_many, InodeReadWork, InodeTable};
+use crate::filesystem::tree::inode::read::{lookup_many, visit_many, InodeReadWork, InodeTable};
 use crate::filesystem::tree::pages::DirectoryRoot;
 use crate::object::inode_leaf::{InodeKind, InodeValue};
 use crate::object::{AuthenticatedObjects, ObjectId};
@@ -65,7 +65,16 @@ impl TreeTable {
         reader: &dyn AuthenticatedObjects,
         serial: u64,
     ) -> ContentResult<Option<InodeValue>> {
-        Ok(self.values(reader, &[serial])?.pop().flatten())
+        let mut found = None;
+        visit_many(
+            reader,
+            self.table,
+            &[serial],
+            1,
+            &mut InodeReadWork::default(),
+            |_, value| found = Some(*value),
+        )?;
+        Ok(found)
     }
 
     /// The binding of one name in one directory serial of this tree.
@@ -134,27 +143,70 @@ pub fn list_directory(
     directory: ObjectId,
     mut each: impl FnMut(&PathName, u64) -> ContentResult<bool>,
 ) -> ContentResult<()> {
-    let mut after: Option<PathName> = None;
-    let mut work = DirectoryReadWork::default();
-    loop {
-        let page = list_after(
-            reader,
-            DirectoryRoot(directory),
-            after.as_ref(),
-            LISTING_WINDOW,
-            LISTING_WINDOW * 300,
-            &mut work,
-        )?;
-        for (name, serial) in &page.entries {
-            if !each(name, *serial)? {
-                return Ok(());
+    list_windows(reader, directory, &mut |rows| {
+        let (last, value) = rows.pop().expect("nonempty listing window");
+        for (key, serial) in rows.drain(..) {
+            if !each(&key, serial)? {
+                return Ok(None);
             }
         }
-        match page.continuation {
-            Some(next) => after = Some(next),
-            None => return Ok(()),
+        Ok(each(&last, value)?.then_some(last))
+    })
+}
+
+// Consume the names as they are visited. Only the continuation survives.
+type ListingWindow<'a> =
+    dyn FnMut(&mut Vec<(PathName, u64)>) -> ContentResult<Option<PathName>> + 'a;
+
+// Share the traversal across callers. Dispatch once per window, after
+// probing the next row, as paged listing does before returning a page.
+fn list_windows(
+    reader: &dyn AuthenticatedObjects,
+    directory: ObjectId,
+    send: &mut ListingWindow<'_>,
+) -> ContentResult<()> {
+    let mut window: Vec<(PathName, u64)> = Vec::new();
+    let mut resume: Option<PathName> = None;
+    loop {
+        let start = resume.take();
+        let mut overlap = false;
+        let mut after = None;
+        visit_after(
+            reader,
+            DirectoryRoot(directory),
+            start.as_ref().map(PathName::as_bytes),
+            &mut DirectoryReadWork::default(),
+            |name, serial, first| {
+                // Leaves are sorted internally. Only a cross-leaf overlap
+                // can make a fresh seek differ from continuing the scan.
+                if first && window.last().is_some_and(|(key, _)| name <= key) {
+                    overlap = true;
+                }
+                if overlap && after.as_ref().is_some_and(|key| name <= key) {
+                    return Ok(true);
+                }
+                if window.len() == LISTING_WINDOW {
+                    after = send(&mut window)?;
+                    if after.is_none() {
+                        return Ok(false);
+                    }
+                    if overlap {
+                        resume = after.take();
+                        return Ok(false);
+                    }
+                }
+                window.push((name.clone(), serial));
+                Ok(true)
+            },
+        )?;
+        if resume.is_none() {
+            break;
         }
     }
+    if !window.is_empty() {
+        send(&mut window)?;
+    }
+    Ok(())
 }
 
 /// Joins a parent path and one name; the root is "/".
@@ -216,7 +268,7 @@ pub fn locate(
             DirectoryRoot(value.content_root),
             None,
             &mut DirectoryReadWork::default(),
-            |name, serial| {
+            |name, serial, _| {
                 if wanted.contains(&serial) {
                     found.entry(serial).or_insert_with(|| join(&path, name));
                     if found.len() == wanted.len() {

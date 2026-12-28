@@ -41,6 +41,24 @@ fn tree(source: &std::path::Path) -> usize {
     6 + 8 + 9 + 1 + 1 + 3
 }
 
+#[test]
+fn strict_resume_validates_file_scope_before_skipping_the_file() {
+    use layerfs_store_service::filesystem::tree::walk::Walker;
+    let fixture = Fixture::new("resume-file-scope", tree);
+    {
+        let store = &fixture.service.store;
+        let stack = lookup::project(store, "installed").unwrap();
+        let reader = root::reader(store, &stack);
+        let snap = root::resolve(store, &stack, &reader, "main").unwrap();
+        assert!(Walker::after(&reader, &snap, "/z", Some("/a")).is_err());
+        let mut file = Walker::after(&reader, &snap, "/z", Some("/z")).unwrap();
+        assert!(file.next().unwrap().is_none());
+        let mut nested = Walker::after(&reader, &snap, "/", Some("/a/sub/g1")).unwrap();
+        assert_eq!(nested.next().unwrap().unwrap().0, "/a/sub/g2");
+    }
+    fixture.cleanup();
+}
+
 fn head(reply: &SdkValue) -> String {
     reply.get_text("head").unwrap().to_owned()
 }

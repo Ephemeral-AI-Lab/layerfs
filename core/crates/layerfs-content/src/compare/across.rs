@@ -37,11 +37,10 @@ use crate::error::{ContentError, ContentResult};
 use crate::filesystem::limits::{MAXIMUM_PAGE_BYTES, MAXIMUM_TREE_LEVEL};
 use crate::filesystem::name::path::PathName;
 use crate::filesystem::root::{FilesystemRoot, FilesystemRootId};
-use crate::filesystem::tree::directory::read::DirectoryReadWork;
+use crate::filesystem::tree::directory::read::{Binding, BindingStep, DirectoryReadWork};
 use crate::filesystem::tree::entries::{EntryFacts, TreeTable};
 use crate::filesystem::tree::inode::read::{lookup_tables, InodeReadWork, InodeTable};
 use crate::filesystem::tree::pages::decoded::{self, Role};
-use crate::filesystem::tree::pages::format::{CompactDirectory, Format, Wire};
 use crate::filesystem::tree::pages::DirectoryRoot;
 use crate::object::inode_leaf::{InodeKind, InodeValue};
 use crate::object::{AuthenticatedObjects, ObjectId};
@@ -493,18 +492,6 @@ fn open_roots(
         .collect()
 }
 
-/// One name's descent in one directory tree.
-struct Descent<'n> {
-    page: ObjectId,
-    root: bool,
-    /// The level and largest name the parent recorded for this page.
-    expected: Option<(u8, PathName)>,
-    /// The largest name left of this page, which every row must exceed.
-    minimum: Option<PathName>,
-    name: &'n PathName,
-    index: usize,
-}
-
 /// Looks up `name` in each `(directory root, name)`, all directory trees
 /// descending together: one demand per page level (of at most [`DEMAND`]
 /// distinct pages), each page checked where it was found exactly as the
@@ -514,110 +501,76 @@ fn lookup_directories(
     keys: &[(ObjectId, &PathName)],
     work: &mut DirectoryReadWork,
 ) -> ContentResult<Vec<Option<u64>>> {
+    // Completed entries no longer need a key index. Distinguish a leaf
+    // miss from a branch miss for the names_resolved counter.
+    const LEAF: usize = usize::MAX;
+    const PAST_END: usize = usize::MAX - 1;
     let mut answers = vec![None; keys.len()];
     let mut level = keys
         .iter()
         .enumerate()
-        .map(|(index, (root, name))| Descent {
-            page: *root,
-            root: true,
-            expected: None,
-            minimum: None,
-            name,
-            index,
-        })
+        .map(|(index, (root, _))| (index, Binding::new(*root)))
         .collect::<Vec<_>>();
     let mut depth = 0_u8;
     while !level.is_empty() {
         if depth > MAXIMUM_TREE_LEVEL {
             return Err(ContentError::MappingDepthExceeded);
         }
-        let mut seen = HashSet::new();
-        let ids = level
-            .iter()
-            .map(|descent| descent.page)
-            .filter(|id| seen.insert(*id))
-            .collect::<Vec<_>>();
-        let mut pages = HashMap::with_capacity(ids.len());
-        for wave in ids.chunks(DEMAND) {
+        // Keep first-seen page order. One slot per distinct page replaces
+        // the old seen set plus the map holding all decoded waves.
+        let mut slots = HashMap::new();
+        let mut ids = Vec::new();
+        let mut heads = Vec::new();
+        let mut links = Vec::with_capacity(level.len());
+        for (at, (_, cursor)) in level.iter().enumerate() {
+            let slot = *slots.entry(cursor.id).or_insert_with(|| {
+                ids.push(cursor.id);
+                heads.push(usize::MAX);
+                ids.len() - 1
+            });
+            links.push(std::mem::replace(&mut heads[slot], at));
+        }
+        drop(slots);
+        let mut failure = None;
+        for (wave, starts) in ids.chunks(DEMAND).zip(heads.chunks(DEMAND)) {
             let read = decoded::pages(reader, wave, Role::Directory)?;
             work.read_waves = work.read_waves.saturating_add(1);
-            pages.extend(wave.iter().copied().zip(read));
-        }
-        let mut next = Vec::new();
-        for descent in level {
-            work.pages_read = work.pages_read.saturating_add(1);
-            let decoded = pages
-                .get(&descent.page)
-                .ok_or(ContentError::MissingObject)?;
-            let wire = decoded.directory_wire()?;
-            checked(wire, &descent)?;
-            if wire.level == 0 {
-                work.names_resolved = work.names_resolved.saturating_add(1);
-                answers[descent.index] =
-                    match wire.entries.iter().find(|entry| entry.key == *descent.name) {
-                        Some(entry) => Some(
-                            entry
-                                .value
-                                .ok_or(ContentError::InvalidRecord("directory leaf value"))?,
-                        ),
-                        None => None,
-                    };
-                continue;
+            for (&start, decoded) in starts.iter().zip(read) {
+                let mut at = start;
+                while at != usize::MAX {
+                    let (index, cursor) = &mut level[at];
+                    match cursor.step(&decoded, keys[*index].1) {
+                        Ok(BindingStep::Leaf(answer)) => {
+                            answers[*index] = answer;
+                            *index = LEAF;
+                        }
+                        Ok(BindingStep::PastEnd) => *index = PAST_END,
+                        Ok(BindingStep::Child) => {}
+                        Err(error) => {
+                            if failure.as_ref().is_none_or(|(first, _)| at < *first) {
+                                failure = Some((at, error));
+                            }
+                        }
+                    }
+                    at = links[at];
+                }
             }
-            let position = wire
-                .entries
-                .partition_point(|entry| entry.key < *descent.name);
-            let Some(entry) = wire.entries.get(position) else {
-                continue;
-            };
-            let minimum = position
-                .checked_sub(1)
-                .map(|previous| wire.entries[previous].key.clone())
-                .or(descent.minimum);
-            next.push(Descent {
-                page: entry
-                    .child
-                    .ok_or(ContentError::InvalidRecord("directory child"))?,
-                root: false,
-                expected: Some((
-                    wire.level
-                        .checked_sub(1)
-                        .ok_or(ContentError::MappingDepthExceeded)?,
-                    entry.key.clone(),
-                )),
-                minimum,
-                name: descent.name,
-                index: descent.index,
-            });
         }
-        level = next;
+        // Decode errors take priority, then the first bad edge in demand order.
+        let visited = failure.as_ref().map_or(level.len(), |(at, _)| at + 1);
+        work.pages_read = work.pages_read.saturating_add(visited as u64);
+        let mut ordinal = 0;
+        level.retain(|(index, _)| {
+            if ordinal < visited && *index == LEAF {
+                work.names_resolved = work.names_resolved.saturating_add(1);
+            }
+            ordinal += 1;
+            *index < keys.len()
+        });
+        if let Some((_, error)) = failure {
+            return Err(error);
+        }
         depth = depth.saturating_add(1);
     }
     Ok(answers)
-}
-
-/// The point directory lookup's checks on one page where it was found: the
-/// fill rule off the root, at least two rows in a branch, the level and
-/// largest name the parent recorded, and every row after the left boundary.
-fn checked(wire: &Wire<PathName, u64>, descent: &Descent<'_>) -> ContentResult<()> {
-    if (!descent.root
-        && !<CompactDirectory as Format>::filled(wire.size, wire.entries.len(), wire.level))
-        || (wire.level > 0 && wire.entries.len() < 2)
-    {
-        return Err(ContentError::NonCanonicalPagePartition);
-    }
-    if let Some((level, maximum)) = &descent.expected {
-        if wire.level != *level || wire.entries.last().map(|entry| &entry.key) != Some(maximum) {
-            return Err(ContentError::InvalidRecord("directory child summary"));
-        }
-    }
-    if descent.minimum.as_ref().is_some_and(|minimum| {
-        wire.entries
-            .first()
-            .is_some_and(|entry| &entry.key <= minimum)
-    }) {
-        return Err(ContentError::NonCanonicalOrdering);
-    }
-    Ok(())
 }

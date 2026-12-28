@@ -119,11 +119,8 @@ impl Planned<'_> {
                     }
                 }
             }
-            let Some(name) = self
-                .dirty
-                .iter_mut()
-                .flatten()
-                .filter_map(|dirty| dirty.peek().map(|(name, _)| *name))
+            let Some(name) = ahead::next_name(&mut self.dirty)
+                .into_iter()
                 .chain(self.next_changed.as_ref())
                 .min()
                 .cloned()
@@ -259,7 +256,9 @@ impl Plan {
         left: &TreeTable,
         right: &TreeTable,
     ) -> ContentResult<Option<Frontiers>> {
-        let mut changed: BTreeMap<u64, [Option<InodeValue>; 2]> = BTreeMap::new();
+        // Only the required binding counts survive this comparison. Zero
+        // denotes absence because a present inode always needs at least one.
+        let mut changed = BTreeMap::new();
         let mut large = false;
         let differed = inode_differences(
             reader,
@@ -271,7 +270,8 @@ impl Plan {
                     large = true;
                     return Err(ContentError::OutputRejected);
                 }
-                changed.insert(serial, [before.copied(), after.copied()]);
+                let counts = [before, after].map(|v| v.map_or(0, |v| v.namespace_ref_count.max(1)));
+                changed.insert(serial, counts);
                 Ok(())
             },
         );
@@ -282,8 +282,8 @@ impl Plan {
         // Each side's changed inodes and the names each must have there.
         let frontiers = [0, 1].map(|side| {
             (changed.iter())
-                .filter_map(|(serial, values)| {
-                    values[side].map(|v| (*serial, v.namespace_ref_count.max(1)))
+                .filter_map(|(serial, counts)| {
+                    (counts[side] != 0).then_some((*serial, counts[side]))
                 })
                 .collect()
         });
@@ -318,7 +318,7 @@ impl Plan {
             return Ok(None);
         };
         let changed = frontiers.iter().flatten().map(|(serial, _)| *serial);
-        let initial: Vec<u64> = changed.collect::<BTreeSet<_>>().into_iter().collect();
+        let initial = changed.collect::<BTreeSet<_>>();
         let mut plan = Self::default();
         let mut locator = Locator {
             reader,
@@ -327,7 +327,7 @@ impl Plan {
         };
         // #274 WS3C: prefetch recorded bindings for all changed serials at once
         // and climb parent frontiers level-by-level in batched hint queries.
-        locator.prefetch(&initial)?;
+        locator.prefetch(initial.into_iter())?;
         for ((side, tree), frontier) in [left, right].into_iter().enumerate().zip(frontiers) {
             let mut marked = HashSet::new();
             let dirty = &mut plan.dirty[side];
@@ -348,20 +348,18 @@ struct Locator<'r> {
 }
 
 impl Locator<'_> {
-    fn prefetch(&mut self, children: &[u64]) -> ContentResult<()> {
+    fn prefetch(&mut self, children: impl Iterator<Item = u64>) -> ContentResult<()> {
         let missing: Vec<u64> = children
-            .iter()
-            .copied()
             .filter(|c| !self.recorded.contains_key(c))
             .collect();
         if missing.is_empty() {
             return Ok(());
         }
-        let fetched = self.hints.bindings_of_many(&missing)?;
+        let mut fetched = self.hints.bindings_of_many(&missing)?;
         for child in missing {
             self.recorded
                 .entry(child)
-                .or_insert_with(|| fetched.get(&child).cloned().unwrap_or_default());
+                .or_insert_with(|| fetched.remove(&child).unwrap_or_default());
         }
         Ok(())
     }
@@ -378,19 +376,13 @@ impl Locator<'_> {
     ) -> ContentResult<bool> {
         let root = tree.root_serial();
         while !frontier.is_empty() {
-            let mut current = Vec::with_capacity(frontier.len());
-            for (child, need) in frontier.drain(..) {
-                if child != root && marked.insert(child) {
-                    current.push((child, need));
-                }
-            }
-            if current.is_empty() {
+            frontier.retain(|(child, _)| *child != root && marked.insert(*child));
+            if frontier.is_empty() {
                 break;
             }
-            let ids: Vec<u64> = current.iter().map(|(c, _)| *c).collect();
-            self.prefetch(&ids)?;
+            self.prefetch(frontier.iter().map(|(c, _)| *c))?;
             let mut next_frontier = Vec::new();
-            for (child, need) in current {
+            for (child, need) in frontier {
                 let bindings = self.recorded.get(&child).map(Vec::as_slice).unwrap_or(&[]);
                 let mut found = 0;
                 for (parent, name) in bindings {
@@ -502,10 +494,13 @@ impl<'a> ChangeWalk<'a> {
         let (Some(bounds), Some(plan), Some(names)) = (self.bounds, self.plan, self.window) else {
             return Ok(());
         };
-        let Some(next) = frame.folder().and_then(|folder| folder.next()) else {
+        let Children::Planned(planned) = &frame.children else {
             return Ok(());
         };
-        if self.foreseen.remove(&next) {
+        let Some(next) = ahead::next_name(&mut planned.dirty.clone()) else {
+            return Ok(());
+        };
+        if self.foreseen.remove(&(planned.serial, next.clone())) {
             return Ok(());
         }
         let folders = self.stack.iter().chain([frame]);

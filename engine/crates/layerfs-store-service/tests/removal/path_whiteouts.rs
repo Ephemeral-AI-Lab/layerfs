@@ -47,6 +47,33 @@ fn absent(fixture: &Fixture, branch: &str, path: &str) {
 }
 
 #[test]
+fn sorted_markers_cover_descendants_across_intervening_siblings() {
+    // Nine unrelated names come first, so both frontier resolution and
+    // suppression of z/b after z and z! use their binary search paths.
+    let fixture = Fixture::new("whiteout-prefix", |source| {
+        fs::create_dir(source.join("z")).unwrap();
+        for path in [
+            "z/b", "z!", "zb", "a", "b", "c", "d", "e", "f", "g", "h", "i",
+        ] {
+            fs::write(source.join(path), "x").unwrap();
+        }
+        13
+    });
+    fixture.fork("work");
+    for path in [
+        "/z/b", "/z!", "/z", "/a", "/b", "/c", "/d", "/e", "/f", "/g", "/h", "/i",
+    ] {
+        remove(&fixture, path);
+    }
+    fixture.apply("work", vec![write("/new", "new")]);
+    for path in ["/z", "/z!", "/z/b", "/i"] {
+        absent(&fixture, "work", path);
+    }
+    assert_eq!(visible(&fixture, "work", "/zb"), "x");
+    fixture.cleanup();
+}
+
+#[test]
 fn a_one_shot_commit_after_remove_stays_absent() {
     let fixture = Fixture::new("t55-commit", |source| {
         fs::write(source.join("a"), "a\n").unwrap();

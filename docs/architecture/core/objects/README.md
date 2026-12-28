@@ -138,6 +138,11 @@ Physical storage, which pools the values.
 | Not checked | Peer authority, saved closure, serial membership, reverse bindings, aliases, cycles, full descendant topology: the caller's job ([Filesystem trees: Validation](../filesystem-trees/validation.md)) | [`output.rs`](../../../../core/crates/layerfs-content/src/object/output.rs) |
 | Callers | Product constructors use `FinalizedObject::new` (checks the envelope, hashes once). `admit` runs in the [Store diagnostic](../../engine/store/diagnostics.md) scan; `validate_context` only in tests | [`check/store.rs`](../../../../engine/crates/layerfs-persistence/src/diagnostic/check/store.rs), [`context.rs`](../../../../core/crates/layerfs-content/tests/object/context.rs) |
 
+Stored directory and inode children share the level, upper key and
+sibling ordering checks in [children.rs](../../../../core/crates/layerfs-content/src/verify/children.rs).
+Each codec keeps its own fill rule, identity checks and subtree accounting.
+Attribute children follow their own verification path.
+
 ### Reading and writing objects
 
 ```text

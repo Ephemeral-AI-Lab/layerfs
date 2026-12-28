@@ -5,7 +5,7 @@
 //! for. Checked one at a time, every name goes down from the roots, and a few
 //! hundred of them ask for the same few dozen pages thousands of times. Here
 //! a level of the climb is one question of the hints, and its names go down
-//! the trees together ([`bound_by`]).
+//! the trees together ([`check`]).
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::changes::BindingHints;
@@ -58,7 +58,7 @@ pub(super) fn together(
                         side,
                         parent: *parent,
                         name: name.clone(),
-                        child: Some(*child),
+                        child: *child,
                     });
                 }
             }
@@ -66,7 +66,7 @@ pub(super) fn together(
         drop(recorded);
         let found = check(reader, trees, &names)?;
         for (name, bound) in names.into_iter().zip(found) {
-            if bound == name.child {
+            if bound {
                 climbs[name.side].mark(trees[name.side].root_serial(), name);
             }
         }
@@ -97,7 +97,7 @@ impl Climb {
 
     /// Marks a name its tree binds as recorded, and the folder it is in.
     fn mark(&mut self, root: u64, name: Recorded) {
-        let Some(child) = name.child else { return };
+        let child = name.child;
         *self.have.entry(child).or_default() += 1;
         let names = self.dirty.entry(name.parent).or_default();
         names.insert(name.name, child);
@@ -113,25 +113,49 @@ impl Climb {
     }
 }
 
-/// What each of `names` is bound to, [`CHECKED_NAMES`] at a time.
+/// Whether each recorded binding still matches, [`CHECKED_NAMES`] at a time.
 fn check(
     reader: &dyn AuthenticatedObjects,
     trees: [&TreeTable; 2],
     names: &[Recorded],
-) -> ContentResult<Vec<Option<u64>>> {
-    // By folder: its listings' pages lie together, and so do the inode pages
-    // of neighbouring folders.
+) -> ContentResult<Vec<bool>> {
+    // Sort by folder for locality. Scatter the matches directly into the
+    // original name order so the climb keeps its existing marking order.
     let mut order: Vec<usize> = (0..names.len()).collect();
     order.sort_unstable_by_key(|at| (names[*at].parent, &names[*at].name, names[*at].side));
-    let mut found = vec![None; names.len()];
+    let mut matches = vec![false; names.len()];
     for wave in order.chunks(CHECKED_NAMES) {
-        let asked: Vec<&Recorded> = wave.iter().map(|at| &names[*at]).collect();
-        let bound = bound_by(reader, trees, &asked)?;
-        for (at, bound) in wave.iter().zip(bound) {
-            found[*at] = bound;
+        let folder = |at: &usize| (names[*at].side, names[*at].parent);
+        let mut folders: Vec<_> = wave.iter().map(folder).collect();
+        folders.sort_unstable();
+        folders.dedup();
+        let demands: Vec<_> = folders
+            .iter()
+            .map(|(side, folder)| (trees[*side].table, *folder))
+            .collect();
+        let values = lookup_tables(
+            reader,
+            &demands,
+            CHECKED_NAMES,
+            &mut InodeReadWork::default(),
+        )?;
+        drop(demands);
+        let (places, demands): (Vec<_>, Vec<_>) = wave
+            .iter()
+            .filter_map(|at| {
+                let value = values[folders.binary_search(&folder(at)).ok()?]?;
+                let root = DirectoryRoot(value.content_root);
+                (value.kind == InodeKind::Directory).then(|| (*at, (root, names[*at].name.clone())))
+            })
+            .unzip();
+        drop(values);
+        drop(folders);
+        let found = lookup_directories(reader, &demands, &mut DirectoryReadWork::default())?;
+        for (at, serial) in places.into_iter().zip(found) {
+            matches[at] = serial == Some(names[at].child);
         }
     }
-    Ok(found)
+    Ok(matches)
 }
 
 /// Recorded names checked together. Each reads at most one page of each
@@ -142,49 +166,9 @@ const CHECKED_NAMES: usize = 1_024;
 const _: () = assert!(CHECKED_NAMES * MAXIMUM_PAGE_BYTES <= 8 * 1024 * 1024);
 
 /// One recorded name of the inode `child`, to look up in the tree of `side`.
-pub(super) struct Recorded {
-    pub(super) side: usize,
-    pub(super) parent: u64,
-    pub(super) name: PathName,
-    pub(super) child: Option<u64>,
-}
-
-/// The inode each of `names` is bound to in its tree. The names go down
-/// together, both trees at once: the folders' values in one descent of the
-/// inode tables, then the names in one descent of the listings, one demand
-/// for each level. Checked one at a time, every name goes down from the
-/// roots, and a few hundred of them ask for the same few dozen pages
-/// thousands of times.
-pub(super) fn bound_by(
-    reader: &dyn AuthenticatedObjects,
-    trees: [&TreeTable; 2],
-    names: &[&Recorded],
-) -> ContentResult<Vec<Option<u64>>> {
-    let mut folders: Vec<(usize, u64)> =
-        names.iter().map(|name| (name.side, name.parent)).collect();
-    folders.sort_unstable();
-    folders.dedup();
-    let demands: Vec<_> = (folders.iter())
-        .map(|(side, folder)| (trees[*side].table, *folder))
-        .collect();
-    let values = lookup_tables(
-        reader,
-        &demands,
-        CHECKED_NAMES,
-        &mut InodeReadWork::default(),
-    )?;
-    let listing = |name: &Recorded| {
-        let at = folders.binary_search(&(name.side, name.parent)).ok()?;
-        let value = values[at].filter(|value| value.kind == InodeKind::Directory)?;
-        Some(DirectoryRoot(value.content_root))
-    };
-    let (places, demands): (Vec<usize>, Vec<_>) = (names.iter().enumerate())
-        .filter_map(|(at, name)| Some((at, (listing(name)?, name.name.clone()))))
-        .unzip();
-    let found = lookup_directories(reader, &demands, &mut DirectoryReadWork::default())?;
-    let mut bound = vec![None; names.len()];
-    for (at, serial) in places.into_iter().zip(found) {
-        bound[at] = serial;
-    }
-    Ok(bound)
+struct Recorded {
+    side: usize,
+    parent: u64,
+    name: PathName,
+    child: u64,
 }
