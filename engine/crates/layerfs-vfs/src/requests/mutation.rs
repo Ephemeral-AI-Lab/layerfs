@@ -258,7 +258,7 @@ impl Custody {
             }
             _ => None,
         };
-        self.recognize()?;
+        self.recognize(request)?;
         let mut facts = Arc::new(VisitFacts::default());
         loop {
             let visit = KernelVisitRequest {
@@ -321,7 +321,7 @@ impl Custody {
     /// before the first owner visit that sees them, and is part of every such
     /// visit. An appending write's offset is decided in the job, and the job
     /// keeps no claims for it, so it is not examined.
-    fn recognize(&mut self) -> Result<(), ServiceError> {
+    fn recognize(&mut self, request: u64) -> Result<(), ServiceError> {
         if let MutationInput::Write {
             position: Position::At(offset),
             data,
@@ -329,7 +329,10 @@ impl Custody {
         } = &mut self.request.input
         {
             let protected = self.request.protected;
-            *data = wait(self.services.recognize(protected, *offset, data.clone()))?;
+            *data = wait(
+                self.services
+                    .recognize(protected, request, *offset, data.clone()),
+            )?;
         }
         Ok(())
     }

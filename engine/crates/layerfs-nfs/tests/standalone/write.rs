@@ -1841,10 +1841,11 @@ impl layerfs_vfs::ports::mount::RequestServices for CountingRequest {
     fn recognize(
         &self,
         serial: u64,
+        request: u64,
         offset: u64,
         data: layerfs_vfs::WriteData,
     ) -> layerfs_vfs::ports::mount::ServiceFuture<'_, layerfs_vfs::WriteData> {
-        self.inner.recognize(serial, offset, data)
+        self.inner.recognize(serial, request, offset, data)
     }
     fn forget(
         &self,

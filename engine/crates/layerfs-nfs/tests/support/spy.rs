@@ -240,8 +240,14 @@ impl RequestServices for Request {
             Ok(reply)
         })
     }
-    fn recognize(&self, serial: u64, offset: u64, data: WriteData) -> ServiceFuture<'_, WriteData> {
-        self.inner.recognize(serial, offset, data)
+    fn recognize(
+        &self,
+        serial: u64,
+        request: u64,
+        offset: u64,
+        data: WriteData,
+    ) -> ServiceFuture<'_, WriteData> {
+        self.inner.recognize(serial, request, offset, data)
     }
     fn forget(
         &self,

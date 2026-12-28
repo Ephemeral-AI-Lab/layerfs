@@ -281,7 +281,13 @@ pub trait RequestServices: Send + Sync {
     /// same bytes, with claims where whole committed chunks were recognized
     /// in them. It reads no engine state and publishes nothing. Bytes that
     /// are not recognized, for whatever reason, are returned unclaimed.
-    fn recognize(&self, serial: u64, offset: u64, data: WriteData) -> ServiceFuture<'_, WriteData>;
+    fn recognize(
+        &self,
+        serial: u64,
+        request: u64,
+        offset: u64,
+        data: WriteData,
+    ) -> ServiceFuture<'_, WriteData>;
     fn forget(
         &self,
         mount: KernelMount,

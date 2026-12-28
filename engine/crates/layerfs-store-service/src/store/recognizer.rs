@@ -95,14 +95,22 @@ impl Recognizer {
             None => table.slots.push(slot),
         }
     }
-    /// Records that the write of `[offset, end)` of one file was published
-    /// as `revision`. A file whose run a request holds, or that has no slot,
-    /// records nothing: its carried chunk is then not completed.
-    pub fn published(&self, route: Route, serial: u64, (offset, end): (u64, u64), revision: i64) {
+    /// Records that the write of `[offset, end)` of one file, under the
+    /// kernel request `request`, was published as `revision`. A file whose
+    /// run a request holds, or that has no slot, records nothing: its
+    /// carried chunk is then not completed.
+    pub fn published(
+        &self,
+        route: Route,
+        serial: u64,
+        request: u64,
+        (offset, end): (u64, u64),
+        revision: i64,
+    ) {
         let mut table = self.table();
         let mut slots = table.slots.iter_mut();
         if let Some(slot) = slots.find(|slot| slot.serial == serial && slot.route == route) {
-            slot.run.published(offset, end, revision);
+            slot.run.published(request, offset, end, revision);
         }
     }
     pub fn work(&self) -> RecognizerWork {

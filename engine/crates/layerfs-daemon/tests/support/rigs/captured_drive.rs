@@ -322,6 +322,7 @@ impl<'a> Session<'a> {
                         operation.ports().recognizer().published(
                             self.workspace.route(),
                             serial,
+                            0,
                             (offset, offset + data.len() as u64),
                             publication.revision(),
                         );
@@ -385,7 +386,7 @@ pub fn recognized(
         }
     }
     let services = layerfs_daemon::mount_request(workspace, &Fence::default()).unwrap();
-    let mut pass = services.recognize(serial, offset, data.into());
+    let mut pass = services.recognize(serial, 0, offset, data.into());
     let (send, woken) = mpsc::sync_channel(1);
     let waker = Waker::from(Arc::new(Event(send)));
     let until = Instant::now() + Duration::from_secs(5);

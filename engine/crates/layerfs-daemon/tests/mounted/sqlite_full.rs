@@ -71,7 +71,7 @@ impl RequestServices for ObserveRequest {
         close_file(mount:KernelMount,serial:u64,handle:u64) -> ServiceReply<()>;
         observe_visit(mount:KernelMount,request:u64,serial:u64,handle:Option<u64>,operation:KernelReadOperation,facts:Arc<VisitFacts>) -> ServiceReply<Arc<KernelReadOutcome>>;
         base() -> BaseView;
-        recognize(serial:u64,offset:u64,data:WriteData) -> WriteData;
+        recognize(serial:u64,request:u64,offset:u64,data:WriteData) -> WriteData;
         forget(mount:KernelMount,serial:u64,count:u64,lookup_owner:Option<u64>) -> ServiceReply<()>;
         reply_attempted(publication:Publication) -> ServiceReply<()>;
     }

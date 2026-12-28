@@ -85,18 +85,19 @@ fn rewrite_published(
     let mut claimed = Vec::new();
     for (index, start) in (from..content.len()).step_by(request).enumerate() {
         let data = &content[start..content.len().min(start + request)];
+        let kernel = index as u64 + 1;
         // The revision of the request before this one, and of this one.
         let (earlier, revision) = (100 + index as i64, 101 + index as i64);
         if !run.wants(&base.view, data.len()) {
             continue;
         }
         let Recognition::Decided(claims) =
-            run.recognize(&base.view, FILE, start as u64, data, work)
+            run.recognize(&base.view, FILE, kernel, start as u64, data, work)
         else {
             panic!("a client with a provider needs no base");
         };
         if published {
-            run.published(start as u64, (start + data.len()) as u64, revision);
+            run.published(kernel, start as u64, (start + data.len()) as u64, revision);
         }
         let Some(claims) = claims else {
             continue;
@@ -148,7 +149,7 @@ fn the_gate_passes_only_a_chunked_committed_file_and_a_write_of_one_chunk() {
         let mut run = WriteRun::default();
         assert!(run.wants(&base.view, data.len()));
         assert_eq!(
-            run.recognize(&base.view, serial, 0, &data, &mut work),
+            run.recognize(&base.view, serial, 0, 0, &data, &mut work),
             Recognition::Decided(None)
         );
         assert!(!run.wants(&base.view, data.len()), "serial {serial}");
@@ -164,7 +165,7 @@ fn the_gate_passes_only_a_chunked_committed_file_and_a_write_of_one_chunk() {
     // Another base starts over, whatever the run decided before.
     let other = self::base(noise(MIB, 4));
     let mut run = WriteRun::default();
-    run.recognize(&base.view, 2, 0, &data, &mut work);
+    run.recognize(&base.view, 2, 0, 0, &data, &mut work);
     assert!(!run.wants(&base.view, data.len()) && run.wants(&other.view, data.len()));
 }
 
@@ -262,12 +263,13 @@ fn a_tail_moved_from_the_end_backward_is_claimed_across_requests() {
         let (mut run, mut work) = (WriteRun::default(), RecognizeWork::default());
         let mut covered = vec![false; content.len()];
         let (mut end, mut revision, mut reached) = (content.len(), 100_i64, 0);
+        let mut step = 0;
         while end > from {
             let start = from.max(end.saturating_sub(request));
             let data = &content[start..end];
             assert!(run.wants(&base.view, data.len()));
             let Recognition::Decided(claims) =
-                run.recognize(&base.view, FILE, start as u64, data, &mut work)
+                run.recognize(&base.view, FILE, step, start as u64, data, &mut work)
             else {
                 panic!("a client with a provider needs no base");
             };
@@ -299,8 +301,9 @@ fn a_tail_moved_from_the_end_backward_is_claimed_across_requests() {
             }
             revision += 1;
             if published {
-                run.published(start as u64, end as u64, revision);
+                run.published(step, start as u64, end as u64, revision);
             }
+            step += 1;
             end = start;
         }
         let written = content.len() - from;
@@ -342,12 +345,18 @@ fn an_aligned_delete_leaves_no_stored_cell_between_claims() {
     let mut log: Vec<(usize, Vec<(u64, u64)>)> = Vec::new();
     for (index, start) in (p..content.len()).step_by(request).enumerate() {
         let data = &content[start..content.len().min(start + request)];
-        let Recognition::Decided(claims) =
-            run.recognize(&base.view, FILE, start as u64, data, &mut work)
-        else {
+        let Recognition::Decided(claims) = run.recognize(
+            &base.view,
+            FILE,
+            index as u64 + 1,
+            start as u64,
+            data,
+            &mut work,
+        ) else {
             panic!("a client with a provider needs no base");
         };
         run.published(
+            index as u64 + 1,
             start as u64,
             (start + data.len()) as u64,
             101 + index as i64,
@@ -434,12 +443,12 @@ fn a_shift_that_would_move_the_source_backward_is_not_claimed() {
     assert!(total(&claimed) > MIB as u64 / 2);
     // Then bytes below the last claim that equal content 4 KiB further on.
     let (at, data) = (512 * KIB, &committed[516 * KIB..644 * KIB]);
-    let outcome = run.recognize(&base.view, FILE, at as u64, data, &mut work);
+    let outcome = run.recognize(&base.view, FILE, 1, at as u64, data, &mut work);
     assert_eq!(outcome, Recognition::Decided(None));
     // The same bytes with no earlier claim are found.
     let mut fresh = WriteRun::default();
     let Recognition::Decided(Some(claims)) =
-        fresh.recognize(&base.view, FILE, at as u64, data, &mut work)
+        fresh.recognize(&base.view, FILE, 1, at as u64, data, &mut work)
     else {
         panic!("a fresh run finds the shift");
     };
@@ -464,7 +473,7 @@ fn a_memory_only_pass_asks_for_the_base_and_records_nothing() {
     };
     let before = demand();
     assert_eq!(
-        run.recognize(&resident, FILE, 100 * KIB as u64, data, &mut work),
+        run.recognize(&resident, FILE, 0, 100 * KIB as u64, data, &mut work),
         Recognition::NeedsBase
     );
     assert_eq!(format!("{run:?}"), format!("{:?}", WriteRun::default()));
@@ -478,7 +487,7 @@ fn a_memory_only_pass_asks_for_the_base_and_records_nothing() {
     };
     let payload = served();
     let Recognition::Decided(Some(first)) =
-        run.recognize(&base.view, FILE, 100 * KIB as u64, data, &mut work)
+        run.recognize(&base.view, FILE, 0, 100 * KIB as u64, data, &mut work)
     else {
         panic!("the unchanged bytes are found");
     };
@@ -489,7 +498,7 @@ fn a_memory_only_pass_asks_for_the_base_and_records_nothing() {
     );
     // Now the pages are in memory: the same pass decides without a provider.
     let (mut again, before) = (WriteRun::default(), demand());
-    let outcome = again.recognize(&resident, FILE, 100 * KIB as u64, data, &mut work);
+    let outcome = again.recognize(&resident, FILE, 0, 100 * KIB as u64, data, &mut work);
     assert_eq!(outcome, Recognition::Decided(Some(first)));
     assert_eq!(demand(), before);
     assert_eq!(work.needs_base, 1);
@@ -519,6 +528,8 @@ struct Writer<'a> {
     source: BaseSource,
     /// The revision of the last publication.
     revision: i64,
+    /// The kernel request of the last write, distinct per write.
+    kernel: u64,
     model: Vec<u8>,
     /// Names the write in a failure.
     step: String,
@@ -542,6 +553,7 @@ impl<'a> Writer<'a> {
             db,
             source,
             revision: 0,
+            kernel: 0,
             model: base.fixture.bytes.clone(),
             step: String::new(),
         }
@@ -579,12 +591,17 @@ impl<'a> Writer<'a> {
     /// it when the claim is under the revision before it, the one the overlay
     /// honours.
     fn write(&mut self, offset: usize, data: &[u8]) -> Option<WriteClaims> {
+        self.kernel += 1;
         let claims = match self.run.wants(&self.base.view, data.len()) {
             true => {
-                match self
-                    .run
-                    .recognize(&self.base.view, FILE, offset as u64, data, &mut self.work)
-                {
+                match self.run.recognize(
+                    &self.base.view,
+                    FILE,
+                    self.kernel,
+                    offset as u64,
+                    data,
+                    &mut self.work,
+                ) {
                     Recognition::Decided(claims) => claims,
                     Recognition::NeedsBase => panic!("a client with a provider needs no base"),
                 }
@@ -617,7 +634,8 @@ impl<'a> Writer<'a> {
         }
         self.publish(Some((offset, data)), claims.clone());
         if data.len() >= RECOGNIZE_BYTES {
-            self.run.published(offset as u64, end as u64, self.revision);
+            self.run
+                .published(self.kernel, offset as u64, end as u64, self.revision);
         }
         claims
     }
@@ -993,4 +1011,121 @@ fn random_writes_read_back_as_written() {
         work.claims > 0 && work.claimed_bytes > MIB as u64,
         "{work:?}"
     );
+}
+
+/// #1727: two concurrent kernel writes over the same `[0, end)` of a
+/// chunked committed file. W1's modified bytes are examined and published
+/// as rev 1; W2's pass over the base bytes of the same range then
+/// installs a carried chunk whose `sequence` is still unknown, and W1's
+/// publication is recorded after that pass. The stamp belongs to the
+/// request that created the carried chunk, so W1's revision must not land
+/// on W2's carry. W3, an adjacent write of the committed bytes that
+/// completes the chunk, then claims nothing over W1's bytes and they read
+/// back as written.
+#[test]
+fn concurrent_same_range_writes_do_not_stamp_each_others_carried_chunk() {
+    let committed = noise(MIB, 61);
+    let base = base(committed.clone());
+    let bounds = bounds(&committed);
+    // A chunk boundary off a cell, early in the file: the chunk that
+    // crosses `end` lies wholly below `end + 64 KiB`.
+    let k = (2..bounds.len() - 2)
+        .find(|&k| bounds[k] % CELL_BYTES >= 1024 && bounds[k] < MIB / 2)
+        .expect("a chunk boundary off a cell");
+    let (b, end) = (bounds[k], bounds[k] + (bounds[k + 1] - bounds[k]) / 2);
+    let mut writer = Writer::new(&base, "same-range-1727");
+    // W1: modified bytes over [0, end), published as rev 1. Its own pass
+    // claims nothing, so its own publication stamps nothing.
+    let modified = noise(end, 101);
+    writer.write(0, &modified);
+    let rev_w1 = writer.revision;
+    // W2's pass over the base bytes of the same [0, end): it claims the
+    // chunks below `end` and carries the chunk that crosses it, with no
+    // sequence yet. Its own publication follows the interleaving.
+    assert!(writer.run.wants(&writer.base.view, end));
+    let Recognition::Decided(_) = writer.run.recognize(
+        &writer.base.view,
+        FILE,
+        writer.kernel + 1,
+        0,
+        &committed[..end],
+        &mut writer.work,
+    ) else {
+        panic!("a client with a provider needs no base");
+    };
+    writer.kernel += 1;
+    // W1's publication is recorded now, after W2's pass: the carry in the
+    // slot is W2's, and only W2's revision may stamp it.
+    writer.run.published(1, 0, end as u64, rev_w1);
+    // W3: the committed bytes from `end` on complete the carried chunk.
+    // W2 published nothing, so the carry has no sequence: the claim stops
+    // where W3 writes and W1's bytes stay.
+    let third = writer.write(end, &committed[end..end + 64 * KIB]);
+    println!("RECOGNIZE #1727 b={b} end={end} W3 {third:?}");
+    assert!(
+        third
+            .as_ref()
+            .is_none_or(|claims| claims.ranges.iter().all(|range| range.offset >= end as u64)),
+        "{third:?}: a claim reaches over W1's bytes"
+    );
+    writer.check(0, end, "#1727 forward Carry");
+    writer.check(end, end + 64 * KIB, "#1727 forward Carry");
+}
+
+/// #1727, backward: a program that grows a file moves its tail from the
+/// end backward, so its requests arrive in falling offsets. W1 writes
+/// modified bytes over `[r2, r2_end)` and publishes them as rev 1; W2's
+/// pass over the base bytes of the same range then keeps the end of the
+/// chunk that ends at `r2`, and W1's publication is recorded after that
+/// pass. The stamp belongs to the request that kept the bytes, so W3, the
+/// request below, completes the chunk from below with no claim over W1's
+/// bytes, and they read back as written.
+#[test]
+fn concurrent_same_range_writes_do_not_stamp_each_others_kept_chunk_backward() {
+    let committed = noise(MIB, 61);
+    let base = base(committed.clone());
+    let bounds = bounds(&committed);
+    // Chunk j begins at b, inside a cell; W1 and W2 write [r2, r2_end)
+    // and W3 writes [r4, r2).
+    let j = (3..bounds.len() - 4)
+        .find(|&j| (1..CELL_BYTES - 1).contains(&(bounds[j] % CELL_BYTES)))
+        .expect("a chunk boundary inside a cell");
+    let (b, r2, r4) = (bounds[j], bounds[j] + 1, bounds[j] + 1 - RECOGNIZE_BYTES);
+    let r2_end = bounds[j + 3];
+    let mut writer = Writer::new(&base, "same-range-back-1727");
+    // W1: modified bytes over [r2, r2_end), published as rev 1.
+    let modified = noise(r2_end - r2, 107);
+    writer.write(r2, &modified);
+    let rev_w1 = writer.revision;
+    // W2's pass over the base bytes of the same range: it claims the
+    // chunks inside it and keeps the beginning of the chunk that ends at
+    // `r2`, with no sequence yet.
+    assert!(writer.run.wants(&writer.base.view, r2_end - r2));
+    let Recognition::Decided(_) = writer.run.recognize(
+        &writer.base.view,
+        FILE,
+        writer.kernel + 1,
+        r2 as u64,
+        &committed[r2..r2_end],
+        &mut writer.work,
+    ) else {
+        panic!("a client with a provider needs no base");
+    };
+    writer.kernel += 1;
+    // W1's publication is recorded now, after W2's pass: the kept chunk
+    // in the slot is W2's, and only W2's revision may stamp it.
+    writer.run.published(1, r2 as u64, r2_end as u64, rev_w1);
+    // W3: the committed bytes below complete the chunk from below. W2
+    // published nothing, so the kept chunk carries no sequence: no claim
+    // reaches over W1's bytes.
+    let third = writer.write(r4, &committed[r4..r2]);
+    println!("RECOGNIZE #1727 backward b={b} r2={r2} W3 {third:?}");
+    assert!(
+        third.as_ref().is_none_or(|claims| claims
+            .ranges
+            .iter()
+            .all(|range| range.offset + range.length <= r2 as u64)),
+        "{third:?}: a claim reaches over W1's bytes"
+    );
+    writer.check(r2, r2_end, "#1727 backward Back");
 }

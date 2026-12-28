@@ -284,6 +284,9 @@ impl RequestServices for FilesystemPort {
         if let Err(fenced) = self.fenced(true) {
             return ready(Err(fenced));
         }
+        // The kernel request that owns the write, for the recognition pass
+        // and the publication that follows it.
+        let request_id = request.request;
         // The bytes of an examined write, for the chunk it may have carried.
         // An appending write was not examined.
         let written = match &request.input {
@@ -314,14 +317,20 @@ impl RequestServices for FilesystemPort {
             if let Ok(JobOutcome::Applied { publication, .. }) = &reply.get().result {
                 let route = self.0.workspace().route();
                 let slots = self.0.recognizer();
-                slots.published(route, serial, range, publication.revision());
+                slots.published(route, request_id, serial, range, publication.revision());
             }
         }
         ready(reply)
     }
     /// No SQL and no owner turn: the write's bytes, mapping pages of the
     /// file's committed content and one slot of the Store's fixed table.
-    fn recognize(&self, serial: u64, offset: u64, data: WriteData) -> ServiceFuture<'_, WriteData> {
+    fn recognize(
+        &self,
+        serial: u64,
+        request: u64,
+        offset: u64,
+        data: WriteData,
+    ) -> ServiceFuture<'_, WriteData> {
         Box::pin(async move {
             if data.len() < RECOGNIZE_BYTES {
                 return Ok(data);
@@ -339,12 +348,12 @@ impl RequestServices for FilesystemPort {
             // Runs synchronously on the caller's thread, outside the owner job
             // and without SQL.
             let resident = base.with_client(self.0.resident());
-            let mut outcome = run.recognize(&resident, serial, offset, &data, &mut work);
+            let mut outcome = run.recognize(&resident, serial, request, offset, &data, &mut work);
             if outcome == Recognition::NeedsBase {
                 outcome = match self.fenced(true).and_then(|()| Ok(self.0.operation()?)) {
                     Ok(operation) => {
                         let admitted = base.with_client(operation.ports().fresh().client());
-                        run.recognize(&admitted, serial, offset, &data, &mut work)
+                        run.recognize(&admitted, serial, request, offset, &data, &mut work)
                     }
                     Err(refused) => {
                         slots.put(route, serial, run, &work);

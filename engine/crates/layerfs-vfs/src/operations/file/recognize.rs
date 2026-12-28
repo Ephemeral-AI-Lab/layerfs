@@ -85,6 +85,9 @@ pub struct WriteRun {
 struct Back {
     /// The request that stored the bytes: where it began and ended.
     stored: (u64, u64),
+    /// The kernel request that stored them, so only its publication stamps
+    /// this chunk and a concurrent write over the same range cannot.
+    request: u64,
     extent: Extent,
     /// The chunk's last bytes: the first bytes of that request.
     bytes: Arc<[u8]>,
@@ -100,6 +103,9 @@ struct Back {
 struct Carry {
     /// The request that stored the first bytes: where it began and ended.
     stored: (u64, u64),
+    /// The kernel request that stored them, so only its publication stamps
+    /// this chunk and a concurrent write over the same range cannot.
+    request: u64,
     /// Where the chunk begins in the file.
     file: u64,
     extent: Extent,
@@ -159,28 +165,34 @@ impl WriteRun {
     /// allowance: one identity, and the end of one chunk.
     pub const CARRY_BYTES: usize =
         std::mem::size_of::<Carry>() + std::mem::size_of::<Back>() + MAXIMUM_CHUNK_BYTES;
-    /// Records the publication of the write of `[offset, end)` that this run
-    /// examined last: the bytes a carried chunk left in that write are the
-    /// stored ones from `revision`. Any other write records nothing.
-    pub fn published(&mut self, offset: u64, end: u64, revision: i64) {
+    /// Records the publication of the write of `[offset, end)` under the
+    /// kernel request `request` that this run examined last: the bytes a
+    /// carried chunk left in that write are the stored ones from `revision`.
+    /// Any other write records nothing: the stamp belongs to the request
+    /// that created the carried chunk, so a concurrent write over the same
+    /// range never stamps it with another revision.
+    pub fn published(&mut self, request: u64, offset: u64, end: u64, revision: i64) {
         if let Some(carry) = &mut self.carry {
-            if carry.stored == (offset, end) && carry.sequence.is_none() {
+            if carry.stored == (offset, end) && carry.request == request && carry.sequence.is_none()
+            {
                 carry.sequence = Some(revision);
             }
         }
         if let Some(back) = &mut self.back {
-            if back.stored == (offset, end) && back.sequence.is_none() {
+            if back.stored == (offset, end) && back.request == request && back.sequence.is_none() {
                 back.sequence = Some(revision);
             }
         }
     }
     /// One pass over the bytes of a write at `offset` of file `serial`,
-    /// through the client of `base`. A memory-only client that lacks a page
-    /// answers [`Recognition::NeedsBase`] and records nothing.
+    /// through the client of `base`, made by the kernel request `request`.
+    /// A memory-only client that lacks a page answers
+    /// [`Recognition::NeedsBase`] and records nothing.
     pub fn recognize(
         &mut self,
         base: &BaseView,
         serial: u64,
+        request: u64,
         offset: u64,
         data: &[u8],
         work: &mut RecognizeWork,
@@ -195,7 +207,7 @@ impl WriteRun {
         }
         work.passes += 1;
         let pass = Timing::disabled("write.recognize", |scope| {
-            next.pass(base, serial, offset, data, work, scope)
+            next.pass(base, serial, request, offset, data, work, scope)
         });
         match pass.0 {
             Ok((ranges, after)) => {
@@ -232,10 +244,12 @@ impl WriteRun {
             }
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn pass(
         &mut self,
         base: &BaseView,
         serial: u64,
+        request: u64,
         offset: u64,
         data: &[u8],
         work: &mut RecognizeWork,
@@ -297,9 +311,9 @@ impl WriteRun {
             }
         }
         if let Some((start, extent)) = crossing {
-            self.carry = pass.carry(start, extent);
+            self.carry = pass.carry(request, start, extent);
         }
-        self.back = pass.back();
+        self.back = pass.back(request);
         match pass.ranges.last() {
             Some(last) => {
                 self.file_end = last.offset + last.length;
@@ -471,7 +485,7 @@ impl Pass<'_, '_> {
     }
     /// The first bytes of this request when they are the end of a committed
     /// chunk that begins before it and the claim begins right after them.
-    fn back(&mut self) -> Option<Box<Back>> {
+    fn back(&mut self, request: u64) -> Option<Box<Back>> {
         let (extent, first) = (self.leading?, self.ranges.first()?);
         let tail = usize::try_from(first.offset.checked_sub(self.offset)?).ok()?;
         let chunk = extent.offset + u64::from(extent.length);
@@ -481,6 +495,7 @@ impl Pass<'_, '_> {
         let end = self.offset + self.data.len() as u64;
         Some(Box::new(Back {
             stored: (self.offset, end),
+            request,
             extent,
             bytes: Arc::from(&self.data[..tail]),
             reach: (first.offset + first.length).min(end),
@@ -489,7 +504,7 @@ impl Pass<'_, '_> {
     }
     /// The identity so far of the chunk of `extent`, whose bytes begin at
     /// `start` and continue past this request.
-    fn carry(&mut self, start: usize, extent: Extent) -> Option<Box<Carry>> {
+    fn carry(&mut self, request: u64, start: usize, extent: Extent) -> Option<Box<Carry>> {
         let mut identity = ChunkIdentity::new(extent.length as usize).ok()?;
         identity.update(&self.data[start..]).ok()?;
         self.work.hashed_bytes += (self.data.len() - start) as u64;
@@ -504,6 +519,7 @@ impl Pass<'_, '_> {
             .map(|last| last.offset);
         Some(Box::new(Carry {
             stored: (self.offset, self.offset + self.data.len() as u64),
+            request,
             file,
             extent,
             identity,
