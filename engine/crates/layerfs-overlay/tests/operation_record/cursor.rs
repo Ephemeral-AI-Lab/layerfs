@@ -180,7 +180,7 @@ fn full_binary_exclusive_boundary_and_restart_handle_lower_insertions() {
         vec![zero.key, inserted.key, low.key, high.key, max.key]
     );
     assert_eq!(
-        db.indexed_operation_record_first_keys(scope, 7, zero.key)
+        db.indexed_operation_record_keys_after(scope, 7, Some(zero.key))
             .unwrap()[0],
         inserted.key
     );

@@ -287,11 +287,6 @@ pub(crate) fn verify<P: OverlayOperationRecords + ?Sized>(
 /// Content's filesystem state over the same scope and the same single owner.
 pub(crate) struct Backing<'s, 'a, P: OverlayOperationRecords + ?Sized>(pub &'s Shared<'a, P>);
 impl<P: OverlayOperationRecords + ?Sized> IndexedEditBacking for Backing<'_, '_, P> {
-    fn contains(&mut self, key: EditRecordKey) -> ContentResult<bool> {
-        self.0
-            .borrow_mut()
-            .backing(1, |records| records.contains(key))
-    }
     fn get(&mut self, key: EditRecordKey) -> ContentResult<Option<Vec<u8>>> {
         let mut owner = self.0.borrow_mut();
         let value = owner.backing(1, |records| records.get(key))?;
@@ -323,15 +318,6 @@ impl<P: OverlayOperationRecords + ?Sized> IndexedEditBacking for Backing<'_, '_,
         self.0
             .borrow_mut()
             .backing(keys, |records| records.apply(changes))
-    }
-    fn first_keys(
-        &mut self,
-        kind: u32,
-        excluded: Option<[u8; 32]>,
-    ) -> ContentResult<Vec<[u8; 32]>> {
-        self.0
-            .borrow_mut()
-            .backing(1, |records| records.first_keys(kind, excluded))
     }
     fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {
         self.0

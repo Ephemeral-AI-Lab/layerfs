@@ -273,30 +273,6 @@ fn matches_reply(request: &Request, reply: &Reply) -> bool {
         (Request::Locate(workspace), Reply::Located(status)) => {
             *workspace == status.token.workspace
         }
-        (Request::Fork(request), Reply::Forked(binding)) => {
-            request.branch == binding.branch.id
-                && request.stack == binding.branch.stack
-                && request.name == binding.branch.name
-        }
-        (
-            Request::Branches {
-                stack,
-                page: request,
-            },
-            Reply::Branches(page),
-        ) => {
-            page.records.len() <= request.limit as usize
-                && (!page.records.is_empty() || page.continuation.is_none())
-                && page.records.iter().all(|record| record.stack == *stack)
-                && page
-                    .records
-                    .windows(2)
-                    .all(|rows| rows[0].name.as_str() < rows[1].name.as_str())
-        }
-        (Request::History(request), Reply::History(page)) => {
-            page.records.len() <= request.limit as usize
-                && (!page.records.is_empty() || page.continuation.is_none())
-        }
         _ => false,
     }
 }

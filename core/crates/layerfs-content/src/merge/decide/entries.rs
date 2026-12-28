@@ -445,7 +445,11 @@ impl<'a> Decider<'a> {
                     return Ok(Pick::Take(like));
                 }
             };
-            let merged = merge3(&base_text, &ot, &tt, self.labels);
+            let Some(merged) = merge3(&base_text, &ot, &tt, self.labels) else {
+                self.conflicts
+                    .push(conflict(ConflictKind::TooLarge, Vec::new()));
+                return Ok(Pick::Take(like));
+            };
             // The inputs are freed before the merged bytes are written.
             drop((base_text, ot, tt));
             if !merged.hunks.is_empty() {

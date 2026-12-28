@@ -1008,18 +1008,6 @@ fn own(scope: IndexedOperationRecordScope) -> bool {
     scope.file_scope == 0
 }
 impl OverlayOperationRecords for Recording<'_> {
-    fn operation_record_contains(
-        &self,
-        scope: IndexedOperationRecordScope,
-        key: IndexedOperationRecordKey,
-    ) -> WorkspaceResult<OperationRecordReply<bool>> {
-        self.enter(if own(scope) {
-            Call::NamespaceContains
-        } else {
-            Call::FileRead
-        })?;
-        OverlayOperationRecords::operation_record_contains(self.overlay, scope, key)
-    }
     fn operation_record_get(
         &self,
         scope: IndexedOperationRecordScope,
@@ -1051,22 +1039,6 @@ impl OverlayOperationRecords for Recording<'_> {
             keys: changes.iter().map(|change| change.key).collect(),
         });
         OverlayOperationRecords::operation_record_apply(self.overlay, scope, changes)
-    }
-    fn operation_record_keys(
-        &self,
-        scope: IndexedOperationRecordScope,
-        kind: u32,
-        excluded: Option<[u8; 32]>,
-    ) -> WorkspaceResult<OperationRecordReply<Vec<[u8; 32]>>> {
-        self.enter(if own(scope) {
-            Call::NamespaceKeys
-        } else {
-            Call::FileRead
-        })?;
-        let reply =
-            OverlayOperationRecords::operation_record_keys(self.overlay, scope, kind, excluded)?;
-        self.page(reply.value.len());
-        Ok(reply)
     }
     fn operation_record_keys_after(
         &self,
@@ -1258,13 +1230,6 @@ impl OverlayCapturedNamespace for Perturbed<'_> {
     }
 }
 impl OverlayOperationRecords for Perturbed<'_> {
-    fn operation_record_contains(
-        &self,
-        scope: IndexedOperationRecordScope,
-        key: IndexedOperationRecordKey,
-    ) -> WorkspaceResult<OperationRecordReply<bool>> {
-        self.inner.operation_record_contains(scope, key)
-    }
     fn operation_record_get(
         &self,
         scope: IndexedOperationRecordScope,
@@ -1278,14 +1243,6 @@ impl OverlayOperationRecords for Perturbed<'_> {
         changes: Vec<IndexedOperationRecordChange>,
     ) -> WorkspaceResult<OperationRecordReply<OperationRecordApply>> {
         self.inner.operation_record_apply(scope, changes)
-    }
-    fn operation_record_keys(
-        &self,
-        scope: IndexedOperationRecordScope,
-        kind: u32,
-        excluded: Option<[u8; 32]>,
-    ) -> WorkspaceResult<OperationRecordReply<Vec<[u8; 32]>>> {
-        self.inner.operation_record_keys(scope, kind, excluded)
     }
     fn operation_record_keys_after(
         &self,

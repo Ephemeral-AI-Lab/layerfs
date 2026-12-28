@@ -124,6 +124,7 @@ impl Records {
                 self.enumerations += 1;
             }
             PLACED => self.topology_enumerations += 1,
+            WORK => {}
             _ => assert_eq!(kind, ROOT, "rows, rebuilt roots and placements only"),
         }
         let keys = self
@@ -138,10 +139,6 @@ impl Records {
     }
 }
 impl IndexedConstructionBacking for Records {
-    fn contains(&mut self, key: ConstructionRecordKey) -> ContentResult<bool> {
-        self.enter()?;
-        Ok(self.values.contains_key(&key))
-    }
     fn get(&mut self, key: ConstructionRecordKey) -> ContentResult<Option<Vec<u8>>> {
         self.enter()?;
         self.value(key)
@@ -235,27 +232,6 @@ impl IndexedConstructionBacking for Records {
         }
         Ok(ConstructionRecordApply::Applied)
     }
-    fn first_keys(
-        &mut self,
-        kind: u32,
-        excluded: Option<[u8; 32]>,
-    ) -> ContentResult<Vec<[u8; 32]>> {
-        self.enter()?;
-        assert_eq!(kind, WORK);
-        if self.missing_queued && self.values.keys().any(|key| key.kind == WORK) {
-            self.terminal = true;
-            return Ok(Vec::new());
-        }
-        let keys = self
-            .values
-            .keys()
-            .filter(|key| key.kind == kind && excluded != Some(key.key))
-            .take(64)
-            .map(|key| key.key)
-            .collect::<Vec<_>>();
-        self.maximum_keys = self.maximum_keys.max(keys.len());
-        Ok(keys)
-    }
     /// One page of reference rows, rebuilt roots or placements with their
     /// values, as the records of a Workspace answer; a lost one is absent.
     fn entries_after(
@@ -290,6 +266,13 @@ impl IndexedConstructionBacking for Records {
     }
     fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {
         self.enter()?;
+        if kind == WORK {
+            assert!(after.is_none(), "the release FIFO asks from the start");
+            if self.missing_queued && self.values.keys().any(|key| key.kind == WORK) {
+                self.terminal = true;
+                return Ok(Vec::new());
+            }
+        }
         let mut keys = self.page_keys(kind, after);
         if kind == ROW && !keys.is_empty() && self.malformed_key {
             keys.last_mut().unwrap()[0] = 1;

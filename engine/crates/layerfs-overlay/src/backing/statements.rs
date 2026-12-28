@@ -308,8 +308,6 @@ pub(crate) const DIRECTORY_ENTRY_PUT: &str = "INSERT INTO fs_entry VALUES(?1,?2,
 pub(crate) const DIRECTORY_ENTRY_DROP: &str =
     "DELETE FROM fs_entry WHERE parent=?1 AND name=?2 AND generation=?3";
 
-pub(crate) const INDEXED_OPERATION_RECORD_CONTAINS: &str = "SELECT 1 FROM commit_record
-    WHERE operation=?1 AND file_scope=?2 AND kind=?3 AND key=?4";
 pub(crate) const INDEXED_OPERATION_RECORD_GET: &str = "SELECT value FROM commit_record
     WHERE operation=?1 AND file_scope=?2 AND kind=?3 AND key=?4";
 /// Every record of one kind from one key to another, in key order.
@@ -328,12 +326,6 @@ pub(crate) const INDEXED_OPERATION_RECORD_PUT_MANY: &str =
 pub(crate) const INDEXED_OPERATION_RECORD_PUTS: usize = 7;
 pub(crate) const INDEXED_OPERATION_RECORD_DELETE: &str = "DELETE FROM commit_record
     WHERE operation=?1 AND file_scope=?2 AND kind=?3 AND key=?4";
-pub(crate) const INDEXED_OPERATION_RECORD_KEYS: &str = concat!(
-    "SELECT key FROM commit_record
-    WHERE operation=?1 AND file_scope=?2 AND kind=?3 AND key<>?4
-    ORDER BY key LIMIT ",
-    record_limit!()
-);
 pub(crate) const INDEXED_OPERATION_RECORD_ALL_KEYS: &str = concat!(
     "SELECT key FROM commit_record
     WHERE operation=?1 AND file_scope=?2 AND kind=?3

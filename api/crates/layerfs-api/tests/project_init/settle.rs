@@ -205,7 +205,11 @@ fn local_sqlite_reads_never_settle_while_writes_forward_fork_and_converge() {
 
     // Delete stack in Store behind home's back -> retired/deleted project still refuses `Exists`.
     with_service(&open, |service| {
-        service.store.history().remove_layerstack(stack_id).unwrap();
+        service
+            .store
+            .history()
+            .mark_stack_deleted(stack_id, 1_000)
+            .unwrap();
         Ok(())
     })
     .unwrap();

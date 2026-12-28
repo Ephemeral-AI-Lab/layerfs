@@ -296,9 +296,7 @@ pub(crate) fn routed(
     method: &str,
     args: &mut Vec<(String, SdkValue)>,
 ) -> Option<Outcome> {
-    use crate::admin::host_worker::read::{
-        record_direct, record_worker, record_worker_unavailable, DirectReason, ReadMethod,
-    };
+    use crate::admin::host_worker::read::{record_direct, DirectReason, ReadMethod};
     use crate::admin::record::store::StoreRef;
     use layerfs_machine::route::HostPaths;
 
@@ -401,7 +399,6 @@ pub(crate) fn routed(
     if input.as_ref().is_some_and(|held| held.file.is_none()) {
         match paths.direct_unless_published(OP) {
             Ok(true) => {
-                record_worker_unavailable();
                 return direct(args, input);
             }
             Ok(false) => {}
@@ -437,16 +434,7 @@ pub(crate) fn routed(
     // None from the worker: none was ready, nothing was sent, and the
     // write goes direct with its input unread (#833)
     match input {
-        None => match paths.call_validated(OP, header, |value| valid_answer_for(method, value)) {
-            Some(outcome) => {
-                record_worker(&outcome);
-                Some(outcome)
-            }
-            None => {
-                record_worker_unavailable();
-                None
-            }
-        },
+        None => paths.call_validated(OP, header, |value| valid_answer_for(method, value)),
         Some(Input { kind, source, file }) => {
             // the source alone reads the input from here: the spool's
             // other descriptor goes now, and the file with the source, once
@@ -461,7 +449,6 @@ pub(crate) fn routed(
             });
             match (routed, source) {
                 (None, Some(source)) => {
-                    record_worker_unavailable();
                     let input = Input {
                         kind,
                         source,
@@ -469,14 +456,7 @@ pub(crate) fn routed(
                     };
                     direct(args, Some(input))
                 }
-                (Some(outcome), _) => {
-                    record_worker(&outcome);
-                    Some(outcome)
-                }
-                (None, None) => {
-                    record_worker_unavailable();
-                    None
-                }
+                (outcome, _) => outcome,
             }
         }
     }

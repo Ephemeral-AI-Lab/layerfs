@@ -7,12 +7,11 @@ use crate::{
     },
     daemon::{
         Activity, Answer, CleanupObservation, ControlCode, ControlRefusal, LocalObservation, Reply,
-        WorkspaceStatus, HISTORY_WINDOW,
+        WorkspaceStatus,
     },
     provision::install::ControlError,
     wire::{Reader, Writer},
 };
-use layerfs_history::PageResult;
 const MAGIC: &[u8] = b"LFSA\x02";
 impl Answer {
     /// Encodes one bounded original result; publication is independent of delivery.
@@ -93,32 +92,6 @@ impl Answer {
                 out.byte(22)?;
                 crate::daemon::unmount::put_dirty(&mut out, value)?;
             }
-            Reply::Forked(value) => {
-                out.byte(5)?;
-                put_binding(&mut out, value)?;
-            }
-            Reply::Branches(value) => {
-                if value.records.len() > HISTORY_WINDOW as usize {
-                    return Err(ControlError("branches result window"));
-                }
-                out.byte(17)?;
-                out.put(&(value.records.len() as u16).to_be_bytes())?;
-                for row in &value.records {
-                    put_branch(&mut out, row)?;
-                }
-                put_cursor(&mut out, &value.continuation)?;
-            }
-            Reply::History(value) => {
-                if value.records.len() > HISTORY_WINDOW as usize {
-                    return Err(ControlError("history result window"));
-                }
-                out.byte(6)?;
-                out.put(&(value.records.len() as u16).to_be_bytes())?;
-                for row in &value.records {
-                    put_commit(&mut out, row)?;
-                }
-                put_cursor(&mut out, &value.continuation)?;
-            }
             Reply::Refused(value) => {
                 out.byte(7)?;
                 put_refusal(&mut out, value)?;
@@ -167,21 +140,8 @@ impl Answer {
         } else {
             None
         };
+        // 5, 6 and 17 belonged to replies removed in #1696; never use them again.
         let reply = match tag {
-            17 => {
-                let count = u16::from_be_bytes(input.array()?);
-                if count > HISTORY_WINDOW {
-                    return Err(ControlError("branches result window"));
-                }
-                let mut records = Vec::with_capacity(count as usize);
-                for _ in 0..count {
-                    records.push(branch(&mut input)?);
-                }
-                Reply::Branches(PageResult {
-                    records,
-                    continuation: cursor(&mut input)?,
-                })
-            }
             16 => {
                 let token = token(&mut input)?;
                 let state = match input.byte()? {
@@ -213,21 +173,6 @@ impl Answer {
             4 => Reply::Unmounted(token(&mut input)?),
             24 => Reply::Drained(token(&mut input)?),
             22 => Reply::Dirty(Box::new(crate::daemon::unmount::dirty(&mut input)?)),
-            5 => Reply::Forked(binding(&mut input)?),
-            6 => {
-                let count = u16::from_be_bytes(input.array()?);
-                if count > HISTORY_WINDOW {
-                    return Err(ControlError("history result window"));
-                }
-                let mut records = Vec::with_capacity(count as usize);
-                for _ in 0..count {
-                    records.push(commit(&mut input)?);
-                }
-                Reply::History(PageResult {
-                    records,
-                    continuation: cursor(&mut input)?,
-                })
-            }
             7 => Reply::Refused(refusal(&mut input)?),
             10 => Reply::Ready(Box::new(ready(&mut input)?)),
             11 => {

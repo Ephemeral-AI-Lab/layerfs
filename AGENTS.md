@@ -385,8 +385,8 @@ The workflow's §5 keeps the cache-credit failure these rules came from.
   and gaps. [tools/ci_tests.py](tools/ci_tests.py) remains a local
   test-selection helper and
   [tools/ci/test_store_ext4.sh](tools/ci/test_store_ext4.sh) a local Store
-  harness. `tools/preflight.sh` stays retired; restore no equivalent
-  wrapper. An empty guard scan proves no implementation.
+  harness. The retired pre-push gate (removed 2026-12-28) stays retired;
+  restore no equivalent wrapper. An empty guard scan proves no implementation.
 - **Refactors delete tests rather than nurse them** (owner, 2026-10-18). A test
   tricky to adapt (it drives a removed route, internal type or retired model,
   or needs scaffolding the new design lacks) is deleted, not patched; keep or

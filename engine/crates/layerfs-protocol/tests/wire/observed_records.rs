@@ -197,6 +197,15 @@ fn cleanup_has_exact_additive_tags_and_checked_state() {
         *expected.last_mut().unwrap() = 0;
         assert!(Answer::decode(&expected).is_err());
     }
+    // the tags of the removed Fork, History and Branches stay unknown (#1696)
+    for tag in [5, 6, 14] {
+        let error = Call::decode(&prefix(b"LFSC\x01", tag)).unwrap_err();
+        assert_eq!(error.0, "control operation", "request tag {tag}");
+    }
+    for tag in [5, 6, 17] {
+        let error = Answer::decode(&prefix(b"LFSA\x02", tag)).unwrap_err();
+        assert_eq!(error.0, "control reply", "reply tag {tag}");
+    }
 }
 #[test]
 fn traced_observation_differs_only_in_its_prefix_tag() {

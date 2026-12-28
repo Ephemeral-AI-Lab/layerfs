@@ -115,10 +115,6 @@ impl Records {
 }
 
 impl IndexedConstructionBacking for Records {
-    fn contains(&mut self, key: ConstructionRecordKey) -> ContentResult<bool> {
-        Ok(self.0.contains_key(&key))
-    }
-
     fn get(&mut self, key: ConstructionRecordKey) -> ContentResult<Option<Vec<u8>>> {
         Ok(self.0.get(&key).cloned())
     }
@@ -148,18 +144,6 @@ impl IndexedConstructionBacking for Records {
             };
         }
         Ok(ConstructionRecordApply::Applied)
-    }
-
-    fn first_keys(
-        &mut self,
-        kind: u32,
-        excluded: Option<[u8; 32]>,
-    ) -> ContentResult<Vec<[u8; 32]>> {
-        Ok(self
-            .window(kind, None)
-            .filter(|key| Some(*key) != excluded)
-            .take(64)
-            .collect())
     }
 
     fn keys_after(&mut self, kind: u32, after: Option<[u8; 32]>) -> ContentResult<Vec<[u8; 32]>> {

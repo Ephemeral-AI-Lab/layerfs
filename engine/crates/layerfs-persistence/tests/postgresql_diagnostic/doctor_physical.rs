@@ -1,5 +1,5 @@
 //! Actual PostgreSQL amcheck applicability, replica and physical payload matrix.
-use crate::pg_doctor;
+use crate::{pg_doctor, support};
 use layerfs_content::{encode_whole_file_payload, FinalizedObject, ObjectRole};
 use layerfs_persistence::{diagnostic::Outcome, PostgresHandles};
 use layerfs_storage::Storage;
@@ -305,13 +305,23 @@ fn shared_admission_budget_does_not_become_an_implicit_full_audit_limit() {
 #[test]
 fn concurrent_project_removal_preserves_one_postgres_snapshot_and_retained_objects() {
     use layerfs_history::{HistoryCatalog, LayerStackId};
-    let Some(f) = Fixture::new("remove") else {
+    let Some(mut f) = Fixture::new("remove") else {
         return;
     };
-    let writer = f.writer.as_ref().unwrap();
-    pg_doctor::namespace::project(writer, 1);
-    pg_doctor::namespace::project(writer, 2);
+    pg_doctor::namespace::project(f.writer.as_ref().unwrap(), 1);
+    pg_doctor::namespace::project(f.writer.as_ref().unwrap(), 2);
     let reader = f.reader();
+    let stack = format!("'\\x31{}'::bytea", "01".repeat(16));
+    let remove = format!(
+        "BEGIN; SET LOCAL search_path TO {}; SET CONSTRAINTS ALL DEFERRED;
+         UPDATE store_totals SET logical=CASE WHEN id=1 THEN \
+             (SELECT sum(logical) FROM store_totals)-({}) ELSE 0 END;
+         {} COMMIT;",
+        f.selection.schema,
+        support::project_logical(&stack),
+        support::project_row_deletes(&stack)
+    );
+    let (writer, admin) = (f.writer.as_ref().unwrap(), &mut f.admin);
     let before = reader.diagnostics().unwrap();
     let mut out = Vec::new();
     reader
@@ -323,10 +333,7 @@ fn concurrent_project_removal_preserves_one_postgres_snapshot_and_retained_objec
             },
             &mut |o| {
                 if o.id == "store.snapshot" {
-                    writer
-                        .history
-                        .remove_layerstack(LayerStackId::from_authority([1; 16]))
-                        .unwrap();
+                    admin.batch_execute(&remove).unwrap();
                 }
                 out.push(o)
             },

@@ -1,7 +1,6 @@
 //! Fixed captured membership and publication/reply-attempt ordering primitives.
 use crate::{
-    db::integer, inode, sql, Capture, Inode, Overlay, OverlayError, OverlayResult, Publication,
-    StatementKind,
+    db::integer, sql, Capture, Overlay, OverlayError, OverlayResult, Publication, StatementKind,
 };
 
 impl Overlay {
@@ -85,18 +84,6 @@ impl Overlay {
             })
         })
     }
-    /// Captured inode page with a fixed indexed domain and bounded reply. Later
-    /// active inserts cannot change its membership or extend EOF.
-    pub fn captured_inodes(&self, capture: Capture, after: u64) -> OverlayResult<Vec<Inode>> {
-        self.checked_capture(capture)?;
-        self.query(
-            StatementKind::Capture,
-            sql::INODE_CAPTURE,
-            &[&capture.generation.0, &integer(after)?],
-            24,
-            inode::decode,
-        )
-    }
     /// The serials of `changed` that a changed row of the active generation
     /// overlaps: an inode row of the serial, or a name binding under it. Two
     /// index seeks per serial: the work follows the list, not the rows
@@ -135,13 +122,6 @@ impl Overlay {
             revision: state.captured_revision.expect("paired captured revision"),
             base_root: state.base_root,
         }))
-    }
-    /// Fixed keyset page of still-owned reply-send-attempt tickets, read from
-    /// the engine's memory. A lost completion never removes these records. The caller must perform/fence the
-    /// actual reply attempt before releasing a ticket; observation is no such fence.
-    pub fn pending_publications(&self, after: u64) -> OverlayResult<Vec<Publication>> {
-        self.state()?;
-        Ok(self.tickets.page(integer(after)?, 64))
     }
     pub(crate) fn checked_capture(&self, capture: Capture) -> OverlayResult<()> {
         let state = self.state()?;

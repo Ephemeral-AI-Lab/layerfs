@@ -29,7 +29,7 @@
 //! files (one to three KiB) took three to four and a half times their bytes;
 //! with a rowid a row up to 4 KiB stays on its page (about 1.0 to 1.7 times
 //! the bytes of the records, measured with values of 100 bytes to 60 KiB).
-use crate::storage::merge_records::{Window, WINDOW};
+use crate::storage::merge_records::WINDOW;
 use layerfs_content::EditRecordKey;
 use layerfs_storage::port::PersistenceError;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -48,8 +48,6 @@ pub(crate) const TABLE: &str = "CREATE TABLE record(kind INTEGER NOT NULL, key B
     value BLOB NOT NULL); CREATE UNIQUE INDEX record_key ON record(kind, key)";
 const GET: &str = "SELECT value FROM record WHERE kind=?1 AND key=?2";
 const KEYS_AFTER: &str = "SELECT key FROM record WHERE kind=?1 AND key>?2 ORDER BY key LIMIT ?3";
-const KEYS_EXCLUDING: &str =
-    "SELECT key FROM record WHERE kind=?1 AND key<>?2 ORDER BY key LIMIT ?3";
 const PUT: &str = "INSERT INTO record(kind, key, value) VALUES(?1, ?2, ?3)
     ON CONFLICT(kind, key) DO UPDATE SET value=excluded.value";
 const DELETE: &str = "DELETE FROM record WHERE kind=?1 AND key=?2";
@@ -223,22 +221,17 @@ impl Spill {
             .map_err(|error| sql(self.what, &self.directory, error))
     }
 
-    /// At most [`WINDOW`] keys of `kind` after `bound`, or all but `bound`,
+    /// At most [`WINDOW`] keys of `kind` after `bound`,
     /// in key order: one range of the `(kind, key)` index.
     pub(crate) fn keys(
         &mut self,
-        window: Window,
         kind: u32,
         bound: &[u8],
     ) -> Result<Vec<[u8; 32]>, PersistenceError> {
-        let statement = match window {
-            Window::After => KEYS_AFTER,
-            Window::Excluding => KEYS_EXCLUDING,
-        };
         let plan = &mut self.plan;
         let keys = self
             .connection
-            .prepare_cached(statement)
+            .prepare_cached(KEYS_AFTER)
             .and_then(|mut statement| {
                 let keys = statement
                     .query_map(params![i64::from(kind), bound, WINDOW as i64], |row| {

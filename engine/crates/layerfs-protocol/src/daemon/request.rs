@@ -4,10 +4,7 @@ use crate::{
     provision::install::ControlError,
     wire::{Reader, Writer},
 };
-use layerfs_history::{
-    BranchId, CommitHistoryRequest, ForkRequest, ForkSource, HistoryName, LayerId, LayerStackId,
-    Page, WorkspaceId,
-};
+use layerfs_history::{BranchId, WorkspaceId};
 pub(crate) const MAGIC: &[u8] = b"LFSC\x01";
 /// A named mount's project and Branch names travel as given, invalid ones
 /// too (the daemon refuses them as its lookup does), up to the field limit.
@@ -128,23 +125,6 @@ impl Call {
                 out.byte(4)?;
                 crate::daemon::unmount::put_unmount(&mut out, value)?;
             }
-            Request::Fork(value) => {
-                out.byte(5)?;
-                out.put(&value.stack.to_bytes())?;
-                out.put(&value.branch.to_bytes())?;
-                out.blob(value.name.as_str().as_bytes())?;
-                match value.source {
-                    ForkSource::Layer(id) => {
-                        out.byte(1)?;
-                        out.put(&id.to_bytes())?;
-                    }
-                    ForkSource::Commit { branch, commit } => {
-                        out.byte(2)?;
-                        out.put(&branch.to_bytes())?;
-                        out.put(&commit.to_bytes())?;
-                    }
-                }
-            }
             Request::Attach(token) => {
                 out.byte(9)?;
                 put_token(&mut out, *token)?;
@@ -197,21 +177,6 @@ impl Call {
                 put_token(&mut out, *token)?;
                 out.byte(u8::from(*relinquish_unknown))?;
             }
-            Request::Branches { stack, page } => {
-                window(page.limit)?;
-                out.byte(14)?;
-                out.put(&stack.to_bytes())?;
-                put_cursor(&mut out, &page.cursor)?;
-                out.put(&page.limit.to_be_bytes())?;
-            }
-            Request::History(value) => {
-                window(value.limit)?;
-                out.byte(6)?;
-                out.put(&value.branch.to_bytes())?;
-                put_head(&mut out, value.start)?;
-                put_cursor(&mut out, &value.cursor)?;
-                out.put(&value.limit.to_be_bytes())?;
-            }
         }
         Ok(out.0)
     }
@@ -243,17 +208,8 @@ impl Call {
         } else {
             tag
         };
+        // 5, 6 and 14 belonged to requests removed in #1696; never use them again.
         let request = match tag {
-            14 => {
-                let stack = history(LayerStackId::from_bytes(input.array()?))?;
-                let cursor = cursor(&mut input)?;
-                let limit = u16::from_be_bytes(input.array()?);
-                window(limit)?;
-                Request::Branches {
-                    stack,
-                    page: Page { cursor, limit },
-                }
-            }
             13 => Request::Cleanup(token(&mut input)?),
             8 => Request::EndSession,
             7 => Request::Hello(crate::daemon::hello::request(&mut input)?),
@@ -308,38 +264,6 @@ impl Call {
                 token: token(&mut input)?,
                 relinquish_unknown: boolean(&mut input)?,
             },
-            5 => {
-                let stack = history(LayerStackId::from_bytes(input.array()?))?;
-                let branch = history(BranchId::from_bytes(input.array()?))?;
-                let name = history(HistoryName::new(&input.text(63)?))?;
-                let source = match input.byte()? {
-                    1 => ForkSource::Layer(history(LayerId::from_bytes(input.array()?))?),
-                    2 => ForkSource::Commit {
-                        branch: history(BranchId::from_bytes(input.array()?))?,
-                        commit: history(layerfs_history::CommitId::from_bytes(input.array()?))?,
-                    },
-                    _ => return Err(ControlError("fork source")),
-                };
-                Request::Fork(ForkRequest {
-                    stack,
-                    branch,
-                    name,
-                    source,
-                })
-            }
-            6 => {
-                let branch = history(BranchId::from_bytes(input.array()?))?;
-                let start = head(&mut input)?;
-                let cursor = cursor(&mut input)?;
-                let limit = u16::from_be_bytes(input.array()?);
-                window(limit)?;
-                Request::History(CommitHistoryRequest {
-                    branch,
-                    start,
-                    cursor,
-                    limit,
-                })
-            }
             _ => return Err(ControlError("control operation")),
         };
         input.finish()?;
@@ -410,20 +334,8 @@ fn place(input: &mut Reader<'_>) -> Result<MountPlace, ControlError> {
     })
 }
 
-fn window(limit: u16) -> Result<(), ControlError> {
-    if limit == 0 || limit > HISTORY_WINDOW {
-        Err(ControlError("history processing window"))
-    } else {
-        Ok(())
-    }
-}
-
 // Public mount-control vocabulary; no immutable-content data service.
-use layerfs_history::{
-    error::MovedState, BranchRecord, BranchSnapshot, CommitOutcome, CommitRecord, PageResult,
-};
-/// History processing window; authenticated continuation covers arbitrarily many pages.
-pub const HISTORY_WINDOW: u16 = 32;
+use layerfs_history::{error::MovedState, BranchSnapshot, CommitOutcome};
 /// Exact daemon-local namespace plus authority incarnation. Never redirect a stale token.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WorkspaceToken {
@@ -575,17 +487,6 @@ pub enum Request {
     /// Terminally close a quiescent local binding and transfer cleanup to the
     /// owner; uncommitted changes refuse it unless discarded.
     Unmount(crate::daemon::unmount::UnmountControl),
-    /// Create a Branch through the daemon's direct History port.
-    Fork(ForkRequest),
-    /// Read one bounded anchored ancestry page through the daemon.
-    History(CommitHistoryRequest),
-    /// Read one bounded Branch page in stack-local name order through the daemon.
-    Branches {
-        /// Explicit selected stack, without a hidden catalog scan.
-        stack: LayerStackId,
-        /// Bounded page and authenticated continuation from the caller.
-        page: Page,
-    },
     /// Mount the bound Workspace mountly; acknowledged only when it is Ready.
     /// The kernel writeback cache stays off, as for [`Request::AttachWith`]
     /// with `writeback: false`.
@@ -804,12 +705,6 @@ pub enum Reply {
     Drained(WorkspaceToken),
     /// Unmount refused for uncommitted changes: nothing was closed.
     Dirty(Box<crate::daemon::unmount::DirtyReport>),
-    /// Original acknowledged new Branch.
-    Forked(BranchSnapshot),
-    /// Bounded immutable ancestry page and authenticated continuation.
-    History(PageResult<CommitRecord>),
-    /// Bounded stack-local Branch page and authenticated continuation.
-    Branches(PageResult<BranchRecord>),
     /// Original typed refusal.
     Refused(ControlRefusal),
     /// Mounted, handshake complete and every receive loop serving.

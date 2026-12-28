@@ -776,10 +776,6 @@ fn a_mutation_visit_publishes_once_with_its_reply_custody_and_holds_no_source() 
         (before.0.revision + 1, 0, 0)
     );
     assert_eq!(after.1.reply_tickets, before.1.reply_tickets + 1);
-    assert_eq!(
-        b.overlay.pending_publications(0).unwrap(),
-        vec![publication]
-    );
     b.overlay.reply_attempted(publication).unwrap();
     assert_eq!(b.lookup(1, "made").unwrap().serial, directory);
 
@@ -833,12 +829,6 @@ fn a_mutation_visit_publishes_once_with_its_reply_custody_and_holds_no_source() 
     assert_eq!((inode.serial, inode.kind), (serial, InodeKind::File));
     let file = outcome.file.expect("the created file is open");
     assert_eq!((file.serial(), file.writable()), (serial, true));
-    assert_eq!(
-        b.overlay
-            .kernel_file(mount, serial, file.owner_id())
-            .unwrap(),
-        file
-    );
     let after = snapshot(&b);
     assert_eq!(after.2, before.2 + 1);
     assert_eq!((after.0.base_readers, after.1.source_rows), (0, 0));
