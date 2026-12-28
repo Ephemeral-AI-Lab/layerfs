@@ -3,6 +3,7 @@ mod compact;
 mod compact_fixtures;
 mod compact_units;
 mod fence;
+mod foreign_boot;
 mod mark;
 mod mark_edges;
 mod publication_contract;

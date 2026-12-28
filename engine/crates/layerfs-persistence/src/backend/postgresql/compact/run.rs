@@ -221,8 +221,11 @@ fn pg_acquisition_error(error: AcquisitionError) -> HistoryError {
 
 /// Inspects working tables (`merge_*` and `init_*`) before compaction admission:
 /// live working rows refuse `BusyWorkingRows`; abandoned `init_*` rows left by
-/// dead owners (verified via advisory lock + `gc_intent` liveness) and their dead
-/// `'init'` `gc_intent` rows are discarded cleanly.
+/// owners this process can prove gone (verified via advisory lock + `gc_intent`
+/// liveness) and their dead `'init'` `gc_intent` rows are discarded cleanly. A
+/// Store is shared, so an owner on another boot stays conservatively live: its
+/// row is not adopted here, and an operator settles it with `gc_mark_uncertain`
+/// and `gc_release` (#1685).
 pub(crate) fn prepare_working_rows(
     session: &Arc<Session>,
     schema: &str,
@@ -336,7 +339,7 @@ pub(crate) fn prepare_working_rows(
                 if intent.state == "live"
                     && intent.runtime.is_some()
                     && intent.boot.is_some()
-                    && !owners.owner_dead(intent.runtime.as_deref(), intent.boot.as_deref(), false)
+                    && !owners.owner_dead(intent.runtime.as_deref(), intent.boot.as_deref(), true)
                 {
                     return Err(HistoryError::BusyWorkingRows(
                             "compaction refused: live working rows remain in init_operation/init_entry/init_host_file",
