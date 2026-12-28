@@ -249,7 +249,7 @@ fn home_with(tag: &str, worker: SocketAddr) -> PathBuf {
         SdkValue::map([
             ("name", t("b1")),
             ("id", t("b1")),
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("machine", t("box")),
             (
                 "environment",

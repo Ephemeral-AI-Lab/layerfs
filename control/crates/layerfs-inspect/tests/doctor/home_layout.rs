@@ -143,6 +143,22 @@ fn a_folder_with_a_stray_file_and_no_layerfs_json_is_foreign_and_left_as_it_was(
 }
 
 #[test]
+fn a_layout_four_home_adopts_layout_five_under_its_existing_id() {
+    let home = tempdir("layout-four");
+    let id = "b".repeat(32);
+    std::fs::write(
+        home.join("layerfs.json"),
+        format!(r#"{{"layout":4,"id":"{id}"}}"#),
+    )
+    .unwrap();
+    let file = ensure(&home).unwrap();
+    assert_eq!(file.layout, LAYOUT_VERSION);
+    assert_eq!(file.id, id);
+    assert_eq!(detect(&home).unwrap(), Layout::Current(file));
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn a_layerfs_json_of_another_layout_or_unparsable_is_foreign() {
     let home = tempdir("other");
     let id = "b".repeat(32);

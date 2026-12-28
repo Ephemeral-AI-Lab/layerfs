@@ -19,7 +19,7 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
 /// The layout this build writes.
-pub const LAYOUT_VERSION: i64 = 4;
+pub const LAYOUT_VERSION: i64 = 5;
 
 /// What `layerfs.json` holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,7 +114,7 @@ fn marked(home: &Path) -> Result<Option<Layout>, SdkRefusal> {
         return Ok(None);
     };
     Ok(Some(match value.get_int("layout") {
-        Some(version @ (3 | LAYOUT_VERSION)) => match parse(&value, version) {
+        Some(version @ (3 | 4 | LAYOUT_VERSION)) => match parse(&value, version) {
             Some(file) => {
                 if version == 3 {
                     super::native_names::check(home)?;

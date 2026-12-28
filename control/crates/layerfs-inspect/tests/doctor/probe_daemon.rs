@@ -90,7 +90,7 @@ pub(crate) mod fake {
     /// [`sandbox`], with a runtime id only when `id`.
     pub fn sandbox_with(home: &Path, machine: &str, environment: SdkValue, id: bool) {
         let mut fields = vec![
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("machine", t(machine)),
             ("environment", environment),
             (
@@ -536,7 +536,7 @@ fn a_host_daemon_that_does_not_answer_is_daemon_ended() {
     write_entity(
         &paths::sandbox_record(&home, host),
         &SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("machine", fake::t(layerfs_home::names::HOST_MACHINE)),
             ("environment", fake::local_record()),
             (

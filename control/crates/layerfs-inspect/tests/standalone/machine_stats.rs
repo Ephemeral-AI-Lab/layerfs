@@ -115,7 +115,7 @@ fn daemon(process: LocalProcess, runtime: &'static str, directory: &Path) -> Dae
 /// it started.
 fn sandbox(root: &Path, name: &str, machine: &str, daemon: Option<&DaemonRecord>) {
     let mut fields = vec![
-        ("layout", SdkValue::Int(4)),
+        ("layout", SdkValue::Int(5)),
         ("name", t(name)),
         ("machine", t(machine)),
         ("id", t(name)),

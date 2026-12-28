@@ -6,7 +6,7 @@ use layerfs_home::json::{parse, print};
 use layerfs_sandbox::record::SandboxRecord;
 
 fn record(daemons: &str) -> SandboxRecord {
-    let text = format!(r#"{{"layout":4,"name":"s1","machine":"linux-host","daemons":{daemons}}}"#);
+    let text = format!(r#"{{"layout":5,"name":"s1","machine":"linux-host","daemons":{daemons}}}"#);
     SandboxRecord::from_record("s1", parse(&text).unwrap())
 }
 

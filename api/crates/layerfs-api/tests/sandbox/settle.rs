@@ -469,7 +469,7 @@ mod with_machine {
         write_entity(
             &paths::sandbox_record(&home, "tk1"),
             &SdkValue::map([
-                ("layout", SdkValue::Int(4)),
+                ("layout", SdkValue::Int(5)),
                 ("name", t("tk1")),
                 ("machine", t("box")),
                 (
@@ -512,7 +512,7 @@ mod with_machine {
         write_entity(
             &paths::sandbox_record(&home, "tk2"),
             &SdkValue::map([
-                ("layout", SdkValue::Int(4)),
+                ("layout", SdkValue::Int(5)),
                 ("name", t("tk2")),
                 ("machine", t("box")),
                 (
@@ -562,7 +562,7 @@ mod with_machine {
         write_entity(
             &paths::sandbox_record(&home, "tk3"),
             &SdkValue::map([
-                ("layout", SdkValue::Int(4)),
+                ("layout", SdkValue::Int(5)),
                 ("name", t("tk3")),
                 ("machine", t("box")),
                 (
@@ -606,7 +606,7 @@ mod with_machine {
         write_entity(
             &paths::sandbox_record(&home, "tk3c"),
             &SdkValue::map([
-                ("layout", SdkValue::Int(4)),
+                ("layout", SdkValue::Int(5)),
                 ("name", t("tk3c")),
                 ("machine", t("box")),
                 (
@@ -648,7 +648,7 @@ mod with_machine {
         write_entity(
             &paths::sandbox_record(&home, "old1"),
             &SdkValue::map([
-                ("layout", SdkValue::Int(4)),
+                ("layout", SdkValue::Int(5)),
                 ("name", t("old1")),
                 ("machine", t("box")),
                 (

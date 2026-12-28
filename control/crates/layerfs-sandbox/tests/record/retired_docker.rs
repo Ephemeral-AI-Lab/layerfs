@@ -174,5 +174,11 @@ fn a_create_of_the_same_name_forgets_a_retired_docker_record() {
 struct NoDrain;
 
 impl layerfs_sandbox::lifecycle::serve::WorkspaceDrain for NoDrain {
-    fn drain(&self, _: &layerfs_sandbox::route::machine::Host, _: &str) {}
+    fn drain(
+        &self,
+        _: &layerfs_sandbox::route::machine::Host,
+        _: &str,
+        _: &layerfs_store::data::project::record::discovery::Guard,
+    ) {
+    }
 }

@@ -205,7 +205,7 @@ pub fn worker_start(root: &Path) -> Swept {
     let mut swept = Swept::default();
     for name in paths::names(&root.join("sandbox")).unwrap_or_default() {
         let folder = paths::sandbox_dir(root, &name);
-        let Ok(_guard) = layerfs_store::data::project::record::discovery::guard(&folder) else {
+        let Ok(_guard) = crate::record::discovery::guard(&folder) else {
             layerfs_home::disk::log_kept(root, "record", &folder, "its guard was not taken");
             continue;
         };
@@ -222,6 +222,13 @@ pub fn worker_start(root: &Path) -> Swept {
                 continue;
             }
         };
+        // An earlier-layout record is not this binary's to kill or clean:
+        // its runtime, run folder and record all stay for the administrator
+        // (#1732 layout 5); only an explicit remove forgets it, records-only.
+        if record.outdated() {
+            layerfs_home::disk::log_kept(root, "record", &folder, "an earlier layout's record");
+            continue;
+        }
         end_processes(&folder, &record);
         if let Some(daemon) = record.daemon() {
             swept.absorb(close_run(root, &folder, daemon));

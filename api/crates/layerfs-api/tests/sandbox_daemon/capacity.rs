@@ -288,7 +288,7 @@ fn sandbox_daemons(home: &Path, daemons: &[(&str, SocketAddr)], id: Option<&str>
         })
     };
     let mut fields = vec![
-        ("layout", SdkValue::Int(4)),
+        ("layout", SdkValue::Int(5)),
         ("name", t("s1")),
         ("machine", t(layerfs_home::names::HOST_MACHINE)),
         ("runtime", t("process")),

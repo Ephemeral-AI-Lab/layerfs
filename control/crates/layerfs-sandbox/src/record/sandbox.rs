@@ -1,4 +1,4 @@
-//! A Sandbox's record, `sandbox/<name>/record.json` (records layout 4,
+//! A Sandbox's record, `sandbox/<name>/record.json` (records layout 5,
 //! host mode and Sandbox environments): facts and at most one `op` intent
 //! (#536 §7.1). A Sandbox is an environment bound to no project: a create
 //! claims the name with its machine, the Workspaces each of its daemons
@@ -84,7 +84,7 @@ fn generation(home: &Path, name: &str, machine: &str) -> Result<String> {
 
 /// The records layout a Sandbox record of this build carries (`layout`):
 /// environments bound to no project, one daemon per Store.
-pub const LAYOUT: i64 = 4;
+pub const LAYOUT: i64 = 5;
 
 /// The fields a Sandbox record knows.
 #[derive(Clone, Debug, PartialEq)]
@@ -670,7 +670,7 @@ impl SandboxRecord {
     }
 
     /// [`Self::environment`]: what reopens the Sandbox's runtime (records
-    /// layout 4: its environment; each daemon has its own record).
+    /// layout 5: its environment; each daemon has its own record).
     pub fn daemon(&self) -> Option<&DaemonRecord> {
         self.environment()
     }
@@ -681,10 +681,16 @@ impl SandboxRecord {
         (self.fields.kept("daemon")).and_then(DaemonRecord::decode)
     }
 
-    /// Whether it is a started record of an earlier layout (3): neither
-    /// this layout nor a create's claim, but a runtime id or a daemon.
+    /// Whether it is a started record of an earlier layout: neither this
+    /// layout nor a create's claim, but an id, a runtime id, an environment
+    /// (a layout-4 worker or a create interrupted before its id write), or
+    /// a layout-3 daemon.
     pub fn outdated(&self) -> bool {
-        !self.current() && (self.id().is_some() || self.layout_3_daemon().is_some())
+        !self.current()
+            && (self.id().is_some()
+                || self.layout_3_daemon().is_some()
+                || self.runtime_id().is_some()
+                || self.environment().is_some())
     }
 
     /// The container of a Sandbox recorded under the retired docker

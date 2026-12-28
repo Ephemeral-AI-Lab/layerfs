@@ -26,7 +26,7 @@ fn t(text: &str) -> SdkValue {
 fn sandbox(home: &Path) {
     let record = SdkValue::map([
         ("name", t("sb")),
-        ("layout", SdkValue::Int(4)),
+        ("layout", SdkValue::Int(5)),
         ("machine", t("box")),
         ("id", t("runtime-1")),
         (

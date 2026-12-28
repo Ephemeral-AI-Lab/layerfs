@@ -384,7 +384,7 @@ entries that records hold (`rewritten`, paths relative to the new home): a
 machine record's `daemon` and `image_archive`, every text in a Sandbox
 record's `daemon` (layout 3) and `environment`, the `directory`, `inner`
 and `labels` of each of its Store daemons' records
-(`sandbox/<n>/daemon/<store>/record.json`, records layout 4), each run
+(`sandbox/<n>/daemon/<store>/record.json`, records layout 5), each run
 folder's `owner` marker. A path into a folder
 that stayed is left as it is. It never copies: a copy would keep the id and
 drive the same machines.

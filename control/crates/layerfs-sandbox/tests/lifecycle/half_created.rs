@@ -54,7 +54,7 @@ fn removed(
         name: name.to_owned(),
         force,
     };
-    remove(home, &mut events, &request, local)
+    remove(home, &mut events, &request, local, local_held)
 }
 
 /// The create's intent Sandbox `name`'s record still holds.
@@ -101,7 +101,7 @@ fn an_unstarted_sandbox_on_a_machine_is_closed_by_its_worker_or_kept() {
         &paths::sandbox_record(&home, "s1"),
         &SdkValue::map([
             ("name", t("s1")),
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("machine", t("dev")),
             ("op", ended_create("start")),
         ]),
@@ -133,7 +133,7 @@ fn an_unstarted_sandbox_on_a_machine_is_closed_by_its_worker_or_kept() {
         &paths::sandbox_record(&home, "s2"),
         &SdkValue::map([
             ("name", t("s2")),
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("machine", t("dev")),
             ("generation", t(generation)),
             ("op", ended_create("claim")),
@@ -156,7 +156,13 @@ fn an_unstarted_sandbox_on_a_machine_is_closed_by_its_worker_or_kept() {
 struct NoDrain;
 
 impl layerfs_sandbox::lifecycle::serve::WorkspaceDrain for NoDrain {
-    fn drain(&self, _: &layerfs_sandbox::route::machine::Host, _: &str) {}
+    fn drain(
+        &self,
+        _: &layerfs_sandbox::route::machine::Host,
+        _: &str,
+        _: &layerfs_store::data::project::record::discovery::Guard,
+    ) {
+    }
 }
 
 /// The in-process runner `remove` takes (the workspace crate's dispatch in
@@ -166,4 +172,23 @@ fn local(
     call: layerfs_sandbox::route::machine::Call,
 ) -> layerfs_home::reply::outcome::Outcome {
     layerfs_sandbox::route::machine::dispatch::call(host, call, &NoDrain)
+}
+
+fn local_held(
+    host: layerfs_sandbox::route::machine::Host,
+    call: layerfs_sandbox::route::machine::Call,
+    turn: &layerfs_store::data::project::record::discovery::Guard,
+) -> layerfs_home::reply::outcome::Outcome {
+    let layerfs_sandbox::route::machine::Call::Close { force, held } = call else {
+        return local(host, call);
+    };
+    let directory = layerfs_sandbox::record::discovery::sandbox_dir(&host)?;
+    layerfs_sandbox::lifecycle::serve::close_held(
+        &host,
+        force,
+        held.as_deref().unwrap_or_default(),
+        &NoDrain,
+        &directory,
+        turn,
+    )
 }

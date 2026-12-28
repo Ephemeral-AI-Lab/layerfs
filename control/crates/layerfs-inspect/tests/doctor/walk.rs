@@ -907,7 +907,7 @@ fn a_daemon_of_an_earlier_login_is_warned_of_by_the_walk() {
     ]);
     let daemon = SdkValue::map([("store", t("shop")), ("state", t("started"))]);
     let sandbox = SdkValue::map([
-        ("layout", SdkValue::Int(4)),
+        ("layout", SdkValue::Int(5)),
         ("machine", t("docker")),
         ("id", t("sb")),
         ("daemons", SdkValue::List(vec![daemon])),

@@ -184,7 +184,7 @@ fn local_sandbox(root: &Path, name: &str, machine: &str, process: LocalProcess) 
         &paths::sandbox_record(root, name),
         &map(&[
             ("name", t(name)),
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("machine", t(machine)),
             ("id", t(name)),
             ("runtime", t("process")),
@@ -200,7 +200,7 @@ fn local_sandbox(root: &Path, name: &str, machine: &str, process: LocalProcess) 
 fn worker_sandbox(home: &Path, name: &str, machine: &str, forwarded: bool) {
     let mut fields = vec![
         ("name", t(name)),
-        ("layout", SdkValue::Int(4)),
+        ("layout", SdkValue::Int(5)),
         ("machine", t(machine)),
         ("id", t(name)),
     ];

@@ -65,7 +65,7 @@ fn a_leftover_worker_record_never_keeps_its_older_generation() {
         SandboxRecord::from_record(
             "t1",
             parse(&format!(
-                r#"{{"layout":4,"name":"t1","machine":"box","generation":"{old}"}}"#
+                r#"{{"layout":5,"name":"t1","machine":"box","generation":"{old}"}}"#
             ))
             .unwrap(),
         )

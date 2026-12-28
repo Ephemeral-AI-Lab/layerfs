@@ -261,7 +261,7 @@ fn mounted(code: ControlCode, phase: &'static str) -> (PathBuf, Sent) {
     layerfs_home::record::file::write_record(
         &directory.join("record.json"),
         &SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", text("s1")),
             (
                 "daemons",

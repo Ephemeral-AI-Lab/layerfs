@@ -189,7 +189,7 @@ The long form adds `outcome` (`mounted`), `branch`, `commit` (the Commit it
 stands on; on a fresh fork, the publication it was forked at), `base_layer`,
 `root`, `id` (the 64-hex Workspace id) and `namespace`.
 
-**Records layout 4.** A Sandbox is bound to no project: the mount names
+**Records layout 5.** A Sandbox is bound to no project: the mount names
 it. When the Sandbox runs no daemon of the project's Store, the mount starts
 one there first ([`route/place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs)):
 under the home lock it records the daemon's entry `starting` (so the Store
@@ -230,7 +230,7 @@ existing empty directory the caller owns: checked (and resolved to its real
 path) before any effect and sent as `Request::AttachWith`'s `target`; the
 daemon neither makes nor removes it, and the Workspace's record keeps the
 path. A host daemon is started with `DaemonSetup::idle_exit` (60 s, the
-guard `sandbox/host/serve.lock`, which placement and the mount hold): with
+guard `sandbox/.host.lock`, which placement and the mount hold): with
 no bound Workspace for that long it ends itself, writing
 `LAYERFS_DAEMON_IDLE_EXIT` to its log. Like any daemon, a gone host daemon
 (it ended itself idle, crashed or was killed) holds neither its Store nor its machine, whatever Workspace

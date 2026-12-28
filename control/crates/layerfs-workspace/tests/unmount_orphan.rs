@@ -78,7 +78,7 @@ fn home(tag: &str) -> PathBuf {
     layerfs_home::record::file::write_record(
         &directory.join("record.json"),
         &SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", text(SANDBOX)),
             ("daemons", SdkValue::List(Vec::new())),
             ("machine", text(layerfs_home::names::HOST_MACHINE)),

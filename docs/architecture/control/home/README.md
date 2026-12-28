@@ -31,7 +31,7 @@ home](#the-root-and-its-home) says where a call looks for its home.
    dsh/  connect/             clients' folders: LayerFS never reads or moves them
 
  <home>/                      <root>/home, or <root> while it holds layerfs.json
-   layerfs.json               {layout: 4, id: <32 hex>}
+   layerfs.json               {layout: 5, id: <32 hex>}
    layerfs.lock               home lock (flock; host processes only)
    machine/<m>/  record.json  worker.json (0600)  start.lock
                  forward.log  forward.1.log   (lima: its ssh forwards)
@@ -43,7 +43,8 @@ home](#the-root-and-its-home) says where a call looks for its home.
                  open/<pid>   one lease per process using the Store
                  project/<p>/record.json
    store/.<s>.steps.lock      per-Store step lock (outside store/<s>/)
-   sandbox/<n>/  record.json  lock  serve.lock   (records layout 4)
+   sandbox/.<n>.lock          permanent whole-operation discovery turn
+   sandbox/<n>/  record.json  lock               (records layout 5)
                  daemon/<s>/record.json  daemon/<s>/control.json (0600)
                               one per Store a daemon of runs in it
                  workspace/<id>.json  <id>.unmount  <id>.unmount-lock
@@ -127,7 +128,7 @@ it").
                                         nothing written or moved
      Empty
        take layerfs.lock, detect again
-         Empty   -> create layerfs.json (layout 4, new id)
+         Empty   -> create layerfs.json (layout 5, new id)
          Foreign -> Unsupported, the same fix
      layerfs.json or the folder listing refused by the system -> Failed
                                         (`unreadable`, the OS error, no fix)
@@ -138,8 +139,8 @@ it").
 | Empty | no folder; or no `layerfs.json` and nothing but what 2.0's own layout allows before it: `layerfs.lock` (the home lock `open` takes first); the temporary `.layerfs.json.<pid>.<n>.tmp` it is renamed from (seen mid-write, or left by a killed process); the folders reserved for integrations, `runtime/`, `job/`, `stat/` and `preset/` ([Top-level names](#top-level-names); `@layerfs/runtime` makes `runtime/` before the first call), each a folder; and macOS's `.DS_Store`. `log/` is not in the set: every `log/*.jsonl` writer runs after the home is open | [`disk/layout.rs`](../../../../control/crates/layerfs-home/src/disk/layout.rs) `detect`, `own_name`, `INTEGRATION` |
 | DataWithoutMarker | no `layerfs.json`, and the entries are a home's own data beside what `Empty` allows: `store/`, `machine/`, `sandbox/`, `backup/`, `secret/`, `trace/`, `log/`, `incoming/` and `generation` (a file; each other one a folder), with at least one `machine/`, `store/` or `sandbox/` record that decodes (`has_record`); those names with no such record are `Foreign` (layerfs-project#752, c6). Not a worker's root (`worker_root_shape` is told first) and never an `Empty` home: adopted only on purpose | same, `classify`, `DATA`, `data_without_marker` |
 | WorkerRoot | no `layerfs.json`, and the content of a machine's worker root: at least one of `store/`, `sandbox/` and the local backends' run root (`machine/<host>/run/`); `incoming/init-<16 hex>/` or `log/worker.log`; and none of `trace/`, `backup/` or `layerfs.json` (layerfs-project#752, c5) | same, `worker_root_shape`, `worker_root` |
-| Current (4) | `layerfs.json` with `layout: 4` and a 32-hex `id` | same, `LAYOUT_VERSION` |
-| Development (3) | A valid layout 3 home is checked for legacy machine folders, placements, Sandbox runtimes and PostgreSQL attachments. An old host name or a custom machine occupying a reserved host name refuses the open before writing. Home doctor lists the paths together. On its first ordinary open, a compatible home retains its id and adopts layout 4 under the home lock after its id and compatibility are checked again. Doctor only observes. | `legacy_host.rs` |
+| Current (5) | `layerfs.json` with `layout: 5` and a 32-hex `id` | same, `LAYOUT_VERSION` |
+| Earlier (3, 4) | A valid layout 3 home is checked for legacy machine folders, placements, Sandbox runtimes and PostgreSQL attachments. An old host name or a custom machine occupying a reserved host name refuses the open before writing. Home doctor lists the paths together. On its first ordinary open, a compatible layout 3 or 4 home retains its id and adopts layout 5 under the home lock after its id and compatibility are checked again. Doctor only observes. | `legacy_host.rs` |
 | Container | no `layerfs.json`, and only folders (and `.DS_Store`), at least one, none of them one of LayerFS's own top-level names ([Top-level names](#top-level-names)): a LayerFS root named as a home, holding `home/` and its clients' folders, or only clients' folders before the home is made. Never a home, and never moved aside | same, `is_container`, `OWN` |
 | Foreign | `layerfs.json` with any other layout number, or one that cannot be parsed: not JSON, no layout number, or layout 3 with no 32-hex `id` (MIG, RC-8); or no `layerfs.json` and anything else in the folder (a reserved name that is a file included) | same, `parse` |
 | refused `Failed` | a `layerfs.json` (or a home folder listing) the system refused to read (EACCES, EIO, EISDIR): `unreadable` in the detail, the OS error, no fix; it may be a real 2.0 home | same, `records.rs` `unreadable` |
@@ -251,7 +252,7 @@ in `layerfs-sandbox`):
 | `sandboxes_of_store`, `sandboxes_of_project` | the Sandboxes of a Store or project |
 | `can_remove_machine` | `machine.remove`: `InUse` while it holds sqlite Stores, Sandboxes or hosted Firecracker records (a PostgreSQL Store is on no machine); next fields `stores`, `sandboxes`, `machines`; held by Sandboxes alone, `fix` `layerfs sandbox remove <s> && … && layerfs machine remove <m>`, none when its record says it is stopped |
 | `can_change_machine` | `machine.update`: `InUse` while Sandboxes are recorded on it; next field `sandboxes`; `fix` `layerfs sandbox remove <s> && …`. The built-in host environment counts only while a daemon of it is not gone (daemon liveness, [sandboxes](../sandboxes/README.md); one whose daemons are all gone, ended idle, crashed, killed or never recorded, holds nothing whatever Workspace records they left, one-root §3.4a: `built_ins::idle`), and it is never a step of a `fix`: when it holds, the message adds that it is never removed and that its daemons end by themselves once its Workspaces are unmounted, and a fix that would only have changed or removed the machine is none. (`machine.stop` has no such check: it closes every Sandbox on the machine, one root, one build, 2026-12-09) |
-| `store_idle` | `store.move`, `remove`, `disconnect`, `backup.restore`: `InUse` while another live process holds a lease or a Sandbox records a daemon of the Store, `starting` included (records layout 4; removes stale leases); next field `sandboxes`; with no live holder, `fix` `layerfs sandbox remove <s> && …`; the host environment as for `can_change_machine` (a gone host daemon, [daemon liveness](../sandboxes/README.md), holds no Store, whatever Workspace records it left, one-root §3.4a; once the check passes the host environment closes it with its Workspaces, `built_ins::forget_gone`: its process ended if it still runs, its `daemons` entry, its record folder `daemon/<s>/`, its Workspace records and its run folder `daemon/<s>/` with every overlay go; a mount left under the run folder refuses) |
+| `store_idle` | `store.move`, `remove`, `disconnect`, `backup.restore`: `InUse` while another live process holds a lease or a Sandbox records a daemon of the Store, `starting` included (records layout 5; removes stale leases); next field `sandboxes`; with no live holder, `fix` `layerfs sandbox remove <s> && …`; the host environment as for `can_change_machine` (a gone host daemon, [daemon liveness](../sandboxes/README.md), holds no Store, whatever Workspace records it left, one-root §3.4a; once the check passes the host environment closes it with its Workspaces, `built_ins::forget_gone`: its process ended if it still runs, its `daemons` entry, its record folder `daemon/<s>/`, its Workspace records and its run folder `daemon/<s>/` with every overlay go; a mount left under the run folder refuses) |
 | `can_remove_project` | `project.delete`: `Busy` while a Sandbox that runs a daemon of the project's Store may hold a Workspace of the project (its Workspace records here name it, or they are its machine's worker's) |
 
 Each `InUse` or `Busy` lists what holds the entity in `detail.related` as
@@ -351,7 +352,7 @@ is in the home; a worker's root that holds a sqlite Store's file keeps
 | `machine/<m>/start.lock` | a machine start, stop, create or remove; a create makes the folder before each open and takes the file the folder still links (`take_current_making`), and removes the folder, while holding its lock, when it records no machine | 600 s, `Unavailable` | [`boot.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/boot.rs), [`lock/entity.rs`](../../../../control/crates/layerfs-home/src/lock/entity.rs) |
 | `store/<s>/lock` | leases, `op` and phase writes, the Store record | 120 s, `Unavailable` | [`lock/entity.rs`](../../../../control/crates/layerfs-home/src/lock/entity.rs) |
 | `sandbox/<n>/lock` | the Sandbox and Workspace records | 120 s, `Unavailable` | [`record/sandbox.rs`](../../../../control/crates/layerfs-sandbox/src/record/sandbox.rs) |
-| `sandbox/<n>/serve.lock` | a Sandbox start, Workspace mount or Sandbox removal (the discovery turn) | 60 s, `Busy` | [`record/discovery.rs`](../../../../control/crates/layerfs-store/src/data/project/record/discovery.rs) |
+| `sandbox/.<n>.lock` | a whole Sandbox create, close or remove, Workspace mount and discovery cleanup; the permanent sibling survives deletion of `sandbox/<n>/` | 60 s, `Busy` | [`record/turn.rs`](../../../../control/crates/layerfs-sandbox/src/record/turn.rs) |
 | `machine/<host machine>/serve.lock` | the first host mount's create of the built-in host environment (`ensure_host`); concurrent first mounts wait on it | 60 s, `Busy` | [`lifecycle/create.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/create.rs) |
 | `machine/<host machine>/mount.lock` | a host mount of any Store, held shared from its admission (under the home lock, on a host machine that is not stopped) until its daemon is recorded; `machine stop` looks once whether one is held, after it recorded `stopped` | none | [`lifecycle/host_mount.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/host_mount.rs) |
 | `store/<s>/open/<pid>` | a lease: this process uses the Store | taken under the Store lock | [`lease.rs`](../../../../control/crates/layerfs-store/src/admin/open/lease.rs) |
@@ -414,7 +415,7 @@ and its prefix
 | PostgreSQL password | the Store's password in `secret/login/<store>.json` (0600, `{ password, changed }`), saved by `store connect`; with the record's `user` it is put into an in-memory URL on each dial. A record naming no `user` is refused `InvalidInput`; a password this home does not hold is refused `InvalidInput` with the fix `layerfs store connect <store> <url> --password-stdin`; no other password reference is read | [`secret/saved.rs`](../../../../control/crates/layerfs-home/src/secret/saved.rs), [`postgresql/login.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/login.rs) |
 | Bucket key | its id (`access_key`) in `backup/<bucket>/record.json`, its secret in `secret/bucket/<bucket>.json` (0600); a record with no `access_key` is refused `Failed` with the fix that connects it again | [`bucket/record.rs`](../../../../control/crates/layerfs-store/src/backup/bucket/record.rs) `credentials`, [`bucket/secret.rs`](../../../../control/crates/layerfs-store/src/backup/bucket/secret.rs) |
 | Worker secret | `machine/<m>/worker.json` (0600) | [`keys.rs`](../../../../control/crates/layerfs-home/src/secret/keys.rs) |
-| Sandbox daemon keys | `sandbox/<n>/daemon/<store>/control.json` (0600), one per daemon (records layout 4) | same |
+| Sandbox daemon keys | `sandbox/<n>/daemon/<store>/control.json` (0600), one per daemon (records layout 5) | same |
 | A daemon's private key and, for a PostgreSQL Store, its URL with the password | `config/daemon.setup` (0600, in a 0700 folder) of a started Sandbox's run folder: under the home for a Sandbox on the host machine | [`spawn/daemon.rs`](../../../../control/crates/layerfs-sandbox/src/spawn/daemon.rs) `prepare`, [`store.rs`](../../../../engine/crates/layerfs-protocol/src/provision/store.rs) `DaemonStore` |
 
 A copy of a home carries its secrets: every `worker.json` and every
@@ -429,7 +430,7 @@ Nothing copies a home.
 
 ```text
  home move <to>     (unopened, quiet; one attempt)
-   home current (layout 4), <to> absolute, new or empty, same filesystem,
+   home current (layout 5), <to> absolute, new or empty, same filesystem,
    not inside a moved entry                         else refused, no effect
    take layerfs.lock; same id again
    nothing runs: host worker locks free, no live Store lease,
@@ -441,7 +442,7 @@ Nothing copies a home.
    rewrite paths into moved entries:
      machine/*/record.json      daemon, image_archive
      sandbox/*/record.json      every text in daemon and environment
-     sandbox/*/daemon/*/record.json  directory, inner, labels (layout 4)
+     sandbox/*/daemon/*/record.json  directory, inner, labels (layout 5)
      machine/*/run/*/owner      0600 file renamed over it
    generation moves once            -> {home, left: what stayed}
 ```
@@ -538,7 +539,7 @@ independent of `LAYERFS_TRACE`.
 | --- | --- | --- |
 | Home lock, Store lock, Sandbox lock held by another | `Unavailable` after 120 s, nothing changed | [`lock/home.rs`](../../../../control/crates/layerfs-home/src/lock/home.rs), [`lock/entity.rs`](../../../../control/crates/layerfs-home/src/lock/entity.rs) |
 | Machine start lock held | `Unavailable` after 600 s | [`boot.rs`](../../../../control/crates/layerfs-machine/src/lifecycle/boot.rs) |
-| Discovery turn (`serve.lock`) held | `Busy` after 60 s | [`record/discovery.rs`](../../../../control/crates/layerfs-store/src/data/project/record/discovery.rs) |
+| Discovery turn (project `serve.lock`, Sandbox `sandbox/.<n>.lock`) held | `Busy` after 60 s | [`record/discovery.rs`](../../../../control/crates/layerfs-store/src/data/project/record/discovery.rs) |
 | Live `op` on the entity | `Busy` | [`intent.rs`](../../../../control/crates/layerfs-home/src/record/intent.rs) |
 | Dead owner, uncertain `op` | `Unresolved`; `detail` names the entity and the intent | same |
 | Bad name or relative home | `InvalidInput` | [`names.rs`](../../../../control/crates/layerfs-home/src/names.rs), [`run/call.rs`](../../../../api/crates/layerfs-api/src/dispatch/run/call.rs) |

@@ -64,8 +64,8 @@ pub(crate) fn noted(directory: &Path) -> Option<LocalProcess> {
     })
 }
 
-/// Stops the daemon unrecorded folder `paths` may still hold and removes
-/// the folder.
+/// Stops the daemon unrecorded folder `paths` may still hold, with its
+/// process group as a local Stop does, and removes the folder.
 pub(crate) fn reclaim(paths: &LocalPaths) -> Result<(), RuntimeError> {
     let found = match noted(&paths.directory) {
         Some(process) => vec![process],
@@ -76,7 +76,10 @@ pub(crate) fn reclaim(paths: &LocalPaths) -> Result<(), RuntimeError> {
             if !process.alive() {
                 break;
             }
-            process.signal(signal)?;
+            match nix::sys::signal::killpg(layerfs_os::process::pid(process.pid)?, signal) {
+                Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
+                Err(errno) => return Err(io::Error::from(errno).into()),
+            }
             let deadline = Instant::now() + wait;
             while process.alive() && Instant::now() < deadline {
                 std::thread::sleep(PAUSE);
@@ -87,6 +90,7 @@ pub(crate) fn reclaim(paths: &LocalPaths) -> Result<(), RuntimeError> {
                 "an unrecorded daemon of this Store still runs after KILL; its folder stays",
             ));
         }
+        super::groups::end(&paths.directory, Some(process), KILL_WAIT)?;
     }
     match fs::remove_dir_all(&paths.directory) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),

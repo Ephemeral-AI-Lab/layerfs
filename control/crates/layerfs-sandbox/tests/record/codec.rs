@@ -21,6 +21,66 @@ fn scratch_home(tag: &str) -> std::path::PathBuf {
 }
 
 #[test]
+fn a_waiter_of_a_removed_sandbox_folder_takes_the_same_lock() {
+    use std::sync::mpsc;
+    let home = scratch_home("waiter");
+    let directory = home.join("sandbox/s1");
+    layerfs_home::disk::private_dir(&directory).unwrap();
+    let first = layerfs_sandbox::record::discovery::guard(&directory).unwrap();
+    let (taken, held) = mpsc::channel::<()>();
+    let (release, released) = mpsc::channel::<()>();
+    let waiter = {
+        let directory = directory.clone();
+        std::thread::spawn(move || {
+            let guard = layerfs_sandbox::record::discovery::guard(&directory).unwrap();
+            taken.send(()).unwrap();
+            released.recv().unwrap();
+            drop(guard);
+        })
+    };
+    std::fs::remove_dir_all(&directory).unwrap();
+    drop(first);
+    held.recv().unwrap();
+    assert!(layerfs_sandbox::record::discovery::guard_soon(
+        &directory,
+        std::time::Duration::ZERO
+    )
+    .unwrap()
+    .is_none());
+    release.send(()).unwrap();
+    waiter.join().unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn removing_a_sandbox_folder_keeps_its_discovery_lock_inode() {
+    use std::os::unix::fs::MetadataExt;
+    let home = scratch_home("turn");
+    let directory = home.join("sandbox/s1");
+    layerfs_home::disk::private_dir(&directory).unwrap();
+    let first = layerfs_sandbox::record::discovery::guard(&directory).unwrap();
+    let lock = home.join("sandbox/.s1.lock");
+    let inode = std::fs::metadata(&lock).unwrap().ino();
+    assert!(!directory.join("serve.lock").exists());
+    std::fs::remove_dir_all(&directory).unwrap();
+    drop(first);
+    let second = layerfs_sandbox::record::discovery::guard(&directory).unwrap();
+    assert_eq!(std::fs::metadata(lock).unwrap().ino(), inode);
+    drop(second);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn only_layout_five_sandbox_records_are_current() {
+    let old = SandboxRecord::from_record("s1", value(r#"{"layout":4,"id":"s1"}"#));
+    assert!(!old.current());
+    assert!(old.outdated());
+    let current = SandboxRecord::from_record("s1", value(r#"{"layout":5,"id":"s1"}"#));
+    assert!(current.current());
+    assert!(!current.outdated());
+}
+
+#[test]
 fn a_sandbox_record_reads_and_writes_back_the_same_json() {
     for text in [
         // a native record: `daemon` came mid-create, before `id`
@@ -358,4 +418,22 @@ fn an_exec_record_round_trips_its_caller() {
     assert_eq!(read.caller, None);
     assert_eq!(read.encode().get("caller"), None);
     assert_eq!(read.shown().get("caller"), Some(&SdkValue::Null));
+}
+
+#[test]
+fn layout_four_worker_and_half_created_records_are_outdated() {
+    // a layout-4 worker record: environment + runtime_id, deliberately no id
+    let worker = SandboxRecord::from_record(
+        "s1",
+        value(r#"{"layout":4,"runtime_id":"c0","environment":{"runtime":"process","name":"d1"}}"#),
+    );
+    assert!(!worker.current());
+    assert!(worker.outdated());
+    // a layout-4 create interrupted before writing its id: the same shape
+    let half = SandboxRecord::from_record("s1", value(r#"{"layout":4,"runtime_id":"c0"}"#));
+    assert!(!half.current());
+    assert!(half.outdated());
+    // a layout-4 claim with no runtime yet is not a started record
+    let claim = SandboxRecord::from_record("s1", value(r#"{"layout":4}"#));
+    assert!(!claim.outdated());
 }

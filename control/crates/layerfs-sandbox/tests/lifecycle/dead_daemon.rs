@@ -129,7 +129,7 @@ fn a_dead_daemon_s_mounts_are_cleared_before_its_store_s_next_daemon() {
     write_record(
         &paths::sandbox_record(&home, "s1"),
         &SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", t("s1")),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t("s1")),
@@ -246,7 +246,7 @@ fn placed(tag: &str, sandbox: &'static str) -> Placed {
     write_record(
         &paths::sandbox_record(&home, sandbox),
         &SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", t(sandbox)),
             ("id", t(sandbox)),
             ("machine", t(machine)),
@@ -534,7 +534,7 @@ fn an_unmount_never_reads_or_sends_postgresql_url_and_ends_handed_reclaimed_inte
     let sandbox = SandboxRecord::from_record(
         HOST_ENVIRONMENT,
         SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", t(HOST_ENVIRONMENT)),
             ("id", t(HOST_ENVIRONMENT)),
             ("machine", t(HOST_MACHINE)),
