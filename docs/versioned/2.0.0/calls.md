@@ -1918,8 +1918,8 @@ attached to the Store and dial with both.
   fix }`: the Store's format, one integer per engine (SQLite 2, 3;
   PostgreSQL 3, 4; null when unrecognized), the format this build writes,
   and `current`, `outdated` (an upgrade path exists; `fix: layerfs store
-  upgrade <store>`), `unsupported` (none; `fix: layerfs store remove
-  <store>` for sqlite, `layerfs store disconnect <store>` for PostgreSQL)
+  upgrade <store>`), `unsupported` (none; `fix: layerfs store
+  disconnect <store>` for PostgreSQL, no fix for sqlite: keep its file)
   or `newer` (written by a newer build; no fix). It reads only the version,
   a sqlite Store's header on a raw read-only connection (through its
   machine's worker on another machine) or one `SELECT` on PostgreSQL, so it
@@ -1995,8 +1995,8 @@ attached to the Store and dial with both.
   upgrade <store>`, which adopts and settles it), `Unavailable` (the
   machine stopped or its worker of another build, fixes as for `compact`),
   `Unsupported` (an unrecognized source, a version with no step, a pre-2.0
-  Store, or one newer than this build; `fix: layerfs store remove <store>`
-  or `layerfs store disconnect <store>`, none for a newer Store), `Failed`
+  Store, or one newer than this build; `fix: layerfs store disconnect
+  <store>` for PostgreSQL, none for a sqlite or a newer Store: keep it), `Failed`
   (a check before COMMIT, named). `Unknown` (a lost reply, a killed
   process) does not say whether the Store changed; its fix `layerfs store
   upgrade <store>` then answers `current` or does the work.

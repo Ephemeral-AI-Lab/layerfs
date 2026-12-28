@@ -162,12 +162,7 @@ fn needs_w1_the_format_section_reads_every_status() {
     assert_eq!(current.get("fix"), Some(&SdkValue::Null));
     for (raw, version, status, fix) in [
         (36, Some(2), "outdated", Some("layerfs store upgrade shop")),
-        (
-            16,
-            Some(1),
-            "unsupported",
-            Some("layerfs store remove shop"),
-        ),
+        (16, Some(1), "unsupported", None),
         (200, None, "newer", None),
     ] {
         set_user_version(&file, raw);

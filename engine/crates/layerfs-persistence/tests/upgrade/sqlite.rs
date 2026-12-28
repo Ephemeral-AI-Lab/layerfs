@@ -382,8 +382,15 @@ fn refusals_change_nothing() {
         };
         assert!(text.contains(word), "{tag}: {text}");
         assert!(!text.contains("outdated"), "{tag}: {text}");
+        // a newer Store is opened by a newer build; the others are kept (#1706)
+        let kept = text.ends_with("; keep its file for a LayerFS version that reads it");
+        assert_eq!(kept, version != 122, "{tag}: {text}");
     }
-    refused("upgrade-foreign", "PRAGMA application_id=7", unsupported);
+    let foreign = refused("upgrade-foreign", "PRAGMA application_id=7", unsupported);
+    let UpgradeError::Unsupported(text) = foreign else {
+        unreachable!()
+    };
+    assert!(!text.contains("keep"), "{text}");
     refused(
         "upgrade-intent",
         "INSERT INTO gc_intent(op_id,kind,scope_kind,scope_id,state,uncertain,updated_ms) \

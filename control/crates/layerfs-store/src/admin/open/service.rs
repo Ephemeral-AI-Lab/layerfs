@@ -387,9 +387,10 @@ fn with_upgrade_fix(
                 identity.kind,
                 crate::admin::record::identity::Kind::Postgresql { .. }
             );
-            let fix =
-                crate::admin::status::state::outdated_fix(store, postgresql, &refusal.message);
-            with_fix(refusal, fix)
+            match crate::admin::status::state::outdated_fix(store, postgresql, &refusal.message) {
+                Some(fix) => with_fix(refusal, fix),
+                None => refusal,
+            }
         }
         _ => refusal,
     }

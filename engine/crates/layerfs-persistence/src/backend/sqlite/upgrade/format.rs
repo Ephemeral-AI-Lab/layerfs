@@ -93,6 +93,10 @@ pub(crate) fn format(header: Header) -> Format {
     }
 }
 
+/// What the refusal of a LayerFS format without a step ends in: its file is
+/// not to go, as another version may read it (#1706).
+const KEEP: &str = "; keep its file for a LayerFS version that reads it";
+
 /// Why a Store of `header` is not upgraded, by name; `None` for a Store
 /// the chain takes (schema 2 to 4) or that is current.
 pub(crate) fn refusal(header: Header, user_version: i64) -> Option<UpgradeError> {
@@ -101,7 +105,7 @@ pub(crate) fn refusal(header: Header, user_version: i64) -> Option<UpgradeError>
         Header::Foreign => "not a LayerFS SQLite Store (another application_id)".to_owned(),
         Header::Schema(1) => format!(
             "SQLite Store schema version 1 (user_version {user_version}, a 1.x Store before \
-             #91): this build has no upgrade for it"
+             #91): this build has no upgrade for it{KEEP}"
         ),
         Header::Schema(v) if v > SQLITE_LATEST => format!(
             "SQLite Store format {v} (user_version {user_version}) is {NEWER}, which writes \
@@ -111,17 +115,17 @@ pub(crate) fn refusal(header: Header, user_version: i64) -> Option<UpgradeError>
             "SQLite Store user_version {user_version} is {NEWER}, which writes format \
              {SQLITE_LATEST}"
         ),
-        Header::Schema(v) => format!("SQLite Store format {v} has no upgrade step"),
+        Header::Schema(v) => format!("SQLite Store format {v} has no upgrade step{KEEP}"),
         Header::Transient => format!(
             "SQLite Store user_version {user_version} is the transient schema of 11-24 that \
-             no released build wrote: it has no upgrade step"
+             no released build wrote: it has no upgrade step{KEEP}"
         ),
         Header::Retired => format!(
             "SQLite Store user_version {user_version} is a retired development version: it \
-             has no upgrade step"
+             has no upgrade step{KEEP}"
         ),
         Header::Unrecognized => format!(
-            "SQLite Store user_version {user_version} is not a format this build recognizes"
+            "SQLite Store user_version {user_version} is not a format this build recognizes{KEEP}"
         ),
     };
     Some(UpgradeError::Unsupported(text))

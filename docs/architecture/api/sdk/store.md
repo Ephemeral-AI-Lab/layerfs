@@ -229,8 +229,8 @@ PostgreSQL 3, 4; null when unrecognized), `latest` (the format this build
 writes), `status` (`current`; `outdated`, an upgrade path exists;
 `unsupported`, none: below the floor, transient or unrecognized; `newer`,
 written by a newer build) and `fix` (`layerfs store upgrade <store>` when
-outdated, `layerfs store remove <store>` or `layerfs store disconnect
-<store>` when unsupported, else null). `store list --with format` adds each
+outdated, `layerfs store disconnect <store>` for an unsupported PostgreSQL
+Store, else null: an unsupported sqlite Store is to be kept, #1706). `store list --with format` adds each
 item's `format`; a machine or PostgreSQL server that did not answer one
 Store's read (for PostgreSQL: no answer within the dial limit, or a
 refusal with no SQLSTATE) is not asked again for its other Stores, which
@@ -878,7 +878,7 @@ whatever was asked. A lost reply or killed process leaves `Unknown` with
 | `InUse` | a Workspace of the Store is mounted, a lease is held, a Sandbox uses it, or (sqlite) another process has the file open; a gone host daemon (daemon liveness, one-root §3.4a: it ended itself idle, crashed or was killed, or was never recorded; a busy one holds) holds it no longer, whatever Workspace records it left: once the Store is free, the call closes it with its Workspaces, their overlays with them (one-root §3.4a; `built_ins::forget_gone`, [sandboxes](../../control/sandboxes/README.md)). | the call that releases it, when known |
 | `Busy` | another Store op runs (named, with `op`), the Writer lane or a lock was not granted at once, or live or uncertain `gc_intent` rows this run's process cannot prove dead name this Store (#300: rows proven dead — another boot of this machine, or a vanished, ended or reused pid in this PID namespace, or this kernel on macOS; a pid this process may not read proves nothing — settle with the upgrade; an uncertain row, and one this build cannot read, is never settled by the upgrade) | this build does not open the Store before its upgrade: release the rows with the build that wrote it, then upgrade again. An owner that still runs releases its own; a Branch's or project's row whose owner is gone takes `store repair-mount-holders` `settle`, then `release` (a settle alone leaves it uncertain, which still holds the Store); a Store-scope row is cleared at the engine with `gc_mark_uncertain`, then `gc_release`. The refusal names at most three rows this build cannot read and counts the rest |
 | `Unavailable` | the Store's machine is stopped, its worker is of another build, or the OS refused to start the run's cancel watcher thread over a worker (no upgrade request was sent) | as for `store.compact` |
-| `Unsupported` | not a format this build can upgrade: an unrecognized source, a version with no step, a pre-2.0 Store, or one newer than this build (said as such) | `fix: layerfs store remove <store>` (sqlite), `layerfs store disconnect <store>` (PostgreSQL); none for a newer Store |
+| `Unsupported` | not a format this build can upgrade: an unrecognized source, a version with no step, a pre-2.0 Store, or one newer than this build (said as such) | `fix: layerfs store disconnect <store>` (PostgreSQL); none for a sqlite Store, whose message says to keep its file (#1706), nor for a newer Store |
 | `Failed` | a check before COMMIT failed (named), or the OS refused to start the run's cancel watcher thread in this process (named; SQLite changed nothing and PostgreSQL sent no conversion request) | |
 | `Stopped` | stopped by the caller before `commit` (`detail { phase, committed: false, where }`, where `where` is the Store's machine for sqlite, `null` for PostgreSQL), by a per-call stop request, a worker's `store.cancel`, or a PostgreSQL cancel request | |
 | `Unknown` | a lost reply or a killed process; the Store is wholly old or wholly new | `fix: layerfs store upgrade <store>`, which answers `current` or does the work |
