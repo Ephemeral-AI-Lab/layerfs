@@ -106,9 +106,11 @@ pub struct Candidates {
     /// entries a Save may treat as published by an earlier one (#88).
     save_floor: Option<u64>,
     /// PREFIX winners this Save admitted, each with the earlier-Save proposal it
-    /// was stored against: at most [`ADMITTED_PER_SAVE`] entries, cleared at each
-    /// Save's start.
-    admitted: std::collections::BTreeMap<ObjectId, ObjectId>,
+    /// was stored against and whether that proposal was itself admitted before
+    /// this Save, so a later winner stored against it re-answers admission
+    /// without a slot scan: at most [`ADMITTED_PER_SAVE`] entries, cleared at
+    /// each Save's start.
+    admitted: std::collections::BTreeMap<ObjectId, (ObjectId, bool)>,
 }
 
 /// Reported as its occupancy, never as its slots.
@@ -420,8 +422,15 @@ impl Candidates {
         signature: &[u64; 8],
     ) -> Option<(ObjectId, bool)> {
         let (found, age) = self.find_with_age(target_id, signature)?;
-        if let Some(&proposal) = self.admitted.get(&found) {
-            return Some((proposal, true));
+        if let Some(&(proposal, earlier)) = self.admitted.get(&found) {
+            // The entry is one a winner of this Save stored against `proposal` and
+            // admitted, so `admit` already ran `admitted_before_save(proposal)`
+            // for it and recorded the answer. Re-propose it with that recorded
+            // answer rather than rescanning slots: the proposal was published by
+            // an earlier Save exactly when it was recorded so, and a proposal this
+            // Save has not yet admitted is never in this map, so the recorded
+            // value is the scan's own.
+            return Some((proposal, earlier));
         }
         let earlier = self.save_floor.is_some_and(|floor| {
             self.stamp > 0 && (age as u64) < self.stamp && self.stamp - age as u64 <= floor
@@ -429,8 +438,10 @@ impl Candidates {
         Some((found, earlier))
     }
 
-    /// Admits a PREFIX winner stored against `proposal`, an entry an earlier
-    /// Save admitted (see [`Self::admitted_before_save`]).
+    /// Admits a PREFIX winner stored against `proposal`, recording whether that
+    /// proposal was itself admitted before this Save (the test
+    /// [`Self::admitted_before_save`] makes) so a later winner stored against it
+    /// re-answers admission without a slot scan.
     ///
     /// Past [`ADMITTED_PER_SAVE`] admissions in one Save, further winners are not
     /// admitted: the next version then finds the older entry, as before #88.
@@ -438,7 +449,11 @@ impl Candidates {
         if self.admitted.len() >= ADMITTED_PER_SAVE {
             return;
         }
-        self.admitted.insert(id, proposal);
+        // Record the proposal's before-Save answer once, against its live slot,
+        // so a later winner stored against it re-answers admission in O(1). The
+        // proposal was just proposed by the ring, so it is still held in a slot.
+        let earlier = self.admitted_before_save(proposal);
+        self.admitted.insert(id, (proposal, earlier));
         self.insert(id, signature);
     }
 
