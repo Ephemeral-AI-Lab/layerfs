@@ -22,7 +22,7 @@ from statistics import median
 # ---- THE CASE -------------------------------------------------------------
 CASE = "save_declared_preflight"
 GOAL = "time_ms"  # time_ms, cpu_ms, peak_memory_mb, idle_memory_mb or disk_kb
-SIZES = {"small": 200, "large": 2000, "opposite": 1}
+SIZES = {"small": 1000, "large": 6000, "opposite": 1}
 ITEM = "file"  # what SIZES counts
 
 
@@ -128,7 +128,11 @@ def saved(folder):
 
 
 def measure(build, size):
-    root = Path(tempfile.mkdtemp(prefix="lfs-bench-", dir="/tmp")).resolve()
+    # The Store needs SQLite locks, so the throwaway home cannot live on a
+    # filesystem that does not carry them (tmpfs); LFS_BENCH_TMP names an ext4
+    # folder when /tmp is not one.
+    bench_tmp = os.environ.get("LFS_BENCH_TMP", "/tmp")
+    root = Path(tempfile.mkdtemp(prefix="lfs-bench-", dir=bench_tmp)).resolve()
     home, data, mount = root / "home", root / "data", root / "mount"
     environment = {**os.environ, "LAYERFS_ROOT": str(home), "LAYERFS_CALLER": "user_bench"}
 
