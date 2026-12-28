@@ -39,6 +39,7 @@ use layerfs_history::{BranchSnapshot, HistoryError, LayerStackId, NodeId, PathRe
 use layerfs_protocol::sdk::SdkRefusal;
 use layerfs_storage::port::PersistenceError;
 use layerfs_storage::Save;
+use layerfs_vfs::WorkspaceError;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -57,6 +58,32 @@ pub enum RemovalError {
     /// not a valid tree path, or one the derivation left in place. A merge
     /// refuses with `Removed` and the full elements (§4.3).
     Unmaterializable(Vec<RemovedPath>),
+}
+
+impl std::error::Error for RemovalError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            RemovalError::History(error) => Some(error),
+            RemovalError::Ports(error) => Some(error),
+            RemovalError::Content(error) => Some(error),
+            RemovalError::Records(error) => Some(error),
+            RemovalError::Unmaterializable(_) => None,
+        }
+    }
+}
+
+impl std::fmt::Display for RemovalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RemovalError::History(error) => write!(f, "{error}"),
+            RemovalError::Ports(error) => write!(f, "{error}"),
+            RemovalError::Content(error) => write!(f, "{error}"),
+            RemovalError::Records(error) => write!(f, "{error}"),
+            RemovalError::Unmaterializable(paths) => {
+                write!(f, "unmaterializable removals: {paths:?}")
+            }
+        }
+    }
 }
 
 impl From<ContentError> for RemovalError {
@@ -550,6 +577,63 @@ impl BoundWorkspace {
             }
         }
         mutation.finish()
+    }
+    /// The paths this Workspace's bind hides with a whiteout (#1699): the
+    /// markers of the bound node, resolved against the base tree as
+    /// [`Self::materialize_removals_with`] resolves them, as normalized
+    /// relative paths (no leading `/`). A caller that lists a Workspace's
+    /// changes reads these to tell a whiteout its own bind wrote from a
+    /// deletion a user made: the rows are the same, and only this set says
+    /// which names the mount hid. Empty when nothing is hidden.
+    pub fn hidden_names(&self) -> Result<Vec<(String, u64)>, WorkspaceError> {
+        let snapshot = self.snapshot()?;
+        let node = node_of(&snapshot);
+        // A Store whose providers refuse the marker reads hides nothing, as
+        // [`Self::materialize_removals_with`] answers for them: the read is
+        // refused, not unknown. Any other failure is reported, not guessed
+        // at: a wrong hidden set lists the bind's own whiteout as a user
+        // change (#1699).
+        let found = match self.kept_removals(node) {
+            Some(found) => found,
+            None => removals(
+                self.published(|history| history.node_path_removals(snapshot.branch.stack, node)),
+            )
+            .map_err(|error| WorkspaceError::Service(Box::new(error)))?,
+        };
+        if found.as_ref().is_none_or(|(_, markers)| markers.is_empty()) {
+            // Nothing hides: no reader is opened and no tree is read.
+            return Ok(Vec::new());
+        }
+        let reader = self.store.ports_for(snapshot.scope, self.identity());
+        // Each name carries its marker's frontier serial: a name the base
+        // does not hold is what the bind's whiteout hid, and a name made
+        // again is a new name (#1699).
+        let frontiers: std::collections::BTreeMap<String, u64> = found
+            .as_ref()
+            .into_iter()
+            .flat_map(|(_, markers)| markers.iter())
+            .map(|marker| {
+                (
+                    String::from_utf8_lossy(&marker.path).into_owned(),
+                    marker.frontier_serial,
+                )
+            })
+            .collect();
+        let paths = hidden_in(found, &*reader, FilesystemRootId(snapshot.effective_root))
+            .map_err(|error| WorkspaceError::Service(Box::new(error)))?;
+        Ok(paths
+            .into_iter()
+            // Each returned path carries its own governing frontier from
+            // [`hidden_in`]; the map cross-checks that the governing marker
+            // is among the node's own markers. A missing entry cannot occur
+            // (the governing marker governs by being one of them), and 0
+            // would name no marker: [`Known::holds`] reads a zero frontier
+            // as holding nothing, the safe reading.
+            .map(|path| {
+                let frontier = frontiers.get(&path.path).copied().unwrap_or(0);
+                (path.path, frontier)
+            })
+            .collect())
     }
     /// The position and markers a Commit's whiteout step needs for `node`:
     /// kept ones when this Workspace knows them for that node under its
