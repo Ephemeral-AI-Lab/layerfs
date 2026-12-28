@@ -141,6 +141,7 @@ UNSAFE_FREE_CRATES = (
     "layerfs-fuse",
     "layerfs-nfs",
     "layerfs-daemon",
+    "layerfs-service",
     "layerfs-api",
     "layerfs-cli",
     "layerfs-home",
@@ -163,6 +164,7 @@ UNSAFE_ROOT_ATTR = {
     "layerfs-fuse": "#![forbid(unsafe_code)]",
     "layerfs-nfs": "#![forbid(unsafe_code)]",
     "layerfs-daemon": "#![forbid(unsafe_code)]",
+    "layerfs-service": "#![forbid(unsafe_code)]",
     "layerfs-api": "#![forbid(unsafe_code)]",
     "layerfs-cli": "#![forbid(unsafe_code)]",
     "layerfs-home": "#![forbid(unsafe_code)]",
@@ -227,6 +229,8 @@ ALLOWED_DEPENDENCIES = {
         "layerfs-persistence",
         "layerfs-telemetry",
     },
+    # Windows process entry only. Startup and all Workspace state stay in the daemon library.
+    "layerfs-service": {"layerfs-daemon"},
     # How LayerFS processes talk (#828: the wire half of layerfs-bridge).
     "layerfs-protocol": {"layerfs-content", "layerfs-history"},
     # What this kernel reports (#828: the process half of layerfs-bridge).
@@ -323,6 +327,7 @@ LAYER = {
     "layerfs-protocol": ENGINE,
     "layerfs-os": ENGINE,
     "layerfs-daemon": ENGINE,
+    "layerfs-service": ENGINE,
     "layerfs-fuse": ENGINE,
     "layerfs-nfs": ENGINE,
     "layerfs-overlay": ENGINE,
@@ -397,6 +402,7 @@ ENGINES_AND_CLUSTER2 = {
     "layerfs-fuse",
     "layerfs-nfs",
     "layerfs-daemon",
+    "layerfs-service",
     "layerfs-protocol",
     "layerfs-os",
     "layerfs-home",
@@ -625,11 +631,13 @@ def unsafe_violations(path, source):
     crate = crate_name(path)
     if crate is None or crate not in UNSAFE_ROOT_ATTR or path.suffix != ".rs":
         return found
+    # Module allowlists are repository-relative paths on every host.
     relative = Path(*path.parts[path.parts.index("src") :])
     code = "\n".join(line.split("//", 1)[0] for line in source.splitlines())
-    if UNSAFE.search(code) and (crate in UNSAFE_FREE_CRATES or str(relative) not in UNSAFE_AUDITED_MODULE[crate]):
+    if UNSAFE.search(code) and (crate in UNSAFE_FREE_CRATES or relative.as_posix() not in UNSAFE_AUDITED_MODULE[crate]):
         found.append((1, "unsafe outside the audited module boundary; see core/AGENTS.md"))
-    if relative == Path("src/lib.rs") and UNSAFE_ROOT_ATTR[crate] not in source:
+    is_root = relative == Path("src/lib.rs") or (crate == "layerfs-service" and relative == Path("src/main.rs"))
+    if is_root and UNSAFE_ROOT_ATTR[crate] not in source:
         found.append((1, f"crate root must declare {UNSAFE_ROOT_ATTR[crate]}"))
     return found
 
@@ -1808,7 +1816,7 @@ def main():
             print(f"{root_manifest.relative_to(root)}:{line}: {reason}")
             failures += 1
     parsed = {
-        str(path.relative_to(root)): tomllib.loads(path.read_text()) for path in manifests | {root / "Cargo.toml"}
+        path.relative_to(root).as_posix(): tomllib.loads(path.read_text()) for path in manifests | {root / "Cargo.toml"}
     }
     config = root / ".cargo/config.toml"
     config = tomllib.loads(config.read_text()) if config.is_file() else {}

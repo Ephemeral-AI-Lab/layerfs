@@ -2,7 +2,6 @@
 use layerfs_protocol::daemon::{MountPhase, MountStatus, WorkspaceToken};
 use std::{
     collections::BTreeSet,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -148,6 +147,16 @@ impl Targets {
     /// this attach alone, and a release ([`Reserved`]'s drop, which may run
     /// under the registry lock) never waits on I/O. Two attaches that both
     /// pass the checks meet at the insert, where the second is refused.
+    #[cfg(windows)]
+    pub(crate) fn reserve(&self, _target: &Path) -> Result<Reserved, super::Failure> {
+        Err(super::nfs::export::kernel_failure(
+            layerfs_protocol::daemon::ControlCode::Invalid,
+            "attach:target",
+            "Windows NFS does not take a Unix mount directory",
+        ))
+    }
+
+    #[cfg(unix)]
     pub(crate) fn reserve(&self, target: &Path) -> Result<Reserved, super::Failure> {
         let refused = |detail: String| {
             super::Failure::Kernel(Box::new(super::receipts::KernelFailure {
@@ -184,6 +193,7 @@ impl Targets {
         }
         // Held already: refused before the target's contents are read.
         taken(&path)?;
+        use std::os::unix::fs::MetadataExt;
         let parent = path.parent().map(std::fs::metadata);
         if !matches!(parent, Some(Ok(parent)) if parent.dev() == metadata.dev()) {
             return Err(refused(format!(

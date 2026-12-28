@@ -33,3 +33,8 @@ pub use request::{
     MountPlace, Reply, Request, WorkspaceStatus, WorkspaceToken, HISTORY_WINDOW,
 };
 pub use unmount::{DirtyReport, UnmountControl};
+
+#[cfg(windows)]
+mod windows_nfs;
+#[cfg(windows)]
+pub use windows_nfs::{WindowsNfsControl, WindowsNfsEndpoint, WindowsNfsReply, WindowsNfsStep};

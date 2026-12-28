@@ -29,7 +29,7 @@ use layerfs_content::{
 };
 use layerfs_overlay::{ClaimedRange, WriteClaims, CELL_BYTES, RUN_BYTES, WRITE_CLAIMS};
 use layerfs_telemetry::timer::{Active, Timing, TimingScope};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// A write shorter than one minimum chunk holds no whole chunk.
 pub const RECOGNIZE_BYTES: usize = MINIMUM_CHUNK_BYTES;
@@ -70,14 +70,30 @@ pub struct WriteRun {
     gate: Gate,
     /// File offset less source offset of the last claimed chunk.
     delta: Option<i64>,
-    /// Where the last range of the last claim begins and ends in the file,
-    /// and where it ends in its source.
-    file_start: u64,
+    /// Where the last range of the last claim ends in the file and in its
+    /// source.
     file_end: u64,
     source_end: u64,
     unmatched: u64,
     carry: Option<Box<Carry>>,
     back: Option<Box<Back>>,
+    receipt: WriteReceipt,
+}
+
+/// One recognition pass's publication. Two requests may write exactly
+/// the same range and still publish different bytes in either order.
+/// Only this pass and its own owner visit share this cell.
+#[derive(Clone, Debug, Default)]
+pub struct WriteReceipt(Option<Arc<OnceLock<i64>>>);
+
+impl WriteReceipt {
+    /// Bind this pass to the revision that actually stored its bytes.
+    /// A late callback cannot modify another pass or replace a revision.
+    pub fn published(self, revision: i64) {
+        if let Some(cell) = self.0 {
+            let _ = cell.set(revision);
+        }
+    }
 }
 /// The end of a committed chunk whose beginning lies before the request
 /// that wrote it. Only the request that ends where that one began can
@@ -89,9 +105,10 @@ struct Back {
     extent: Extent,
     /// The chunk's last bytes: the first bytes of that request.
     bytes: Arc<[u8]>,
-    /// Where that request's claim right after the chunk ends in the file.
+    /// Where that request's claim right after the chunk ends in the file,
+    /// at most where the request ends: bytes past it were not written by
+    /// the request whose revision a join names.
     reach: u64,
-    sequence: Option<i64>,
 }
 /// A committed chunk whose first bytes ended one request. Only the request
 /// that begins where that one ended can complete it.
@@ -104,8 +121,9 @@ struct Carry {
     extent: Extent,
     /// The chunk's identity so far: its bytes up to the end of that request.
     identity: ChunkIdentity,
-    /// The revision of the publication that stored them, once it is known.
-    sequence: Option<i64>,
+    /// Where the last range that request claimed begins, when that range
+    /// ends where the chunk begins, in the file and in the source.
+    claimed: Option<u64>,
 }
 /// The result of one pass.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -153,22 +171,15 @@ impl WriteRun {
     }
     /// Bytes the carried chunks add to a run at most, for the fixed
     /// allowance: one identity, and the end of one chunk.
-    pub const CARRY_BYTES: usize =
-        std::mem::size_of::<Carry>() + std::mem::size_of::<Back>() + MAXIMUM_CHUNK_BYTES;
-    /// Records the publication of the write of `[offset, end)` that this run
-    /// examined last: the bytes a carried chunk left in that write are the
-    /// stored ones from `revision`. Any other write records nothing.
-    pub fn published(&mut self, offset: u64, end: u64, revision: i64) {
-        if let Some(carry) = &mut self.carry {
-            if carry.stored == (offset, end) && carry.sequence.is_none() {
-                carry.sequence = Some(revision);
-            }
-        }
-        if let Some(back) = &mut self.back {
-            if back.stored == (offset, end) && back.sequence.is_none() {
-                back.sequence = Some(revision);
-            }
-        }
+    pub const CARRY_BYTES: usize = std::mem::size_of::<Carry>()
+        + std::mem::size_of::<Back>()
+        + MAXIMUM_CHUNK_BYTES
+        + std::mem::size_of::<OnceLock<i64>>()
+        + 2 * std::mem::size_of::<usize>();
+
+    /// Take a copy before returning this run to the shared slot table.
+    pub fn receipt(&self) -> WriteReceipt {
+        self.receipt.clone()
     }
     /// One pass over the bytes of a write at `offset` of file `serial`,
     /// through the client of `base`. A memory-only client that lacks a page
@@ -223,6 +234,7 @@ impl WriteRun {
                 }
                 self.unmatched = self.unmatched.saturating_add(data.len() as u64);
                 (self.carry, self.back) = (None, None);
+                self.receipt = WriteReceipt::default();
                 work.failed += 1;
                 Recognition::Decided(None)
             }
@@ -239,6 +251,7 @@ impl WriteRun {
     ) -> ContentResult<(Vec<ClaimedRange>, Option<i64>)> {
         // A carried chunk serves the request that follows its own, or none.
         let (carry, back) = (self.carry.take(), self.back.take());
+        let prior = self.receipt.0.take().and_then(|cell| cell.get().copied());
         if self.gate == Gate::Unknown {
             self.gate = gate(base, serial)?;
         }
@@ -258,7 +271,7 @@ impl WriteRun {
         };
         let (mut at, mut searched, mut crossing) = (0, false, None);
         let mut after = match carry {
-            Some(carry) => pass.complete(self, *carry)?,
+            Some(carry) => pass.complete(self, *carry, prior)?,
             None => None,
         };
         if after.is_some() {
@@ -287,7 +300,7 @@ impl WriteRun {
         // One claim names one earlier publication: a request completes a
         // chunk at its beginning or at its end, not both.
         if let (None, Some((start, extent)), Some(back)) = (after, crossing, back) {
-            after = pass.join(start, &extent, &back);
+            after = pass.join(start, &extent, &back, prior);
             if after.is_some() {
                 crossing = None;
             }
@@ -296,9 +309,11 @@ impl WriteRun {
             self.carry = pass.carry(start, extent);
         }
         self.back = pass.back();
+        if self.carry.is_some() || self.back.is_some() {
+            self.receipt = WriteReceipt(Some(Arc::default()));
+        }
         match pass.ranges.last() {
             Some(last) => {
-                self.file_start = last.offset;
                 self.file_end = last.offset + last.length;
                 self.source_end = last.source_offset + last.length;
                 self.unmatched = 0;
@@ -396,11 +411,16 @@ impl Pass<'_, '_> {
     /// bytes the earlier request stored: the chunk's own, and before them the
     /// end of that request's claim that was not whole cells. Returns the
     /// revision those stored bytes belong to.
-    fn complete(&mut self, run: &WriteRun, carry: Carry) -> ContentResult<Option<i64>> {
+    fn complete(
+        &mut self,
+        run: &WriteRun,
+        carry: Carry,
+        prior: Option<i64>,
+    ) -> ContentResult<Option<i64>> {
         let rest = carry.identity.remaining();
         let shift = i128::from(carry.file) - i128::from(carry.extent.offset);
         let (Some(sequence), true) = (
-            carry.sequence,
+            prior,
             carry.stored.1 == self.offset
                 && rest <= self.data.len()
                 && run.delta.map(i128::from) == Some(shift),
@@ -413,9 +433,12 @@ impl Pass<'_, '_> {
         if identity.finish()? != carry.extent.chunk {
             return Ok(None);
         }
+        // Only a claim of the request that stored the bytes proves those
+        // before the chunk: the last claim of an earlier request can end
+        // there too, under bytes that request then changed.
         let mut from = carry.file;
-        if run.file_end == carry.file && run.source_end == carry.extent.offset {
-            from = (from - from % CELL_BYTES as u64).max(run.file_start);
+        if let Some(claimed) = carry.claimed {
+            from = (from - from % CELL_BYTES as u64).max(claimed);
         }
         // Never before the request that stored the bytes, nor further back
         // than the engine accepts.
@@ -438,13 +461,19 @@ impl Pass<'_, '_> {
     /// in those stored bytes: with the chunk, and after it with the beginning
     /// of that request's claim that was not whole cells. Returns the revision
     /// those stored bytes belong to.
-    fn join(&mut self, start: usize, extent: &Extent, back: &Back) -> Option<i64> {
+    fn join(
+        &mut self,
+        start: usize,
+        extent: &Extent,
+        back: &Back,
+        prior: Option<i64>,
+    ) -> Option<i64> {
         let end = self.offset + self.data.len() as u64;
         let head = self.data.len() - start;
         let whole = (back.extent == *extent
             && back.stored.0 == end
             && head + back.bytes.len() == extent.length as usize)
-            .then_some(back.sequence)??;
+            .then_some(prior)??;
         let mut identity = ChunkIdentity::new(extent.length as usize).ok()?;
         identity.update(&self.data[start..]).ok()?;
         identity.update(&back.bytes).ok()?;
@@ -472,12 +501,12 @@ impl Pass<'_, '_> {
         if tail == 0 || tail >= extent.length as usize || first.source_offset != chunk {
             return None;
         }
+        let end = self.offset + self.data.len() as u64;
         Some(Box::new(Back {
-            stored: (self.offset, self.offset + self.data.len() as u64),
+            stored: (self.offset, end),
             extent,
             bytes: Arc::from(&self.data[..tail]),
-            reach: first.offset + first.length,
-            sequence: None,
+            reach: (first.offset + first.length).min(end),
         }))
     }
     /// The identity so far of the chunk of `extent`, whose bytes begin at
@@ -486,12 +515,21 @@ impl Pass<'_, '_> {
         let mut identity = ChunkIdentity::new(extent.length as usize).ok()?;
         identity.update(&self.data[start..]).ok()?;
         self.work.hashed_bytes += (self.data.len() - start) as u64;
+        let file = self.offset + start as u64;
+        let claimed = self
+            .ranges
+            .last()
+            .filter(|last| {
+                last.offset + last.length == file
+                    && last.source_offset + last.length == extent.offset
+            })
+            .map(|last| last.offset);
         Some(Box::new(Carry {
             stored: (self.offset, self.offset + self.data.len() as u64),
-            file: self.offset + start as u64,
+            file,
             extent,
             identity,
-            sequence: None,
+            claimed,
         }))
     }
     /// Compares the committed chunks that lie, shifted by `delta`, wholly

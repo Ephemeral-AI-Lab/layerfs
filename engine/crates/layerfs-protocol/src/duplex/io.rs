@@ -5,14 +5,35 @@ use std::{
     net::TcpStream,
 };
 
+/// One transfer of the unconsumed buffer. Handshake and Unix streams
+/// call the socket directly. Windows can wait for readiness after the
+/// initial timeout has been cleared.
+pub(super) trait Transfer {
+    fn transfer(
+        &mut self,
+        attempts: &mut u64,
+        part: impl FnMut(&mut TcpStream) -> io::Result<usize>,
+    ) -> io::Result<usize>;
+}
+
+impl Transfer for &mut TcpStream {
+    fn transfer(
+        &mut self,
+        attempts: &mut u64,
+        mut part: impl FnMut(&mut TcpStream) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        *attempts = attempts.saturating_add(1);
+        part(self)
+    }
+}
+
 pub(super) fn read(
-    stream: &mut TcpStream,
+    stream: &mut impl Transfer,
     mut bytes: &mut [u8],
     work: &mut ChannelWork,
 ) -> ChannelResult<()> {
     while !bytes.is_empty() {
-        work.io_attempts = work.io_attempts.saturating_add(1);
-        let n = stream.read(bytes)?;
+        let n = stream.transfer(&mut work.io_attempts, |socket| socket.read(bytes))?;
         if n == 0 {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
         }
@@ -23,13 +44,12 @@ pub(super) fn read(
     Ok(())
 }
 pub(super) fn write(
-    stream: &mut TcpStream,
+    stream: &mut impl Transfer,
     mut bytes: &[u8],
     work: &mut ChannelWork,
 ) -> ChannelResult<()> {
     while !bytes.is_empty() {
-        work.io_attempts = work.io_attempts.saturating_add(1);
-        let n = stream.write(bytes)?;
+        let n = stream.transfer(&mut work.io_attempts, |socket| socket.write(bytes))?;
         if n == 0 {
             return Err(io::Error::from(io::ErrorKind::WriteZero).into());
         }
@@ -40,7 +60,7 @@ pub(super) fn write(
     Ok(())
 }
 pub(super) fn read_record(
-    stream: &mut TcpStream,
+    mut stream: impl Transfer,
     limit: usize,
     sealed: &mut Vec<u8>,
     work: &mut ChannelWork,
@@ -48,7 +68,7 @@ pub(super) fn read_record(
     work.record_io_attempts = work.record_io_attempts.saturating_add(1);
     work.zeroed_bytes = work.zeroed_bytes.saturating_add(2);
     let mut header = [0; 2];
-    read(stream, &mut header, work)?;
+    read(&mut stream, &mut header, work)?;
     let length = usize::from(u16::from_be_bytes(header));
     if length < 16 || length > limit {
         return Err(ChannelError::Invalid("encrypted record length"));
@@ -57,15 +77,15 @@ pub(super) fn read_record(
         .zeroed_bytes
         .saturating_add(length.saturating_sub(sealed.len()) as u64);
     sealed.resize(length, 0);
-    read(stream, sealed, work)
+    read(&mut stream, sealed, work)
 }
 pub(super) fn write_record(
-    stream: &mut TcpStream,
+    mut stream: impl Transfer,
     sealed: &[u8],
     work: &mut ChannelWork,
 ) -> ChannelResult<()> {
     work.record_io_attempts = work.record_io_attempts.saturating_add(1);
     let length = u16::try_from(sealed.len()).map_err(|_| ChannelError::RecordLimit)?;
-    write(stream, &length.to_be_bytes(), work)?;
-    write(stream, sealed, work)
+    write(&mut stream, &length.to_be_bytes(), work)?;
+    write(&mut stream, sealed, work)
 }

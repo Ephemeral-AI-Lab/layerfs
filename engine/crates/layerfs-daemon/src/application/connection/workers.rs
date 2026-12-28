@@ -273,7 +273,7 @@ impl Application {
                         application.connection(stream, ticket)
                     }))
                     .unwrap_or_else(|payload| Err(panic_failure(ticket, payload)));
-                    application.clear_fence(ticket);
+                    drop(application.take_fence(ticket));
                     guard.finish(result);
                 });
             match worker {
@@ -307,50 +307,53 @@ impl Application {
     /// Stores the socket fence of one worker, keyed by its admission
     /// generation, so the accept loop can close it to reclaim an idle
     /// connection or expire an in-flight request (#547 slices 4-5).
-    fn set_fence(&self, ticket: SlotTicket, fence: transport::CloseHandle) {
-        let mut fences = self.fences.lock();
-        if let Some(entry) = fences.get_mut(ticket.index) {
-            *entry = Some((ticket.generation, fence));
+    fn set_fence(&self, ticket: SlotTicket, fence: transport::CloseHandle) -> bool {
+        // A reclaim can win while the worker is still in the handshake.
+        // The state lock orders generation checks before the fence table.
+        let state = self.state.lock();
+        if !state.slots.holds(ticket) {
+            return false;
         }
+        let mut fences = self.fences.lock();
+        let Some(entry) = fences.get_mut(ticket.index) else {
+            return false;
+        };
+        if entry.is_some() {
+            return false;
+        }
+        *entry = Some((ticket.generation, fence));
+        true
     }
 
-    /// Removes one worker's socket fence. A stale worker that finished after
-    /// its slot was reclaimed or expired skips a newer worker's fence because
-    /// the generation no longer matches (#547 slice 5).
-    fn clear_fence(&self, ticket: SlotTicket) {
+    /// A stale worker must never clear the fence of its replacement.
+    fn take_fence(&self, ticket: SlotTicket) -> Option<transport::CloseHandle> {
         let mut fences = self.fences.lock();
-        if let Some(entry) = fences.get_mut(ticket.index) {
-            if matches!(entry, Some((generation, _)) if *generation == ticket.generation) {
-                *entry = None;
-            }
+        let entry = fences.get_mut(ticket.index)?;
+        if entry.as_ref()?.0 == ticket.generation {
+            return entry.take().map(|(_, fence)| fence);
         }
+        None
     }
 
-    /// Closes the socket fence of each named worker generation, waking one
-    /// parked in `receive()` or a fence wait. A missing or stale fence (the
-    /// worker already ended or its slot was re-admitted) is skipped.
+    /// The accept loop holds off readmission until these fences are closed.
+    /// Do not hold either table lock over a socket call.
     fn close_slot_fences(&self, tickets: &[SlotTicket]) {
-        let mut fences = self.fences.lock();
-        for ticket in tickets {
-            if let Some(entry) = fences.get_mut(ticket.index) {
-                if matches!(entry, Some((generation, _)) if *generation == ticket.generation) {
-                    if let Some((_, fence)) = entry.take() {
-                        let _ = fence.close();
-                    }
-                }
+        for &ticket in tickets {
+            if let Some(fence) = self.take_fence(ticket) {
+                let _ = fence.close();
             }
         }
     }
 
     /// Marks one worker's slot as parked in `receive()` (reapable).
-    fn mark_idle(&self, ticket: SlotTicket) {
-        self.state.lock().slots.idle(ticket, Instant::now());
+    fn mark_idle(&self, ticket: SlotTicket) -> bool {
+        self.state.lock().slots.idle(ticket, Instant::now())
     }
 
     /// Marks one worker's slot as executing one decoded request with its
     /// expiry deadline (#547 slice 5).
-    fn mark_inflight(&self, ticket: SlotTicket, started: Instant, deadline: Instant) {
-        self.state.lock().slots.inflight(ticket, started, deadline);
+    fn mark_inflight(&self, ticket: SlotTicket, started: Instant, deadline: Instant) -> bool {
+        self.state.lock().slots.inflight(ticket, started, deadline)
     }
 
     /// Frees every slot whose in-flight request passed `request_deadline`
@@ -385,49 +388,34 @@ impl Application {
         let timeout = Some(Duration::from_millis(u64::from(
             self.setup.limits.handshake_ms,
         )));
-        let socket_failure = |cause| ConnectionFailure {
+        let opening_failure = |cause| ConnectionFailure {
             slot,
             received: None,
             original: None,
-            cause: ApplicationError::Io(cause),
+            cause,
             fence_error: None,
             diagnostic_error: None,
         };
+        let socket_failure = |cause| opening_failure(ApplicationError::Io(cause));
+        let channel_failure = |cause| opening_failure(ApplicationError::Channel(cause));
         stream.set_read_timeout(timeout).map_err(socket_failure)?;
         stream.set_write_timeout(timeout).map_err(socket_failure)?;
-        // Keep one descriptor to clear admission I/O waits after the first owned request.
-        let settings = stream.try_clone().map_err(socket_failure)?;
         let mut connection =
-            transport::accept(stream, &self.setup.private_key, self.setup.control_peer).map_err(
-                |cause| ConnectionFailure {
-                    slot,
-                    received: None,
-                    original: None,
-                    cause: ApplicationError::Channel(cause),
-                    fence_error: None,
-                    diagnostic_error: None,
-                },
-            )?;
-        // Publish one socket fence so the accept loop can reclaim this slot
-        // when its worker parks in `receive()` past `idle_ttl` (#547).
-        let fence = connection
-            .close_handle()
-            .map_err(|cause| ConnectionFailure {
-                slot,
-                received: None,
-                original: None,
-                cause: ApplicationError::Channel(cause),
-                fence_error: None,
-                diagnostic_error: None,
-            })?;
-        self.set_fence(ticket, fence);
+            transport::accept(stream, &self.setup.private_key, self.setup.control_peer)
+                .map_err(channel_failure)?;
+        // Keep the first receive under the handshake deadline. The close
+        // handle only fences a parked or expired connection (#547).
+        let fence = connection.close_handle().map_err(channel_failure)?;
+        if !self.set_fence(ticket, fence) {
+            return Ok(());
+        }
         let mut first = true;
         loop {
             // An established connection parked for the next request is
             // reapable: nothing is in flight. The first receive stays under
             // the handshake deadline and is never idle.
-            if !first {
-                self.mark_idle(ticket);
+            if !first && !self.mark_idle(ticket) {
+                return Ok(());
             }
             let request = {
                 let bytes = match connection.receive.receive() {
@@ -465,13 +453,19 @@ impl Application {
             let started = Instant::now();
             let deadline =
                 started + Duration::from_millis(u64::from(self.setup.limits.request_deadline_ms));
-            self.mark_inflight(ticket, started, deadline);
+            // Pressure can reap an idle connection after the read but
+            // before dispatch. A stale generation owns no next request.
+            if !self.mark_inflight(ticket, started, deadline) {
+                return Ok(());
+            }
             if first {
-                if let Err(cause) = settings
-                    .set_read_timeout(None)
-                    .and_then(|()| settings.set_write_timeout(None))
-                {
-                    let mut failure = socket_failure(cause);
+                // A cloned control socket cannot clear both live Winsock
+                // timeouts. Apply the policy to the actual channel owners.
+                if let Err(cause) = connection.clear_io_waits() {
+                    let mut failure = match cause {
+                        transport::ChannelError::Io(io) => socket_failure(io),
+                        other => channel_failure(other),
+                    };
                     failure.original = Some(request);
                     return Err(failure);
                 }
@@ -757,15 +751,19 @@ impl Application {
         // Free the named slot and detach its worker under one lock, so the
         // accept loop can never join a worker this reclaim leaves running.
         // Then close the socket and record `Reclaimed`.
-        let (ticket, owner) = {
+        let (ticket, owner, fence) = {
             let mut state = self.state.lock();
             let ticket = state.slots.reclaim(slot, generation).ok_or_else(|| {
                 Failure::Rejected(ControlCode::Invalid, "reclaim generation mismatch")
             })?;
             state.detach(std::slice::from_ref(&ticket));
-            (ticket, self.owner_label(ticket))
+            // The operator can reclaim concurrently with new admissions.
+            // Take the old handle before this index becomes available again.
+            (ticket, self.owner_label(ticket), self.take_fence(ticket))
         };
-        self.close_slot_fences(std::slice::from_ref(&ticket));
+        if let Some(fence) = fence {
+            let _ = fence.close();
+        }
         let now = Instant::now();
         let recorded = {
             let mut state = self.state.lock();

@@ -47,6 +47,12 @@ UPDATE and DELETE on `pack` and `pack_unit`. Open checks `application_id`,
 | `open_read_only` | same checks, no migrations; every write refused before `BEGIN` | same |
 | `open_diagnostic` | read-only, never changes journal or checkpoint settings; see [Diagnostics](diagnostics.md) | [`sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs) |
 
+Windows builds of the shared NFS code do not enable a Windows SQLite
+Store. Store installation refuses unsupported directory ownership before
+creation. Unix immutable-URI handling for compaction and file-backed pack
+spill are unavailable on Windows. The Windows Workspace uses a separate
+[overlay](../overlay/README.md#database).
+
 ## Session
 
 | Step in `Session::connect` | Detail | Source |

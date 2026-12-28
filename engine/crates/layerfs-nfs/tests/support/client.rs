@@ -116,6 +116,21 @@ impl Client {
             wire: None,
         }
     }
+    /// End the connection inside the next RPC record. Wait for the peer
+    /// to see EOF so a refusal cannot be credited to a still-live client.
+    #[cfg(windows)]
+    pub fn interrupt_record(mut self) {
+        use std::io::{Read, Write};
+        use std::net::Shutdown;
+
+        let bound = Duration::from_secs(4);
+        self.stream.set_write_timeout(Some(bound)).unwrap();
+        self.stream.set_read_timeout(Some(bound)).unwrap();
+        self.stream.write_all(&[0x80, 0]).unwrap();
+        self.stream.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(self.stream.read(&mut [0]).unwrap(), 0);
+    }
+
     /// One call; the accept status and the results after it.
     pub fn call(&mut self, program: u32, procedure: u32, arguments: &[u8]) -> (u32, Vec<u8>) {
         self.xid += 1;

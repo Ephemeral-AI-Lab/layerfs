@@ -399,5 +399,7 @@ fn operation_code(operation: &Request) -> u64 {
         Request::MountNamedPlaced { .. } => 18,
         Request::AttachWith { .. } => 19,
         Request::Drain(_) => 20,
+        #[cfg(windows)]
+        Request::WindowsNfs(_) => 21,
     }
 }

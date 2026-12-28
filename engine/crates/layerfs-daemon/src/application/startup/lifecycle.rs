@@ -68,7 +68,7 @@ pub struct Application {
     /// Per-slot socket fences, keyed by the admission generation that owns
     /// them: the accept loop closes one to reclaim an idle slot or to expire
     /// an in-flight request (#547 slices 4-5). A generation key lets a stale
-    /// worker's late `clear_fence` skip a newer worker's fence.
+    /// worker's late `take_fence` skip a newer worker's fence.
     pub(crate) fences: Table<Vec<Option<(u64, transport::CloseHandle)>>>,
     /// What served control outcomes said about the Store session (D11).
     pub(crate) session: super::session::SessionFacts,
@@ -263,6 +263,15 @@ impl Application {
                 &setup.overlay,
                 &quiet,
             )
+        });
+        #[cfg(windows)]
+        let service = service.map(|mut service| {
+            // The foreground setup is the only source of the NFS identity.
+            // Control messages carry no uid/gid override.
+            Arc::get_mut(&mut service)
+                .expect("unshared startup service")
+                .windows_identity = Some((setup.command_uid, setup.command_gid));
+            service
         });
         let phase = if service.is_some() {
             DaemonPhase::ControlReady

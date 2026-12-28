@@ -7,8 +7,8 @@ The Workspace daemon process: it opens the global Store, owns every mounted Work
 | | |
 | --- | --- |
 | Layer | [Engine](../README.md) |
-| Crates | `layerfs-daemon` |
-| Source | [`application/`](../../../../engine/crates/layerfs-daemon/src/application), [`bin/`](../../../../engine/crates/layerfs-daemon/src/bin), [`workspace/`](../../../../engine/crates/layerfs-daemon/src/workspace), [`operator/`](../../../../engine/crates/layerfs-daemon/src/operator), [`src/`](../../../../engine/crates/layerfs-daemon/src), [`receive.rs`](../../../../engine/crates/layerfs-daemon/src/install/receive.rs), [`telemetry.rs`](../../../../engine/crates/layerfs-daemon/src/telemetry.rs) |
+| Crates | `layerfs-daemon`, `layerfs-service` |
+| Source | [Windows entry](../../../../engine/crates/layerfs-service/src/main.rs), [`application/`](../../../../engine/crates/layerfs-daemon/src/application), [Unix entry](../../../../engine/crates/layerfs-daemon/src/bin), [`workspace/`](../../../../engine/crates/layerfs-daemon/src/workspace), [`operator/`](../../../../engine/crates/layerfs-daemon/src/operator), [`src/`](../../../../engine/crates/layerfs-daemon/src), [`receive.rs`](../../../../engine/crates/layerfs-daemon/src/install/receive.rs), [`telemetry.rs`](../../../../engine/crates/layerfs-daemon/src/telemetry.rs) |
 | Uses | [Bridge](../bridge/README.md), [Store](../store/README.md), [Store calls](../store-calls/README.md), [Overlay](../overlay/README.md), [Workspace](../workspace/README.md), [Commit](../commit/README.md), [Kernel routes](../kernel-routes/README.md), [Core: Telemetry](../../core/telemetry/README.md) |
 | Used by | [Control: Sandboxes](../../control/sandboxes/README.md) (launches it, holds the controller key), [Control: Doctor](../../control/doctor/README.md) |
 | Flows | [A Workspace session](../../flows/workspace.md), [A Commit](../../flows/commit.md), [Project Init](../../flows/init.md) |
@@ -42,6 +42,9 @@ The Workspace daemon process: it opens the global Store, owns every mounted Work
 ## What it does
 
 ### Startup
+
+Linux and macOS run the existing `layerfs-daemon` entry below. Windows uses
+the [foreground entry](#windows-foreground-startup) and the same runtime.
 
 ```text
 layerfs-daemon --config <file> [--new-session]
@@ -204,12 +207,12 @@ compatibility decision.
 | Reserved slot | Before `ControlReady`: the one installer. After: a recovery connection, used only when the pool is full; it serves one `Status`, `Unmount`, `backend.daemon.connection_failures` or `backend.daemon.reclaim`, then closes; anything else is `Capacity`. Its `Hello` answers `Recovery` instead of `ControlReady`, so a caller knows before it sends a request that this connection ends after one | [`startup/lifecycle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/lifecycle.rs) (`recovery_request`) |
 | Pool full | Reap idle slots, try the reserved slot; still none: write one `AdmissionNotice` (`Starting` before ready, else `NoPoolSlot`) and close | [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs), [Bridge](../bridge/README.md) |
 | Accept failure | `EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`, `ECONNABORTED` and `EINTR` say nothing about the listener: one stderr line `layerfs-daemon: accept failed (<kind>: <error>); still serving`, a 50 ms pause, the next `accept`. At most one line of a kind in 10 s, and the next line of it says how many went unlogged. Nothing was received, so nothing is retried. Any other error (`EBADF`, `EINVAL`, `ENOTSOCK`: the listener is not one) is logged as `layerfs-daemon: accept failed (<error>); the listener is unusable, the daemon stops` and ends `serve`, so the daemon exits | [`connection/accept.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/accept.rs), [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs) |
-| Idle reap | A pool slot parked in `receive()` for `idle_ttl_ms` is freed, its worker detached and its socket fenced, only under admission pressure | [`connection/slots.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/slots.rs) (`reap_idle`), [`startup/lifecycle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/lifecycle.rs) (`State::detach`) |
+| Idle reap | A pool slot parked in `receive()` for `idle_ttl_ms` is freed, its worker detached and its socket fenced, only under admission pressure. After decoding, the worker must still own its slot generation to enter InFlight. A stale worker exits before dispatch and cannot start another call | [`connection/slots.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/slots.rs) (`reap_idle`), [`startup/lifecycle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/lifecycle.rs) (`State::detach`) |
 | Request deadline | A pool request gets `request_deadline_ms` from its decode and is expired only when a later successful `accept` finds it still running: the sweep comes before that accept's own admission, pool full or not, and no timer runs while no connection arrives, so a request answered first keeps its answer. Expired: slot freed, worker detached, socket closed, record `Expired`; the caller's receive fails and it sees an unknown outcome (`Unavailable`, [Control: Sandboxes](../../control/sandboxes/README.md#limits-and-failures)). The detached worker still runs its request to the end, a [Commit](../commit/README.md#custody-and-settle) included, outside the pool bound. Reserved slots are never reaped or expired | [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs) (`serve`, `connection`), [`connection/slots.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/slots.rs) (`reap_expired`), [`startup/lifecycle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/lifecycle.rs) (`State::detach`) |
-| First record | Socket timeouts are `handshake_ms` until the first record arrives, then cleared | [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs) |
+| First record | The handshake wait covers the first record. Before dispatch, the daemon clears the receive and send waits on the two active streams. A separate close handle can only fence the connection | [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs) |
 | Observed calls | The product sends one: the traced Commit of `workspace commit --detail`. Run once; numeric records (at most 64 of 4 096 bytes) go to stderr; a traced call also returns `Reply::Observed` with timing, SQL, delta, FUSE opcode and Commit telemetry. A Commit's records are section 15 (`commit_namespace`, ending in the whole-file chunk wall `file_chunk_ns`), section 16 (`commit_storage`) and section 40 (`commit_save`: the nine Save stages' calls and walls, the four hand-off walls, the selection profile and the Store calls the Save thread waited on), named by `tools/decode_observations.py`; its traced reply carries the same as `construction`, `storage` and `save`. Off-thread and producer walls overlap the Save thread's stages and never add to them | [`observed/records.rs`](../../../../engine/crates/layerfs-daemon/src/application/observed/records.rs), [`observed/schema.rs`](../../../../engine/crates/layerfs-daemon/src/application/observed/schema.rs), [`telemetry.rs`](../../../../engine/crates/layerfs-daemon/src/telemetry.rs), [`decode_observations.py`](../../../../tools/decode_observations.py) |
 | Failure custody | A failed connection frees its slot at once. A channel or I/O failure before any decoded request is logged only; any other (decode error, uncertain refusal, failed reply, expiry, reclaim) is kept as a `RetainedFailure`: at most 64, each visible for 1 h, cause at most 512 bytes | [`connection/retained.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/retained.rs), [`startup/lifecycle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/lifecycle.rs) (`disposition`) |
-| Reclaim | `backend.daemon.reclaim { slot, generation }` detaches one worker, closes its socket and records `Reclaimed`; a vacant slot or a newer generation is `Invalid`; it never touches a Workspace | [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs) |
+| Reclaim | `backend.daemon.reclaim { slot, generation }` detaches one worker, closes its socket and records `Reclaimed`; a vacant slot or a newer generation is `Invalid`. Reclaim leaves the Workspace alone. A worker installs a socket fence only while it holds that generation. Reclaim takes the matching fence before the slot is available for reuse and closes it outside both table locks | [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs) |
 | Worker thread | The accept loop joins a worker only when its slot is admitted again after that worker released the slot itself. A slot taken from its worker (expired, reclaimed, idle-reaped) detaches the thread, so the loop never waits for one that a request or a Store/fence wait still holds. A thread that then ends by a panic is one line (`layerfs-daemon: control worker of slot <n> ended by a panic; its slot is free, serving continues`); a panic inside a connection is retained as its `Worker` failure. A thread the OS refuses to start closes its connection before any byte of a hello, frees its slot at once and is recorded as its `Worker` failure (`dropped before completion`); the daemon serves on, the same process. `CustodyGuard` settles any admitted Workspace out of `Committing`/`Attaching`/`Closing` (and `Leaving`/`ExportLeaving`) when a connection panics | [`connection/workers.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/workers.rs) (`serve`), [`startup/lifecycle.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/lifecycle.rs) (`State::detach`), [`registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs) (`CustodyGuard`) |
 | State lock | The slots, the retained failures, the startup phase and the socket fences sit behind `Table` locks. Every holder leaves its table whole wherever it can panic (a slot is taken or freed in one step, a record is pushed whole, a value is replaced before the old one is dropped), so a panic in one holder costs that holder alone: the next holder, the accept loop's or a control call's, takes the table as it is. No control call is refused and `serve` does not return for one; a failure reaches `Slots::finish` already classified, which leaves no `unreachable!` under the lock | [`table.rs`](../../../../engine/crates/layerfs-daemon/src/application/table.rs), [`connection/slots.rs`](../../../../engine/crates/layerfs-daemon/src/application/connection/slots.rs) |
 
@@ -294,6 +297,77 @@ before the Durable sync branches in `install.rs` can run.
 | A panic in one holder of a state table is recovered by the next holder; no control path answers a poisoned application state | [`table.rs`](../../../../engine/crates/layerfs-daemon/src/application/table.rs) |
 | One attempt per operation; a stop after an effect keeps the exact owner and is reported, never retried or settled by a later read | [`teardown/kernel_detach.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/kernel_detach.rs), [`workspace/receipts.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/receipts.rs) |
 | Whole operations run outside the registry mutex; admission checks and marks inside it | [`workspace/registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs), [`route/dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
+
+### Windows foreground startup
+
+On x64 Windows MSVC build the foreground process with
+`cargo build --release --locked --workspace --bin layerfs-service`.
+This RFC stage includes a test controller. It does not install a Windows
+CLI, a public SDK route or an operating system service.
+
+```mermaid
+flowchart LR
+  C[Private controller] -->|one setup on stdin| W[layerfs-service.exe]
+  W -->|ready address| C
+  C -->|authenticated control| A
+  subgraph Process[Windows foreground process]
+    W --> A[Shared daemon library]
+    A --> N[NFSv3 loopback]
+    A --> O[Workspace overlay]
+  end
+  A --> P[(Existing PostgreSQL Store)]
+  K[Windows Client for NFS] --> N
+```
+
+The
+[Windows package](../../../../engine/crates/layerfs-service/Cargo.toml)
+links only the daemon library in production. It adds no process or network hop. The library still owns the listener,
+Workspace registry, NFS server, overlay and Commit lifecycle. A Windows
+workspace build that also compiles the Unix binary gets a refusal under
+that old name. Keep it out of the package.
+
+The [foreground entry](../../../../engine/crates/layerfs-service/src/main.rs)
+accepts only `--windows-nfs-stdin`. A trusted controller supplies one encoded
+`DaemonSetup` on a private redirected stream and closes it. The Windows
+entry waits up to five seconds for the bounded reader, including EOF.
+It can accept at most 8,192 bytes, as for the Unix file. A stalled writer
+gets no readiness line. The foreground process exits with a stage-only
+error before decoding setup or opening a Store. The reader owns no other
+resources and cannot start the daemon. Keep setup keys and database credentials
+out of arguments, environment variables and logs. The entry refuses terminal
+input and other flags. The library's [Windows startup function](../../../../engine/crates/layerfs-daemon/src/application/startup/windows.rs)
+decodes and checks the record before binding. It refuses idle-exit policy,
+FUSE, SQLite Stores and any control address except `127.0.0.1:0`.
+
+Supply a new empty folder on local NTFS with access restricted to the
+launcher account and SYSTEM. The setup names `template.sqlite` in it and
+a separate unused mount home. The caller owns those ACL and disk checks.
+Keep the paths private and stable throughout startup. The service checks
+the existing directory components on both local drive paths, refuses
+reparse points and resolves existing names to detect overlapping paths
+even through case and short-name aliases. It creates nothing in the
+mount home, starts no Unix helper and does no sweep of another process's
+files. A peer reset while awaiting acceptance ends only that connection.
+The control listener logs temporary descriptor and buffer exhaustion
+(`WSAEMFILE` and `WSAENOBUFS`) under the same rate limit and takes
+the same pause as other transient accept failures. It keeps serving.
+After receiving the first request under the handshake deadline, the
+Windows control channel switches both streams to nonblocking mode.
+A shutdown on a duplicate can leave a blocking receive parked. Workers
+therefore check the shared close flag between readiness probes, including
+a partial record or a final EOF wait. A WouldBlock advances no bytes.
+Counters include every socket call. The record, nonce and send attempt
+remain the same. Unix keeps blocking streams.
+
+An existing PostgreSQL Store is
+required. The one `LAYERFS_DAEMON_LISTEN` line reports only the bound
+control address. The controller authenticates and checks Hello before
+binding a Workspace. The [process tests](../../../../engine/crates/layerfs-service/tests/windows_service.rs)
+compare the Hello stamp and SHA-256 with the actual service executable.
+The controller may request a direct endpoint or per-address loopback
+discovery. It remains responsible for any system drive operations in its own logon.
+See [Windows direct NFS](control-calls.md#windows-direct-nfs) and
+[overlay retention](../overlay/README.md#database).
 
 ## Limits and failures
 

@@ -121,7 +121,7 @@ channel and never in env or argv.
 | `mounts` | Mount home; each Workspace mount is a new child |
 | `command_uid`, `command_gid` | Identity presented as every inode's owner |
 | `limits.connections` | Ordinary control slots; one more is reserved |
-| `limits.handshake_ms` | I/O wait during authentication and the first record |
+| `limits.handshake_ms` | I/O wait during authentication and the first record. [The duplex channel](../../../../engine/crates/layerfs-protocol/src/duplex/channel.rs) clears each wait on its owning stream. A Windows socket copy can retain a different timeout |
 | `limits.idle_ttl_ms` | A slot parked in `receive()` this long is reclaimable under admission pressure |
 | `limits.request_deadline_ms` | A request still running this long is expired: slot freed, socket closed, outcome unknown |
 | `limits.cache_bytes`, `namespaces`, `pager_kib` | Shared immutable cache allowance; admitted Workspaces; overlay pager suggestion |
@@ -196,6 +196,31 @@ either reaching the other.
 | At most one observation layer; it may not wrap `Hello`, `EndSession` or another observation; a zero scope is invalid | [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs) |
 | A call id is nonzero and is echoed by its answer; a lost answer does not undo the effect | [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs), [`request.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/request.rs) |
 | Secrets stay out of `Debug`: daemon private key, cursor key, PostgreSQL URL | [`daemon_setup.rs`](../../../../engine/crates/layerfs-protocol/src/provision/daemon_setup.rs), [`store.rs`](../../../../engine/crates/layerfs-protocol/src/provision/store.rs), [`manifest.rs`](../../../../engine/crates/layerfs-protocol/src/provision/manifest.rs) |
+
+### Windows attachment records
+
+The Windows controller uses numeric IPv4 loopback addresses. The [bounded
+resolver](../../../../engine/crates/layerfs-os/src/network.rs) accepts an
+IP literal before the deadline. It reports Unsupported for a host name
+on Windows. Its resolver child and pipe reader are Unix-only.
+
+The Windows daemon reuses the authenticated duplex channel. The
+[private attachment record](../../../../engine/crates/layerfs-protocol/src/daemon/windows_nfs.rs)
+carries a Workspace token and an explicit access mode or a nonzero mount
+number to finish. Discover and Detached also carry the same uppercase
+drive slot. The codec rejects other slots, unknown stages and incomplete
+frames. The initial offer and a matching ForRename reply (step 11)
+carry the loopback TCP port and one private 32-hex path component.
+Debug formatting omits the path. Status and ObserveUnc omit the endpoint.
+The controller checks the token, mount, UNC mode and writable access.
+
+Setup, controller and client require a trusted local environment.
+This stage makes no isolation claim
+against other host accounts. Existing Unix records retain their encodings.
+
+On Windows the existing duplex resolver supplies operating-system
+randomness for the export name and Commit attempt identifier. Failure
+ends the operation before the identifier is used.
 
 ## Limits and failures
 

@@ -46,8 +46,8 @@ pub struct CreationWork {
     pub sql: DatabaseWork,
     pub allocation: AllocationWork,
     /// A separate actual metadata observation, including its original error.
-    /// It is absent if no allocation owner was established. It does not replace
-    /// the original creation outcome or establish pager/process residency.
+    /// Absent without an owner or without block counts on Windows. It never replaces
+    /// the creation outcome or establishes pager/process residency.
     pub allocation_state: Option<OverlayResult<AllocationState>>,
     pub elapsed_ns: u64,
 }
@@ -66,7 +66,7 @@ fn initialize(path: &Path, config: ProfileConfig, template: Option<&Path>) -> Cr
     let mut work = CreationWork::default();
     let mut allocation = None;
     let result = (|| {
-        if !cfg!(any(target_os = "macos", target_os = "linux")) {
+        if !cfg!(any(target_os = "macos", target_os = "linux", windows)) {
             return Err(crate::OverlayError::UnsupportedPlatform);
         }
         let mut options = OpenOptions::new();
@@ -76,10 +76,15 @@ fn initialize(path: &Path, config: ProfileConfig, template: Option<&Path>) -> Cr
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
+        #[cfg(windows)]
+        let directory = super::windows::prepare(path, &mut options)?;
+        #[cfg(windows)]
+        let source = template.map(super::windows::template).transpose()?;
         work.file_create_calls = 1;
         let mut file = options.open(path)?;
-        if let Some(template) = template {
-            let mut source = std::fs::File::open(template)?;
+        #[cfg(not(windows))]
+        let source = template.map(std::fs::File::open).transpose()?;
+        if let Some(mut source) = source {
             work.file_copy_calls = 1;
             work.copied_bytes = std::io::copy(&mut source, &mut file)?;
         }
@@ -116,7 +121,12 @@ fn initialize(path: &Path, config: ProfileConfig, template: Option<&Path>) -> Cr
             let linux_magic = filesystem.filesystem_type().0 as i64;
             work.linux_filesystem_type = Some(linux_magic);
         }
-        allocation = Some(super::physical::Allocation::new(file, path)?);
+        allocation = Some(super::physical::Allocation::new(
+            file,
+            path,
+            #[cfg(windows)]
+            directory,
+        )?);
         work.sqlite_open_calls = 1;
         let connection = Connection::open_with_flags(
             path,
@@ -193,7 +203,10 @@ fn initialize(path: &Path, config: ProfileConfig, template: Option<&Path>) -> Cr
         .map(|db| &db.allocation)
         .or(allocation.as_ref());
     if let Some(physical) = physical {
-        work.allocation_state = Some(physical.state());
+        #[cfg(not(windows))]
+        {
+            work.allocation_state = Some(physical.state());
+        }
         work.allocation = physical.work();
     }
     work.sql = *sql.borrow();

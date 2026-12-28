@@ -80,6 +80,8 @@ impl Service {
                 ControlCode::Invalid,
                 "observed control requires application diagnostic owner",
             )),
+            #[cfg(windows)]
+            Request::WindowsNfs(control)=>self.windows_nfs_control(*control),
             Request::EndSession => Ok(Success::reply(Reply::SessionEnded)),
             Request::Sdk(call) if crate::operator::admits(&call.method) => {
                 Ok(Success::reply(crate::operator::dispatch(self, call)))
@@ -294,6 +296,8 @@ impl Service {
                 workspace,
                 Entry::Bound(Box::new(Binding {
                     kernel: super::super::kernel::Kernel::Unattached,
+                    #[cfg(windows)]
+                    pending_nfs: None,
                     workspace: Arc::new(bound.workspace),
                     snapshot,
                     activity: Activity::Idle,

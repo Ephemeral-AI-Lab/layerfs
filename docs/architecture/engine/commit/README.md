@@ -263,6 +263,25 @@ the reason), and the custody stays.
 | A lost reply does not remove a published Commit | Publication is one history transaction; `published` is kept and blocks the next Commit: [`outcome.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/outcome.rs) |
 | No retry, replay or guessed outcome | `settle_failure` resolves only a definite nonpublication and never reads history to guess: [`settle.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/commit/settle.rs) |
 
+### Windows direct client
+
+The Windows [attachment stage](../daemon/control-calls.md#windows-direct-nfs)
+permits Commit only after the synchronous direct client has finished and
+the daemon has verified release and revoked the engine mount. NFSv3
+COMMIT leaves the Branch unchanged. The controller still has to call
+LayerFS Commit explicitly. A fresh binding reads the installed head,
+including after loss of a later uncommitted edit. An interrupted Commit
+with a lost answer still has an unknown outcome. No Windows system-client
+write-back boundary or same-mount Commit is claimed.
+
+The [test controller](../daemon/control-calls.md#letterless-unc)
+checks delivery and closes the attachment before the explicit Commit.
+This drain preserves the binding. Only a separate clean unmount ends it.
+Two simultaneous exports have separate overlays. Closing one export
+does not end its peer. After a daemon loss the reader binds the same
+Branch under a fresh identity. The retained overlay files are never
+used as an implicit Commit.
+
 ## Limits and failures
 
 | Limit or failure | Value or error | Source |

@@ -10,7 +10,10 @@ license.workspace = true
 layerfs-content = { path = "../../../core/crates/layerfs-content" }
 layerfs-overlay = { path = "../layerfs-overlay" }
 layerfs-vfs = { path = "../layerfs-vfs" }
-[dev-dependencies]
+
+# The Store-backed fixtures use the Unix daemon. Host policy and protocol
+# tests exercise the same library without a Store.
+[target.'cfg(unix)'.dev-dependencies]
 layerfs-protocol = { path = "../layerfs-protocol" }
 layerfs-daemon = { path = "../layerfs-daemon" }
 layerfs-history = { path = "../../../core/crates/layerfs-history" }

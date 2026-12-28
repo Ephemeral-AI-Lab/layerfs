@@ -4,6 +4,9 @@
 //! reservations), the export's own handling of client silly renames and
 //! AppleDouble names, and a product Commit whose tree equals what the same
 //! operations made of a host directory.
+// The Store fixture uses the Unix daemon and its mount helpers.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 #[path = "../support/client.rs"]
 mod client;

@@ -79,6 +79,126 @@ mount home, or an adopted target's canonical path) and the negotiated
 `MountReceipt`. The kernel side is in
 [Kernel routes](../kernel-routes/README.md).
 
+### Windows direct NFS
+
+The [Windows control path](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/windows.rs)
+uses the existing authenticated daemon connection and registry. After
+Mount returns the exact Workspace token, `WindowsNfs` admits one direct
+read-only or writable NFSv3 endpoint on IPv4 loopback. Command uid and gid
+come from the protected setup. A direct or drive offer discloses its path
+and port only in its initial reply. A writable UNC offer also allows the
+authenticated ForRename query below. The binding holds the server and
+engine mount.
+
+Both activity and kernel phase stay `Attaching`. There is no Ready receipt,
+drive letter or public host registration. A Commit or another attachment
+is refused while this stage is active. A normal close can report dirty
+paths first. A direct client must finish all its requests and close its
+connections before its controller sends Finish with the exact token and
+mount number. A mismatched number leaves the current endpoint alone.
+Outside the registry lock the daemon allows two seconds for direct or
+drive peers to leave. It checks the [listener queue and connection table](../kernel-routes/nfs.md#windows-tcp-export)
+together. A connection pending when the drain began must also finish.
+Any failed admission or incomplete record precludes success. After a
+successful seal the daemon joins the server, checks release and revokes
+the engine mount. Only success returns to `Unattached` and `Idle`.
+
+If the seal fails or an in-process export guard drops without finishing,
+the daemon signals cancellation and keeps the mount and interrupted server.
+A call already inside the filesystem can outlive this refusal. The
+controller receives retained custody without waiting for that call.
+Neither a failed drain nor a failed revoke permits Commit. Loss of the
+reply grants no right to replay.
+
+An unsupported writeback or `allow_other` Attach can release only the
+unattached binding observed at refusal. Under the registry lock, terminal
+admission checks the same generation, idle state and attachment history
+before closing. An export that started and finished between the checks
+therefore keeps its edits and the refusal reports `released: false`. The same generation check
+protects an ordinary Windows unmount between its clean check and Close.
+
+A subsequent explicit [Commit](../commit/README.md#windows-direct-client)
+can publish. A clean unmount releases the binding, then Cleanup reports
+the retained Windows overlay as a separate failure. Restart in a fresh
+directory and bind the stored Branch to inspect known committed bytes.
+The old overlay remains in caller custody. The [process test](../../../../engine/crates/layerfs-service/tests/windows_service/process.rs)
+also interrupts a daemon during a later uncommitted edit.
+
+#### Optional discovery for the controller
+
+A separate Discover request pairs the explicit access mode with an uppercase
+drive slot D through Z. Z selects `127.0.0.1`, Y selects `127.0.0.2` and so
+on. This gives each export its own TCP and UDP Portmapper on port 111.
+The daemon binds both before offering an endpoint. A conflict refuses
+that attachment without displacing the current listener. The direct
+request leaves discovery off.
+
+The trusted controller owns normal mapping, checking the exact letter
+and export, ordinary client detach and observing the letter free. Only
+then may it send Detached for the same token, mount number and letter.
+A valid MNT for this export must have started its reply before Detached or
+ClosedUnc can enter the drain. The client may have received those bytes
+before the worker recorded success. The final drain, outside the registry
+lock, requires the successful write. A direct Finish cannot release a discovered export. A wrong mount,
+wrong letter or missing MNT leaves the existing server in custody.
+After acknowledgement the daemon withdraws discovery and applies the
+same peer drain and engine release checks. A retained mapping or uncertain
+client result gives the controller no right to send Detached.
+
+The protocol test acts as the controller with a MOUNT3 client, including
+an explicit UMNT. It checks both discovery transports, overlapping
+independent Workspaces, a port conflict, the completion checks and a new
+binding after Commit. It does not open an OS drive. The daemon cannot
+independently establish a Windows cache flush or desktop visibility.
+
+#### Letterless UNC
+
+The controller can instead choose Unc for a private Windows share. Each
+Workspace selects a loopback address from two bytes of its identity in
+127.0.1.1 through 127.0.254.254. The share name is independently random.
+The address is public. A discovery collision fails that one request.
+There is no drive reservation. The private reply yields a UNC path after
+validating the token, mount, access mode and path. Never log it.
+
+While that attachment is pending, ObserveUnc with the same token and mount
+returns only the number of matching UMNT replies. This read-only sample
+never releases admission. A Windows probe can already have increased the
+count before the first file opens. After independently checking the data,
+the system tests sample that count with a final read handle open and again
+after closing it. Any increase between samples has ambiguous order. It
+does not qualify. They keep serving to observe another matching reply.
+Withdrawing discovery too early can leave the redirector connecting to
+the retired endpoint and delay the first open on another share. The tests
+require an increase over the post-close count within 23 seconds for a
+normal release. The dirty-peer loss case deliberately kills the daemon
+while the export is active. After verifying the committed bytes in a new
+process, it records any miss of that ordinary deadline during cleanup and
+requires a later reply within the [idle observation window](../kernel-routes/nfs.md#windows-tcp-export)
+of 55 seconds. A change is not guaranteed. Neither a change nor a timeout
+authorizes a close or a Commit.
+
+The controller flushes and closes all writers and verifies delivery before
+reporting ClosedUnc with the exact token and mount. Uncertain callers keep
+custody. The daemon checks the target and the MNT reply, withdraws discovery
+and [seals request admission](../kernel-routes/nfs.md#windows-tcp-export).
+Only this mode may end idle redirector sockets. The daemon cannot check
+client memory or prove there are no other Windows users of the share.
+A successful drain and revoke returns to Idle. Only then may Commit run.
+If an admitted drain fails, the daemon interrupts the export and keeps
+the binding as Uncertain. This applies to a truncated record on a drive or UNC
+export even after the client disconnected. A retained binding cannot
+Commit. Terminal unmount and overlay cleanup remain separate.
+
+The private control protocol supports separate authenticated connections.
+ForRename returns the existing private endpoint only for a live writable
+UNC offer with the same Workspace token and mount while Attaching. It can
+answer before MNT. It neither opens a source file nor checks a local
+handle. A controller using the answer for a rename must check the current
+offer again after opening its source. This draft tests the control query.
+The controller's file operation is separate. A query acquires no mount
+and authorizes no drain.
+Status, ObserveUnc and terminal replies do not contain the share.
+
 ## Status
 
 A change report, whole or by the page, lists the rows a Workspace holds above

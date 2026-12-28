@@ -152,8 +152,13 @@ pub fn flush_volume(directory: &Path) -> Result<(), String> {
         .map_err(|error| format!("sync_volume_np({}): {error}", directory.display()))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn flush_volume(_directory: &Path) -> Result<(), String> {
     nix::unistd::sync();
     Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn flush_volume(_directory: &Path) -> Result<(), String> {
+    Err("the Unix mount flush is unavailable".into())
 }

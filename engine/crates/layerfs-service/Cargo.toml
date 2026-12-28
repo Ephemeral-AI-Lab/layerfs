@@ -1,0 +1,31 @@
+[package]
+name = "layerfs-service"
+description = "Foreground entry for the native Windows NFS daemon."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# The normal Unix workspace build must not install a second daemon or pull
+# Windows startup into the CLI. Only the Windows dependency enables this bin.
+[[bin]]
+name = "layerfs-service"
+path = "src/main.rs"
+required-features = ["layerfs-daemon/windows-service"]
+
+[[test]]
+name = "windows_service"
+path = "tests/windows_service.rs"
+required-features = ["layerfs-daemon/windows-service"]
+
+[target.'cfg(windows)'.dependencies]
+layerfs-daemon = { path = "../layerfs-daemon", features = ["windows-service"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+layerfs-content = { path = "../../../core/crates/layerfs-content" }
+layerfs-history = { path = "../../../core/crates/layerfs-history" }
+layerfs-storage = { path = "../../../core/crates/layerfs-storage" }
+layerfs-nfs = { path = "../layerfs-nfs" }
+layerfs-persistence = { path = "../layerfs-persistence" }
+layerfs-protocol = { path = "../layerfs-protocol" }
+sha2 = "=0.11.0"

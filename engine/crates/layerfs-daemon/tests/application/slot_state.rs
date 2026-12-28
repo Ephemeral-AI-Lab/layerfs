@@ -388,8 +388,16 @@ fn reaped_slot_readmits_and_the_old_ticket_finishes_stale() {
     let second = slots.admit(AdmissionClass::ControlPool).unwrap();
     assert_eq!(second.index, first.index);
     assert!(second.generation > first.generation);
+    // The old worker finished decoding a record while its slot was
+    // reclaimed. The new worker is idle with the same slot index.
+    let now = now + ttl;
+    assert!(slots.idle(second, now));
+    assert!(!slots.inflight(first, now, now + ttl));
+    assert!(!slots.idle(first, now + ttl));
     assert!(matches!(slots.finish(first, Ok(())), Finished::Stale));
     assert_eq!(slots.counts().pool_running, 1);
+    assert!(slots.holds(second));
+    assert!(slots.inflight(second, now, now + ttl));
     slots.finish(second, Ok(()));
     assert_eq!(slots.counts().pool_vacant, 1);
 }

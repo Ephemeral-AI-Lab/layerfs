@@ -285,6 +285,8 @@ fn kind(request: &layerfs_protocol::daemon::Request) -> &'static str {
         Request::Unmount(_) => "unmount",
         Request::ForceUnmount { .. } => "force-unmount",
         Request::Attach(_) | Request::AttachNamed { .. } | Request::AttachWith { .. } => "attach",
+        #[cfg(windows)]
+        Request::WindowsNfs(_) => "nfs-tcp",
         Request::Drain(_) => "drain",
         Request::Locate(_) => "locate",
         Request::Cleanup(_) => "cleanup",
