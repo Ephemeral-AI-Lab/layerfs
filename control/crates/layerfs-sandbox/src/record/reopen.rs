@@ -68,16 +68,27 @@ pub fn retired(id: &str, container: Option<&str>) -> SdkRefusal {
 }
 
 /// The refusal of every call but `sandbox.remove` on Sandbox `id`, whose
-/// record an earlier build wrote (records layout 3: one project, one
-/// daemon): it is never migrated or reopened. `sandbox remove` forgets its
+/// record an earlier build wrote (layout 3 or 4): it is never migrated or
+/// reopened. `sandbox remove` forgets its
 /// records (its daemon, if it still runs, is not signalled) and `sandbox
 /// create` makes it again.
 pub fn layout_3(id: &str) -> SdkRefusal {
+    if super::built_ins::is_host(id) {
+        return with_fix(
+            refused(
+                "Unsupported",
+                "The host environment belongs to an earlier build. After its Workspaces are \
+                 unmounted, `layerfs sandbox remove host` forgets its records without stopping \
+                 its processes. The next `layerfs workspace mount --host` recreates it.",
+            ),
+            crate::status::state::remove_fix(id),
+        );
+    }
     let refusal = refused(
         "Unsupported",
         format!(
-            "Sandbox {id} was created by an earlier build (one project, one daemon), which this \
-             build does not run: `layerfs sandbox remove {id}` removes its records, then \
+            "Sandbox {id} was created by an earlier build whose records layout this build does \
+             not run: `layerfs sandbox remove {id}` removes its records, then \
              `layerfs sandbox create {id}` makes it again as an environment its mounts start \
              daemons in"
         ),

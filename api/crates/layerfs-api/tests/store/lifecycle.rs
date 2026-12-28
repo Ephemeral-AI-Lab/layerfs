@@ -582,7 +582,7 @@ fn a_move_names_what_holds_the_store_and_needs_room_on_the_target() {
         &paths::sandbox_record(&home, "t1"),
         &SdkValue::map([
             ("v", SdkValue::Int(1)),
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", t("t1")),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             (

@@ -63,7 +63,7 @@ fn a_bucket_shows_its_record() {
 fn a_sandbox_shows_its_record() {
     use layerfs_home::reply::state::State;
     use layerfs_sandbox::record::SandboxRecord;
-    let text = r#"{"layout":4,"name":"t1","machine":"macos-host","created":3,"id":"t1","platform":"macos","runtime":"process","image":null,"backend":"process","route":"nfs","daemons":[{"store":"shop","workspaces":16,"state":"started"}]}"#;
+    let text = r#"{"layout":5,"name":"t1","machine":"macos-host","created":3,"id":"t1","platform":"macos","runtime":"process","image":null,"backend":"process","route":"nfs","daemons":[{"store":"shop","workspaces":16,"state":"started"}]}"#;
     let record = SandboxRecord::from_record("t1", value(text));
     let read = |record: &SandboxRecord| {
         (

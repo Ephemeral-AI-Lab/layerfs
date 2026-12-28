@@ -11,6 +11,28 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+#[test]
+fn an_obsolete_host_record_can_be_forgotten_before_the_next_host_mount() {
+    let home = tempdir("review-upgrade");
+    home::open(&home).unwrap();
+    let dir = paths::sandbox_dir(&home, "host");
+    std::fs::create_dir_all(&dir).unwrap();
+    let data = r#"{"v":1,"layout":4,"name":"host","id":"host","machine":"HOST_MACHINE","runtime_id":"ab","environment":{"runtime":"process","name":"host"}}"#;
+    std::fs::write(
+        dir.join("record.json"),
+        data.replace("HOST_MACHINE", layerfs_home::names::HOST_MACHINE),
+    )
+    .unwrap();
+    let refusal = layerfs_sandbox::family::sandbox_of(&home, "host")
+        .expect_err("an older host cannot be used");
+    assert_eq!(refusal.code, "Unsupported");
+    assert!(refusal.message.contains("sandbox remove host"));
+    assert!(!refusal.message.contains("sandbox create host"));
+    call(&home, "sandbox.remove", &[("sandbox", t("host"))]).unwrap();
+    assert!(!dir.exists());
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 fn tempdir(tag: &str) -> PathBuf {
     // macOS: `/tmp`, short, because a host daemon's NFS mount and sockets live
     // under it. Linux: the test temporary directory, because `/tmp` is often

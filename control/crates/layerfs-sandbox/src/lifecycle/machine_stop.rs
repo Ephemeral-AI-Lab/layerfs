@@ -129,6 +129,14 @@ fn no_local(_host: Host, _call: Call) -> Outcome {
     ))
 }
 
+fn no_local_held(
+    host: Host,
+    call: Call,
+    _turn: &layerfs_store::data::project::record::discovery::Guard,
+) -> Outcome {
+    no_local(host, call)
+}
+
 /// Sandbox `name` closed through its machine's worker, forced, once: the
 /// forced `sandbox.remove`, which stops its runtime, ends its Workspaces'
 /// mount intents and removes its records on both sides.
@@ -139,9 +147,11 @@ fn through_worker(home: &Path, name: &str) -> Result<Vec<String>> {
     };
     let mut quiet = |_| {};
     let mut events = Events::new(&mut quiet);
-    Ok(match remove(home, &mut events, &request, no_local)? {
-        Removed::Stopped { left, .. } | Removed::AlreadyGone { left } => left,
-    })
+    Ok(
+        match remove(home, &mut events, &request, no_local, no_local_held)? {
+            Removed::Stopped { left, .. } | Removed::AlreadyGone { left } => left,
+        },
+    )
 }
 
 /// Sandbox `name`, whose runtime ended with its machine's worker: its home

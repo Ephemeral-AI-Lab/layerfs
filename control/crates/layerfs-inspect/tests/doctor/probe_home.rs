@@ -377,7 +377,7 @@ fn each_problem_gives_one_finding_and_the_first_is_the_verdict() {
     // a Sandbox with a daemon of a Store that is gone (records layout 4)
     let daemon = SdkValue::map([("store", t("gone")), ("state", t("started"))]);
     let sandbox = SdkValue::map([
-        ("layout", SdkValue::Int(4)),
+        ("layout", SdkValue::Int(5)),
         ("name", t("sx")),
         ("machine", t(HOST_MACHINE)),
         ("id", t("sx")),

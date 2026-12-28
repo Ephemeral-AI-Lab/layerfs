@@ -73,7 +73,7 @@ Node    await layerfs.sandbox.create(name, { machine, image, workspaces, on_prog
 | long | `ok, unchanged, outcome, sandbox, machine, platform, image, backend, route, state, created_at, workspaces` |
 | call | sends progress; writes one call-log line; MCP `work` |
 
-**Records layout 4.** A Sandbox is an *environment*: a runtime on a machine
+**Records layout 5.** A Sandbox is an *environment*: a runtime on a machine
 (a root of its own under the `namespaces` backend; folders only on macOS
 `macos-host`) bound to no project. It runs no daemon when it is created.
 [`workspace mount <project> <branch> --sandbox <name>`](workspace.md#workspacemount)
@@ -81,7 +81,7 @@ starts the daemon of the project's Store in it when none runs
 ([`route/place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs)),
 and that one daemon serves every project of its Store mounted there: a
 Sandbox runs at most one daemon per Store. Each daemon reads K when it
-starts. The Sandbox record keeps `layout: 4`, its `environment` and one
+starts. The Sandbox record keeps `layout: 5`, its `environment` and one
 `daemons` entry per Store (`store`, `workspaces`, `state` `starting` or
 `started`, and for a PostgreSQL Store whose address or login changed since it
 was connected `dials`, the Store's `dial_revision` of the last mount placed
@@ -154,7 +154,7 @@ $ layerfs sandbox create tests --progress
 
 ### sandbox.list
 
-Every Sandbox in the home, or one project's or one machine's. Records layout 4: a project's Sandboxes are those that run a daemon of its Store.
+Every Sandbox in the home, or one project's or one machine's. Records layout 5: a project's Sandboxes are those that run a daemon of its Store.
 
 ```text
 CLI     layerfs sandbox list [--project P] [--machine M] [--limit 100] [--cursor C]
@@ -418,7 +418,7 @@ is checked for its range and not used. `depth` is 1 to 32; `byte_length` is
 | --- | --- | --- |
 | `workspace` | one per mounted Workspace: `type: "dir"`, `not_read: "mount"`, `path` its mount (`/layerfs/workspaces/<name>` in a Sandbox with a root of its own; the home's `sandbox/<sandbox>/workspaces/<name>` on `macos-host`, #846), `workspace` its handle. Ordered by path, shorter first | the Workspace records on the side that keeps them. The mount is never `stat`ed or opened: a stopped daemon cannot hang the answer |
 | `home` | `type: "dir"`, `path` `HOME` for the Sandbox's commands: `/layerfs/home` in a Sandbox with a root of its own, else `<run folder>/tmp`. It is the run folder's `tmp/` either way | the run folder |
-| `log` | `type: "file"`, `path` `<run folder>/daemon.log` (the environment's own log, if it has one), then one per Store daemon, `<run folder>/daemon/<store>/daemon.log` with its `store` (records layout 4), ordered by Store; each with its `size`. It is read with [`sandbox log`](#sandboxlog) (`--store` for a daemon's), not with this call | the run folder |
+| `log` | `type: "file"`, `path` `<run folder>/daemon.log` (the environment's own log, if it has one), then one per Store daemon, `<run folder>/daemon/<store>/daemon.log` with its `store` (records layout 5), ordered by Store; each with its `size`. It is read with [`sandbox log`](#sandboxlog) (`--store` for a daemon's), not with this call | the run folder |
 | `root` | `type: "dir"`, `path` `/`: what the Sandbox's commands see as `/`. Only for a Sandbox with a root of its own (the `namespaces` backend: `linux-host`, docker, Lima, Apple Container) | the Sandbox's record: nothing of the root is opened for this answer, so a stopped Sandbox lists it too |
 
 A host-process Sandbox (`macos-host`) has no `root` entry: its commands see
@@ -505,7 +505,7 @@ Node    await layerfs.sandbox.log(sandbox, { store, limit, cursor })
 | call | pages by `limit` and `cursor`; writes no call-log line; MCP `admin` |
 
 One page of the log of a Sandbox's daemon: `daemon.log` in that daemon's
-folder `daemon/<store>/` of the run folder (records layout 4: one daemon
+folder `daemon/<store>/` of the run folder (records layout 5: one daemon
 per Store, each with its own log). `--store` names the daemon; without it
 a Sandbox with one daemon answers that daemon's log, one with several is
 refused `InvalidInput` naming them (with a `fix` naming the first), and one

@@ -1,5 +1,5 @@
 //! Private, permission-authorized Sandbox records on the side that runs a
-//! Sandbox (records layout 4, #536 §5, §6; project records are
+//! Sandbox (records layout 5, #536 §5, §6; project records are
 //! `layerfs-store` `project/discovery.rs`): each Sandbox's folder
 //! `<root>/sandbox/<name>/` holds its record (`record.json`, with what
 //! reopens its environment under `environment`), one folder per daemon
@@ -54,6 +54,9 @@ pub fn sandbox_dir(host: &Host) -> Result<PathBuf> {
     let name = layerfs_home::names::SandboxName::parse(host.sandbox()?)?;
     Ok(paths::sandbox_dir(&home_of(Some(&host.home))?, &name))
 }
+
+pub use super::turn::{guard, guard_soon, turn_path};
+
 /// What reopens the environment of the Sandbox recorded in `directory`
 /// (its record's `environment`), or `None` before its start recorded one.
 /// A record of an earlier layout (3: one project, one daemon) is refused
@@ -667,13 +670,25 @@ pub fn workspace_token(
 /// record went; false when the Store's daemon answers, or no record of
 /// that Store names `path`.
 pub fn forget_orphan(host: &Host, path: &str, force: bool) -> Result<bool> {
-    let id = host.sandbox()?;
     let directory = sandbox_dir(host)?;
-    let turn = layerfs_store::data::project::record::discovery::guard(&directory)?;
-    if daemon_runs(&directory, &host.store)? {
+    let turn = guard(&directory)?;
+    forget_orphan_held(host, path, force, &directory, &turn)
+}
+
+/// [`forget_orphan`] under its caller's Sandbox discovery turn.
+#[doc(hidden)]
+pub fn forget_orphan_held(
+    host: &Host,
+    path: &str,
+    force: bool,
+    directory: &Path,
+    _turn: &layerfs_store::data::project::record::discovery::Guard,
+) -> Result<bool> {
+    let id = host.sandbox()?;
+    if daemon_runs(directory, &host.store)? {
         return Ok(false);
     }
-    let records = workspaces(&directory)?;
+    let records = workspaces(directory)?;
     let found = records.iter().find(|(_, record)| {
         record.store() == Some(host.store.as_str())
             && (record.path() == Some(path) || record.name() == Some(path))
@@ -681,16 +696,16 @@ pub fn forget_orphan(host: &Host, path: &str, force: bool) -> Result<bool> {
     let Some((json, record)) = found else {
         return Ok(false);
     };
-    forget_settled((id, &directory), (json, record), force)?;
-    let overlay = overlay_file(&directory, &host.store, record)?;
+    forget_settled((id, directory), (json, record), force)?;
+    let overlay = overlay_file(directory, &host.store, record)?;
     if let Some(point) = record.path().filter(|_| !used_since(&records, record)) {
         let name = record.name().or(record.id()).unwrap_or(point);
-        clear_point(host, (id, &directory), (name, Path::new(point)), force)?;
+        clear_point(host, (id, directory), (name, Path::new(point)), force)?;
     }
     // its commands' output files, beside the environment's log
     let runtime = crate::lifecycle::registry::environment(host).ok();
     {
-        let _sandbox = crate::record::lock_in(&directory, id)?;
+        let _sandbox = crate::record::lock_in(directory, id)?;
         if let (Some(wsid), Some(runtime)) = (record.id(), &runtime) {
             crate::exec::output::remove(&crate::backend::select::scratch(runtime), wsid)?;
         }
@@ -699,11 +714,8 @@ pub fn forget_orphan(host: &Host, path: &str, force: bool) -> Result<bool> {
         }
         forget_records(json)?;
     }
-    drop(turn);
-    // its commands' group is removed after the Sandbox folder's guard and its
-    // record lock are dropped: removing a cgroup waits on the kernel's one
-    // cgroup lock, and held under them every mount, unmount and Exec of the
-    // Sandbox would wait for it (N1)
+    // its commands' group is removed after its record lock is dropped. A
+    // close's whole-operation turn remains held, as its caller requires.
     if let (Some(wsid), Some(runtime)) = (record.id(), &runtime) {
         runtime.forget_workspace(wsid);
     }

@@ -71,7 +71,7 @@ fn setup_home(ws_num: i64, ws_name: &str) -> TempHome {
     write_entity(
         &paths::sandbox_record(&dir, "sb"),
         &SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("id", t("sb")),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             (

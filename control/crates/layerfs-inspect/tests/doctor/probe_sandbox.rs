@@ -418,7 +418,7 @@ fn a_worker_probes_the_daemons_its_folders_and_the_caller_record() {
     write_entity(
         &paths::sandbox_record(&root, "sb"),
         &SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("environment", local_record()),
             ("id", t("sb")),

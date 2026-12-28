@@ -487,7 +487,7 @@ fn ended_native_sandbox(home: &Path, project: &str) {
     write_record(
         &paths::sandbox_record(home, "sb1"),
         &map(&[
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", t("sb1")),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t("sb1")),
@@ -536,6 +536,7 @@ fn force_removed(home: &Path) -> (Vec<String>, Vec<String>) {
         &mut events,
         &request,
         layerfs_workspace::route::dispatch::call,
+        layerfs_workspace::route::dispatch::call_held,
     ) {
         Ok(layerfs_sandbox::family::Removed::Stopped { unmounted, left }) => (unmounted, left),
         Ok(_) => panic!("Sandbox sb1 was not stopped"),

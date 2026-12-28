@@ -107,7 +107,7 @@ fn sandbox_on(home: &Path, sandbox: &str, project: &str, machine: &str) {
         &paths::sandbox_record(home, sandbox),
         &SdkValue::map([
             ("v", SdkValue::Int(1)),
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", t(sandbox)),
             (
                 "daemons",

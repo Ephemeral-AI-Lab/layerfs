@@ -12,6 +12,32 @@ use layerfs_sandbox::route::machine::{Call, Host};
 /// Runs one host operation once: a Workspace operation here, any other in
 /// `sandbox::dispatch`, which checks a Commit `message` first.
 pub fn call(host: Host, call: Call) -> Outcome {
+    call_inner(host, call)
+}
+
+/// [`call`] for a native Sandbox close whose caller already owns `turn`.
+#[doc(hidden)]
+pub fn call_held(
+    host: Host,
+    call: Call,
+    turn: &layerfs_store::data::project::record::discovery::Guard,
+) -> Outcome {
+    if let Call::Close { force, held } = call {
+        layerfs_sandbox::route::machine::dispatch::checked(&host.message)?;
+        let directory = layerfs_sandbox::record::discovery::sandbox_dir(&host)?;
+        return layerfs_sandbox::lifecycle::serve::close_held(
+            &host,
+            force,
+            held.as_deref().unwrap_or_default(),
+            &crate::machine::drain::Drain,
+            &directory,
+            turn,
+        );
+    }
+    call_inner(host, call)
+}
+
+fn call_inner(host: Host, call: Call) -> Outcome {
     match call {
         Call::Mount { .. } | Call::Commit { .. } | Call::Unmount { .. } | Call::Exec { .. } => {
             layerfs_sandbox::route::machine::dispatch::checked(&host.message)?;

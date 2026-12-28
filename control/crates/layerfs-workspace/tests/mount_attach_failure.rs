@@ -238,7 +238,7 @@ fn records(home: &Path, sandbox: &str, endpoint: SocketAddr) {
     write_record(
         &directory.join("record.json"),
         &SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", text(sandbox)),
             ("id", text(sandbox)),
             ("environment", local.to_record()),

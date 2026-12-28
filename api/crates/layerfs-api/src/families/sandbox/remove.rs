@@ -48,6 +48,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         events,
         &request,
         layerfs_workspace::route::dispatch::call,
+        layerfs_workspace::route::dispatch::call_held,
     )? {
         Removed::Stopped { unmounted, left } => ("removed", unmounted, left),
         Removed::AlreadyGone { left } => ("already_gone", Vec::new(), left),

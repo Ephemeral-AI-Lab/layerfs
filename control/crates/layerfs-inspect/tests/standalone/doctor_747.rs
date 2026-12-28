@@ -143,7 +143,7 @@ fn home(endpoint: &str, id: &str) -> PathBuf {
     write_entity(
         &paths::sandbox_record(&home, "sb"),
         &SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("machine", t(host)),
             ("id", t("sb")),
             (

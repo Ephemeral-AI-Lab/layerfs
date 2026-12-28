@@ -262,7 +262,7 @@ background child that keeps writing without redirecting output receives
 ```text
  <root>/<name>/                0755  one directory per Sandbox (namespaces:
                                      0700; its root shows it as /layerfs/daemon)
-   daemon/<store>/             0755  one Store daemon's folder (records layout 4)
+   daemon/<store>/             0755  one Store daemon's folder (records layout 5)
      config/daemon.setup       0600  in a 0700 dir; written once
      overlay/template.sqlite         in a 0700 dir (daemon's template)
      overlay/<namespace>.sqlite      one per mounted Workspace
@@ -397,14 +397,14 @@ environment
             path, the directory's tmp/ at /layerfs/home, the runtime layer
             read-only at /layerfs/tools, a tmpfs at /layerfs/workspaces,
             this host's /etc/hosts and resolver file read-only over the
-            root's; pivot; then reaps, forever (records layout 4: it
+            root's; pivot; then reaps, forever (records layout 5: it
             starts no daemon)
    wait for <sandbox>/ready (the inner stage's host pid, which the outer
      stage writes through a descriptor of the Sandbox directory it opened
      before the pivot moved its root); read
      <sandbox>/network
 
- start_daemon (one per Store, on its first mount; records layout 4)
+ start_daemon (one per Store, on its first mount; records layout 5)
    daemon/<store>/ in the Sandbox directory: 0600 setup, overlay/, log
      (a folder no record names is an earlier start's: see below)
    helper daemon --spec <spec> --inner <pid>:<start> --config <guest>
@@ -450,7 +450,7 @@ environment
    tools/lib/  tools/bin/        the runtime layer, read-only (if it has one)
    daemon/                       the run folder: root only (0700)
      bin/                        the daemon's program and the helper
-     daemon/<store>/             one Store daemon's folder (records layout 4)
+     daemon/<store>/             one Store daemon's folder (records layout 5)
        config/  overlay/         its setup; template.sqlite, <namespace>.sqlite
        daemon.log
      rootfs/upper/  work/        this root's own writable layer

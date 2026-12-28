@@ -16,7 +16,7 @@ pub(super) fn turn(
     host: &Host,
     directory: &std::path::Path,
 ) -> Result<layerfs_store::data::project::record::discovery::Guard, SdkRefusal> {
-    use layerfs_store::data::project::record::discovery::{guard, guard_soon};
+    use layerfs_sandbox::record::discovery::{guard, guard_soon};
     if let Some(guard) = guard_soon(directory, START)? {
         return Ok(guard);
     }

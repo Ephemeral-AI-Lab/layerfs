@@ -142,7 +142,7 @@ fn a_sandbox_running_its_daemon_refuses_in_use() {
     let before = file_state(&home);
     let sandbox = SdkValue::map([
         ("v", SdkValue::Int(1)),
-        ("layout", SdkValue::Int(4)),
+        ("layout", SdkValue::Int(5)),
         ("name", t("s1")),
         ("machine", t(layerfs_home::names::HOST_MACHINE)),
         (

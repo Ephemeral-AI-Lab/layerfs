@@ -286,7 +286,7 @@ pub fn start_daemon(
     // a host daemon ends itself once idle (H-5), under the guard placement
     // and mount hold
     if id == layerfs_home::names::HOST_ENVIRONMENT {
-        let guard = directory.join(layerfs_store::data::project::record::discovery::TURN);
+        let guard = crate::record::discovery::turn_path(&directory);
         setup.idle_exit = Some(layerfs_protocol::provision::daemon_setup::IdleExit {
             after_ms: host_idle_ms(),
             guard: path_text(&guard)?,

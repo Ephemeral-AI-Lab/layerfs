@@ -219,6 +219,11 @@ fn store_path(home: &Path, store: &str, record: &StoreRecord, kind: StoreKind) -
 /// for the Workspace calls and a worker's requests (layerfs-project#106).
 pub type Local = fn(Host, Call) -> Outcome;
 
+/// A native host-operation runner reusing its caller's Sandbox discovery
+/// turn instead of deadlocking on the same non-reentrant guard.
+pub type LocalHeld =
+    fn(Host, Call, &layerfs_store::data::project::record::discovery::Guard) -> Outcome;
+
 /// One host operation as its caller asks it: the operation with its
 /// fields, its Commit message, and the image a `sandbox.create` names.
 pub struct Asked {
@@ -277,6 +282,42 @@ pub fn reach(
     asked: impl Into<Asked>,
     local: Local,
 ) -> std::result::Result<Outcome, Unreached> {
+    reach_held(home, events, record, asked, local, None)
+}
+
+/// [`on_machine`], reusing `turn` when `record`'s machine runs the call in
+/// this process. A remote worker takes its own sibling lock as usual.
+pub fn on_machine_guarded(
+    home: &Path,
+    events: &mut Events<'_>,
+    record: &SandboxRecord,
+    asked: impl Into<Asked>,
+    local: Local,
+    local_held: Option<LocalHeld>,
+    turn: &layerfs_store::data::project::record::discovery::Guard,
+) -> Outcome {
+    reach_held(
+        home,
+        events,
+        record,
+        asked,
+        local,
+        local_held.map(|local_held| (local_held, turn)),
+    )
+    .unwrap_or_else(|Unreached(refusal)| Err(refusal))
+}
+
+fn reach_held(
+    home: &Path,
+    events: &mut Events<'_>,
+    record: &SandboxRecord,
+    asked: impl Into<Asked>,
+    local: Local,
+    held: Option<(
+        LocalHeld,
+        &layerfs_store::data::project::record::discovery::Guard,
+    )>,
+) -> std::result::Result<Outcome, Unreached> {
     let mut unreached = None;
     let asked = asked.into();
     let op = asked.call.op();
@@ -291,7 +332,7 @@ pub fn reach(
         _ => None,
     };
     let create = started_store.is_some();
-    let outcome = host_op(home, events, record, asked, local, &mut unreached);
+    let outcome = host_op(home, events, record, asked, local, held, &mut unreached);
     // the mount intents a close or unmount's side could not end for want
     // of a PostgreSQL Store URL are ended here, where PostgreSQL Store calls
     // run, with this process's own URL
@@ -330,6 +371,10 @@ fn host_op(
     record: &SandboxRecord,
     asked: Asked,
     local: Local,
+    held: Option<(
+        LocalHeld,
+        &layerfs_store::data::project::record::discovery::Guard,
+    )>,
     unreached: &mut Option<Unreached>,
 ) -> Outcome {
     let home = home.to_path_buf();
@@ -550,13 +595,17 @@ fn host_op(
                     }
                 }
             };
+            let run = |host, call| match held {
+                Some((local_held, turn)) => local_held(host, call, turn),
+                None => local(host, call),
+            };
             if op == Op::Status {
-                return local(host, call);
+                return run(host, call);
             }
             let out = match op {
-                Op::SandboxCreate => events.run_alive("start", || local(host, call))??,
-                Op::SandboxClose => events.run_alive("stop", || local(host, call))??,
-                _ => local(host, call)?,
+                Op::SandboxCreate => events.run_alive("start", || run(host, call))??,
+                Op::SandboxClose => events.run_alive("stop", || run(host, call))??,
+                _ => run(host, call)?,
             };
             let out: Outcome = Ok(out);
             closed(op, opened.as_deref(), &out);

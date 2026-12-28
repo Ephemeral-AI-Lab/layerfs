@@ -282,7 +282,7 @@ Windows column is table data, not a built host (`#![cfg(unix)]`).
 `machine create` and a `workspace mount` that would start a Store's daemon
 in a Sandbox refuse `Unsupported` with the row's reason, before any effect;
 the mount wraps it as "a daemon of <kind> Store <s> cannot run on machine
-<m> (<platform>): <reason>" (records layout 4: a Sandbox is bound to no
+<m> (<platform>): <reason>" (records layout 5: a Sandbox is bound to no
 Store, so `sandbox create` checks no Store kind;
 [`lifecycle/create.rs`](../../../../control/crates/layerfs-sandbox/src/lifecycle/create.rs) `store_allowed`). `machine.list` and `get` give
 each machine its row's `supports: {sqlite, postgresql_sandbox, reason, log}`;

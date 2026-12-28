@@ -30,6 +30,7 @@ use layerfs_sandbox::route::machine::Host;
 use layerfs_sandbox::route::place::PLACED;
 use layerfs_sandbox::OperationCause;
 use layerfs_sandbox::Unmounted;
+use layerfs_store::data::project::record::discovery::Guard;
 
 /// A mount's `NoSuchSandbox`: `refusal` (its detail kept) with the next
 /// step in its message, which agents read.
@@ -684,26 +685,39 @@ pub fn commit_with(
 /// returns `Capacity` in bounded time instead of blocking behind the guard.
 const UNMOUNT_STATUS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// `workspace.unmount(ws, { discard?, force? })` of the Workspace at
-/// `path`: the daemon's answer. It is refused `Busy` while a command of the
-/// Workspace runs; `force` cancels them first (D-10). A stale command
-/// record is removed and logged. Its folder (`workspace/<id>/`) goes with
-/// it. With no daemon of its Store running in the Sandbox (none recorded,
-/// or the recorded one does not answer while the Sandbox's environment
-/// runs), the Workspace is closed instead: the records it left and the
-/// overlay the gone daemon left of it go, whatever it holds (one-root
-/// §3.4a), settled as this unmount settles them: `Busy` while a command
-/// runs or its mount point is still mounted, `force` cancelling and
-/// clearing first
-/// ([`forget_orphan`](layerfs_sandbox::record::discovery::forget_orphan)).
+/// `workspace.unmount(ws, { discard?, force? })`: `Busy` while a command
+/// runs, unless `force` cancels it first (D-10). Its records and folder go
+/// with it. If no daemon of its Store runs, its leftover records and overlay
+/// are discarded as [`forget_orphan`](layerfs_sandbox::record::discovery::forget_orphan)
+/// does, after the same command and mount-point admission.
 pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> Outcome {
+    unmount_inner(host, path, discard, force, None)
+}
+
+/// [`unmount`] under a Sandbox close's discovery turn.
+pub(crate) fn unmount_held(host: &Host, path: &str, turn: &Guard) -> Outcome {
+    unmount_inner(host, Some(path), true, true, Some(turn))
+}
+
+fn unmount_inner(
+    host: &Host,
+    path: Option<&str>,
+    discard: bool,
+    force: bool,
+    held: Option<&Guard>,
+) -> Outcome {
     let path = required(path, "path")?;
+    let take_turn = |dir: &std::path::Path| {
+        held.is_none()
+            .then(|| layerfs_sandbox::record::discovery::guard(dir))
+            .transpose()
+    };
     // its daemon definitively gone: it is closed with that daemon's
     // Workspaces, its stale mount detached first (one-root §3.4a); another
     // Store's record can name the same `--path` folder
     let directory = layerfs_sandbox::record::discovery::sandbox_dir(host).ok();
     if let Some(directory) = directory.filter(|directory| directory.is_dir()) {
-        let _guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
+        let _owned_guard = take_turn(&directory)?;
         if let Some((store, handed)) = reclaim_if_gone(host, &directory, |record| {
             record.store() == Some(host.store.as_str()) && record.path() == Some(path)
         })? {
@@ -716,23 +730,29 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
         // Workspace with it. The records it left are forgotten with its
         // overlay, so the Workspace leaves `workspace list`.
         Err(refusal) if orphaned(host, &refusal) => {
-            return match layerfs_sandbox::record::discovery::forget_orphan(host, path, force)? {
+            let forgotten = match held {
+                Some(turn) => layerfs_sandbox::record::discovery::forget_orphan_held(
+                    host,
+                    path,
+                    force,
+                    &layerfs_sandbox::record::discovery::sandbox_dir(host)?,
+                    turn,
+                ),
+                None => layerfs_sandbox::record::discovery::forget_orphan(host, path, force),
+            }?;
+            return match forgotten {
                 true => values::unmounted(&Unmounted::Closed),
                 false => Err(refusal),
             };
         }
         Err(refusal) => return Err(refusal),
     };
-    // The daemon's ownership of this entry, from a refresh before the first
-    // `find` (#538 items 1-2): a cached SandboxState may be stale, and a
-    // crashed attempt's record must not be answered from the record alone.
+    // Refresh ownership before `find`: cached state may be stale (#538 items 1-2).
     let presence = layerfs_sandbox::record::discovery::refresh_within(&state, UNMOUNT_STATUS_WAIT)?;
     let entry_missing = presence.get(path).copied()
         != Some(layerfs_sandbox::record::discovery::EntryPresence::Present);
     if entry_missing {
-        // The daemon no longer owns the entry: the terminal write belongs
-        // here, after the refresh and before `begin`, under the record's
-        // exclusive lease (#538 item 3). `find`/`inspect` stay read-only.
+        // The daemon lost the entry: terminalize under its lease before `begin` (#538 item 3).
         layerfs_sandbox::record::unmount_guard::terminalize_missing(&state, path)?;
     }
     if let Some(value) = layerfs_sandbox::record::unmount_guard::find(&state, path)? {
@@ -740,17 +760,14 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
             return layerfs_sandbox::record::unmount_guard::repeat(&value);
         }
     }
-    let guard = layerfs_store::data::project::record::discovery::guard(&state.directory)?;
-    // Another process may have registered while this call waited for the
-    // short admission section. Check again before sending anything.
+    let owned_guard = take_turn(&state.directory)?;
+    // Recheck admission after the guard wait before sending anything.
     if let Some(value) = layerfs_sandbox::record::unmount_guard::find(&state, path)? {
         if !layerfs_sandbox::record::unmount_guard::admits(&value, force) {
             return layerfs_sandbox::record::unmount_guard::repeat(&value);
         }
     }
-    // An `Unattached` entry (an export already torn down, or a crash before
-    // Close) is `Present` but has no Ready row in the mount table; its record
-    // still names the token a force may dial (#538 item 4).
+    // An Unattached entry's record still names the token a force may dial (#538 item 4).
     let token = match state.unmount_token(path) {
         Ok(token) => token,
         Err(error) if error.code == "NotMounted" => {
@@ -770,9 +787,9 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
     layerfs_sandbox::record::discovery::refresh_within(&state, UNMOUNT_STATUS_WAIT)?;
     // the daemon's kernel probe answers Busy for a process still holding it
     let attempt = layerfs_sandbox::record::unmount_guard::begin(&state, token, path, force)?;
-    drop(guard);
-    // Only this Workspace's lease remains held. Other Workspaces and
-    // processes can take Sandbox ownership while the daemon helper waits.
+    drop(owned_guard);
+    // An ordinary unmount now leaves only this Workspace's lease held. A
+    // close's unmount keeps the close's Sandbox turn as well.
     let mut sent = false;
     let mut unanswered = false;
     let outcome = (|| {
@@ -803,11 +820,8 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
         values::unmounted(&result.map_err(answered)?)
     })();
     let outcome = match outcome {
-        // Only an admission refusal may be folded: the daemon answers
-        // `Missing` there when the entry is already gone, which is a settled
-        // terminal. A post-detach `Missing` (for example a logical Close)
-        // stays a refusal for `finish`, which decides between the terminal
-        // and the restored prior.
+        // Only admission `Missing` is terminal; post-detach `Missing` stays a
+        // refusal for `finish` to choose terminal or restored prior.
         Err(error)
             if error.code == "Missing" && error.detail.get_text("phase") == Some("admission") =>
         {
@@ -815,10 +829,8 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
         }
         other => other,
     };
-    // A daemon that already tore the entry down and then lost the connection
-    // leaves no entry behind: the refresh after the lost answer is the fact
-    // that separates a post-depart attempt (terminal) from a pre-depart one
-    // (restore the prior, #538 item 3).
+    // Refresh after a lost answer separates post-depart terminal from
+    // pre-depart restore (#538 item 3).
     let detached = if unanswered {
         layerfs_sandbox::record::discovery::refresh_within(&state, UNMOUNT_STATUS_WAIT)
             .map(|presence| {
@@ -829,8 +841,7 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
     } else {
         false
     };
-    // Preserve the daemon's known outcome before any discovery-lock wait.
-    // A file/cleanup failure is separate from an already successful detach.
+    // Preserve a known daemon outcome separately from file/cleanup failure.
     let publication = if !sent {
         layerfs_sandbox::record::unmount_guard::cancel(&attempt).map(|()| false)
     } else {
@@ -851,7 +862,7 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
     if outcome.is_ok() || terminal {
         let group = state.runtime().ok();
         let cleanup = (|| {
-            let _guard = layerfs_store::data::project::record::discovery::guard(&state.directory)?;
+            let _guard = take_turn(&state.directory)?;
             let _sandbox = layerfs_sandbox::record::lock_in(&state.directory, &state.id)?;
             let record = layerfs_sandbox::record::discovery::workspace_file(&state, token);
             match std::fs::remove_file(&record) {
@@ -880,8 +891,7 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
         if let Err(error) = cleanup {
             return layerfs_sandbox::record::unmount_guard::cleanup_failure(outcome, error);
         }
-        // Its command group goes after the guards above are dropped: removing a
-        // cgroup waits on the kernel's one cgroup lock (N1); best effort.
+        // Ordinary unmount drops its guards before this cgroup wait (N1); best effort.
         let _ = group.as_ref().map(|rt| rt.forget_workspace(&wsid));
     }
     outcome

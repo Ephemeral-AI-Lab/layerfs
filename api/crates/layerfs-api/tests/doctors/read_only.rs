@@ -101,7 +101,7 @@ fn home() -> PathBuf {
     ]);
     write_record(&paths::machine_record(&home, "box"), &machine).unwrap();
     let sandbox = SdkValue::map([
-        ("layout", SdkValue::Int(4)),
+        ("layout", SdkValue::Int(5)),
         ("name", t("sb")),
         ("id", t("sb")),
         ("machine", t("box")),

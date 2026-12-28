@@ -81,7 +81,7 @@ fn record(home: &Path, id: &str, name: &str, folder: &Path, pid: u32) -> DaemonR
         &paths::sandbox_record(home, id),
         &SdkValue::map([
             ("name", t(id)),
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t(id)),
             ("runtime", t("process")),
@@ -110,7 +110,7 @@ fn rewrite(
         &paths::sandbox_record(home, id),
         &SdkValue::map([
             ("name", t(id)),
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t(id)),
             ("runtime", t("process")),
@@ -129,7 +129,7 @@ fn removed_alone(home: &Path, id: &str, force: bool) -> String {
         name: id.to_owned(),
         force,
     };
-    match remove(home, &mut events, &request, local) {
+    match remove(home, &mut events, &request, local, local_held) {
         Ok(Removed::AlreadyGone { left }) => left.join(" | "),
         Ok(Removed::Stopped { .. }) => panic!("Sandbox {id} was stopped"),
         Err(refusal) => panic!("Sandbox {id}: {refusal:?}"),
@@ -229,7 +229,7 @@ fn a_record_with_a_name_this_home_does_not_give_is_removed_by_its_records() {
         name: "s1".to_owned(),
         force: false,
     };
-    let left = match remove(&home, &mut events, &request, local).unwrap() {
+    let left = match remove(&home, &mut events, &request, local, local_held).unwrap() {
         Removed::AlreadyGone { left } => left,
         Removed::Stopped { .. } => panic!("a record named {old} was stopped"),
     };
@@ -426,7 +426,13 @@ fn the_name_before_c2_is_taken_exactly() {
 struct NoDrain;
 
 impl layerfs_sandbox::lifecycle::serve::WorkspaceDrain for NoDrain {
-    fn drain(&self, _host: &layerfs_sandbox::route::machine::Host, _path: &str) {}
+    fn drain(
+        &self,
+        _host: &layerfs_sandbox::route::machine::Host,
+        _path: &str,
+        _turn: &layerfs_store::data::project::record::discovery::Guard,
+    ) {
+    }
 }
 
 /// The in-process runner `remove` takes (the workspace crate's dispatch in
@@ -436,4 +442,24 @@ fn local(
     call: layerfs_sandbox::route::machine::Call,
 ) -> layerfs_home::reply::outcome::Outcome {
     layerfs_sandbox::route::machine::dispatch::call(host, call, &NoDrain)
+}
+
+/// The native close reusing the caller's discovery turn, as remove drives it.
+fn local_held(
+    host: layerfs_sandbox::route::machine::Host,
+    call: layerfs_sandbox::route::machine::Call,
+    turn: &layerfs_store::data::project::record::discovery::Guard,
+) -> layerfs_home::reply::outcome::Outcome {
+    let layerfs_sandbox::route::machine::Call::Close { force, held } = call else {
+        return local(host, call);
+    };
+    let directory = layerfs_sandbox::record::discovery::sandbox_dir(&host)?;
+    layerfs_sandbox::lifecycle::serve::close_held(
+        &host,
+        force,
+        held.as_deref().unwrap_or_default(),
+        &NoDrain,
+        &directory,
+        turn,
+    )
 }

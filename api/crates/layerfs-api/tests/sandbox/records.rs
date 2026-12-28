@@ -39,7 +39,7 @@ fn call(home: &Path, name: &str, args: &[(&str, SdkValue)]) -> Result<SdkValue, 
 /// its create's intent owned by `pid`, uncertain or not, or with none.
 fn unstarted(home: &Path, name: &str, owner: Option<(i64, bool)>) {
     let mut record = SdkValue::map([
-        ("layout", SdkValue::Int(4)),
+        ("layout", SdkValue::Int(5)),
         ("name", t(name)),
         ("machine", t(layerfs_home::names::HOST_MACHINE)),
     ]);
@@ -286,7 +286,7 @@ fn sandbox_records_without_a_sandbox() {
     write_record(
         &paths::sandbox_record(&home, "d1"),
         &SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", t("d1")),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("daemons", SdkValue::List(vec![daemon])),

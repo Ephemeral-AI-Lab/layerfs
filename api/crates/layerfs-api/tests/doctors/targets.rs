@@ -288,7 +288,7 @@ fn the_trees_list_what_the_records_hold() {
     write_entity(
         &paths::sandbox_record(&home, "sb"),
         &SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", t("sb")),
             ("machine", t(host)),
             ("id", t("sb")),

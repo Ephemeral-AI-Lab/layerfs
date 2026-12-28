@@ -40,7 +40,7 @@ fn removed(home: &Path, name: &str, force: bool) -> Result<Removed, SdkRefusal> 
         name: name.to_owned(),
         force,
     };
-    remove(home, &mut events, &request, local)
+    remove(home, &mut events, &request, local, local_held)
 }
 
 /// The `left` of a remove that answered the Sandbox gone.
@@ -309,7 +309,7 @@ fn a_close_by_records_writes_the_tombstone() {
     let home = new_home("stopped");
     on_dev(&home, &[("state", t("stopped"))]);
     let record = map(vec![
-        ("layout", SdkValue::Int(4)),
+        ("layout", SdkValue::Int(5)),
         ("name", t("s1")),
         ("id", t("s1")),
         ("machine", t("dev")),
@@ -387,6 +387,7 @@ static SENT: std::sync::Mutex<Option<Option<(String, String)>>> = std::sync::Mut
 fn started_here(
     host: Host,
     call: layerfs_sandbox::route::machine::Call,
+    _turn: &layerfs_store::data::project::record::discovery::Guard,
 ) -> layerfs_home::reply::outcome::Outcome {
     let layerfs_sandbox::route::machine::Call::Create { place, .. } = call else {
         return Err(layerfs_home::reply::outcome::refused(
@@ -462,7 +463,13 @@ fn a_recreate_drops_the_older_tombstone() {
 struct NoDrain;
 
 impl layerfs_sandbox::lifecycle::serve::WorkspaceDrain for NoDrain {
-    fn drain(&self, _: &layerfs_sandbox::route::machine::Host, _: &str) {}
+    fn drain(
+        &self,
+        _: &layerfs_sandbox::route::machine::Host,
+        _: &str,
+        _: &layerfs_store::data::project::record::discovery::Guard,
+    ) {
+    }
 }
 
 /// The in-process runner `remove` takes (the workspace crate's dispatch in
@@ -472,4 +479,23 @@ fn local(
     call: layerfs_sandbox::route::machine::Call,
 ) -> layerfs_home::reply::outcome::Outcome {
     layerfs_sandbox::route::machine::dispatch::call(host, call, &NoDrain)
+}
+
+fn local_held(
+    host: layerfs_sandbox::route::machine::Host,
+    call: layerfs_sandbox::route::machine::Call,
+    turn: &layerfs_store::data::project::record::discovery::Guard,
+) -> layerfs_home::reply::outcome::Outcome {
+    let layerfs_sandbox::route::machine::Call::Close { force, held } = call else {
+        return local(host, call);
+    };
+    let directory = layerfs_sandbox::record::discovery::sandbox_dir(&host)?;
+    layerfs_sandbox::lifecycle::serve::close_held(
+        &host,
+        force,
+        held.as_deref().unwrap_or_default(),
+        &NoDrain,
+        &directory,
+        turn,
+    )
 }

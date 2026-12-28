@@ -224,7 +224,7 @@ fn sandbox_folder(home: &Path, endpoint: SocketAddr, registered: bool) {
     if registered {
         // records layout 4: the environment, and its daemon of Store `shop`
         let record = SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", t("s1")),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t("s-1")),
@@ -528,7 +528,13 @@ fn a_quarantined_connection_attempts_nothing() {
 pub(crate) struct NoDrain;
 
 impl layerfs_sandbox::lifecycle::serve::WorkspaceDrain for NoDrain {
-    fn drain(&self, _: &layerfs_sandbox::route::machine::Host, _: &str) {}
+    fn drain(
+        &self,
+        _: &layerfs_sandbox::route::machine::Host,
+        _: &str,
+        _: &layerfs_store::data::project::record::discovery::Guard,
+    ) {
+    }
 }
 
 /// `what`'s outcome: an answer, or its refusal.

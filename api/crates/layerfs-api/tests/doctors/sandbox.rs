@@ -46,7 +46,7 @@ fn native_home() -> PathBuf {
     write_entity(
         &paths::sandbox_record(&home, "sb"),
         &SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", t("sb")),
             ("machine", t(layerfs_home::names::HOST_MACHINE)),
             ("id", t("sb")),
