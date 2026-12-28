@@ -108,10 +108,15 @@ pub(crate) fn close_held(
         refusal.detail = disk::with_field(refusal.detail, RUNTIME_STOPPED, SdkValue::Bool(true));
         refusal
     };
+    // The daemon Stores are listed once here (#1732) and the same set drives
+    // both the stop/delete loop below and the mount-intent ending after it,
+    // so a forced remove acts on one consistent set and never re-lists the
+    // folder after it has begun removing records.
+    let stores = crate::record::discovery::daemon_stores(directory).map_err(after_stop)?;
     // each daemon, then the environment, each stopped and deleted once
-    for store in crate::record::discovery::daemon_stores(directory).map_err(after_stop)? {
+    for store in &stores {
         let Some(daemon) =
-            crate::record::discovery::daemon_record(directory, &store).map_err(after_stop)?
+            crate::record::discovery::daemon_record(directory, store).map_err(after_stop)?
         else {
             continue;
         };
@@ -146,8 +151,7 @@ pub(crate) fn close_held(
         .and_then(|record| crate::record::retire(&host.home, record).err())
         .map(|refusal| crate::lifecycle::serve::not_retired(&id, &refusal.message));
     let mut left = Vec::new();
-    for store in crate::record::discovery::daemon_stores(directory)
-        .unwrap_or_default()
+    for store in stores
         .into_iter()
         .chain(bound.iter().map(|(store, _)| store.clone()))
         .collect::<std::collections::BTreeSet<_>>()

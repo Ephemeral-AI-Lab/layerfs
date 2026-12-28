@@ -252,6 +252,16 @@ pub fn daemon_live_within(
     }
 }
 
+/// The recorded daemons of Sandbox folder `directory` this call will act on,
+/// listed once (#1732): a close, a forced remove or a reclaim lists its
+/// Sandbox's daemon Stores here and passes the same set to every step that
+/// judges or stops a daemon, so one call cannot judge one set of daemons and
+/// then stop a different one. Each Store's daemon is still opened and judged
+/// where it is used, within this call's own bound; only the set is fixed.
+pub fn observed_stores(directory: &std::path::Path) -> Result<Vec<String>, SdkRefusal> {
+    crate::record::discovery::daemon_stores(directory)
+}
+
 /// How long ending a process's idle daemon sessions may take in all when it
 /// is about to exit: a daemon that does not answer in time is left a dropped
 /// connection, as before.

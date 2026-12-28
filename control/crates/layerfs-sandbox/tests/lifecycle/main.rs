@@ -6,6 +6,7 @@ mod handed_intents;
 mod host_daemon;
 mod installed_repair;
 mod machine_close;
+mod one_observation;
 mod place_evidence;
 #[path = "../support/script.rs"]
 mod script;

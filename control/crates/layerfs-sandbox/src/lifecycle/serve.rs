@@ -451,8 +451,10 @@ pub fn close_held(
     // its running commands (D-10): `Busy`, or with `force` cancelled first
     crate::exec::settle::settle(directory, &id, None, force)?;
     // every live daemon's Workspaces; a daemon found gone (it crashed) lost
-    // its Workspaces with it and is only deleted below
-    let stores = crate::record::discovery::daemon_stores(directory)?;
+    // its Workspaces with it and is only deleted below. The set is listed
+    // once (#1732) and handed to `stop_all`, so a close cannot stop a set
+    // the drain below changed.
+    let stores = crate::lifecycle::registry::observed_stores(directory)?;
     let deadline = std::time::Instant::now() + CLOSE_STATUS_WAIT;
     let mut mounted: Vec<(String, String)> = Vec::new();
     let mut bound = Vec::new();
@@ -534,7 +536,7 @@ pub fn close_held(
     if crate::record::discovery::started(directory)?.is_none() {
         return Err(refused("NoSuchSandbox", format!("Sandbox {id} was closed")));
     }
-    stop_all(host, &id, directory, &recorded)?;
+    stop_all(host, &id, directory, &recorded, &stores)?;
     // The runtime is confirmed stopped: write the durable home tombstone
     // before the record (the folder) goes. It is best effort: a missing
     // tombstone is only "no proof of death", so the close goes on, still
@@ -615,13 +617,16 @@ fn stop_all(
     id: &str,
     directory: &Path,
     environment: &DaemonRecord,
+    stores: &[String],
 ) -> Result<(), SdkRefusal> {
     let mut owner = crate::record::reopen::recorded(host, id, environment)?
         .reopen()
         .map_err(refusal::wire)?;
     owner.stop(STOP_S).map_err(refusal::wire)?;
-    for store in crate::record::discovery::daemon_stores(directory)? {
-        let Some(value) = crate::record::discovery::daemon_record(directory, &store)? else {
+    // The set this close judged (`stores`, listed once above), not a fresh
+    // listing: the stop and delete act on what the close decided (#1732).
+    for store in stores {
+        let Some(value) = crate::record::discovery::daemon_record(directory, store)? else {
             continue;
         };
         let recorded = crate::record::reopen::recorded_daemon(host, id, &value)?;
@@ -783,7 +788,9 @@ fn reclaim_held(host: &Host, container: &str, stopped: bool, directory: &Path) -
             format!("Sandbox {id} was started again while it was reclaimed; nothing was removed"),
         ));
     }
-    for store in crate::record::discovery::daemon_stores(directory)? {
+    // Listed once (#1732), so the reclaim stops and deletes this set rather
+    // than a second listing taken after the loop began removing records.
+    for store in crate::lifecycle::registry::observed_stores(directory)? {
         if let Some(daemon) = crate::record::discovery::daemon_record(directory, &store)? {
             let recorded = || crate::record::reopen::recorded_daemon(host, id, &daemon);
             let mut owner = match recorded()?.for_stop()? {
