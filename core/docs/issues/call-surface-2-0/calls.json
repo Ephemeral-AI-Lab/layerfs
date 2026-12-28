@@ -7799,7 +7799,7 @@
         "status",
         "fix"
        ],
-       "help": "the Store's format, read without opening it and starting nothing (#804): a sqlite Store's file header on a raw read-only connection (through its machine's worker on another machine), one SELECT on a PostgreSQL Store; it answers on a Store this build refuses to open, where live and stats fail. version: the format, an integer per engine (SQLite 2, 3; PostgreSQL 3, 4), null when unrecognized; latest: the format this build writes; status: current, outdated (an upgrade path exists), unsupported (none: below the floor, transient or unrecognized) or newer (written by a newer build); fix: layerfs store upgrade <store> when outdated, layerfs store disconnect <store> for an unsupported PostgreSQL Store, else null (an unsupported sqlite Store's file is to be kept)"
+       "help": "the Store's format, read without opening it and starting nothing (#804): a sqlite Store's file header on a raw read-only connection (through its machine's worker on another machine), one SELECT on a PostgreSQL Store; it answers on a Store this build refuses to open, where live and stats fail. version: the format, an integer per engine (SQLite 2 to 5; PostgreSQL 2 to 8), null when unrecognized; latest: the format this build writes; status: current, outdated (an upgrade path exists), unsupported (none: below the floor, transient or unrecognized) or newer (written by a newer build); fix: layerfs store upgrade <store> when outdated, layerfs store disconnect <store> for an unsupported PostgreSQL Store, unless it is of format 3 to 5 (an earlier release upgrades it), else null (for sqlite, store remove would delete the file)"
       }
      },
      "paging": null,
@@ -8484,7 +8484,7 @@
        "{\"outcome\":\"upgraded\"}",
        "already at the latest format: {\"outcome\":\"current\"}"
       ],
-      "long": "{\"outcome\":\"upgraded\",\"store\":\"shop\",\"engine\":\"sqlite\",\"format_before\":2,\"format_after\":3,\"steps\":[\"2->3\"],\"warnings\":[]}"
+      "long": "{\"outcome\":\"upgraded\",\"store\":\"shop\",\"engine\":\"postgresql\",\"format_before\":6,\"format_after\":8,\"steps\":[\"6->7\",\"7->8\"],\"warnings\":[]}"
      },
      "dropped": [],
      "new_work": "New (#804, owner 2026-11-25): the only call that converts a Store; open never does. SQLite: the exclusive op store.upgrade under the home and Store locks, locking_mode=EXCLUSIVE before the first read, Writer::try_acquire, one transaction checked before COMMIT, wal_checkpoint(TRUNCATE) after. PostgreSQL: one check SELECT, then one message that locks, converts, verifies and commits on the server. Exact frozen recognition of every source a step accepts. Stop: a caller's per-call stop request stops it before COMMIT (CLI turns the first SIGINT or SIGTERM into that stop request and exits 130 with Stopped; a second signal exits at once without answering); a worker takes store.cancel {op} on a second connection; PostgreSQL sends its cancel request. Stopping returns the public Stopped refusal with detail {phase, committed: false, where} (where is the Store's machine for sqlite, null for PostgreSQL).",
@@ -8519,11 +8519,11 @@
       },
       {
        "error": "Unsupported",
-       "when": "not a format this build can upgrade: an unrecognized source, a version with no step, a pre-2.0 Store, or one newer than this build (said as such, never as outdated)",
+       "when": "not a format this build can upgrade: an unrecognized source, a version with no step, a 1.x Store, one written before LayerFS 2.0.0 (the message says to keep it and which release upgrades it), or one newer than this build (said as such, never as outdated)",
        "adds": [
         "fix"
        ],
-       "fix": "layerfs store disconnect <store> (PostgreSQL); none for a sqlite Store, whose message says to keep its file, nor for a newer Store"
+       "fix": "layerfs store disconnect <store> (PostgreSQL, but not for formats 3 to 5); none for a sqlite Store or a newer one: for a LayerFS format without a step the message says to keep the Store, for a foreign file it does not"
       },
       {
        "error": "Failed",

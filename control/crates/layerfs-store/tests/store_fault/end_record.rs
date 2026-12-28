@@ -154,7 +154,7 @@ fn phase_of(event: &SdkValue) -> Option<String> {
 /// B4: a dead upgrade that died at its commit point settles by the Store's
 /// format. A current Store is the upgraded one: its `op` ends as the run's
 /// success would, never `stopped`. One that died before the commit point,
-/// or at it on an outdated Store, still settles `stopped`.
+/// or at it on a Store still of an older format, still settles `stopped`.
 #[test]
 fn a_dead_upgrade_at_its_commit_point_settles_by_the_store_s_format() {
     let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -181,14 +181,13 @@ fn a_dead_upgrade_at_its_commit_point_settles_by_the_store_s_format() {
     assert_eq!(last.get_text("phase"), Some("convert"), "{last:?}");
     assert_eq!(last.get_text("outcome"), Some("stopped"), "{last:?}");
 
-    // at the commit point on a Store still outdated: stopped
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../fixtures/store-formats/sqlite/v2/store.sqlite");
-    if !fixture.exists() {
-        crate::not_run::not_run(&format!("outdated half: {} is missing", fixture.display()));
-        return;
-    }
-    std::fs::copy(&fixture, paths::store_file(home, "shop")).unwrap();
+    // at the commit point on a Store still of an older format, here by what
+    // its header says: stopped
+    let file = paths::store_file(home, "shop");
+    layerfs_store::admin::open::close::close(&file).unwrap();
+    let mut bytes = std::fs::read(&file).unwrap();
+    bytes[60..64].copy_from_slice(&82u32.to_be_bytes());
+    std::fs::write(&file, bytes).unwrap();
     dead_upgrade(home, "shop", "commit");
     settle_dead(home, "shop").unwrap();
     let last = last_op(home, "shop").expect("an uncommitted upgrade's last_op");
@@ -440,6 +439,69 @@ fn a_stop_is_not_held_up_by_a_phase_write_before_the_commit_point() {
         waited < Duration::from_millis(1500),
         "the verify write waited {waited:?} for a lock past a stop"
     );
+}
+
+/// B5 (S2): a stop raised past the last stop check before the COMMIT (in
+/// `verify`) does not freeze the phase the record names. The record follows
+/// the run to `commit`, where a kill would leave it, and the run's answer
+/// stands: no `op` and no `last_op` stay.
+#[test]
+fn a_stop_past_the_last_check_keeps_the_recorded_phase_moving() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(temp) = TempHome::new("b5") else {
+        return;
+    };
+    let home = temp.path();
+    if !create_local_store(home, "shop") {
+        return;
+    }
+    let _worker = FakeWorker::on(
+        home,
+        Some("shop"),
+        Box::new(|op: &str, stream: &mut TcpStream| {
+            if op == "store.upgrade" {
+                phase_frame(stream, "verify");
+                phase_frame(stream, "commit");
+                let answer = SdkValue::map([
+                    ("outcome", t("upgraded")),
+                    ("store", t("shop")),
+                    ("engine", t("sqlite")),
+                    ("format_before", SdkValue::Int(4)),
+                    ("format_after", SdkValue::Int(5)),
+                    ("steps", SdkValue::List(vec![t("4->5")])),
+                    ("warnings", SdkValue::List(Vec::new())),
+                ]);
+                value_frame(stream, answer);
+            }
+        }),
+    );
+    let flag = Arc::new(AtomicBool::new(false));
+    let recorded = || {
+        let record = StoreRecord::of(home, "shop").unwrap();
+        record.op().map(|op| op.phase().to_owned())
+    };
+    let mut seen = Vec::new();
+    let outcome = {
+        let mut sink = |event: SdkValue| {
+            if let Some(phase) = phase_of(&event) {
+                if phase == "verify" {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                seen.push((phase, recorded()));
+            }
+        };
+        let mut events = Events::with_stop(&mut sink, Stop::from_flag(flag.clone()));
+        upgrade(home, &mut events, "shop")
+    };
+    let at = |phase: &str| (phase.to_owned(), Some(phase.to_owned()));
+    assert!(
+        seen.ends_with(&[at("verify"), at("commit")]),
+        "the recorded phase stopped at the stop: {seen:?}"
+    );
+    let answer = outcome.expect("a stop past the last check is not read");
+    assert_eq!(answer.get_text("outcome"), Some("upgraded"), "{answer:?}");
+    assert_eq!(recorded(), None, "the upgrade's op ended");
+    assert_eq!(last_op(home, "shop"), None, "it never reads stopped");
 }
 
 /// B6 for a compaction's marker: a refusal carries the end it could not

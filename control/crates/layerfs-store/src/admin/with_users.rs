@@ -44,10 +44,11 @@ pub fn compact(
 /// gets the call that clears it as its `fix`: the machine start or worker
 /// replacement compaction names, the same `store upgrade` after a lost
 /// reply or an unresolved earlier run, and for a format this build cannot
-/// upgrade (not one newer than this build) a PostgreSQL Store's `store
-/// disconnect`, which keeps its data. A sqlite Store of such a format gets
-/// no fix: `store remove` would delete a file that another LayerFS version
-/// can still read, and the refusal says to keep it (#1706).
+/// upgrade a PostgreSQL Store's `store disconnect`, which keeps its data. A
+/// sqlite Store of such a format gets no fix: `store remove` would delete a
+/// file that another LayerFS version can still read, and the refusal says to
+/// keep it (#1706). Neither does a Store written before LayerFS 2.0.0, whose
+/// refusal names the release that upgrades it (#1704), nor a newer one.
 pub fn upgrade(
     home: &Path,
     events: &mut Events<'_>,
@@ -67,11 +68,13 @@ pub fn upgrade(
         }
         let kind = StoreRecord::read(home, store).ok().flatten();
         match kind.and_then(|record| record.kind().ok()) {
-            Some(StoreKind::Postgresql) => {
+            Some(StoreKind::Postgresql)
+                if !layerfs_persistence::store_before_2_0(&refusal.message) =>
+            {
                 let fix = format!("layerfs store disconnect {}", shell_word(store));
                 with_fix(refusal, fix)
             }
-            Some(StoreKind::Sqlite) | None => refusal,
+            _ => refusal,
         }
     })
 }

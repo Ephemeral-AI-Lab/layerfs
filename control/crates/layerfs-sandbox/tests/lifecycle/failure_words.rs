@@ -120,21 +120,16 @@ fn a_sandbox_whose_daemon_ended_names_its_daemon() {
 /// A close on a worker's side goes on when the Sandbox's Store is of an
 /// older schema version this build does not open (#776): `sandbox remove`
 /// of a Sandbox of such a Store (one its machine's forced stop ended, say)
-/// would otherwise be refused by the Store it does not need. Any other call,
-/// and any other open refusal, keeps the refusal.
+/// would otherwise be refused by the Store it does not need. Any other
+/// call, and any other open refusal, keeps the refusal.
 #[test]
 fn a_close_goes_on_without_an_old_format_store() {
-    use layerfs_home::reply::outcome::{refused, with_fix};
+    use layerfs_home::reply::outcome::refused;
     use layerfs_sandbox::route::machine::send::opened_for;
     use layerfs_sandbox::route::machine::Op;
     let version = "SQLite Store schema version 2 (before each Commit recorded its attempt, \
-#776): not opened by this release; upgrade it in place with `layerfs store upgrade <store>`";
-    let old = || {
-        with_fix(
-            refused(layerfs_store::admin::status::state::OLD_STORE, version),
-            "layerfs store upgrade shop",
-        )
-    };
+#776): written before LayerFS 2.0.0 and not opened by this release";
+    let old = || refused(layerfs_store::admin::status::state::OLD_STORE, version);
     assert_eq!(opened_for(Op::SandboxClose, Err(old())).unwrap(), None);
     let path = std::path::PathBuf::from("/s/shop.store.sqlite");
     assert_eq!(

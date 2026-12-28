@@ -18,22 +18,19 @@ With `--upgrade` the older build is a schema-older build with the same call
 surface: it creates the Store (SQLite on the host, or a PostgreSQL connect) and
 writes up to the merge, then the `--cli` build runs `layerfs store upgrade`
 and writes the rest, so the fixture holds the rows an upgrade step left
-(variants such as `3-upgraded`). `--format` names the schema version the
-captured Store must have (2 for SQLite and 3 for PostgreSQL when left out).
+(variants such as `6-upgraded`). `--format` names the schema version the
+captured Store must have (5 for SQLite and 8 for PostgreSQL when left out).
 
 Usage:
-  store_format.py capture --engine sqlite --cli OLD/bin/layerfs --out fixtures/store-formats/sqlite/v2
-  store_format.py capture --engine postgresql --cli OLD/bin/layerfs --out fixtures/store-formats/postgresql/v3
-  store_format.py capture --engine sqlite --create-cli OLDER/layerfs --cli OLD/bin/layerfs \
-      --out fixtures/store-formats/sqlite/v2/d-appended
-  store_format.py capture --engine sqlite --format 3 --create-cli OLDER/layerfs --upgrade \
-      --cli OLD/bin/layerfs --out fixtures/store-formats/sqlite/v3/3-upgraded
-  store_format.py capture-upgraded --engine sqlite --from sqlite/v2 --source PARENT-CHECKOUT \
-      --out fixtures/store-formats/sqlite/v3/3-upgraded
-  store_format.py capture-upgraded --engine postgresql --from postgresql/v3 --source PARENT-CHECKOUT \
-      --pg-url postgresql://HOST:PORT/postgres?sslmode=disable --out fixtures/store-formats/postgresql/v4/4-upgraded
+  store_format.py capture --engine sqlite --cli OLD/bin/layerfs --format 5 --out fixtures/store-formats/sqlite/v5
+  store_format.py capture --engine postgresql --cli OLD/bin/layerfs --format 8 \
+      --out fixtures/store-formats/postgresql/v8
+  store_format.py capture-upgraded --engine sqlite --from sqlite/v5/5-upgraded --source PARENT-CHECKOUT \
+      --out fixtures/store-formats/sqlite/v6/6-upgraded
+  store_format.py capture-upgraded --engine postgresql --from postgresql/v7/7-upgraded --source PARENT-CHECKOUT \
+      --pg-url postgresql://HOST:PORT/postgres?sslmode=disable --out fixtures/store-formats/postgresql/v8/8-upgraded
   store_format.py verify-hashes
-  store_format.py new-step --engine sqlite --version 3 --cli PARENT/bin/layerfs
+  store_format.py new-step --engine sqlite --version 5 --format 5 --cli PARENT/bin/layerfs
 """
 
 from __future__ import annotations
@@ -472,6 +469,7 @@ SQLITE_VERSIONS = {
     2: (*range(36, 39), *range(42, 45)),
     3: (*range(56, 59), *range(62, 65)),
     4: (*range(76, 79), *range(82, 85)),
+    5: (*range(96, 99), *range(102, 105)),
 }
 
 
@@ -479,6 +477,10 @@ def old_build(cli_path: Path) -> dict:
     runtime = cli_path.resolve().parent.parent
     found = sorted(runtime.glob("bundle/*/bundle.json"))
     info = json.loads(found[0].read_text()) if found else {}
+    if not info:  # a cargo build has no bundle beside it; it says its own commit
+        said = subprocess.run([str(cli_path), "--version", "--json"], capture_output=True, check=False).stdout
+        version = json.loads(said) if said else {}
+        info = {"source": {"head": version.get("commit")}, "version": version.get("version")}
     return {
         "runtime": runtime.name,
         "commit": (info.get("source") or {}).get("head"),
@@ -568,7 +570,7 @@ def capture(args: argparse.Namespace) -> None:
     # a build folder named, else the command finds the build beside itself
     cli = Cli(cli_path, home, Path(args.build).resolve() if args.build else None)
     cli.engine = args.engine
-    expected = args.format or (2 if args.engine == "sqlite" else 3)
+    expected = args.format or (5 if args.engine == "sqlite" else 8)
     if args.upgrade and not args.create_cli:
         raise SystemExit("--upgrade needs --create-cli, the older build the Store is upgraded from")
     log(f"scratch home {home}")
@@ -991,7 +993,7 @@ def main() -> None:
             "--pg-url", help="postgresql://HOST:PORT/postgres?sslmode=disable (no user; trust auth, role postgres)"
         )
         p.add_argument(
-            "--format", type=int, help="the schema version the captured Store must have (sqlite 2, postgresql 3)"
+            "--format", type=int, help="the schema version the captured Store must have (sqlite 5, postgresql 8)"
         )
         p.add_argument(
             "--upgrade",
@@ -1017,7 +1019,7 @@ def main() -> None:
     n.set_defaults(func=new_step)
     u = sub.add_parser("capture-upgraded", help="bring a frozen fixture forward with the parent build's upgrade")
     u.add_argument("--engine", choices=("sqlite", "postgresql"), required=True)
-    u.add_argument("--from", dest="from_", required=True, help="the source fixture, as sqlite/v2")
+    u.add_argument("--from", dest="from_", required=True, help="the source fixture, as sqlite/v5/5-upgraded")
     u.add_argument("--source", required=True, help="a clean checkout of the parent build")
     u.add_argument("--pg-url", help="postgresql://HOST:PORT/postgres?sslmode=disable (trust auth, role postgres)")
     u.add_argument("--out", required=True)

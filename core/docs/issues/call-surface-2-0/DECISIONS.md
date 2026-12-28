@@ -718,6 +718,10 @@ holds the LayerFS data, and manage logins. Spec `tmp/pg-store-v23/SPEC.md` (owne
   format with no step gets no fix: `store remove` would delete a file that the LayerFS version which
   wrote it can still read. The refused upgrade says to keep the file. A PostgreSQL Store keeps its
   fix, `store disconnect`, which leaves the data where it is.
+- **SU-5** (owner, 2026-12-28, #1704; narrows SU-1) The steps from formats that only builds before
+  LayerFS 2.0.0 wrote are gone: SQLite 2 to 4 and PostgreSQL 3 to 5. Such a Store is refused
+  `Unsupported` and unchanged; a backup of one is not restored (`Failed`). The message says to keep
+  it and names an earlier release that upgrades it. It gets no fix, `store disconnect` included.
 
 ## Store repair of mount holders on the 2.0 surface (owner, 2026-11-28)
 

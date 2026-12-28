@@ -4,8 +4,8 @@
 //! checked before COMMIT. A cancel interrupts the running statement until
 //! `commit` starts; anything after COMMIT that fails is a warning.
 use super::format::{classify, read_header, refusal, with_suffix, Header};
-use super::step::{self, error, Context, FLOOR};
-use super::{frozen, verify};
+use super::step::{error, Chain, Context, Shipped};
+use super::verify;
 use crate::backend::sqlite::lane::writer_admission::Writer;
 use crate::upgrade::{
     run as run_chain, FormatEvidence, UpgradeError, UpgradeOutcome, UpgradeReport, UpgradeRequest,
@@ -14,34 +14,38 @@ use crate::upgrade::{
 use crate::{PersistenceConfig, SqliteHandles, SqlitePersistenceProfile};
 use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
 /// [`crate::upgrade::sqlite_format_evidence`].
 pub(crate) fn evidence(path: &Path) -> Result<FormatEvidence, UpgradeError> {
+    evidence_through::<Shipped>(path)
+}
+
+/// [`evidence`] as `C`'s steps read the Store.
+pub(crate) fn evidence_through<C: Chain>(path: &Path) -> Result<FormatEvidence, UpgradeError> {
     let (application_id, user_version) = read_header(path)?;
     let header = classify(application_id, user_version);
     let variant = match header {
-        Header::Schema(2..=4) => recorded_variant(path, user_version),
+        Header::Schema(schema) => recorded_variant::<C>(path, schema, user_version),
         _ => None,
     };
     Ok(FormatEvidence {
-        format: super::format::format(header),
+        format: super::format::format(header, C::FLOOR),
         raw: user_version,
         variant,
     })
 }
 
-/// The recorded-source variant of a schema-2, 3 or 4 Store, as its step would
-/// recognize it (`"d"` or `"d-appended"`; `"3"` or `"3-upgraded"`; `"4"` or
-/// `"4-upgraded"`). When
-/// the WAL holds no committed
-/// frame the main file is the whole state and is read on an immutable
-/// connection (no lock, no sidecar); otherwise on a plain read-only
-/// connection, which sees the WAL. Evidence only: an unreadable Store is no
-/// variant.
-fn recorded_variant(path: &Path, user_version: i64) -> Option<String> {
+/// The recorded-source variant of a Store of format `schema`, as the step
+/// from it would recognize it; none without one. When the WAL holds no
+/// committed frame the main file is the whole state and is read on an
+/// immutable connection (no lock, no sidecar); otherwise on a plain
+/// read-only connection, which sees the WAL. Evidence only: an unreadable
+/// Store is no variant.
+fn recorded_variant<C: Chain>(path: &Path, schema: i64, user_version: i64) -> Option<String> {
+    let recognize = (C::steps().iter().find(|step| step.from == schema))?.recognize;
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
     let connection = match super::format::wal_committed(path).ok()? {
         false => {
@@ -52,34 +56,9 @@ fn recorded_variant(path: &Path, user_version: i64) -> Option<String> {
     };
     connection.busy_timeout(Duration::ZERO).ok()?;
     connection.execute_batch("BEGIN").ok()?;
-    let (source, definition): (String, String) = connection
-        .query_row(
-            "SELECT schema_source,schema_definition FROM history_meta WHERE id=1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .ok()?;
-    let live = frozen::rows(&connection).ok()?;
-    let expected = match user_version {
-        76..=78 | 82..=84 => frozen::source_v4(user_version),
-        56..=58 | 62..=64 => frozen::source_v3(user_version),
-        _ => frozen::source_v2(user_version),
-    };
-    if source != expected || definition != frozen::definition(&live) {
-        return None;
-    }
-    if expected == frozen::source_v4(user_version) {
-        return frozen::recognize_v4(&live, user_version)
-            .ok()?
-            .map(str::to_owned);
-    }
-    if expected == frozen::source_v3(user_version) {
-        return frozen::recognize_v3(&live, user_version)
-            .ok()?
-            .map(str::to_owned);
-    }
-    let (fresh, migrated) = frozen::rows_v2(user_version).ok()?;
-    frozen::recognize_rows(&live, &fresh, &migrated).map(str::to_owned)
+    let cancel = AtomicBool::new(false);
+    let mut context = Context::new(&connection, user_version, None, &cancel);
+    recognize(&mut context).ok()?.map(str::to_owned)
 }
 
 /// The raw connection: read-write, no mutex, DEFENSIVE off (the step
@@ -124,6 +103,15 @@ fn first_read(connection: &Connection) -> Result<i64, UpgradeError> {
 
 /// [`crate::upgrade::upgrade_sqlite`].
 pub(crate) fn upgrade(
+    path: &Path,
+    request: &UpgradeRequest<'_>,
+    phase: &mut dyn FnMut(&'static str),
+) -> Result<UpgradeReport, UpgradeError> {
+    upgrade_through::<Shipped>(path, request, phase)
+}
+
+/// [`upgrade`] through `C`'s steps.
+pub(crate) fn upgrade_through<C: Chain>(
     path: &Path,
     request: &UpgradeRequest<'_>,
     phase: &mut dyn FnMut(&'static str),
@@ -220,7 +208,7 @@ pub(crate) fn upgrade(
         };
         #[cfg(feature = "store-fault")]
         crate::backend::fault::hit(crate::backend::fault::FaultPoint::SqliteUpgrade);
-        let result = transaction(
+        let result = transaction::<C>(
             cleanup.connection.as_ref().expect("open connection"),
             application_id,
             request,
@@ -310,7 +298,7 @@ enum Done {
 }
 
 /// `check`, `convert`, `verify` and the COMMIT, on the open connection.
-fn transaction(
+fn transaction<C: Chain>(
     connection: &Connection,
     application_id: i64,
     request: &UpgradeRequest<'_>,
@@ -324,7 +312,7 @@ fn transaction(
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| error(e, "reading user_version"))?;
     let header = classify(application_id, user_version);
-    if let Some(refused) = refusal(header, user_version) {
+    if let Some(refused) = refusal(header, user_version, C::FLOOR) {
         return Err(refused);
     }
     if header == Header::Schema(SQLITE_LATEST) {
@@ -334,10 +322,9 @@ fn transaction(
         return Ok(Done::Current(SQLITE_LATEST));
     }
     context.user_version = user_version;
-    let steps = step::steps();
     let format_before = match header {
         Header::Schema(schema) => schema,
-        _ => FLOOR,
+        _ => C::FLOOR,
     };
     let settled = verify::settle_dead_intents(connection)?;
     let before = verify::values(connection)?;
@@ -354,9 +341,9 @@ fn transaction(
     context.cancelled()?;
 
     phase("convert");
-    let names = run_chain(&mut context, &steps, format_before, SQLITE_LATEST)?;
-    let expected = frozen::rows_after(&rows_before, user_version, context.user_version)
-        .ok_or_else(|| {
+    let names = run_chain(&mut context, &C::steps(), format_before, SQLITE_LATEST)?;
+    let expected =
+        C::rows_after(&rows_before, user_version, context.user_version).ok_or_else(|| {
             UpgradeError::Failed("verify: no frozen target for the live schema".to_owned())
         })?;
     #[cfg(feature = "store-fault")]

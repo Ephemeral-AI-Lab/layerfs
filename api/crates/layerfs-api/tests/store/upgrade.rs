@@ -1,12 +1,15 @@
 //! `store.upgrade` and `--with format` (#804 §11 families A, B and M) on
 //! the frozen fixtures, written by a real old build:
 //!
-//! - A, golden upgrade: the SQLite schema-2 fixture (and the PostgreSQL
-//!   schema-3 one) upgrades to the latest format with every Branch head,
-//!   every Commit id and the Commit count unchanged and every file at every
-//!   head byte-identical (sha256), as the old build's manifest says;
+//! - A, golden upgrade: the PostgreSQL schema-6 fixture, the format LayerFS
+//!   2.0.0 wrote, upgrades to the latest format with every Branch head, every
+//!   Commit id and the Commit count unchanged and every file at every head
+//!   byte-identical (sha256), as the old build's manifest says. This release
+//!   has no SQLite step: the SQLite fixture, which an earlier release
+//!   upgraded, holds the same already;
 //! - B, works afterwards: the upgraded Store takes a Commit, a merge and a
 //!   compaction, and a second upgrade answers `current` with nothing done;
+//! - a SQLite Store written before LayerFS 2.0.0 is refused, unchanged;
 //! - M, format display: `store get --with format` and each `store list`
 //!   item for current, outdated, unsupported and newer Stores, including a
 //!   Store this build refuses to open, where `--with stats` fails.
@@ -47,17 +50,10 @@ fn section(version: Option<i64>, latest: i64, status: &str, fix: Option<&str>) -
     ])
 }
 
-/// A then B on a fixture home whose Store `fx` is of `engine` at
-/// `before`, upgraded to `after` with `phases`.
-fn golden_then_works(
-    home: &Path,
-    engine: &str,
-    manifest_name: &str,
-    before: i64,
-    after: i64,
-    want_phases: &[&str],
-) {
-    let manifest = manifest(manifest_name);
+/// A then B on a home whose Store `fx` is the PostgreSQL schema-6 fixture.
+fn golden_then_works(home: &Path) {
+    let (before, after) = (6, 8);
+    let manifest = manifest("postgresql/v6");
     // M on a Store this build refuses to open: outdated, with the fix
     let fix = "layerfs store upgrade fx";
     assert_eq!(
@@ -80,7 +76,7 @@ fn golden_then_works(
         SdkValue::map([
             ("outcome", t("upgraded")),
             ("store", t("fx")),
-            ("engine", t(engine)),
+            ("engine", t("postgresql")),
             ("format_before", SdkValue::Int(before)),
             ("format_after", SdkValue::Int(after)),
             (
@@ -94,21 +90,27 @@ fn golden_then_works(
             ("warnings", SdkValue::List(vec![])),
         ])
     );
-    assert_eq!(sent, want_phases);
+    assert_eq!(sent, ["check", "convert"]);
     assert_eq!(format(home), section(Some(after), after, "current", None));
     matches_manifest(home, &manifest, true);
-    // B: a second upgrade answers current and does nothing
+    works_afterwards(home, &manifest, after);
+}
+
+/// B on a home whose Store `fx` is at the latest format, `latest`, and holds
+/// what `manifest` says.
+fn works_afterwards(home: &Path, manifest: &SdkValue, latest: i64) {
+    // a second upgrade answers current and does nothing
     let (again, sent) = upgrade(home);
     assert_eq!(again.get_text("outcome"), Some("current"), "{again:?}");
-    assert_eq!(again.get_int("format_before"), Some(after));
-    assert_eq!(again.get_int("format_after"), Some(after));
+    assert_eq!(again.get_int("format_before"), Some(latest));
+    assert_eq!(again.get_int("format_after"), Some(latest));
     assert_eq!(again.get("steps"), Some(&SdkValue::List(vec![])));
     assert_eq!(sent.first().map(String::as_str), Some("check"), "{sent:?}");
     assert!(!sent.iter().any(|phase| phase == "commit"), "{sent:?}");
     // the short form
     let short = ok(home, "store.upgrade", &[("store", t("fx"))]);
     assert_eq!(short, SdkValue::map([("outcome", t("current"))]));
-    // B: a Commit, a fork, a merge and a compaction on the upgraded Store
+    // a Commit, a fork, a merge and a compaction on the upgraded Store
     let written = ok(
         home,
         "file.write",
@@ -198,43 +200,87 @@ fn golden_then_works(
     layerfs_api::close_idle(std::time::Duration::ZERO);
 }
 
-/// INTEGRATION. Families A and B on the SQLite schema-2 fixture.
+/// INTEGRATION. The SQLite fixture, which an earlier release upgraded: it is
+/// current, holds what the old build wrote, and works (family B).
 #[test]
-fn sqlite_v2_fixture_upgrades_keeping_everything_and_works_afterwards() {
+fn a_sqlite_store_an_earlier_release_upgraded_keeps_everything_and_works() {
     let Some(home) = sqlite_fixture_home("sqlite-golden") else {
         return;
     };
     if !built(&home, "fx") {
         return;
     }
-    golden_then_works(
-        &home,
-        "sqlite",
-        "sqlite/v2",
-        2,
-        5,
-        &["check", "convert", "verify", "commit"],
-    );
+    assert_eq!(format(&home), section(Some(5), 5, "current", None));
+    let manifest = manifest(SQLITE_FIXTURE);
+    matches_manifest(&home, &manifest, true);
+    works_afterwards(&home, &manifest, 5);
     let _ = std::fs::remove_dir_all(home.parent().unwrap());
 }
 
-/// INTEGRATION. Families A and B on the PostgreSQL schema-3 fixture.
+/// A SQLite Store written before LayerFS 2.0.0 (format 2, 3 or 4):
+/// `store.upgrade` and an open refuse it with one text, which names the
+/// release that upgrades it; nothing advises removing it, and the file is as
+/// it was.
 #[test]
-fn postgresql_v3_fixture_upgrades_keeping_everything_and_works_afterwards() {
+fn a_sqlite_store_written_before_2_0_is_refused_and_unchanged() {
+    let Some(home) = sqlite_fixture_home("sqlite-before-2-0") else {
+        return;
+    };
+    for (user_version, version) in [(42, 2), (62, 3), (82, 4)] {
+        set_user_version(&home, "fx", user_version);
+        let file = home.join("store/fx/store.sqlite");
+        let before = std::fs::read(&file).unwrap();
+        assert_eq!(
+            format(&home),
+            section(Some(version), 5, "unsupported", None),
+            "user_version {user_version}"
+        );
+        let upgrade = call(&home, "store.upgrade", &[("store", t("fx")), DETAIL]).unwrap_err();
+        let open = call(
+            &home,
+            "store.get",
+            &[("store", t("fx")), with(&["stats"]), DETAIL],
+        )
+        .unwrap_err();
+        assert_eq!(upgrade.message, open.message);
+        for refused in [upgrade, open] {
+            assert_eq!(refused.code, "Unsupported", "{refused:?}");
+            assert!(
+                refused
+                    .message
+                    .starts_with(&format!("SQLite Store schema version {version} ("))
+                    && refused.message.contains(layerfs_persistence::OLD_STORE_UPGRADER)
+                    // told once to keep it (#1706 adds its own word to the others)
+                    && refused.message.matches("keep it").count() == 1
+                    && !refused.message.contains("store remove")
+                    && !refused.message.contains("project delete"),
+                "{refused:?}"
+            );
+            assert_eq!(refused.detail.get_text("fix"), None, "{refused:?}");
+        }
+        layerfs_api::close_idle(std::time::Duration::ZERO);
+        assert!(
+            std::fs::read(&file).unwrap() == before,
+            "user_version {user_version}: the file changed"
+        );
+    }
+    // the refusals left the Store usable once its header says format 5 again
+    set_user_version(&home, "fx", 102);
+    matches_manifest(&home, &manifest(SQLITE_FIXTURE), false);
+    layerfs_api::close_idle(std::time::Duration::ZERO);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+/// INTEGRATION. Families A and B on the PostgreSQL schema-6 fixture.
+#[test]
+fn postgresql_v6_fixture_upgrades_keeping_everything_and_works_afterwards() {
     let Some(server) = Postgres::from_env() else {
         return;
     };
     let db = format!("lfs_upgrade_{}", std::process::id());
     let home = postgresql_fixture_home(&server, "pg-golden", &db);
     if built(&home, "fx") {
-        golden_then_works(
-            &home,
-            "postgresql",
-            "postgresql/v3",
-            3,
-            6,
-            &["check", "convert"],
-        );
+        golden_then_works(&home);
     }
     layerfs_api::close_idle(std::time::Duration::ZERO);
     server.drop_database(&db);
@@ -242,13 +288,13 @@ fn postgresql_v3_fixture_upgrades_keeping_everything_and_works_afterwards() {
 }
 
 /// INTEGRATION. `store connect` of a database that already holds the
-/// PostgreSQL schema-3 fixture: refused as an older Store whose fix is
+/// PostgreSQL schema-6 fixture: refused as an older Store whose fix is
 /// `layerfs store upgrade fx`, with the Store recorded (no projects yet);
 /// that fix then upgrades it and records its projects, and everything the
 /// old build wrote is there. (Before, the refused connect saved nothing and
 /// the fix answered `NotFound`.)
 #[test]
-fn connecting_a_postgresql_v3_database_leads_to_a_working_upgrade() {
+fn connecting_a_postgresql_v6_database_leads_to_a_working_upgrade() {
     let Some(server) = Postgres::from_env() else {
         return;
     };
@@ -258,7 +304,7 @@ fn connecting_a_postgresql_v3_database_leads_to_a_working_upgrade() {
         .client("postgres")
         .batch_execute(&format!("CREATE DATABASE {db}"))
         .unwrap();
-    server.restore(&db, &postgresql_v3());
+    server.restore(&db, &postgresql_v6());
     let home = tempdir("pg-connect").join("home");
     crate::root::made(&home);
     ok(&home, "home.init", &[]);
@@ -275,7 +321,7 @@ fn connecting_a_postgresql_v3_database_leads_to_a_working_upgrade() {
     assert_eq!(refused.detail.get_text("code"), Some("OldStore"));
     assert_eq!(refused.detail.get_text("fix"), Some(fix));
     if built(&home, "fx") {
-        assert_eq!(format(&home), section(Some(3), 6, "outdated", Some(fix)));
+        assert_eq!(format(&home), section(Some(6), 8, "outdated", Some(fix)));
         let projects = home.join("store/fx/project");
         assert!(
             std::fs::read_dir(&projects).map_or(true, |mut dir| dir.next().is_none()),
@@ -289,7 +335,164 @@ fn connecting_a_postgresql_v3_database_leads_to_a_working_upgrade() {
             "{answer:?}"
         );
         assert_eq!(format(&home), section(Some(8), 8, "current", None));
-        matches_manifest(&home, &manifest("postgresql/v3"), true);
+        matches_manifest(&home, &manifest("postgresql/v6"), true);
+    }
+    layerfs_api::close_idle(std::time::Duration::ZERO);
+    server.drop_database(&db);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+/// INTEGRATION. A recorded PostgreSQL Store written before LayerFS 2.0.0:
+/// `store.upgrade` refuses it, names the release that upgrades it and gives
+/// no fix, `store disconnect` neither; the database is as it was. Only
+/// format 2, which no release converts, is to be disconnected.
+#[test]
+fn a_postgresql_store_written_before_2_0_is_refused_with_no_fix() {
+    let Some(server) = Postgres::from_env() else {
+        return;
+    };
+    let db = format!("lfs_upgrade_old_{}", std::process::id());
+    let home = postgresql_fixture_home(&server, "pg-old", &db);
+    if built(&home, "fx") {
+        let mut client = server.client(&db);
+        client
+            .batch_execute(
+                "ALTER TABLE layerfs.history_meta \
+                   DROP CONSTRAINT history_meta_schema_version_check; \
+                 ALTER TABLE layerfs.store_policy \
+                   DROP CONSTRAINT store_policy_schema_version_check",
+            )
+            .unwrap();
+        let disconnect = "layerfs store disconnect fx";
+        for (version, fix) in [(2, Some(disconnect)), (3, None), (4, None), (5, None)] {
+            client
+                .batch_execute(&format!(
+                    "UPDATE layerfs.history_meta SET schema_version = {version}; \
+                     UPDATE layerfs.store_policy SET schema_version = {version}"
+                ))
+                .unwrap();
+            assert_eq!(
+                format(&home),
+                section(Some(version), 8, "unsupported", fix),
+                "{version}"
+            );
+            let refused = call(&home, "store.upgrade", &[("store", t("fx")), DETAIL]).unwrap_err();
+            assert_eq!(refused.code, "Unsupported", "{version}: {refused:?}");
+            assert_eq!(
+                refused.detail.get_text("fix"),
+                fix,
+                "{version}: {refused:?}"
+            );
+            assert_eq!(
+                refused
+                    .message
+                    .contains(layerfs_persistence::OLD_STORE_UPGRADER),
+                fix.is_none(),
+                "{version}: {refused:?}"
+            );
+            let after: i64 = client
+                .query_one("SELECT schema_version FROM layerfs.history_meta", &[])
+                .unwrap()
+                .get(0);
+            assert_eq!(after, version);
+        }
+    }
+    layerfs_api::close_idle(std::time::Duration::ZERO);
+    server.drop_database(&db);
+    let _ = std::fs::remove_dir_all(home.parent().unwrap());
+}
+
+/// INTEGRATION. A stop, and a kill, in `convert` of a real conversion. The
+/// stop is asked once the server shows the conversion waiting for another
+/// session's lock: `Stopped` in `convert`, nothing changed, and
+/// `last_op` says so. A run killed there settles by the Store's format: one
+/// still old is upgraded by the next call, one already upgraded reads as the
+/// success it was.
+#[test]
+fn a_postgresql_upgrade_stopped_or_killed_in_convert_settles() {
+    let Some(server) = Postgres::from_env() else {
+        return;
+    };
+    let db = format!("lfs_upgrade_stop_{}", std::process::id());
+    let home = postgresql_fixture_home(&server, "pg-stop", &db);
+    if built(&home, "fx") {
+        let path = home.join("store/fx/record.json");
+        let record = || layerfs_api::home::read_record(&path).unwrap().unwrap();
+        let mut holder = server.client(&db);
+        holder
+            .batch_execute("BEGIN; LOCK TABLE layerfs.branch IN ACCESS EXCLUSIVE MODE")
+            .unwrap();
+        let stop = layerfs_api::Stop::new();
+        let mut watcher = None;
+        let refused = layerfs_api::call_with_stop(
+            Some(crate::root::root_of(&home)),
+            "store.upgrade",
+            SdkValue::map([("store", t("fx")), DETAIL]),
+            &mut |event| {
+                if phases(std::slice::from_ref(&event)) == ["convert"] {
+                    // a cancel that reaches the server before the statement
+                    // starts is lost, so the stop waits until it runs
+                    let (mut client, stop) = (server.client(&db), stop.clone());
+                    watcher = Some(std::thread::spawn(move || {
+                        let waiting = "SELECT EXISTS (SELECT FROM pg_stat_activity \
+                                       WHERE datname = current_database() \
+                                       AND wait_event_type = 'Lock')";
+                        let began = std::time::Instant::now();
+                        while !client.query_one(waiting, &[]).unwrap().get::<_, bool>(0) {
+                            assert!(began.elapsed().as_secs() < 30, "no lock was waited for");
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                        stop.request();
+                    }));
+                }
+            },
+            &stop,
+        )
+        .expect_err("a stop in convert");
+        watcher.expect("the convert phase was seen").join().unwrap();
+        holder.batch_execute("ROLLBACK").unwrap();
+        assert_eq!(refused.code, "Stopped", "{refused:?}");
+        assert_eq!(refused.detail.get_text("phase"), Some("convert"));
+        assert_eq!(
+            refused.detail.get("committed"),
+            Some(&SdkValue::Bool(false))
+        );
+        let stopped = record();
+        assert_eq!(stopped.get("op"), None, "{stopped:?}");
+        let last = stopped.get("last_op").expect("a stopped upgrade's last_op");
+        assert_eq!(last.get_text("phase"), Some("convert"), "{last:?}");
+        assert_eq!(last.get_text("outcome"), Some("stopped"), "{last:?}");
+        let fix = "layerfs store upgrade fx";
+        assert_eq!(format(&home), section(Some(6), 8, "outdated", Some(fix)));
+
+        // killed before its COMMIT, then after it
+        for outcome in ["upgraded", "current"] {
+            let dead = SdkValue::map([
+                ("id", t(&format!("op-dead-{outcome}"))),
+                ("name", t("store.upgrade")),
+                ("phase", t("convert")),
+                ("args", SdkValue::Null),
+                ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+                ("started", SdkValue::Int(1)),
+                ("updated", SdkValue::Int(1)),
+                ("uncertain", SdkValue::Bool(false)),
+            ]);
+            let dead = layerfs_home::disk::with_field(record(), "op", dead);
+            layerfs_api::home::write_record(&path, &dead).unwrap();
+            if outcome == "current" {
+                // a call that is no upgrade settles it as the success it was
+                ok(&home, "store.compact", &[("store", t("fx"))]);
+                let settled = record();
+                assert_eq!(settled.get("op"), None, "{settled:?}");
+                assert_eq!(settled.get("last_op"), None, "{settled:?}");
+            }
+            let (answer, _) = upgrade(&home);
+            assert_eq!(answer.get_text("outcome"), Some(outcome), "{answer:?}");
+            let ended = record();
+            assert_eq!(ended.get("op"), None, "{ended:?}");
+            assert_eq!(ended.get("last_op"), None, "{ended:?}");
+        }
+        matches_manifest(&home, &manifest("postgresql/v6"), true);
     }
     layerfs_api::close_idle(std::time::Duration::ZERO);
     server.drop_database(&db);
@@ -307,9 +510,9 @@ fn set_user_version(home: &Path, store: &str, version: i64) {
         .unwrap();
 }
 
-/// INTEGRATION. Family M: the format section of current, outdated,
-/// unsupported (schema 1 by name, a transient version, an unrecognized
-/// one) and newer SQLite Stores, from the header alone, in `store get` and
+/// INTEGRATION. Family M: the format section of current, unsupported
+/// (schema 1 and those written before LayerFS 2.0.0 by name, a transient
+/// version, an unrecognized one) and newer SQLite Stores, from the header alone, in `store get` and
 /// in each `store list` item; plain get and list stay records-only.
 #[test]
 fn the_format_section_reads_each_status_from_the_header_alone() {
@@ -328,22 +531,10 @@ fn the_format_section_reads_each_status_from_the_header_alone() {
     let plain = ok(&home, "store.get", &[("store", t("fx")), DETAIL]);
     assert!(plain.get("format").is_none(), "{plain:?}");
     let cases: [(i64, SdkValue); 9] = [
-        (
-            36,
-            section(Some(2), 5, "outdated", Some("layerfs store upgrade fx")),
-        ),
-        (
-            44,
-            section(Some(2), 5, "outdated", Some("layerfs store upgrade fx")),
-        ),
-        (
-            76,
-            section(Some(4), 5, "outdated", Some("layerfs store upgrade fx")),
-        ),
-        (
-            84,
-            section(Some(4), 5, "outdated", Some("layerfs store upgrade fx")),
-        ),
+        (36, section(Some(2), 5, "unsupported", None)),
+        (44, section(Some(2), 5, "unsupported", None)),
+        (76, section(Some(4), 5, "unsupported", None)),
+        (84, section(Some(4), 5, "unsupported", None)),
         (16, section(Some(1), 5, "unsupported", None)),
         (45, section(None, 5, "unsupported", None)),
         (5, section(None, 5, "unsupported", None)),
@@ -355,7 +546,7 @@ fn the_format_section_reads_each_status_from_the_header_alone() {
         let have = format(&home);
         // a transient or retired version may name its version or not; its
         // status and fix are what the section promises
-        if want.get_text("status") == Some("unsupported") || version == 122 {
+        if want.get("version") == Some(&SdkValue::Null) || version == 16 {
             for key in ["latest", "status", "fix"] {
                 assert_eq!(
                     have.get(key),
@@ -394,10 +585,7 @@ fn the_format_section_reads_each_status_from_the_header_alone() {
             .and_then(|item| item.get("format").cloned())
             .unwrap_or_default()
     };
-    assert_eq!(
-        of("fx"),
-        section(Some(2), 5, "outdated", Some("layerfs store upgrade fx"))
-    );
+    assert_eq!(of("fx"), section(Some(2), 5, "unsupported", None));
     assert_eq!(of("shop"), section(Some(5), 5, "current", None));
     let plain = ok(&home, "store.list", &[DETAIL]);
     assert!(list(plain.get("items"))
@@ -465,7 +653,7 @@ fn a_store_too_old_to_open_is_kept() {
 }
 
 /// INTEGRATION. Family M on PostgreSQL: a connected current Store reads
-/// `current` 6, the fixture `outdated` 3 with the upgrade as its fix.
+/// `current` 8, the fixture `outdated` 6 with the upgrade as its fix.
 #[test]
 fn the_postgresql_format_section_reads_current_and_outdated() {
     let Some(server) = Postgres::from_env() else {
@@ -476,7 +664,7 @@ fn the_postgresql_format_section_reads_current_and_outdated() {
     if built(&home, "fx") {
         assert_eq!(
             format(&home),
-            section(Some(3), 6, "outdated", Some("layerfs store upgrade fx"))
+            section(Some(6), 8, "outdated", Some("layerfs store upgrade fx"))
         );
         let fresh = format!("{db}_fresh");
         server.drop_database(&fresh);

@@ -8,7 +8,7 @@
 //! G: #768's fault proxy cuts the connection at every reply of a clean run,
 //! startup to the last `ReadyForQuery`: at its first message, where the
 //! server still works on the rest, and at its last two. Whatever the cut, the
-//! Store is wholly schema 3 (every row unchanged) or wholly schema 4, the
+//! Store is wholly schema 6 (every row unchanged) or wholly schema 8, the
 //! answer never claims what did not happen (`Ok` only when upgraded; a
 //! definite refusal only when unchanged; `Unknown` otherwise), and a re-run
 //! converges. NOT_RUN without `LAYERFS_TEST_POSTGRES_URL`.
@@ -120,7 +120,7 @@ fn message_two_is_one_query_frame_and_one_wait() {
         "refused in message 2: 1 connection, 2 Query frames"
     );
     holder.batch_execute("ROLLBACK").unwrap();
-    assert_eq!(version(&db), 3);
+    assert_eq!(version(&db), 6);
 }
 
 /// Waits (bounded) until no other backend is connected to the fixture
@@ -178,8 +178,8 @@ fn a_connection_cut_at_every_reply_leaves_the_store_wholly_old_or_new() {
         quiet(&db);
         eprintln!("cut {at}: schema {}, {answer:?}", version(&db));
         match version(&db) {
-            3 => {
-                assert_eq!(db.digest(), digest, "cut {at}: schema 3 with rows changed");
+            6 => {
+                assert_eq!(db.digest(), digest, "cut {at}: schema 6 with rows changed");
                 assert!(answer.is_err(), "cut {at}: Ok over an unchanged Store");
                 old += 1;
                 assert_eq!(

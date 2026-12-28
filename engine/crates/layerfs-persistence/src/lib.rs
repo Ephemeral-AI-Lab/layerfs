@@ -14,7 +14,9 @@ mod history;
 pub mod internals;
 mod storage;
 pub mod upgrade;
-pub use backend::error::{outdated_store, upgradable_store};
+pub use backend::error::{
+    outdated_store, store_before_2_0, upgradable_store, GC_INTENT_COMMIT, OLD_STORE_UPGRADER,
+};
 pub use backend::postgresql::compact::PostgresCompactError;
 pub use backend::postgresql::server::access::{
     access as postgresql_access, access_before as postgresql_access_before, PostgresAccess,

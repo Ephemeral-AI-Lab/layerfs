@@ -1,60 +1,56 @@
 {
   "engine": "sqlite",
-  "format": "sqlite-schema-2",
-  "user_version": 42,
+  "format": "sqlite-schema-5",
+  "user_version": 102,
   "journal_mode": "delete",
   "old_build": {
-    "runtime": "2.0.0-3f9c8e680bca",
-    "commit": "dcd0fa2c301b3ed5d2d712d4beef5fadfae3e186",
-    "version": "2.0.0",
-    "bundle": "linux-aarch64"
+    "runtime": "2.0.1-c4dda4357882",
+    "commit": "c4dda4357882ff5e1bfd3f47db68c519e3766604",
+    "version": "2.0.1",
+    "bundle": null
   },
-  "created_by": {
-    "commit": "cf6e268b3bb55b09145fb16f26dfc4a66c0aae53",
-    "version": "2.0.0"
-  },
-  "captured_at": "2026-11-25T08:36:45Z",
-  "machine": "docker",
+  "captured_at": "2026-12-28T10:11:51Z",
+  "machine": "linux-host",
   "scenario": {
     "seed": 804,
     "large_file_bytes": 1572864,
     "store": "fx",
     "events": {
-      "web_init": "32d5b07e8ce266e0fedd5ef164f3e6e21f169e07ce3c9bdefc52660047b0707cc1",
-      "lib_init": "32ef5118ccf687ac0cd2df5562e7fcf7ae69d8b2dddd3650fb7b3ccd840828156b",
-      "feature_rm_dir": "12fa5def0879fac613c8c6e8fad88a959f06eae712e9ac5a07de358c40b8489703",
-      "merge": "12bdf57a559214796a0e51c44da3f26e72568f467bdec4a9529dfd66548d2b42e5",
-      "merge_second_parent": "12c8da466ac96981b8a9184a87beba4a91d1685b1c34b6762585b3d04f592d8ed5",
-      "publish_feature": "3218bfd9c30f22022690c2dc819b26ac6d03af475849d9e1bd2d4f5cf86b20dec4",
-      "publish_forced": "320faf56095639276ac5f0719331b23f6678309ecb21c1383787d692652271a8ba",
-      "publish_forced_previous": "3218bfd9c30f22022690c2dc819b26ac6d03af475849d9e1bd2d4f5cf86b20dec4",
+      "web_init": "326b3927c76944499bd1e4679c2b90adff8d2a3188839823f067e464861b431f9a",
+      "lib_init": "32248e042d655b0a9a563ccade890cb5562ede85a40bd05fffdd33a38128a865c7",
+      "feature_rm_dir": "12532c9af37f46a9680389c3a555327b3ac2585144ae8fef978de74aa6639d5325",
+      "merge": "12b6f224db65954b2d68684671f4054625e0cb4042252b796b4b6fbf63c699c99e",
+      "merge_second_parent": "12e2af139266a51e7a7c1150b45e0257ee78536f5fd8238182264e4c242cc8918d",
+      "publish_feature": "329b48a7d5974a9f6e80a4dde9024d7f3000edf921d5a0e314bce132adec4ea717",
+      "publish_forced": "32d7948f6d99571de194f5c9a1ab4e7317f6ce12b7d67f6bbc693cd093d21d5a72",
+      "publish_forced_previous": "329b48a7d5974a9f6e80a4dde9024d7f3000edf921d5a0e314bce132adec4ea717",
       "compact": {
         "outcome": "compacted",
-        "freed_bytes": 663552,
+        "freed_bytes": 667648,
         "generation_before": 1,
         "generation_after": 2
       },
-      "ws_commit_1": "126c83a283a2af266f728863875753038d49a9949b9459e3051721a27db6957d4f",
-      "ws_commit_config_v6": "12177933df22b740508717d9242dc77eafa9cb83fdb62174582ca3b9e9d7ee87bd",
-      "ws_commit_config_v7": "1228bf61ddceb8460d12579b60a0231b4deec956390b9b0c0fb829ddea5cbe0987",
-      "ws_moved_head": "12e928d1a0b42ee39e510f26f1ca7262ef1d306a305e5af32d3816fc52b9ba1aa8",
-      "ws_forced": "122f63d64da5fa0abe0dd1d6077ab13e711893d0a44815ffbe7d705f7b1b044c55",
-      "ws_forced_displaced": "12e928d1a0b42ee39e510f26f1ca7262ef1d306a305e5af32d3816fc52b9ba1aa8",
-      "lib_publish": "322496e7bbe2512b91999b4a021d1b71a016d61f76daa31872dcf87f850fc789cd"
+      "ws_commit_1": "12bc21c896a1b7f72db6ce650e3280d0fe976fa73671eb752f19e7ca2c58e1e204",
+      "ws_commit_config_v6": "12bd201c2110721ab628ae19b66d1142d39c0eb55a01973b94b0e4016df2bd0c93",
+      "ws_commit_config_v7": "1238be1a74c4c70675c372034ed86c3f02d3f7ccbf50fb7abb0805dcd007d36dcf",
+      "ws_moved_head": "12562c3a20f359fd28cb108942b320941e880458c21b8f223aba70ce203c0352f5",
+      "ws_forced": "12f89213cfb442438c95b016d2eba612ff8f21d26fbddeb29de7180377083ceaab",
+      "ws_forced_displaced": "12562c3a20f359fd28cb108942b320941e880458c21b8f223aba70ce203c0352f5",
+      "lib_publish": "3243b62db48bcc405204c073e537c2763ab29d7ec401da88109b66aa45c5086e33"
     }
   },
   "projects": {
     "lib": {
       "branches": {
         "dev": {
-          "head": "12f2ff8145fcfb2c1dafb0c6230dd025a9fa87e0a68a0cc8317e8524ec32939f5b",
+          "head": "12abcf5eae42c736241e570142f989d6f02d1ca7e0e7e9fc709eeb204e3a16a2a4",
           "commits": [
-            "1249c2cf81175cfffa0f49a1a5d71d52fff9bace834d795cd605eba348bfc39569",
-            "127f4da24c0437c6e667f01294ba93f0092c06f9ca6642c815c01767a6f637effd",
-            "1207fa4b4625957f45bb9d8ccbae28e2a7898ca966efd96a69152d33cd66712a31",
-            "12e43ad70f20355626b59bd6a84af467e89b49234ab443a36792b8e879abf9b32f",
-            "1274c66eee24b0acc368335401d5704c5e8ea564344052d1f6d3dc258f3c9d1a36",
-            "12f2ff8145fcfb2c1dafb0c6230dd025a9fa87e0a68a0cc8317e8524ec32939f5b"
+            "12cf14818b70107d980535cbce73904dac4bdd57fc1e79efa790865b00ac2650ba",
+            "1226d69e2756c3b68e71f39031211f1f15fd7df9e8833b29e3fe0983f6deb2bc5a",
+            "12c6294cad59fc475dadeb88f289b647ed8180a8e8fb37260bf7dd39c47239a4e7",
+            "127d5f1a4a0fb2bc5fff2ea8aad8c6e1baea768b9f783b9cc394a20115c3352c76",
+            "123eb8314553062fa814072513a63c11068a5f38d19fc1dcb6b89b1db5fc6dc68c",
+            "12abcf5eae42c736241e570142f989d6f02d1ca7e0e7e9fc709eeb204e3a16a2a4"
           ],
           "files": {
             "/include": {
@@ -90,10 +86,10 @@
           }
         },
         "main": {
-          "head": "322496e7bbe2512b91999b4a021d1b71a016d61f76daa31872dcf87f850fc789cd",
+          "head": "3243b62db48bcc405204c073e537c2763ab29d7ec401da88109b66aa45c5086e33",
           "commits": [
-            "32ef5118ccf687ac0cd2df5562e7fcf7ae69d8b2dddd3650fb7b3ccd840828156b",
-            "322496e7bbe2512b91999b4a021d1b71a016d61f76daa31872dcf87f850fc789cd"
+            "32248e042d655b0a9a563ccade890cb5562ede85a40bd05fffdd33a38128a865c7",
+            "3243b62db48bcc405204c073e537c2763ab29d7ec401da88109b66aa45c5086e33"
           ],
           "files": {
             "/include": {
@@ -129,9 +125,9 @@
           }
         },
         "old": {
-          "head": "1204b1b5ad6ef5baad3226ccfc6a10a92d3632176d258c352f9769699892027a6c",
+          "head": "12cc87f48d779b6dcc9a2176562d96f2dd05b608374d4f2de753c830f47344acf8",
           "commits": [
-            "1204b1b5ad6ef5baad3226ccfc6a10a92d3632176d258c352f9769699892027a6c"
+            "12cc87f48d779b6dcc9a2176562d96f2dd05b608374d4f2de753c830f47344acf8"
           ],
           "files": {
             "/include": {
@@ -178,17 +174,17 @@
     "web": {
       "branches": {
         "feature": {
-          "head": "12bdf57a559214796a0e51c44da3f26e72568f467bdec4a9529dfd66548d2b42e5",
+          "head": "12b6f224db65954b2d68684671f4054625e0cb4042252b796b4b6fbf63c699c99e",
           "commits": [
-            "1203a787f275e511794cd53d7e6cef6111dd5e2f6127f0ed2b1862f52085f64d35",
-            "125e5153ebd53f5800cedcc405e753905325646dee24ab20273de94262fcc33b32",
-            "12d00fdb2ea34ae2c6980afccbffa1f25bba2fd880fa745e9d25e4872eff7d778a",
-            "1235218aaf82ce9c3d80f90539e5eb4276c0d20bfb49f948cef24218a40483a435",
-            "1228d67cd528c8ee121447a65fe2c762eafc094f1f275595563389e63da02e7d8d",
-            "12d50ef23e710bd87cebef11fdb2bfa96f529bba2e7b244f0ac32dd8cb0332089e",
-            "12a557d0ce1cbe3c668410901d89d288ac0633339ae15ba84deccfe9debb997302",
-            "12fa5def0879fac613c8c6e8fad88a959f06eae712e9ac5a07de358c40b8489703",
-            "12bdf57a559214796a0e51c44da3f26e72568f467bdec4a9529dfd66548d2b42e5"
+            "1288dbe775ad029b915c52d4cc90028fefe27e38687cfd43fcdf4ae38bd64c80f1",
+            "12cadba2a16809a320d21a8cb46baced69ded9e60ef443c968feea6ba45becb1a9",
+            "122f2b4a7625effc1aeeadec6ad958abf9e2075c95c28ddba51116ff2997c008b3",
+            "1234f451b3512eaae5195ad7de6a82cfaba696fa225cb5ab740988f6315973f807",
+            "12148a6240e6ac9b8a0e637c68bcc3f806d8b464c558495744c06e102020eebd1d",
+            "129cda4608ca8a8deb0d2327f96dd4dbba2c03921cf8f55056f569af269da5d3b0",
+            "1232987cf012331b0af7009744c0865126ed28eeae9f221bb304333645491089b4",
+            "12532c9af37f46a9680389c3a555327b3ac2585144ae8fef978de74aa6639d5325",
+            "12b6f224db65954b2d68684671f4054625e0cb4042252b796b4b6fbf63c699c99e"
           ],
           "files": {
             "/.git": {
@@ -375,9 +371,9 @@
           }
         },
         "hotfix": {
-          "head": "12e4f79b698bb1533a81218db207bbc5c5c2d2188cd48110d5113a103b104bac62",
+          "head": "120f8afb1354bdc1f2e9a54139727d8e36408bff95dc820bef98dc9ac5c0480908",
           "commits": [
-            "12e4f79b698bb1533a81218db207bbc5c5c2d2188cd48110d5113a103b104bac62"
+            "120f8afb1354bdc1f2e9a54139727d8e36408bff95dc820bef98dc9ac5c0480908"
           ],
           "files": {
             "/.git": {
@@ -570,11 +566,11 @@
           }
         },
         "main": {
-          "head": "320faf56095639276ac5f0719331b23f6678309ecb21c1383787d692652271a8ba",
+          "head": "32d7948f6d99571de194f5c9a1ab4e7317f6ce12b7d67f6bbc693cd093d21d5a72",
           "commits": [
-            "32d5b07e8ce266e0fedd5ef164f3e6e21f169e07ce3c9bdefc52660047b0707cc1",
-            "3218bfd9c30f22022690c2dc819b26ac6d03af475849d9e1bd2d4f5cf86b20dec4",
-            "320faf56095639276ac5f0719331b23f6678309ecb21c1383787d692652271a8ba"
+            "326b3927c76944499bd1e4679c2b90adff8d2a3188839823f067e464861b431f9a",
+            "329b48a7d5974a9f6e80a4dde9024d7f3000edf921d5a0e314bce132adec4ea717",
+            "32d7948f6d99571de194f5c9a1ab4e7317f6ce12b7d67f6bbc693cd093d21d5a72"
           ],
           "files": {
             "/.git": {
@@ -767,10 +763,10 @@
           }
         },
         "other": {
-          "head": "12c8da466ac96981b8a9184a87beba4a91d1685b1c34b6762585b3d04f592d8ed5",
+          "head": "12e2af139266a51e7a7c1150b45e0257ee78536f5fd8238182264e4c242cc8918d",
           "commits": [
-            "12642ac377a2a1debb4cd2861e2c7fc77847ba3a95e532f213b551791a50d6b815",
-            "12c8da466ac96981b8a9184a87beba4a91d1685b1c34b6762585b3d04f592d8ed5"
+            "12867f1e70b1805079b03e35bb7bcca116fac5638b1f27b1eb95f0ab582fb9b341",
+            "12e2af139266a51e7a7c1150b45e0257ee78536f5fd8238182264e4c242cc8918d"
           ],
           "files": {
             "/.git": {
@@ -969,12 +965,12 @@
           }
         },
         "ws": {
-          "head": "122f63d64da5fa0abe0dd1d6077ab13e711893d0a44815ffbe7d705f7b1b044c55",
+          "head": "12f89213cfb442438c95b016d2eba612ff8f21d26fbddeb29de7180377083ceaab",
           "commits": [
-            "126c83a283a2af266f728863875753038d49a9949b9459e3051721a27db6957d4f",
-            "12177933df22b740508717d9242dc77eafa9cb83fdb62174582ca3b9e9d7ee87bd",
-            "1228bf61ddceb8460d12579b60a0231b4deec956390b9b0c0fb829ddea5cbe0987",
-            "122f63d64da5fa0abe0dd1d6077ab13e711893d0a44815ffbe7d705f7b1b044c55"
+            "12bc21c896a1b7f72db6ce650e3280d0fe976fa73671eb752f19e7ca2c58e1e204",
+            "12bd201c2110721ab628ae19b66d1142d39c0eb55a01973b94b0e4016df2bd0c93",
+            "1238be1a74c4c70675c372034ed86c3f02d3f7ccbf50fb7abb0805dcd007d36dcf",
+            "12f89213cfb442438c95b016d2eba612ff8f21d26fbddeb29de7180377083ceaab"
           ],
           "files": {
             "/.git": {
@@ -1225,9 +1221,9 @@
   "notes": [
     "the old build's `project init` imports hard-linked host files as separate files (distinct inodes); the fixture's hard links come from `ln` in a mounted Workspace (web ws)",
     "scenario.events names notable Commits: the merge, the forced publish and the forced Workspace Commit with the heads they displaced",
-    "the Store was created and written up to the merge by the older build in created_by, its only Store kind a sqlite Store on native; old_build opened it (its open-time migrations append the columns the older source lacks), moved it to the machine and wrote the rest",
-    "history_meta: sha256(schema_source) a6a75b84f961a78068d6b22b952e68758fac714c8ea69e91142b7ebdf08ae0c1, sha256(schema_definition) 7a1e2e335466d84cb4e8c68f055432554e78bb5b69cc14312e1e0dbad677328d",
-    "store.sqlite is the file the old build's `store move fx native` left: closed, no -wal or -shm, journal_mode delete in its header",
+    "the Store stayed on this host (linux-host) and the Workspace Commits went through a Workspace mounted on it (`workspace mount --host`, Sandbox `host`): no machine ran",
+    "the host Store daemon ended by itself once idle and left store.sqlite closed",
+    "store.sqlite is the Store's file on this host once nothing held it: closed, no -wal or -shm, journal_mode delete in its header",
     "files: content, size and symlink targets from the old build's `project export` of each Branch head; kind and mode from its `file stat`; hard_links lists paths whose `file stat` shares one inode"
   ]
 }
