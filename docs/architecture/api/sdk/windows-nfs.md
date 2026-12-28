@@ -1,0 +1,180 @@
+# Windows UNC controller
+
+> Experimental MSVC build for a provisioned Windows host.
+> This page describes the Windows Rust call table and its CLI. The controller
+> uses an existing Windows Client for NFS installation.
+
+The Windows build exposes `home.init`, `home.get` and five
+[Workspace calls](../../../../api/crates/layerfs-api/src/families/workspace).
+A trusted controller owns the daemon, its private control channel and client
+lifetimes. The CLI is one process per call. The Windows Client for NFS opens
+a letterless UNC share on the same host. It uses the existing
+[NFSv3 server](../../engine/kernel-routes/nfs.md) over loopback. There is no
+WSL, drive letter, Sandbox runtime, host worker or WinFsp in this path.
+
+## Setup and authority
+
+Use a non-elevated process on a trusted test host with Windows Client for NFS
+enabled. Supply a [private home](../../control/home/README.md#windows-record-checks),
+a separate state directory, a PostgreSQL Store and an existing project with
+a task Branch. The controller supplies a fresh authenticated
+[daemon setup](../../engine/daemon/control-calls.md#windows-direct-nfs)
+on a private input pipe to `layerfs-service.exe --windows-nfs-stdin`.
+Ship the [foreground entry](../../engine/daemon/README.md#windows-foreground-startup)
+beside `layerfs.exe`. The controller starts it once and owns both pipes.
+It reads the loopback listener and obtains the process instance with an
+authenticated Hello. The five commands do not provision these inputs.
+[The test controller](../../../../api/crates/layerfs-api/tests/windows_workspace/controller.rs)
+shows the exchange. Its fixed test data is unsuitable for deployment.
+
+For each call set a caller through `--caller` or `LAYERFS_CALLER`, select
+the same private `LAYERFS_ROOT` and send one UTF-8 JSON object through a pipe
+to `--controller-stdin`. In a direct Rust call, pass that JSON as the
+`controller` text argument. Keep the object, setup and detailed mount answer
+out of process arguments and logs. Neither `--controller` nor
+`--controller-from` accepts a credential. Do not capture stdout in a shared
+transcript. The call trace records the stdin switch and byte count.
+
+| JSON field | Value |
+| --- | --- |
+| `store` | Local Store alias in `<store>/<project>`. The daemon setup selects the actual Store. |
+| `port` | Integer from 1 through 65535 for the control listener on 127.0.0.1. Keep this value when the mount returns a different NFS port. |
+| `client`, `server` | Client private key and daemon public key for this control channel. |
+| `instance` | Daemon incarnation from the first authenticated Hello. |
+| `workspace` | Controller-generated fresh Workspace ID, without the `host:` prefix. Keep it for the lifetime of this binding. |
+| `namespace` | Omit for mount. Then supply the positive integer returned by Bind. |
+| `mount` | Omit for mount. Then keep the returned nonzero decimal **string**. Observing, renaming and confirming closure require it. |
+
+Each key, instance and Workspace ID is 32 bytes encoded as 64 lower-case
+hex digits, excluding all-zero values. Unknown or duplicate fields are
+refused. Each call opens one connection and checks the expected instance
+before dispatch. Never substitute a new instance in an old receipt.
+
+## One write and Commit
+
+The following fragments show the CLI words under `layerfs workspace`.
+Every row takes the stdin option and the same caller. Use `--json`.
+The controller must capture the first answer with `--detail` privately.
+
+1. Run `mount shop/web work --host --writable --controller-stdin --detail --json`.
+   The project must belong to the named Store. Use a task Branch such as
+   `work`. The published line `main` is reserved. Omitting `--writable`
+   gives a read-only export. The short answer includes `workspace`,
+   `namespace`, `mount`, `outcome` and `read_only`. The long answer includes
+   the private `path`, NFS `port` and starting `commit`. Preserve the returned
+   `host:<id>` as `$ws`. Do not replace the raw Workspace ID in the envelope.
+2. Open the UNC path in the Windows client. Verify actual file access.
+   `offered` and `Attaching` describe the server. They say nothing about OS
+   readiness or client writes. A port conflict fails this request. After a
+   successful Bind followed by a refused export, retain the returned
+   binding information and investigate before taking any further action.
+3. Write files. To change one name in place use
+   `rename $ws stage/note receipt.txt --controller-stdin --json`. It needs
+   the exact live, writable UNC attachment. The source uses slash-separated
+   ASCII components below the share. The target is one free ASCII name in
+   the same directory. Devices, traversal, reparse points, case-only
+   changes, existing targets and cross-directory moves are refused.
+   [The native operation](../../engine/bridge/README.md#windows-attachment-records)
+   sends one handle-relative request. Windows Explorer and other tools may
+   still receive Windows error 17. No copy, delete or automatic retry follows.
+4. Flush all writers, close clients and independently check the server view.
+   `status $ws --observe-unc --controller-stdin --json` samples UMNT reply
+   counts. A probe can change them. They cannot prove delivery or closure.
+   On a private Windows Client for NFS export, record the count after
+   the last file access. Keep serving until a later reply before releasing
+   the export. Otherwise the redirector can still be trying to reach its old
+   port when the next share opens, even on a different loopback address.
+   The native tests allow 23 seconds for normal release. After deliberately
+   killing a process with a live export, the recovery test first verifies
+   the committed data. Its separate cleanup observation records a miss at
+   23 seconds and requires a reply within the existing 55-second idle
+   observation window. These are test bounds. A lost observation,
+   uncertain closure or missing delivery proof means stop and keep the
+   binding. Never resend a mutation or the close request.
+5. Run `unmount $ws --confirm-unc-closed --controller-stdin --json`.
+   This drains only the [export](../../engine/daemon/control-calls.md#letterless-unc).
+   Expect `outcome=export_closed` and `unmounted=false`. A Commit before a
+   successful drain is refused with `Busy`.
+6. Run `commit $ws --controller-stdin --detail --json`. A message is
+   optional. Keep the returned Commit ID. The call publishes the Workspace
+   frontier to its Branch. A lost reply leaves publication uncertain.
+7. Run `unmount $ws --controller-stdin --detail --json`. The terminal call
+   refuses uncommitted edits with `Dirty`. A successful release reports
+   `unmounted=true` and `cleanup=NOT_CLEANED`. Keep the backing file.
+   There is no authorized handle-identity deletion in this build.
+8. To read back after a daemon restart, use fresh startup authority, a new
+   Workspace ID and the same Store and Branch. Mount read-only, compare
+   the exact Commit and bytes, then verify client closure, drain and unmount.
+   A dead endpoint or a different instance reports `Unavailable`. Local
+   overlays retained after a crash are evidence. They are never replayed.
+
+## Renaming through Windows
+
+Choose `workspace rename` before issuing a filesystem rename if the
+operation meets the same-directory restrictions above. An ordinary
+Windows path rename can report
+[ERROR_NOT_SAME_DEVICE (17)](https://learn.microsoft.com/en-us/windows/win32/debug/system-error-codes--0-499-)
+even within one UNC export. A controller cannot infer from this code
+whether a particular request reached the server. Inspect the original
+and destination names and keep custody on an uncertain outcome. Do not
+repeat the operation through another route.
+
+The native command opens the source and sends just the new leaf name in
+[FILE_RENAME_INFORMATION](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information).
+It does not change Explorer or other Windows programs. The separately
+reported [NFS collision](../../engine/kernel-routes/nfs.md#windows-tcp-export)
+preserves both names.
+
+## Checks and limits
+
+Use the locked MSVC build with a separate target directory. First run
+`cargo test --locked --workspace --test windows_workspace --test windows_service --test windows_channel --no-run`.
+The default cases check inputs, logs and the short response without a
+Store. For a system case set `LAYERFS_TEST_CLI` and `LAYERFS_TEST_DAEMON`
+to the verified absolute paths of `layerfs.exe` and `layerfs-service.exe` respectively. Privately supply
+`LAYERFS_TEST_POSTGRES_URL` and a fresh private temporary directory.
+Require the default anonymous IDs, then set
+`LAYERFS_TEST_WINDOWS_UNC=default-ids`. Run a single named case with
+`--ignored --exact live::<case> --test-threads=1` inside an owned job with
+a hard timeout below 120 seconds. Never reuse a mutated fixture.
+
+| Case | Required loopback slots for TCP and UDP port 111 |
+| --- | --- |
+| `cli_unc_commit_restart` | 143, 144 |
+| `cli_unc_rename_restart` | 145, 146 |
+| `cli_unc_concurrent` | 147, 148, 149 |
+| `cli_unc_crash` | 150, 151, 152, 153 |
+| `cli_unc_loss_before_idle_unmount` | 154, 155, 156 |
+
+A slot `n` defaults to `127.0.n.n`. The test owner may select a fresh
+address range with `LAYERFS_TEST_UNC_OCTET=m`, a decimal from 1 through 254.
+In that case check every `127.0.m.n` on both transports before starting.
+The test reserves two bytes of each new random Workspace ID for its
+preflighted address. A collision fails the case. No other address is tried.
+This input belongs to the test harness alone.
+
+The [native cases](../../../../api/crates/layerfs-api/tests/windows_workspace/live.rs)
+use a new PostgreSQL fixture per case, an owned daemon and the built-in
+Windows client. They compare file data with a separate NFSv3 client.
+Two simultaneous mounts use different discovery addresses. Their overlays
+remain independent. Disjoint changes publish in sequence on one Branch.
+The three-overlay crash case leaves the export active with a connected
+NFS reader after observing Windows idle. It checks published and dirty
+state, including the three exact overlay images after restart. A separate
+case kills the daemon immediately after Windows writes, without awaiting
+a late UMNT. It verifies committed bytes and the lost overlay before
+observing recovery cleanup. Each case has an external bounded process owner.
+
+The [cross-chunk regression](../../../../engine/crates/layerfs-service/tests/windows_service/system.rs)
+in `windows_service` uses slot 162 at `127.0.162.162`. Select
+`process::system::carried_write::nfs_write_boundary_survives_commit`
+with the same isolated database, opt-in and job limits. The test sends
+individual NFSv3 writes at the forward and backward boundaries from
+[#1682](https://github.com/Ephemeral-AI-Lab/layerfs/pull/1682). It checks
+the affected file after each request and stops before publishing any mismatch.
+A new service process then checks the exact Commit. Windows Client for NFS
+and a separate NFSv3 client read both files through the read-only export.
+
+These calls do not provide a drive mapping, a standalone installation,
+a general machine or Sandbox backend, an OS-wide rename fix or automatic
+recovery of unpublished edits. They do not change Unix call availability.

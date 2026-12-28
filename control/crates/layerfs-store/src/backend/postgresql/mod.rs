@@ -10,18 +10,25 @@
 //! `sqlite/`.
 #[doc(hidden)]
 pub mod address;
+#[cfg(unix)]
 #[doc(hidden)]
 pub mod check;
+#[cfg(unix)]
 #[doc(hidden)]
 pub mod connect;
+#[cfg(unix)]
 pub mod diagnostic;
+#[cfg(unix)]
 #[doc(hidden)]
 pub mod family;
 #[doc(hidden)]
 pub mod login;
+#[cfg(unix)]
 #[doc(hidden)]
 pub mod open;
+#[cfg(unix)]
 #[doc(hidden)]
 pub mod pool;
+#[cfg(unix)]
 #[doc(hidden)]
 pub mod reader;

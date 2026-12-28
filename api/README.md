@@ -4,6 +4,11 @@
 > conventions, every call and the front ends are documented in
 > [docs/architecture/api](../docs/architecture/api/README.md).
 
+The experimental MSVC build has its own
+[Windows UNC controller](../docs/architecture/api/sdk/windows-nfs.md).
+It exposes two Home calls and five Workspace calls in Rust and the CLI.
+The package table below describes the released Unix surface.
+
 `api/` holds the JavaScript package `@layerfs/node` (in [`node/`](node)), the
 CLI package `@layerfs/cli` (in [`cli/`](cli)), the scripts that build and
 generate them, and

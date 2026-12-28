@@ -8,25 +8,39 @@
 //! `branch`, `commit` and `file` families. Backups to buckets (`backup/`)
 //! are Store records too. What uses a Store from outside (a Sandbox of one
 //! of its projects) comes from the caller ([`Related`]).
+//!
+//! Windows exposes the shared Store records, lock and intent vocabulary,
+//! PostgreSQL address checks and login resolution. Unix hosts additionally
+//! own worker leases, private directory sweeping, backups and local Store
+//! operations. Reading a record never enables those facilities on Windows.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 pub mod admin;
 pub mod backend;
+#[cfg(unix)]
 #[doc(hidden)]
 pub mod backup;
+#[cfg(unix)]
 pub mod data;
+#[cfg(unix)]
 pub(crate) mod users;
 pub mod words;
 
+#[cfg(unix)]
 /// The Store connection reaper (not lifecycle, #535 D11), for its test.
 #[doc(hidden)]
 pub use admin::open::close::close_idle;
 pub use admin::record::store::stores;
+#[cfg(unix)]
 pub use users::{Related, StoreUsers, LEASES};
 
 // below re-exports an old path; wave 3 rewrites its callers and deletes it.
+#[cfg(unix)]
 #[doc(hidden)]
 pub use crate::admin::host_worker::stream as host_stream;
+#[cfg(unix)]
 #[doc(hidden)]
 pub use crate::admin::maintenance::upgrade;
+
+pub use admin::formats::FORMATS;

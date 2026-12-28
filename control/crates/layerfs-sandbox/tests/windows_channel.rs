@@ -1,0 +1,641 @@
+//! Windows SDK admission and ownership on the existing authenticated channel.
+#![cfg(windows)]
+use layerfs_history::WorkspaceId;
+use layerfs_protocol::{
+    daemon::{
+        Answer, Call, Reply, Request, TeardownCustody, TeardownStage, WindowsNfsEndpoint,
+        WindowsNfsReply, WindowsNfsStep as Step, WorkspaceToken,
+    },
+    duplex,
+};
+use layerfs_sandbox::{
+    internal::{Control, ControlPhase},
+    OperationCause, WorkspaceApi,
+};
+use std::{
+    net::{TcpListener, TcpStream},
+    time::Duration,
+};
+
+const WAIT: Duration = Duration::from_secs(3);
+const NAME: &str = "/1234567890abcdef1234567890abcdef";
+
+fn token() -> WorkspaceToken {
+    WorkspaceToken {
+        workspace: WorkspaceId::from_authority([7; 32]).unwrap(),
+        namespace: 5,
+    }
+}
+fn offer(letter: Option<u8>, read_only: bool) -> WindowsNfsReply {
+    WindowsNfsReply {
+        token: token(),
+        mount: 6,
+        unmount_replies: None,
+        endpoint: Some(WindowsNfsEndpoint {
+            unc: false,
+            port: 5731,
+            letter,
+            read_only,
+            path: NAME.to_owned(),
+        }),
+    }
+}
+fn unc(read_only: bool) -> WindowsNfsReply {
+    let mut result = offer(None, read_only);
+    result.endpoint.as_mut().unwrap().unc = true;
+    result
+}
+
+fn observed(mount: u64, n: u64) -> WindowsNfsReply {
+    WindowsNfsReply {
+        unmount_replies: Some(n),
+        ..closed(mount)
+    }
+}
+fn closed(mount: u64) -> WindowsNfsReply {
+    WindowsNfsReply {
+        token: token(),
+        mount,
+        unmount_replies: None,
+        endpoint: None,
+    }
+}
+fn discovery() -> Step {
+    Step::Discover {
+        letter: b'Y',
+        read_only: false,
+    }
+}
+
+fn channel(
+    step: Step,
+    reply: Option<Reply>,
+    wrong_id: bool,
+) -> (Control, std::thread::JoinHandle<()>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let stream = TcpStream::connect_timeout(&listener.local_addr().unwrap(), WAIT).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let (peer, _) = listener.accept().unwrap();
+    peer.set_nonblocking(false).unwrap();
+    for s in [&peer, &stream] {
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        s.set_write_timeout(Some(WAIT)).unwrap();
+    }
+    let daemon = duplex::generate_keypair().unwrap();
+    let client = duplex::generate_keypair().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut link = duplex::accept(peer, &daemon.private, client.public).unwrap();
+        let call = Call::decode(link.receive.receive().unwrap()).unwrap();
+        assert_eq!(call.id, 1);
+        assert!(matches!(call.request,Request::WindowsNfs(c) if c.token==token()&&c.step==step));
+        if let Some(reply) = reply {
+            link.send
+                .send(
+                    &Answer {
+                        id: if wrong_id { 2 } else { 1 },
+                        reply,
+                    }
+                    .encode()
+                    .unwrap(),
+                )
+                .unwrap();
+            assert!(
+                link.receive.receive().is_err(),
+                "a second operation followed the tested exchange"
+            );
+        }
+    });
+    let conn = duplex::initiate(stream, &client.private, daemon.public).unwrap();
+    (Control::new(conn), server)
+}
+
+#[test]
+fn each_stage_matches_only_its_own_reply() {
+    for (step, reply) in [
+        (Step::ReadOnly, offer(None, true)),
+        (Step::ReadWrite, offer(None, false)),
+        (discovery(), offer(Some(b'Y'), false)),
+        (
+            Step::Discover {
+                letter: b'Z',
+                read_only: true,
+            },
+            offer(Some(b'Z'), true),
+        ),
+        (Step::Finish(6), closed(6)),
+        (Step::Unc { read_only: true }, unc(true)),
+        (Step::Unc { read_only: false }, unc(false)),
+        (Step::ClosedUnc(6), closed(6)),
+        (Step::ObserveUnc(6), observed(6, 0)),
+        (Step::ForRename(6), unc(false)),
+        (Step::ObserveUnc(6), observed(6, 3)),
+        (
+            Step::Detached {
+                letter: b'Y',
+                mount: 6,
+            },
+            closed(6),
+        ),
+    ] {
+        let (mut control, server) = channel(step, Some(Reply::WindowsNfs(reply.clone())), false);
+        let got = WorkspaceApi::from_control(&mut control)
+            .windows_nfs(token(), step)
+            .unwrap();
+        assert_eq!(got, reply);
+        assert!(!format!("{got:?}").contains(NAME));
+        assert!(!control.is_failed());
+        drop(control);
+        server.join().unwrap();
+    }
+}
+
+fn quarantine(step: Step, reply: Option<Reply>, wrong_id: bool, phase: ControlPhase) {
+    let (mut control, server) = channel(step, reply, wrong_id);
+    let failure = WorkspaceApi::from_control(&mut control)
+        .windows_nfs(token(), step)
+        .unwrap_err();
+    assert!(failure.attempted());
+    assert!(!format!("{failure:?} {failure}").contains(NAME));
+    let OperationCause::Exchange(exchange) = failure.cause else {
+        panic!("missing exchange custody")
+    };
+    assert_eq!(exchange.phase, phase);
+    assert_eq!(exchange.received.is_some(), phase == ControlPhase::Validate);
+    assert!(control.is_failed());
+    let refused = control.call(Request::Status(token())).unwrap_err();
+    assert!(!refused.attempted);
+    assert_eq!(refused.phase, ControlPhase::Encode);
+    drop(control);
+    server.join().unwrap();
+}
+
+#[test]
+fn a_mismatched_reply_quarantines_the_connection_without_replay() {
+    let mut other = offer(Some(b'Y'), false);
+    other.token.namespace += 1;
+    for (step, wrong) in [
+        (discovery(), other),
+        (Step::ReadOnly, unc(true)),
+        (Step::ReadWrite, unc(false)),
+        (Step::Unc { read_only: false }, offer(None, false)),
+        (Step::Unc { read_only: true }, unc(false)),
+        (Step::ClosedUnc(6), closed(7)),
+        (Step::ClosedUnc(6), observed(6, 1)),
+        (Step::ObserveUnc(6), closed(6)),
+        (Step::ForRename(6), unc(true)),
+        (Step::ForRename(7), unc(false)),
+        (Step::ForRename(6), offer(None, false)),
+        (Step::ForRename(6), offer(Some(b'Y'), false)),
+        (Step::ForRename(6), closed(6)),
+        (Step::ForRename(6), observed(6, 1)),
+        (Step::ObserveUnc(6), unc(false)),
+        (Step::ObserveUnc(6), observed(7, 1)),
+        (Step::Finish(6), observed(6, 1)),
+        (discovery(), unc(false)),
+        (discovery(), offer(Some(b'Z'), false)),
+        (discovery(), offer(Some(b'Y'), true)),
+        (discovery(), offer(None, false)),
+        (Step::ReadOnly, offer(None, false)),
+        (Step::ReadWrite, offer(Some(b'Y'), false)),
+        (Step::ReadWrite, closed(6)),
+        (Step::Finish(6), offer(None, true)),
+        (Step::Finish(6), closed(7)),
+        (
+            Step::Detached {
+                letter: b'Y',
+                mount: 6,
+            },
+            closed(8),
+        ),
+    ] {
+        quarantine(
+            step,
+            Some(Reply::WindowsNfs(wrong)),
+            false,
+            ControlPhase::Validate,
+        );
+    }
+    quarantine(
+        discovery(),
+        Some(Reply::WindowsNfs(offer(Some(b'Y'), false))),
+        true,
+        ControlPhase::Validate,
+    );
+}
+
+#[test]
+fn a_lost_reply_remains_an_attempt_and_is_not_replayed() {
+    quarantine(Step::Finish(6), None, false, ControlPhase::Receive);
+}
+
+fn retained(token: WorkspaceToken) -> Reply {
+    Reply::Retained(Box::new(TeardownCustody {
+        token,
+        stage: TeardownStage::Detach,
+        detached: false,
+        work: None,
+        detail: "not drained".into(),
+        forced: None,
+        force_admitted: false,
+    }))
+}
+#[test]
+fn a_retained_reply_belongs_to_exactly_one_binding() {
+    let step = Step::Detached {
+        letter: b'Y',
+        mount: 6,
+    };
+    let (mut control, server) = channel(step, Some(retained(token())), false);
+    let failure = WorkspaceApi::from_control(&mut control)
+        .windows_nfs(token(), step)
+        .unwrap_err();
+    assert!(
+        matches!(failure.cause,OperationCause::Retained(held) if held.token==token()&&!held.detached&&!held.force_admitted)
+    );
+    assert!(!control.is_failed());
+    drop(control);
+    server.join().unwrap();
+    quarantine(
+        step,
+        Some(retained(WorkspaceToken {
+            namespace: 8,
+            ..token()
+        })),
+        false,
+        ControlPhase::Validate,
+    );
+}
+
+#[path = "../../../../engine/crates/layerfs-nfs/tests/support/client.rs"]
+#[allow(dead_code)]
+mod client;
+#[path = "../../../../engine/crates/layerfs-daemon/tests/windows_nfs/fixture.rs"]
+mod fixture;
+
+mod live {
+    use super::{client::Client, fixture, *};
+    use layerfs_history::CommitOutcome;
+    use layerfs_persistence::PostgresSelection;
+    use layerfs_protocol::daemon::{
+        Activity, CleanupObservation, ControlCode, DaemonPhase, HelloRequest, MountPhase,
+    };
+    use layerfs_sandbox::Unmounted;
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        time::Instant,
+    };
+
+    fn start(url: &str, schema: &str, dir: &Path) -> (fixture::Process, Control) {
+        start_as(url, schema, dir, None)
+    }
+    fn start_as(
+        url: &str,
+        schema: &str,
+        dir: &Path,
+        ids: Option<(u32, u32)>,
+    ) -> (fixture::Process, Control) {
+        let exe = PathBuf::from(
+            std::env::var_os("LAYERFS_TEST_DAEMON").expect("path to the test daemon"),
+        );
+        assert!(exe.is_absolute() && exe.is_file());
+        let (process, connection) = match ids {
+            Some(pair) => fixture::launch_for(&exe, url, schema, dir, pair),
+            None => fixture::launch(&exe, url, schema, dir),
+        };
+        let mut control = Control::new(connection);
+        let hello = control
+            .call(Request::Hello(HelloRequest {
+                expected_instance: None,
+                wait_for_store: false,
+            }))
+            .unwrap();
+        assert!(matches!(hello,Reply::Hello(status) if status.phase==DaemonPhase::ControlReady));
+        (process, control)
+    }
+
+    fn export(
+        api: &mut WorkspaceApi<'_>,
+        token: WorkspaceToken,
+        read_only: bool,
+    ) -> (u64, Client, Vec<u8>) {
+        let step = if read_only {
+            Step::ReadOnly
+        } else {
+            Step::ReadWrite
+        };
+        let reply = api.windows_nfs(token, step).unwrap();
+        assert_eq!(reply.token, token);
+        let endpoint = reply.endpoint.unwrap();
+        assert_eq!(endpoint.letter, None);
+        assert_eq!(endpoint.read_only, read_only);
+        let status = api.status(token).unwrap();
+        assert_eq!(status.activity, Activity::Attaching);
+        let kernel = status.kernel.unwrap();
+        assert_eq!(kernel.phase, MountPhase::Attaching);
+        assert!(kernel.ready.is_none());
+        let mut client = Client::connect(([127, 0, 0, 1], endpoint.port).into(), 501, 20);
+        let root = client.mnt(&endpoint.path);
+        (reply.mount, client, root)
+    }
+
+    fn finish(api: &mut WorkspaceApi<'_>, token: WorkspaceToken, id: u64, client: Client) {
+        drop(client);
+        let reply = api.windows_nfs(token, Step::Finish(id)).unwrap();
+        assert_eq!(reply.token, token);
+        assert_eq!(reply.mount, id);
+        assert!(reply.endpoint.is_none());
+    }
+
+    fn close(api: &mut WorkspaceApi<'_>, token: WorkspaceToken, dir: &Path) {
+        assert_eq!(
+            api.unmount_checked(token, false).unwrap(),
+            Unmounted::Closed
+        );
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match api.cleanup(token) {
+                Ok(CleanupObservation::Queued) if Instant::now() < deadline => {
+                    std::thread::yield_now()
+                }
+                Err(reason) => {
+                    assert!(
+                        matches!(reason.cause,OperationCause::Remote(refusal) if refusal.code==ControlCode::Failed && refusal.phase=="owner submission")
+                    );
+                    let file = dir.join(format!("{}.sqlite", token.namespace));
+                    assert!(file.is_file());
+                    println!("NOT_CLEANED {}", file.display());
+                    break;
+                }
+                _ => panic!("cleanup must report retained overlay"),
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs an isolated PostgreSQL Store and the Windows test daemon"]
+    fn sdk_publishes_reopens_and_observes_a_lost_daemon_once() {
+        let url = std::env::var("LAYERFS_TEST_POSTGRES_URL").unwrap();
+        let pid = std::process::id();
+        let schema = format!("win_sdk_{pid}");
+        let branch = fixture::seed(&PostgresSelection::new(&url, &schema));
+        let home = std::env::temp_dir().join(format!("win-nfs-{pid}-sdk"));
+        fs::create_dir(&home).unwrap();
+        let first = home.join("first");
+        let (mut worker, mut channel) = start(&url, &schema, &first);
+        let mut api = WorkspaceApi::from_control(&mut channel);
+        let id = |n| WorkspaceId::from_authority([n; 32]).unwrap();
+        let x = api.bind(id(31), branch).unwrap().token;
+        let y = api.bind(id(32), branch).unwrap().token;
+        assert_ne!(x.namespace, y.namespace);
+        let (a, mut writer, root) = export(&mut api, x, false);
+        let (b, mut peer, snapshot) = export(&mut api, y, true);
+        let file = writer.touch(&root, b"new", 0o644).unwrap().handle;
+        let data: Vec<u8> = (0..70003).map(|i| (i * 29) as u8).collect();
+        writer.write_all(&file, 0, &data, 16384);
+        writer.commit(&file).unwrap();
+        writer.rename(&root, b"new", &root, b"saved").unwrap();
+        assert_eq!(peer.lookup(&snapshot, b"saved").unwrap_err(), 2);
+        assert!(matches!(peer.touch(&snapshot, b"denied", 0o644), Err(30)));
+        assert!(
+            matches!(api.commit(x).unwrap_err().cause,OperationCause::Remote(r) if r.code==ControlCode::Busy)
+        );
+        finish(&mut api, x, a, writer);
+        let CommitOutcome::Committed {
+            record,
+            displaced: None,
+        } = api.commit(x).unwrap()
+        else {
+            panic!("missing Commit")
+        };
+        println!("SDK Commit {:?}", record.id);
+        assert_eq!(peer.lookup(&snapshot, b"saved").unwrap_err(), 2);
+        finish(&mut api, y, b, peer);
+        close(&mut api, y, &first);
+        close(&mut api, x, &first);
+        let z = api.bind(id(33), branch).unwrap().token;
+        let (_, mut live, root) = export(&mut api, z, false);
+        let file = live.lookup(&root, b"saved").unwrap().0;
+        assert!(live.read_all(&file, 8192) == data);
+        live.write_all(&file, 0, b"dirty", 5);
+        live.commit(&file).unwrap();
+        assert_eq!(&live.read_all(&file, 8192)[..5], b"dirty");
+        worker.terminate();
+        drop(live);
+        let lost = api.status(z).unwrap_err();
+        assert!(matches!(lost.cause, OperationCause::Exchange(_)));
+        assert!(channel.is_failed());
+        let retained = first.join(format!("{}.sqlite", z.namespace));
+        let before = fs::read(&retained).unwrap();
+        println!("NOT_CLEANED {}", retained.display());
+        let second = home.join("second");
+        let (mut other, mut fresh) = start(&url, &schema, &second);
+        let mut recovered = WorkspaceApi::from_control(&mut fresh);
+        let reopened = recovered.bind(id(34), branch).unwrap().token;
+        assert_eq!(
+            recovered
+                .status(reopened)
+                .unwrap()
+                .binding
+                .branch
+                .head_commit,
+            Some(record.id)
+        );
+        let (c, mut reader, root) = export(&mut recovered, reopened, true);
+        let saved = reader.lookup(&root, b"saved").unwrap().0;
+        assert!(reader.read_all(&saved, 8192) == data);
+        assert_eq!(reader.lookup(&root, b"new").unwrap_err(), 2);
+        finish(&mut recovered, reopened, c, reader);
+        close(&mut recovered, reopened, &second);
+        other.terminate();
+        assert!(fs::read(&retained).unwrap() == before);
+    }
+
+    const ANON: u32 = u32::MAX - 1;
+    fn unc_path(
+        api: &mut WorkspaceApi<'_>,
+        token: WorkspaceToken,
+        read_only: bool,
+    ) -> (u64, PathBuf, WindowsNfsEndpoint) {
+        let offered = api.windows_nfs(token, Step::Unc { read_only }).unwrap();
+        assert_eq!(offered.token, token);
+        assert!(offered.unmount_replies.is_none());
+        let root = PathBuf::from(offered.unc_root().unwrap());
+        let endpoint = offered.endpoint.unwrap();
+        assert!(endpoint.unc && endpoint.read_only == read_only && endpoint.letter.is_none());
+        let host = WindowsNfsEndpoint::unc_host(token);
+        for program in [client::MOUNT, client::NFS] {
+            for tcp in [false, true] {
+                assert_eq!(fixture::getport(host, program, tcp), endpoint.port);
+            }
+        }
+        (offered.mount, root, endpoint)
+    }
+    fn check_windows_read(
+        api: &mut WorkspaceApi<'_>,
+        token: WorkspaceToken,
+        mount: u64,
+        ep: WindowsNfsEndpoint,
+        root: &Path,
+        bytes: &[u8],
+    ) {
+        let read = Instant::now();
+        assert!(fs::read(root.join("via-sdk")).unwrap() == bytes);
+        println!(
+            "CHECK SDK native read took {} ms",
+            read.elapsed().as_millis()
+        );
+        let host = WindowsNfsEndpoint::unc_host(token);
+        let count = |api: &mut WorkspaceApi<'_>| {
+            let response = api.windows_nfs(token, Step::ObserveUnc(mount)).unwrap();
+            assert_eq!((response.token, response.mount), (token, mount));
+            assert!(response.endpoint.is_none());
+            response.unmount_replies.unwrap()
+        };
+        // This independent reader sends MNT but no UMNT. The comparison
+        // establishes delivery separately from the redirector's idle probe.
+        let mut observer = Client::connect((host, ep.port).into(), ANON, ANON);
+        let parent = observer.mnt(&ep.path);
+        let file = observer.lookup(&parent, b"via-sdk").unwrap().0;
+        assert!(observer.read_all(&file, 8192) == bytes);
+        drop(observer);
+        println!("CHECK SDK Windows and TCP bytes {}", bytes.len());
+        fixture::wait_for_late_umnt(
+            fixture::PreviousExport::Normal,
+            "SDK",
+            &root.join("via-sdk"),
+            || count(api),
+        );
+        assert_eq!(api.status(token).unwrap().activity, Activity::Attaching);
+        assert!(
+            matches!(api.commit(token).unwrap_err().cause,OperationCause::Remote(r) if r.code==ControlCode::Busy)
+        );
+        let closed = api.windows_nfs(token, Step::ClosedUnc(mount)).unwrap();
+        assert_eq!((closed.token, closed.mount), (token, mount));
+        assert!(closed.endpoint.is_none() && closed.unmount_replies.is_none());
+        let _tcp = TcpListener::bind((host, 111)).unwrap();
+        let _udp = std::net::UdpSocket::bind((host, 111)).unwrap();
+    }
+    #[test]
+    #[ignore = "requires opt-in, ordinary Windows session, Client for NFS with default IDs and delayed UMNT, loopback TCP/UDP 111 and private PostgreSQL"]
+    fn system_unc_sdk_observes_and_commits_after_close() {
+        system_reopen(false);
+    }
+
+    #[test]
+    #[ignore = "requires opt-in, ordinary Windows session, Client for NFS with default IDs and delayed UMNT, loopback TCP/UDP 111 and private PostgreSQL"]
+    fn system_unc_sdk_lists_every_directory_across_restart() {
+        system_reopen(true);
+    }
+
+    fn paged_names(root: &Path, create: bool) {
+        use std::collections::BTreeSet;
+        let parent = root.join("wide");
+        // More names than a single 32 KiB Windows READDIRPLUS reply.
+        let mut wanted = (0..311)
+            .map(|i| format!("entry-{i:04}"))
+            .collect::<BTreeSet<_>>();
+        if create {
+            fs::create_dir(&parent).unwrap();
+            for name in &wanted {
+                fs::create_dir(parent.join(name)).unwrap();
+            }
+        }
+        for item in fs::read_dir(&parent).unwrap() {
+            let entry = item.unwrap();
+            assert!(entry.file_type().unwrap().is_dir());
+            let name = entry.file_name().into_string().unwrap();
+            assert!(wanted.remove(&name), "unknown or duplicate directory name");
+        }
+        assert!(wanted.is_empty(), "missing {} directories", wanted.len());
+        println!("CHECK SDK all 311 directory names, writer {create}");
+    }
+
+    fn system_reopen(wide: bool) {
+        use std::io::Write;
+        assert!(std::env::var("LAYERFS_TEST_WINDOWS_UNC").is_ok_and(|v| v == "default-ids"));
+        let url = std::env::var("LAYERFS_TEST_POSTGRES_URL").unwrap();
+        let pid = std::process::id();
+        let schema = format!("win_unc_sdk_{pid}");
+        let branch = fixture::seed(&PostgresSelection::new(&url, &schema));
+        let home = std::env::temp_dir().join(format!("win-nfs-{pid}-sdk-unc"));
+        fs::create_dir(&home).unwrap();
+        let id = |n| WorkspaceId::from_authority([n; 32]).unwrap();
+        let first = home.join("writer");
+        let ids = Some((ANON, ANON));
+        let (mut worker, mut control) = start_as(&url, &schema, &first, ids);
+        let old = worker.0.id();
+        let mut api = WorkspaceApi::from_control(&mut control);
+        let x = api
+            .bind(id(if wide { 108 } else { 106 }), branch)
+            .unwrap()
+            .token;
+        let (a, root, export) = unc_path(&mut api, x, false);
+        println!("CHECK SDK creating through Windows");
+        let bytes: Vec<u8> = (0..70169).map(|n| ((n * 47 + 11) % 251) as u8).collect();
+        let opened = Instant::now();
+        let mut out = fs::File::create_new(root.join("via-sdk")).unwrap();
+        println!(
+            "CHECK SDK create returned at {} ms",
+            opened.elapsed().as_millis()
+        );
+        out.write_all(&bytes).unwrap();
+        out.sync_all().unwrap();
+        drop(out);
+        println!("CHECK SDK flushed and closed writer");
+        if wide {
+            paged_names(&root, true);
+        }
+        check_windows_read(&mut api, x, a, export, &root, &bytes);
+        let CommitOutcome::Committed {
+            record,
+            displaced: None,
+        } = api.commit(x).unwrap()
+        else {
+            panic!("missing UNC Commit")
+        };
+        println!("CHECK SDK Commit {:?}", record.id);
+        close(&mut api, x, &first);
+        worker.terminate();
+        drop(control);
+        let next = home.join("reader");
+        let (mut worker, mut control) = start_as(&url, &schema, &next, ids);
+        assert_ne!(worker.0.id(), old);
+        let mut api = WorkspaceApi::from_control(&mut control);
+        let y = api
+            .bind(id(if wide { 109 } else { 107 }), branch)
+            .unwrap()
+            .token;
+        assert_eq!(
+            api.status(y).unwrap().binding.branch.head_commit,
+            Some(record.id)
+        );
+        let (b, root, export) = unc_path(&mut api, y, true);
+        println!("CHECK SDK restart {old} -> {}", worker.0.id());
+        if wide {
+            paged_names(&root, false);
+        }
+        check_windows_read(&mut api, y, b, export, &root, &bytes);
+        close(&mut api, y, &next);
+        worker.terminate();
+        println!("CHECK SDK verified Windows readback {}", bytes.len());
+    }
+}
+
+#[test]
+fn only_checked_letterless_offers_have_a_private_unc_root() {
+    let mut response = unc(false);
+    assert_eq!(
+        response.unc_root().unwrap(),
+        format!(r"\\127.0.8.8\{}", &NAME[1..])
+    );
+    assert!(!format!("{response:?}").contains(&NAME[1..]));
+    assert!(offer(None, true).unc_root().is_err());
+    assert!(offer(Some(b'D'), false).unc_root().is_err());
+    assert!(closed(6).unc_root().is_err());
+    response.endpoint.as_mut().unwrap().letter = Some(b'Z');
+    assert!(response.unc_root().is_err());
+    response.endpoint.as_mut().unwrap().letter = None;
+    response.endpoint.as_mut().unwrap().path.push_str("/more");
+    assert!(response.unc_root().is_err());
+}

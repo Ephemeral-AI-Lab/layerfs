@@ -2,6 +2,11 @@
 
 > **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
 
+For the experimental native Windows build, see the
+[Windows UNC controller](windows-nfs.md). Its Workspace calls are mount,
+status, rename, commit and unmount. It has no Sandbox or Exec route.
+The call forms and platform refusals below describe the Unix package.
+
 The `workspace` calls: list mounted Workspaces, mount a Branch as a writable tree in a running Sandbox, run and cancel commands in it, commit it, read its status and unmount it, within the [SDK](README.md).
 
 | | |

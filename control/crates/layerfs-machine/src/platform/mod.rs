@@ -10,23 +10,29 @@
 //! comes from the one support table, `support.rs`. This file only declares. This layer uses only
 //! this crate's `table/` and `record/`, and nothing of the Sandbox
 //! backends (`layerfs-sandbox` `backend/`), which never use it.
-#![cfg(unix)]
 #![forbid(unsafe_code)]
+#[cfg(unix)]
 pub(crate) mod adapter;
 pub(crate) mod apple_container;
-#[cfg(feature = "machine")]
+#[cfg(all(feature = "machine", unix))]
 pub(crate) mod available;
+#[cfg(unix)]
 pub(crate) mod dispatch;
 pub(crate) mod docker;
+#[cfg(unix)]
 pub(crate) mod error;
 pub(crate) mod host;
 pub(crate) mod lima;
+#[cfg(unix)]
 pub use super::setup::find_tool;
+#[cfg(unix)]
 pub use super::setup::probe::{native_missing, probe, Probe, ANSWER as PROBE_ANSWER};
+#[cfg(unix)]
 pub use super::setup::spec::{
     parse_size, search_path, tool_fallbacks, Bundle, Endpoint, Forward, Lasting, NameLimit,
     Running, Spec, Tools, Volume, BUNDLE, DATA, IMAGE, STATE, WORKER_LOG, WORKER_PORT,
 };
+#[cfg(unix)]
 pub use super::setup::{
     cached_image, copy_in, copy_out, create, data_volume, forward, forward_close, load_image,
     loopback_hint, name_limit, provider_state, provider_within, reach, remove, shares_loopback,
@@ -40,11 +46,14 @@ pub use super::table::support::{
 };
 pub use crate::table::backend::Backend;
 pub use crate::table::removed as removed_platforms;
+#[cfg(unix)]
 pub use dispatch::{volumes, volumes_within};
+#[cfg(unix)]
 pub use docker::socket::{
     docker_automatic, docker_candidates, socket_state, DockerCandidate, DockerEnv, SocketState,
     DEFAULT_DOCKER_SOCKET, SOCKET_ANSWER,
 };
+#[cfg(unix)]
 pub use error::{Code, MachineError};
 pub use layerfs_protocol::KernelRoute;
 pub use layerfs_protocol::StoreKind;

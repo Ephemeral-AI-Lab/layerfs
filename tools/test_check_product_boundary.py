@@ -819,6 +819,49 @@ class ProductBoundaryTests(unittest.TestCase):
                 self.assertFalse(violations(Path(name), source))
                 self.assertEqual(violations(Path(name), source + "\nextra")[0][0], 1000)
 
+    def test_windows_rename_is_limited_to_one_leaf_only_request(self):
+        path = Path("engine/crates/layerfs-os/src/windows_rename.rs")
+        source = (Path(__file__).resolve().parents[1] / path).read_text(encoding="utf8")
+        self.assertFalse(unsafe_violations(path, source))
+        self.assertTrue(unsafe_violations(path.with_name("other.rs"), source))
+        for changed in (
+            source.replace("INFORMATION: u32 = 10;", "INFORMATION: u32 = 65;"),
+            source.replace("flags: 0,", "flags: 1,"),
+            source.replace("root: 0,", "root: handle,"),
+            source.replace("for (dst,", "request.flags = 1; for (dst,"),
+            source.replace("NtSetInformationFile", "NtDeleteFile"),
+            source.replace("fn NtSetInformationFile", "fn Other(); fn NtSetInformationFile"),
+            source.replace("self.file.as_raw_handle()", "raw"),
+            source.replace("+ self.request.bytes", "+ 8"),
+            source.replace("ntdll", "other"),
+            source + source,
+            source + "unsafe { other(); }",
+            source + 'extern "system" { fn Other(); }',
+        ):
+            with self.subTest(change=changed[:32]):
+                self.assertNotEqual(source, changed)
+                self.assertTrue(unsafe_violations(path, changed))
+
+    def test_windows_only_allows_one_current_drive_query(self):
+        path = Path("engine/crates/layerfs-os/src/windows_drive.rs")
+        declaration = (
+            'unsafe extern "system" { fn QueryDosDeviceW(name:*const u16,target:*mut u16,capacity:u32)->u32; }'
+        )
+        lookup = "unsafe { QueryDosDeviceW(name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) }"
+        checked = declaration + lookup
+        self.assertFalse(unsafe_violations(path, checked))
+        self.assertTrue(unsafe_violations(path.with_name("another.rs"), checked))
+        for bad in (
+            declaration,
+            lookup,
+            checked + lookup,
+            checked + "unsafe { other(); }",
+            checked + 'extern "system" { fn second(); }',
+            checked.replace("QueryDosDeviceW", "Other"),
+            checked.replace("buf.len()", "1000"),
+        ):
+            self.assertTrue(unsafe_violations(path, bad))
+
     def test_unsafe_boundary(self):
         storage = Path("core/crates/layerfs-storage/src")
         audited = storage / "encoding" / "codec.rs"

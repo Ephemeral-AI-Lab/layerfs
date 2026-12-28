@@ -2,6 +2,8 @@
 //! `machine/`, `store/`, `backup/`, `secret/`, `trace/` and `log/`. Only host
 //! processes read or write it; guests never see it (§7.7).
 mod capacity;
+#[cfg(windows)]
+pub(crate) mod windows;
 pub use capacity::{filesystem, filesystem_available, Filesystem};
 pub mod guest;
 pub mod layout;

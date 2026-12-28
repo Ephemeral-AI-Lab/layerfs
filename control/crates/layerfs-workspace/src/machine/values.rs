@@ -235,6 +235,7 @@ pub fn force_unmounted(outcome: &ForcedOutcome) -> SdkValue {
     ])
 }
 
+#[cfg(unix)]
 /// `sandbox.unmount` after reclaiming a gone daemon: `Unmounted`, carrying
 /// any PostgreSQL mount intents handed back to the caller ([`HANDED`]) when
 /// the executing side had no Store URL.

@@ -11,6 +11,7 @@
 use layerfs_protocol::sdk::SdkValue;
 use std::cell::RefCell;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::time::{Duration, Instant};
 
@@ -179,6 +180,9 @@ fn append(text: &str) {
     let Some(path) = std::env::var_os("LAYERFS_TRACE").filter(|path| !path.is_empty()) else {
         return;
     };
+    #[cfg(windows)]
+    let file = crate::disk::windows::append(std::path::Path::new(&path));
+    #[cfg(unix)]
     let file = std::fs::OpenOptions::new()
         .append(true)
         .create(true)

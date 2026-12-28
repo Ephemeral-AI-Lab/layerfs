@@ -10,7 +10,7 @@
 //! the `machine` feature too (the guest worker reads its own `native` and
 //! `docker` records); the platform and the summary need the adapters.
 use layerfs_home::disk::{self, paths, read_record, with_field, write_entity};
-use layerfs_home::record::intent::{self, Op, Standing, LAST_OP};
+use layerfs_home::record::intent::{self, Op, LAST_OP};
 use layerfs_home::reply::outcome::{refused, shell_word, with_fix};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
@@ -326,17 +326,17 @@ impl MachineRecord {
     /// does not block and settles on the next write.
     pub fn not_held(&self) -> Result<()> {
         match self.op() {
-            Some(op) if !op.owner_alive() && matches!(op.name(), START | STOP) => Ok(()),
+            Some(op) if op.owner_gone() && matches!(op.name(), START | STOP) => Ok(()),
             Some(op) => self.held_by(&op),
             None => Ok(()),
         }
     }
 
-    /// Refuses only while a live process holds the machine (`Busy`): what
-    /// a remove, which clears an unresolved intent, checks.
+    /// A remove can clear a stale intent only after its owner is known gone.
+    /// An unverified Windows process owner stays unresolved.
     pub fn not_running(&self) -> Result<()> {
         match self.op() {
-            Some(op) if op.standing() == Standing::Running => self.held_by(&op),
+            Some(op) if !op.owner_gone() => self.held_by(&op),
             _ => Ok(()),
         }
     }

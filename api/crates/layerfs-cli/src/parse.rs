@@ -373,9 +373,12 @@ fn parse_with(
                 };
                 let name = name.replace('-', "_");
                 if let Some(base) = name.strip_suffix("_from") {
-                    if matches!(call.arg(base), Some(a) if a.optional && a.kind == Kind::Text) {
+                    // A secret flag owns stdin even when the table stores it as text.
+                    if let Some(arg) = call
+                        .arg(base)
+                        .filter(|a| a.optional && a.kind == Kind::Text && a.shell.is_none())
+                    {
                         let bytes = read_file(&take(&mut i)?)?;
-                        let arg = call.arg(base).expect("checked option");
                         if arg.repeat {
                             push_text_option(&mut fields, base, content(bytes));
                         } else {

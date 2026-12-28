@@ -300,10 +300,9 @@ before the Durable sync branches in `install.rs` can run.
 
 ### Windows foreground startup
 
-On x64 Windows MSVC build the foreground process with
-`cargo build --release --locked --workspace --bin layerfs-service`.
-This RFC stage includes a test controller. It does not install a Windows
-CLI, a public SDK route or an operating system service.
+Build the pair on Windows with
+`cargo build --release --locked --workspace --bin layerfs --bin layerfs-service`.
+Ship `layerfs.exe` and `layerfs-service.exe` together.
 
 ```mermaid
 flowchart LR
@@ -321,7 +320,8 @@ flowchart LR
 
 The
 [Windows package](../../../../engine/crates/layerfs-service/Cargo.toml)
-links only the daemon library in production. It adds no process or network hop. The library still owns the listener,
+links only the daemon library in production. It registers no system service
+and adds no process or network hop. The library still owns the listener,
 Workspace registry, NFS server, overlay and Commit lifecycle. A Windows
 workspace build that also compiles the Unix binary gets a refusal under
 that old name. Keep it out of the package.
@@ -364,8 +364,8 @@ required. The one `LAYERFS_DAEMON_LISTEN` line reports only the bound
 control address. The controller authenticates and checks Hello before
 binding a Workspace. The [process tests](../../../../engine/crates/layerfs-service/tests/windows_service.rs)
 compare the Hello stamp and SHA-256 with the actual service executable.
-The controller may request a direct endpoint or per-address loopback
-discovery. It remains responsible for any system drive operations in its own logon.
+It may request a direct endpoint or per-address loopback discovery. It
+remains responsible for any system drive operations in its own logon.
 See [Windows direct NFS](control-calls.md#windows-direct-nfs) and
 [overlay retention](../overlay/README.md#database).
 

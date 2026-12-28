@@ -127,6 +127,8 @@ UNSAFE_AUDITED_MODULE = {
         "src/process/inherit.rs",
         "src/process/exit_on.rs",
         "src/process/trim.rs",
+        "src/windows_drive.rs",
+        "src/windows_rename.rs",
     ),
     "layerfs-sandbox": ("src/backend/namespaces/seccomp.rs",),
 }
@@ -636,6 +638,44 @@ def unsafe_violations(path, source):
     code = "\n".join(line.split("//", 1)[0] for line in source.splitlines())
     if UNSAFE.search(code) and (crate in UNSAFE_FREE_CRATES or relative.as_posix() not in UNSAFE_AUDITED_MODULE[crate]):
         found.append((1, "unsafe outside the audited module boundary; see core/AGENTS.md"))
+    if crate == "layerfs-os" and relative.as_posix() == "src/windows_drive.rs":
+        # Owner approval covers this declaration and its single read-only call.
+        compact = "".join(code.split())
+        declaration = 'unsafeextern"system"{fnQueryDosDeviceW(name:*constu16,target:*mutu16,capacity:u32)->u32;}'
+        lookup = "unsafe{QueryDosDeviceW(name.as_ptr(),buf.as_mut_ptr(),buf.len()asu32)}"
+        rest = compact.replace(declaration, "", 1).replace(lookup, "", 1)
+        if (
+            declaration not in compact
+            or lookup not in compact
+            or "unsafe" in rest.replace("unsafe_code", "")
+            or "extern" in rest
+        ):
+            found.append((1, "Windows drive lookup permits only one QueryDosDeviceW declaration and call"))
+    if crate == "layerfs-os" and relative.as_posix() == "src/windows_rename.rs":
+        # One synchronous Windows file operation with an owned source handle.
+        compact = "".join(code.split())
+        approved = (
+            "#![allow(unsafe_code)]",
+            "constFILE_RENAME_INFORMATION:u32=10;",
+            "letmutrequest=Rename{flags:0,root:0,bytes:(name.len()*2)asu32,name:[0;MAXIMUM_NAME_BYTES],};",
+            (
+                '#[link(name="ntdll")]unsafeextern"system"{fnNtSetInformationFile(file:*mutc_void,'
+                "status:*mutIoStatus,info:*constRename,bytes:u32,class:u32,)->i32;}"
+            ),
+            "letbytes=offset_of!(Rename,name)asu32+self.request.bytes;",
+            (
+                "letrc=unsafe{NtSetInformationFile(self.file.as_raw_handle(),&mutstatus,"
+                "&self.request,bytes,FILE_RENAME_INFORMATION,)};"
+            ),
+        )
+        for fragment in approved:
+            if compact.count(fragment) != 1:
+                found.append((1, "Windows rename requires the reviewed non-replacing FileRenameInformation call"))
+                break
+            compact = compact.replace(fragment, "", 1)
+        else:
+            if any(word in compact for word in ("unsafe", "extern", "NtSetInformationFile", ".root=", ".flags=")):
+                found.append((1, "Windows rename permits only one leaf rename on the owned file"))
     is_root = relative == Path("src/lib.rs") or (crate == "layerfs-service" and relative == Path("src/main.rs"))
     if is_root and UNSAFE_ROOT_ATTR[crate] not in source:
         found.append((1, f"crate root must declare {UNSAFE_ROOT_ATTR[crate]}"))

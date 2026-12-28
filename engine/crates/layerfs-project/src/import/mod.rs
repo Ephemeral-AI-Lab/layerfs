@@ -3,6 +3,7 @@
 pub(crate) mod backing;
 #[cfg(unix)]
 pub(crate) mod batch;
+mod command_user;
 pub(crate) mod error;
 #[cfg(unix)]
 pub(crate) mod files;
@@ -19,3 +20,5 @@ pub(crate) mod scan;
 pub(crate) mod sha1;
 #[cfg(unix)]
 pub(crate) mod source;
+
+pub use command_user::CommandUser;

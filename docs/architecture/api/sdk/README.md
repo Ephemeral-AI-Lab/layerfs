@@ -2,6 +2,9 @@
 
 > **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
 
+The [Windows UNC controller](windows-nfs.md) documents the separate
+MSVC call table and its private per-call input.
+
 Every call a program can make: **92 calls in 10 families**, the same names and arguments in JavaScript, the MCP server and the `layerfs` command, one page per family.
 
 | | |

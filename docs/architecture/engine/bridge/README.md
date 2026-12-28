@@ -204,6 +204,13 @@ resolver](../../../../engine/crates/layerfs-os/src/network.rs) accepts an
 IP literal before the deadline. It reports Unsupported for a host name
 on Windows. Its resolver child and pipe reader are Unix-only.
 
+[OS drive lookup](../../../../engine/crates/layerfs-os/src/windows_drive.rs)
+uses one read-only QueryDosDeviceW call for a selected uppercase letter D
+through Z. Only an explicit missing device means the slot is vacant. Only
+the first returned name describes the current mapping. The raw target stays
+private to the controller and can contain an export capability. The query
+cannot reserve a slot or pin it across a later filesystem operation.
+
 The Windows daemon reuses the authenticated duplex channel. The
 [private attachment record](../../../../engine/crates/layerfs-protocol/src/daemon/windows_nfs.rs)
 carries a Workspace token and an explicit access mode or a nonzero mount
@@ -213,6 +220,15 @@ frames. The initial offer and a matching ForRename reply (step 11)
 carry the loopback TCP port and one private 32-hex path component.
 Debug formatting omits the path. Status and ObserveUnc omit the endpoint.
 The controller checks the token, mount, UNC mode and writable access.
+
+[The audited rename operation](../../../../engine/crates/layerfs-os/src/windows_rename.rs)
+opens a synchronous file or directory on that exact share under the current
+user. It holds the parent handles, rejects reparse points and rechecks
+the attachment before using NtSetInformationFile with FileRenameInformation
+once. The counted destination is one ASCII name. RootDirectory and the
+replace flags are zero. The operation never takes a destination path or
+handles from a CLI caller. It never substitutes a copy or an unlink.
+The NFS server also enforces [no replacement](../kernel-routes/nfs.md#windows-tcp-export).
 
 Setup, controller and client require a trusted local environment.
 This stage makes no isolation claim

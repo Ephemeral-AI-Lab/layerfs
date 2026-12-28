@@ -63,14 +63,7 @@ pub const WORKER_OP: &str = "store.upgrade";
 pub const CANCEL_OP: &str = "store.cancel";
 /// The worker op that reads a sqlite Store's format there: `{ store }`.
 pub const FORMAT_OP: &str = "store.format";
-/// The formats this build writes, as `--version --json` shows them.
-pub const FORMATS: [(&str, i64); 2] = [
-    ("sqlite", layerfs_persistence::upgrade::SQLITE_LATEST),
-    (
-        "postgresql",
-        layerfs_persistence::upgrade::POSTGRESQL_LATEST,
-    ),
-];
+pub use crate::FORMATS;
 
 /// The message of a stopped upgrade.
 pub const STOPPED: &str = "stopped before COMMIT; nothing changed";

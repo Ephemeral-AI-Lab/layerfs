@@ -1,6 +1,8 @@
 //! One command line, start to exit code.
 use crate::parse::{is_doctor, parse_cli, Usage};
-use crate::{help, output, view, worker};
+#[cfg(unix)]
+use crate::worker;
+use crate::{help, output, view};
 use layerfs_api::Scope;
 use layerfs_protocol::sdk::SdkValue;
 use std::io::{IsTerminal, Write};
@@ -46,6 +48,7 @@ pub fn main(words: Vec<String>) -> ExitCode {
         {
             worker::host_main()
         }
+        #[cfg(unix)]
         Some("worker") if words.len() == 1 => worker::main(),
         Some(family) => {
             let Some(name) = words.get(1) else {

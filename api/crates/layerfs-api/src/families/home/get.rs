@@ -2,7 +2,9 @@
 //! `--with`, the platforms this computer supports or the tree of everything
 //! in the home.
 use crate::dispatch::table::{call, Call};
-use crate::dispatch::{Context, Form, Part, Section};
+use crate::dispatch::{Context, Form};
+#[cfg(unix)]
+use crate::dispatch::{Part, Section};
 use layerfs_home::reply::outcome::Outcome;
 use layerfs_inspect::home::get::{Build, With};
 use layerfs_protocol::sdk::SdkValue;
@@ -27,6 +29,7 @@ const FORM: Form = Form::of(
     ],
 );
 
+#[cfg(unix)]
 /// One row of `--with platforms`.
 const PLATFORM: Form = Form::of(
     &["platform", "ready"],
@@ -47,6 +50,7 @@ const PLATFORM: Form = Form::of(
         "candidates",
     ],
 );
+#[cfg(unix)]
 const PLATFORMS: Form = Form::of(&["host", "items"], &[], &["host", "items"])
     .parts(&[("items", Part::Rows(&PLATFORM))]);
 
@@ -58,9 +62,11 @@ const PLATFORMS: Form = Form::of(&["host", "items"], &[], &["host", "items"])
 // children. `machine.tree`, `sandbox.tree` and `store.tree` answer the same
 // nodes.
 
+#[cfg(unix)]
 /// A project under its Store.
 pub(crate) const PROJECT_NODE: Form =
     Form::of(&["project", "id"], &[], &["project", "id", "store"]);
+#[cfg(unix)]
 /// A Store: a sqlite one names its `machine`, a PostgreSQL one the
 /// `machines` attached to it.
 pub(crate) const STORE_NODE: Form = Form::of(
@@ -99,12 +105,14 @@ pub(crate) const STORE_NODE: Form = Form::of(
     ("projects", Part::Rows(&PROJECT_NODE)),
     ("machines", Part::Scalars("machine")),
 ]);
+#[cfg(unix)]
 /// A Workspace under its daemon.
 pub(crate) const WORKSPACE_NODE: Form = Form::of(
     &["workspace", "id"],
     &["branch"],
     &["workspace", "id", "sandbox", "project", "branch"],
 );
+#[cfg(unix)]
 /// A Sandbox's daemon of one Store.
 pub(crate) const DAEMON_NODE: Form = Form::of(
     &["daemon", "id"],
@@ -126,6 +134,7 @@ pub(crate) const DAEMON_NODE: Form = Form::of(
     ],
 )
 .parts(&[("workspaces", Part::Rows(&WORKSPACE_NODE))]);
+#[cfg(unix)]
 /// A Sandbox on its machine.
 pub(crate) const SANDBOX_NODE: Form = Form::of(
     &["sandbox", "id"],
@@ -156,18 +165,21 @@ pub(crate) const SANDBOX_NODE: Form = Form::of(
     ],
 )
 .parts(&[("daemons", Part::Rows(&DAEMON_NODE))]);
+#[cfg(unix)]
 /// A worker machine's worker.
 pub(crate) const WORKER_NODE: Form = Form::of(
     &["worker", "id"],
     &[],
     &["worker", "id", "machine", "recorded"],
 );
+#[cfg(unix)]
 /// A PostgreSQL Store as reached from one machine.
 pub(crate) const STORE_REACH_NODE: Form = Form::of(
     &["store_reach", "id"],
     &["reached"],
     &["store_reach", "id", "store", "machine", "reached"],
 );
+#[cfg(unix)]
 /// A machine.
 pub(crate) const MACHINE_NODE: Form = Form::of(
     &["machine", "id", "platform"],
@@ -208,6 +220,7 @@ pub(crate) const MACHINE_NODE: Form = Form::of(
     ("sandboxes", Part::Rows(&SANDBOX_NODE)),
     ("store_reaches", Part::Rows(&STORE_REACH_NODE)),
 ]);
+#[cfg(unix)]
 /// A bucket; its long form adds the URL it was connected with and its key's
 /// id, never the secret.
 pub(crate) const BUCKET_NODE: Form = Form::of(
@@ -215,6 +228,7 @@ pub(crate) const BUCKET_NODE: Form = Form::of(
     &[],
     &["bucket", "id", "provider", "url", "access_key"],
 );
+#[cfg(unix)]
 /// The home: its lists alone.
 const TREE: Form = Form::of(
     &["machines", "stores", "buckets"],
@@ -240,6 +254,9 @@ pub(crate) const CALL: Call = call(
     "get",
     &[],
     &[],
+    #[cfg(windows)]
+    "inspect the state and build of this home",
+    #[cfg(unix)]
     "the home's state and build; with --with, the platforms this computer supports or the tree of everything in the home",
     run,
 )
@@ -248,7 +265,9 @@ pub(crate) const CALL: Call = call(
 .quiet()
 .form(&FORM)
 .with(&[
+    #[cfg(unix)]
     Section::own("platforms", &["host", "items"]).shaped(&PLATFORMS),
+    #[cfg(unix)]
     Section::own("tree", &["machines", "stores", "buckets"]).shaped(&TREE),
 ]);
 

@@ -215,6 +215,12 @@ PostgreSQL the release of the last operation empties the acquisition tables
 Init opens the Store with the Normal profile (WAL, `synchronous=NORMAL`). Durable
 execution is `NOT_RUN — disabled by owner until explicit reauthorization`.
 
+On Windows [adding a host tree](../../../../engine/crates/layerfs-project/src/store/live.rs)
+to a live Store returns an explicit unsupported result or an already
+requested stop. It supplies no initialized project. The private Windows
+NFS test seeds a Branch directly to exercise an existing PostgreSQL Store.
+This fixture does not qualify a Windows project import.
+
 ## Limits and failures
 
 | Limit or failure | Value or error | Source |

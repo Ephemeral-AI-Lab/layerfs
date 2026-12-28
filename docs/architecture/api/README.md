@@ -2,6 +2,9 @@
 
 > **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
 
+The experimental [Windows UNC controller](sdk/windows-nfs.md) exposes
+a smaller call table through Rust and the CLI on a provisioned host.
+
 The public surface: the `layerfs-api` call table with its one dispatcher, and the front ends (the `layerfs` command, Node and a local MCP server) that expose its 92 calls in ten families with the same names and arguments (the MCP server lists 17 of them in its `work` profile and all 92 in `admin`).
 
 | | |

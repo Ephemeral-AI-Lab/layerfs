@@ -12,11 +12,12 @@ pub(crate) use import::error;
 #[cfg(unix)]
 pub(crate) use import::files;
 #[cfg(unix)]
-pub use import::git_index::{evidence, evidence_time, CommandUser};
+pub use import::git_index::{evidence, evidence_time};
 #[cfg(unix)]
 pub(crate) use import::namespace;
 pub use import::observe::{InitCounters, InitCounts, InitStep, NamespaceWork};
 pub(crate) use import::run as init;
 #[cfg(unix)]
 pub(crate) use import::scan;
+pub use import::CommandUser;
 pub use init::{init, init_observed, InitRequest, Initialized};

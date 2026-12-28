@@ -7,11 +7,15 @@
 #![deny(missing_docs)]
 
 pub mod doctor;
+#[cfg(unix)]
 pub(crate) mod files;
 pub mod home;
+#[cfg(unix)]
 pub(crate) mod machine;
 pub mod node;
+#[cfg(unix)]
 pub(crate) mod store;
+#[cfg(unix)]
 pub mod tree;
 pub use layerfs_project::store::{
     projects, AddFailure, AddRequest, AddedProject, CreateRequest, InitError, InitFailure,
@@ -20,17 +24,23 @@ pub use layerfs_project::store::{
 pub use layerfs_project::{InitCounters, InitCounts, InitStep, ProjectError, SourceRefusal};
 pub use layerfs_store_service::methods::call;
 
+#[cfg(unix)]
 pub use doctor::probe::remote::in_worker as diagnose_worker_sandbox;
+#[cfg(unix)]
 pub use doctor::probe::store::worker::{
     in_worker as diagnose_store_in_worker,
     in_worker_cancellable as diagnose_store_in_worker_cancellable,
 };
+#[cfg(unix)]
 pub use machine::network::{inspect_in_worker as inspect_network_in_worker, OP as NETWORK_OP};
 // what left the doctor for `get --with live` (layerfs-project#227 §5)
+#[cfg(unix)]
 #[cfg(feature = "machine")]
 pub use machine::network::section as machine_network;
+#[cfg(unix)]
 #[cfg(feature = "machine")]
 pub use machine::volumes::section as machine_volumes;
+#[cfg(unix)]
 pub use store::status::gc_audit as store_gc_audit;
 
 // Inspection (layerfs-project#178, #179 A): reads of a machine and its
@@ -61,18 +71,29 @@ pub use store::status::gc_audit as store_gc_audit;
 // deadlines are `owner`'s; the caller's wait for a worker is
 // `place::READ`.
 
+#[cfg(unix)]
 pub use files::log::{daemon_log, machine_log, sandbox_log, Window};
+#[cfg(unix)]
 pub use files::walk::{
     sandbox_files, sandbox_page, FilesRequest, DEPTH, ENTRIES, MAX_DEPTH, MAX_ENTRIES, MAX_WINDOW,
     WINDOW,
 };
+#[cfg(unix)]
 pub use layerfs_sandbox::deploy::Side;
+#[cfg(unix)]
 pub use layerfs_sandbox::route::inspect::OP;
+#[cfg(unix)]
 pub use layerfs_sandbox::route::inspect::{admit, on_owner, running, Budget, HARD, PERMITS, SOFT};
+#[cfg(unix)]
 pub use layerfs_sandbox::status::overlay::overlay_sizes;
+#[cfg(unix)]
 pub use machine::files::{machine_files, machine_page};
+#[cfg(unix)]
 pub use machine::space::{machine_space, ENTRIES as SPACE_ENTRIES};
+#[cfg(unix)]
 pub use machine::stats::machine_stats;
 
+#[cfg(unix)]
 mod serve;
+#[cfg(unix)]
 pub use serve::{ask, in_worker, serve};

@@ -207,6 +207,12 @@ fn matches_reply(request: &Request, reply: &Reply) -> bool {
     };
     match (request, reply) {
         (_, Reply::Refused(_)) => true,
+        #[cfg(windows)]
+        (Request::WindowsNfs(offer), Reply::WindowsNfs(result)) => {
+            super::windows::matches(offer, result)
+        }
+        #[cfg(windows)]
+        (Request::WindowsNfs(offer), Reply::Retained(custody)) => offer.token == custody.token,
         (
             Request::Cleanup(token),
             Reply::Cleanup {

@@ -10,4 +10,7 @@ pub mod internal;
 #[doc(hidden)]
 pub mod operator;
 #[doc(hidden)]
+#[cfg(unix)]
 pub mod pool;
+#[cfg(windows)]
+mod windows;

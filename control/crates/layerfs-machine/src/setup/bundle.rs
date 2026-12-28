@@ -2,7 +2,7 @@
 //! the Sandbox helper and the Sandbox image archive, which every VM and
 //! `docker` on macOS needs. A CLI uses the build it sits in (one root,
 //! builds beside their CLI): a build folder holds `bin/layerfs`, on macOS
-//! `bin/layerfs-daemon` (the host machine's daemon, [`host_daemon`]), and
+//! `bin/layerfs-daemon`, on Windows `bin/layerfs-service.exe` ([`host_daemon`]), and
 //! `bundle/linux-<arch>/` with its hash in `bundle.json`, so the bundle is
 //! `<dir of this CLI, links resolved>/../bundle/linux-<arch>/`
 //! ([`bundle_beside`]). A release puts it there; `tools/linux_bundle.py
@@ -15,7 +15,7 @@
 //! sealed bundle beside it, [`in_build_folder`]) runs that build and
 //! ignores the setting, so one left in a shell from an older build never
 //! makes a CLI start that build's workers or daemon (dsh-layerfs#92).
-#[cfg(feature = "machine")]
+#[cfg(all(feature = "machine", unix))]
 use crate::platform::Bundle;
 use layerfs_home::reply::outcome::refused;
 use layerfs_protocol::sdk::SdkRefusal;
@@ -24,7 +24,11 @@ use std::path::{Path, PathBuf};
 /// The Sandbox image archive (a docker-archive) a Linux bundle carries.
 pub const IMAGE_ARCHIVE: &str = "sandbox-image.tar";
 
+/// The Windows host's foreground process, beside the CLI.
+#[cfg(windows)]
+pub const DAEMON: &str = "layerfs-service.exe";
 /// The daemon's file name in a build's `bin/` and in a bundle.
+#[cfg(not(windows))]
 pub const DAEMON: &str = "layerfs-daemon";
 
 /// The internal setting that names the build folder (`bin/layerfs-daemon`,
@@ -136,8 +140,8 @@ pub fn bundle_beside(cli: &Path) -> Option<PathBuf> {
     Some(build.join("bundle").join(folder()))
 }
 
-/// The host machine's daemon (macOS) of the build the CLI at `cli`
-/// belongs to: `layerfs-daemon` in its folder, links resolved, whether or
+/// The host machine's daemon (macOS or Windows) of the build the CLI at
+/// `cli` belongs to: [`DAEMON`] in its folder, links resolved, whether or
 /// not it is there; `None` when that folder cannot be resolved.
 pub fn daemon_beside(cli: &Path) -> Option<PathBuf> {
     Some(bin_of(cli)?.join(DAEMON))
@@ -155,10 +159,10 @@ pub fn host_daemon() -> Result<PathBuf, SdkRefusal> {
 
 /// The daemon the host machine runs and where it was found: on Linux the
 /// one in the bundle ([`bundle_place`]), as a namespaces Sandbox takes its
-/// helper from beside its daemon and its image from that bundle; on macOS
-/// `bin/layerfs-daemon` of the build folder `LAYERFS_BUILD` names for
+/// helper from beside its daemon and its image from that bundle. On macOS
+/// and Windows look for [`DAEMON`] in `bin/` of the build folder `LAYERFS_BUILD` names for
 /// this program ([`build_named_for`], [`FROM_BUILD`]), else the
-/// `layerfs-daemon` beside this CLI ([`daemon_beside`],
+/// [`DAEMON`] beside this CLI ([`daemon_beside`],
 /// [`DAEMON_FROM_CLI`]). No record chooses another.
 /// Whether it is there is the caller's to read.
 pub fn host_daemon_place() -> Result<(PathBuf, &'static str), SdkRefusal> {
@@ -180,14 +184,14 @@ pub fn host_daemon_place() -> Result<(PathBuf, &'static str), SdkRefusal> {
 
 /// The commit this build was compiled from, as the build tools name it
 /// (`LAYERFS_BUILD_COMMIT`); `None` when they named none.
-#[cfg(feature = "machine")]
+#[cfg(all(feature = "machine", unix))]
 fn build_commit() -> Option<&'static str> {
     option_env!("LAYERFS_BUILD_COMMIT")
         .filter(|commit| commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// How a build gets its bundle where `source` says it was looked for.
-#[cfg(feature = "machine")]
+#[cfg(all(feature = "machine", unix))]
 fn how_placed(source: &str) -> &'static str {
     match source {
         FROM_BUILD => "the build folder `LAYERFS_BUILD` names holds it as `bundle/linux-<arch>/` (`python3 tools/linux_bundle.py seal --dest <that folder>` seals one there)",
@@ -199,7 +203,7 @@ fn how_placed(source: &str) -> &'static str {
 /// and how a build puts it there. One sealed from another commit is
 /// refused `Unavailable`: a worker started from it would run another
 /// build than this CLI (one root, builds beside their CLI, §3.3).
-#[cfg(feature = "machine")]
+#[cfg(all(feature = "machine", unix))]
 pub fn bundle() -> Result<Bundle, SdkRefusal> {
     let (dir, source) = bundle_place()?;
     let hash = crate::route::sealed_hash(&dir)?.ok_or_else(|| {
@@ -282,7 +286,7 @@ pub fn cache_root() -> Result<PathBuf, SdkRefusal> {
 /// A locally prepared, provider-specific OS image for this Sandbox content.
 /// Preparation is explicit; an absent mapping keeps the provider's stock image.
 /// An invalid or incompatible mapping is refused rather than silently bypassed.
-#[cfg(feature = "machine")]
+#[cfg(all(feature = "machine", unix))]
 pub fn prepared_os_image(
     kind: crate::platform::Platform,
     bundle: &Bundle,

@@ -209,7 +209,7 @@ fn probed(record: &MachineRecord) -> Result<bool> {
         return Ok(false);
     }
     Ok(match record.op() {
-        Some(op) => !op.owner_alive() && op.name() != CREATE,
+        Some(op) => op.owner_gone() && op.name() != CREATE,
         None => true,
     })
 }

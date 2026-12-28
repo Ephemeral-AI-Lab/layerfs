@@ -1,0 +1,166 @@
+//! Per-call authority held by the native controller. The CLI receives a
+//! private envelope on stdin and never stores or prints either key.
+use layerfs_history::WorkspaceId;
+use layerfs_home::names::{is_workspace_id, StoreName};
+use layerfs_home::reply::outcome::{refused, Outcome};
+use layerfs_protocol::daemon::{DaemonPhase, HelloRequest, Reply, Request, WorkspaceToken};
+use layerfs_protocol::duplex;
+use layerfs_protocol::sdk::{hex, unhex, SdkRefusal, SdkValue};
+use layerfs_sandbox::{internal::Control, WorkspaceApi};
+use std::net::{Ipv4Addr, TcpStream};
+use std::time::Duration;
+
+fn invalid() -> SdkRefusal {
+    refused(
+        "InvalidInput",
+        "expected one private Windows NFS controller envelope for this operation",
+    )
+}
+
+fn bytes(value: &SdkValue, name: &str) -> Result<[u8; 32], SdkRefusal> {
+    let text = value
+        .get_text(name)
+        .filter(|value| is_workspace_id(value))
+        .ok_or_else(invalid)?;
+    unhex(text)
+        .and_then(|v| v.try_into().ok())
+        .filter(|b| *b != [0; 32])
+        .ok_or_else(invalid)
+}
+
+/// A live authority, with no Debug or printable credentials.
+pub(super) struct Controller {
+    port: u16,
+    client: [u8; 32],
+    server: [u8; 32],
+    instance: [u8; 32],
+    pub store: StoreName,
+    pub id: WorkspaceId,
+    namespace: Option<i64>,
+    mount: Option<u64>,
+}
+
+impl Controller {
+    /// A controller provides the Store alias and a fresh Workspace id even
+    /// before Bind. A bound request pins the original positive namespace.
+    pub fn read(source: &str) -> Result<Self, SdkRefusal> {
+        let value = layerfs_home::json::parse(source).map_err(|_| invalid())?;
+        let SdkValue::Map(fields) = &value else {
+            return Err(invalid());
+        };
+        // The home parser already rejects duplicate names.
+        for (name, _) in fields {
+            if !matches!(
+                name.as_str(),
+                "port"
+                    | "client"
+                    | "server"
+                    | "instance"
+                    | "store"
+                    | "workspace"
+                    | "namespace"
+                    | "mount"
+            ) {
+                return Err(invalid());
+            }
+        }
+        let namespace = match value.get("namespace") {
+            None => None,
+            Some(SdkValue::Int(id)) if *id > 0 => Some(*id),
+            _ => return Err(invalid()),
+        };
+        let mount = match value.get("mount") {
+            None => None,
+            Some(SdkValue::Text(id)) if namespace.is_some() => Some(
+                id.parse::<u64>()
+                    .ok()
+                    .filter(|v| *v != 0 && v.to_string() == *id)
+                    .ok_or_else(invalid)?,
+            ),
+            _ => return Err(invalid()),
+        };
+        Ok(Self {
+            port: value
+                .get_int("port")
+                .and_then(|n| u16::try_from(n).ok())
+                .filter(|n| *n != 0)
+                .ok_or_else(invalid)?,
+            client: bytes(&value, "client")?,
+            server: bytes(&value, "server")?,
+            instance: bytes(&value, "instance")?,
+            store: StoreName::parse(value.get_text("store").ok_or_else(invalid)?)
+                .map_err(|_| invalid())?,
+            id: WorkspaceId::from_authority(bytes(&value, "workspace")?).map_err(|_| invalid())?,
+            namespace,
+            mount,
+        })
+    }
+
+    pub fn handle(&self) -> String {
+        format!("host:{}", hex(&self.id.to_bytes()))
+    }
+
+    pub fn unbound(&self, store: &str) -> Result<(), SdkRefusal> {
+        if self.namespace.is_some() || self.store.as_str() != store {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    pub fn binding(&self, handle: &str) -> Result<WorkspaceToken, SdkRefusal> {
+        if self.handle() != handle {
+            return Err(invalid());
+        }
+        Ok(WorkspaceToken {
+            workspace: self.id,
+            namespace: self.namespace.ok_or_else(invalid)?,
+        })
+    }
+
+    pub fn mount(&self) -> Result<u64, SdkRefusal> {
+        self.mount.ok_or_else(invalid)
+    }
+
+    /// One loopback connection per call. The caller must already know the
+    /// process incarnation from its first authenticated startup observation.
+    /// No dial or operation is replayed. A lost reply stays unsettled.
+    pub fn run(&self, operation: impl FnOnce(&mut WorkspaceApi<'_>) -> Outcome) -> Outcome {
+        let endpoint = (Ipv4Addr::LOCALHOST, self.port).into();
+        let wait = Duration::from_secs(10);
+        let unavailable = |_| {
+            refused(
+                "Unavailable",
+                "the native Windows controller endpoint is unavailable",
+            )
+        };
+        let stream = TcpStream::connect_timeout(&endpoint, wait).map_err(unavailable)?;
+        stream.set_read_timeout(Some(wait)).map_err(unavailable)?;
+        stream.set_write_timeout(Some(wait)).map_err(unavailable)?;
+        let connection = duplex::initiate(stream, &self.client, self.server)
+            .map_err(|_| refused("Unavailable", "the private Windows daemon handshake failed"))?;
+        let mut control = Control::new(connection);
+        let result = match control.call(Request::Hello(HelloRequest {
+            expected_instance: Some(self.instance),
+            wait_for_store: false,
+        })) {
+            Ok(Reply::Hello(status))
+                if status.instance == self.instance
+                    && status.phase == DaemonPhase::ControlReady =>
+            {
+                // Limit startup only. A Commit is allowed to take its own time.
+                control.clear_io_waits().map_err(|_| {
+                    refused("Unavailable", "cannot prepare the authenticated channel")
+                })?;
+                operation(&mut WorkspaceApi::from_control(&mut control))
+            }
+            _ => Err(refused(
+                "Unavailable",
+                "the selected Windows daemon did not confirm its instance and readiness",
+            )),
+        };
+        if !control.is_failed() {
+            let _ = control.call(Request::EndSession);
+        }
+        result
+    }
+}

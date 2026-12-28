@@ -18,18 +18,25 @@ pub use route::daemon::failure::{OperationCause, OperationFailure};
 pub use route::daemon::workspace::{
     BoundWorkspace, MountFailure, MountedWorkspace, Unmounted, WorkspaceApi,
 };
+#[cfg(windows)]
+pub use route::daemon::workspace::{WindowsDriveError, WindowsNfsDrive};
 #[cfg(unix)]
 #[doc(hidden)]
 pub mod backend;
 #[doc(hidden)]
+#[cfg(unix)]
 pub mod deploy;
 #[doc(hidden)]
+#[cfg(unix)]
 pub mod exec;
 #[doc(hidden)]
+#[cfg(unix)]
 pub mod family;
 /// A machine's Sandbox images: cache, copy, list, prune and tar reader.
+#[cfg(unix)]
 pub mod image;
 #[doc(hidden)]
+#[cfg(unix)]
 pub mod lifecycle;
 #[doc(hidden)]
 pub mod record;
@@ -39,7 +46,9 @@ pub mod route;
 pub mod runtime;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod spawn;
+#[cfg(unix)]
 pub mod status;
+#[cfg(unix)]
 pub mod users;
 #[cfg(unix)]
 pub use lifecycle::SandboxApi;
@@ -93,6 +102,7 @@ pub use layerfs_home::json;
 pub use layerfs_machine::table::backend::Backend;
 #[cfg(unix)]
 pub use layerfs_machine::table::postgresql_url::{ip, loopback, socket, url_hostaddr, url_hosts};
+#[cfg(unix)]
 pub use layerfs_machine::table::removed as removed_platforms;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use runtime::stop::{self as cancel, Cancelled, ExecSlot, Stop};

@@ -5,6 +5,7 @@
 //! [`StoreKind`]; no caller compares a record's `kind` text, and no caller
 //! reads or writes a Store record's fields but through [`StoreRecord`].
 use crate::admin::record::intent;
+#[cfg(unix)]
 use crate::backup::copy::link::StoreLink;
 use layerfs_home::disk::{self, paths, read_record, with_field, write_entity};
 use layerfs_home::lock::entity::{self, EntityLock};
@@ -184,6 +185,7 @@ pub fn sqlite_machine(home: &Path, name: &str) -> Option<String> {
         .and_then(|record| record.sqlite_machine().map(str::to_owned))
 }
 
+#[cfg(unix)]
 /// A management slot must be available for other work while a record is held.
 pub(crate) fn lock_for_host_close(home: &Path, name: &str) -> Result<EntityLock> {
     take_lock(home, name, std::time::Duration::ZERO, None).map_err(|error| {
@@ -533,6 +535,7 @@ impl StoreRecord {
         }
     }
 
+    #[cfg(unix)]
     fn raw_links(&self) -> &[(String, SdkValue)] {
         match self.fields.get("backups") {
             Some(SdkValue::Map(links)) => links,
@@ -540,6 +543,7 @@ impl StoreRecord {
         }
     }
 
+    #[cfg(unix)]
     /// The Store's link to each bucket, `(bucket, link)` in record order.
     pub fn links(&self) -> Vec<(String, StoreLink)> {
         let links = self.raw_links().iter();
@@ -548,12 +552,14 @@ impl StoreRecord {
             .collect()
     }
 
+    #[cfg(unix)]
     /// The Store's link to `bucket`.
     pub fn link(&self, bucket: &str) -> Option<StoreLink> {
         let link = self.fields.get("backups").and_then(|b| b.get(bucket));
         link.cloned().map(StoreLink::from_record)
     }
 
+    #[cfg(unix)]
     /// The record with its link to `bucket` set to `link`.
     pub fn with_link(self, bucket: &str, link: &StoreLink) -> Self {
         let links = SdkValue::Map(self.raw_links().to_vec());
@@ -561,6 +567,7 @@ impl StoreRecord {
         self.with("backups", links)
     }
 
+    #[cfg(unix)]
     /// The record without a link to `bucket`, or `None` when it has none.
     pub fn without_link(self, bucket: &str) -> Option<Self> {
         if !self.raw_links().iter().any(|(b, _)| b == bucket) {
@@ -649,6 +656,7 @@ pub fn stores(home: &Path) -> Result<Vec<StoreRecord>> {
     Ok(found)
 }
 
+#[cfg(unix)]
 /// Removes the records of Store `name` whose record this build does not
 /// read (no `kind`, one it does not know, or a `machine` that is not text):
 /// under the home lock and the Store's, once nothing uses it, its record
@@ -690,6 +698,7 @@ pub(crate) fn forget_unread(
     )])
 }
 
+#[cfg(unix)]
 /// Store `name`'s folder when no record names it, under the home lock,
 /// before a call makes Store `name` (`store.create`, a new
 /// `store.connect`): the ended restore folders are swept first, which
@@ -741,6 +750,7 @@ pub(crate) fn unrecorded(home: &Path, name: &str, then: &str) -> Result<()> {
     ))
 }
 
+#[cfg(unix)]
 /// The restore folder (`store/.restore-*`) whose download is the file
 /// `meta` describes, a hard link to it, when one is still there.
 fn restore_folder_of(home: &Path, meta: &std::fs::Metadata) -> Option<std::path::PathBuf> {

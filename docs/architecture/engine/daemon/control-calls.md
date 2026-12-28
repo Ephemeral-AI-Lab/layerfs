@@ -192,13 +192,14 @@ the binding as Uncertain. This applies to a truncated record on a drive or UNC
 export even after the client disconnected. A retained binding cannot
 Commit. Terminal unmount and overlay cleanup remain separate.
 
-The private control protocol supports separate authenticated connections.
+The [Windows CLI](../../api/sdk/windows-nfs.md) uses a separate authenticated
+connection per call.
 ForRename returns the existing private endpoint only for a live writable
 UNC offer with the same Workspace token and mount while Attaching. It can
 answer before MNT. It neither opens a source file nor checks a local
 handle. A controller using the answer for a rename must check the current
-offer again after opening its source. This draft tests the control query.
-The controller's file operation is separate. A query acquires no mount
+offer again after opening its source. The service tests cover the control query.
+The CLI is responsible for the file operation. A query acquires no mount
 and authorizes no drain.
 Status, ObserveUnc and terminal replies do not contain the share.
 

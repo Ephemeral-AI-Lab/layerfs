@@ -196,6 +196,7 @@ fn unreadable(request: &layerfs_protocol::daemon::Request) -> SdkRefusal {
 
 /// The refusal of a daemon whose Hello this build could not read (a daemon
 /// of another LayerFS build, one-root §3.4): [`unreadable`]'s for a read.
+#[cfg(unix)]
 pub(crate) fn unreadable_hello() -> SdkRefusal {
     unreadable(&layerfs_protocol::daemon::Request::Hello(
         layerfs_protocol::daemon::HelloRequest {

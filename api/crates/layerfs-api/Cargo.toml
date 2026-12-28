@@ -59,6 +59,10 @@ postgres = "=0.19.14"
 sha2 = "=0.11.0"
 layerfs-os = { path = "../../../engine/crates/layerfs-os" }
 
+[target.'cfg(windows)'.dev-dependencies]
+# A second NFS reader attests the Windows redirector's delivered bytes.
+layerfs-nfs = { path = "../../../engine/crates/layerfs-nfs" }
+
 [[test]]
 name = "worker_upgrade"
 path = "tests/standalone/worker_upgrade.rs"

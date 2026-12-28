@@ -12,8 +12,11 @@
 //! one window and closes it.
 use crate::reply::outcome::{failed, refused, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(unix)]
+use std::fs::OpenOptions;
 use std::io::ErrorKind;
+#[cfg(unix)]
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -24,6 +27,7 @@ pub const DEFAULT_LINES: i64 = 200;
 /// The most lines [`read`] answers.
 pub const MAX_LINES: i64 = 1000;
 /// How much of a file's start names it.
+#[cfg(unix)]
 const HEAD: usize = 4096;
 
 /// A log and the file its rotation renames it to.
@@ -60,6 +64,7 @@ pub struct Identity {
 impl Identity {
     /// The identity of `file`: its first line is whatever its first 4096
     /// bytes hold before a newline.
+    #[cfg(unix)]
     pub fn of(file: &File) -> std::io::Result<Self> {
         let head = head(file)?;
         let first = head.split(|byte| *byte == b'\n').next().unwrap_or(&[]);
@@ -74,6 +79,7 @@ impl Identity {
     /// first 4096 bytes), since a line still being written hashes
     /// differently each time. Until then `first` is 0 and only the inode
     /// names the file.
+    #[cfg(unix)]
     fn settled(file: &File) -> std::io::Result<Self> {
         let head = head(file)?;
         let first = match head.iter().position(|byte| *byte == b'\n') {
@@ -87,6 +93,19 @@ impl Identity {
         })
     }
 
+    /// Cursor identity requires a stable file identifier.
+    #[cfg(windows)]
+    pub fn of(_file: &File) -> std::io::Result<Self> {
+        Err(std::io::Error::new(
+            ErrorKind::Unsupported,
+            "Windows log cursors need a file ID",
+        ))
+    }
+    #[cfg(windows)]
+    fn settled(file: &File) -> std::io::Result<Self> {
+        Self::of(file)
+    }
+
     /// Whether a cursor made with identity `then` still names this file:
     /// the same inode, and the same first line when the cursor knew it.
     fn still(&self, then: &Identity) -> bool {
@@ -95,6 +114,7 @@ impl Identity {
 }
 
 /// The first [`HEAD`] bytes of `file`, or all of a shorter one.
+#[cfg(unix)]
 fn head(file: &File) -> std::io::Result<Vec<u8>> {
     let mut head = vec![0u8; HEAD];
     let mut filled = 0;
@@ -109,6 +129,27 @@ fn head(file: &File) -> std::io::Result<Vec<u8>> {
     Ok(head)
 }
 
+#[cfg(unix)]
+fn exact(file: &File, bytes: &mut [u8], start: u64) -> std::io::Result<()> {
+    file.read_exact_at(bytes, start)
+}
+#[cfg(windows)]
+fn exact(file: &File, mut bytes: &mut [u8], mut start: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !bytes.is_empty() {
+        let count = file.seek_read(bytes, start)?;
+        if count == 0 {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        bytes = &mut bytes[count..];
+        start = start
+            .checked_add(count as u64)
+            .ok_or(ErrorKind::InvalidInput)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
         (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
@@ -209,7 +250,7 @@ impl<'f> Backward<'f> {
             let take = CHUNK.min(self.at);
             self.at -= take;
             let mut chunk = vec![0u8; take as usize];
-            self.file.read_exact_at(&mut chunk, self.at)?;
+            exact(self.file, &mut chunk, self.at)?;
             chunk.extend_from_slice(&self.buffer);
             self.buffer = chunk;
         }
@@ -229,6 +270,9 @@ impl Open {
     /// File `index` of `pair`, or `None` when it is not there.
     fn of(pair: &Pair, index: usize) -> Result<Option<Self>, SdkRefusal> {
         // never through a link, and never waiting on a FIFO put in its place
+        #[cfg(windows)]
+        let opened = crate::disk::windows::reader(pair.files()[index]);
+        #[cfg(unix)]
         let opened = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -258,7 +302,7 @@ impl Open {
     /// Bytes `start..end`, which the file holds.
     fn window(&self, start: u64, end: u64) -> Result<Vec<u8>, SdkRefusal> {
         let mut bytes = vec![0u8; (end - start) as usize];
-        self.file.read_exact_at(&mut bytes, start).map_err(failed)?;
+        exact(&self.file, &mut bytes, start).map_err(failed)?;
         Ok(bytes)
     }
 

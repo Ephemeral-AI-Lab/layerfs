@@ -4,9 +4,11 @@
 //! doctors' shared answer (`doctor`) and the shell words of a remedy's step
 //! (`argv`).
 pub(crate) mod argv;
+#[cfg(unix)]
 pub(crate) mod doctor;
 pub mod form;
 pub mod keys;
 pub mod refusal;
 pub mod shape;
+#[cfg(unix)]
 pub(crate) mod verify;

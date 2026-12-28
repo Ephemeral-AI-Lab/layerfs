@@ -148,6 +148,28 @@ through `with_worker`, where running with no worker hello is `broken`
 | No Sandbox command can create a user namespace: VM guests set `user.max_user_namespaces=0` and read it back; every namespaces command runs under a seccomp filter (the docker worker relies on the filter alone) | [`setup/worker.rs`](../../../../control/crates/layerfs-machine/src/setup/worker.rs), [`seccomp.rs`](../../../../control/crates/layerfs-sandbox/src/backend/namespaces/seccomp.rs) |
 | A removed platform's record (`firecracker`, `microsandbox`, `ssh`) is shown, refused `Unsupported`, and `machine.remove` removes only its record | [`machine.rs`](../../../../control/crates/layerfs-machine/src/record/machine.rs) `removed`, [`removed.rs`](../../../../control/crates/layerfs-machine/src/table/removed.rs) |
 
+### Windows records and host placement
+
+The Windows build reads the same platform profiles and support table as
+other hosts. Profile data can be inspected independently of a driver. The
+Unix provider lifecycle, socket probing, image preparation and guest setup
+are not built for Windows. The host profile describes a worker on Windows. Home has no built-in host
+machine there. A missing Unix host record stays missing, Docker remains the
+only built-in name, and the native NFS experiment grants no Sandbox support.
+The [in-process selection](../../../../control/crates/layerfs-machine/src/route/runs_here.rs)
+uses the host profile's executor. A Windows caller finds the matching
+`layerfs-service.exe` beside its CLI or in the selected build's `bin`
+directory. [Host placement](../../../../control/crates/layerfs-machine/src/setup/bundle.rs)
+selects that name even when only an old executable is present. In that
+case `home.get` reports the service missing. The [controller](../../api/sdk/windows-nfs.md)
+owns foreground startup.
+
+The [machine record](../../../../control/crates/layerfs-machine/src/record/machine.rs)
+requires positive evidence that a start or stop owner is gone before treating
+the operation as stale. An unknown Windows owner blocks removal as well as
+ordinary admission. The record-only status is broken with reason unresolved
+and no suggested destructive fix. A verified live owner still reports Busy.
+
 ## Limits and failures
 
 | Limit or failure | Value or error | Source |

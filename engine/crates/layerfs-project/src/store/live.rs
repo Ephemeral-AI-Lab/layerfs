@@ -139,6 +139,31 @@ pub(crate) fn add(
     add_with_stop(request, None, timer, counters)
 }
 
+/// A host without the import metadata contract must refuse before opening
+/// a live Store, registering acquisition or inspecting the source.
+#[cfg(not(unix))]
+pub(crate) fn add_with_stop(
+    request: AddRequest,
+    stop: Option<Arc<AtomicBool>>,
+    _timer: &TimingScope<'_, Active>,
+    _counters: Arc<InitCounters>,
+) -> Result<AddedProject, Box<AddFailure>> {
+    let error = if stop
+        .as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Acquire))
+    {
+        InitError::History(HistoryError::Stopped)
+    } else {
+        InitError::Project(ProjectError::Unsupported)
+    };
+    Err(Box::new(AddFailure {
+        request,
+        error,
+        initialized: None,
+    }))
+}
+
+#[cfg(unix)]
 pub(crate) fn add_with_stop(
     request: AddRequest,
     stop: Option<Arc<AtomicBool>>,

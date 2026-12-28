@@ -391,6 +391,12 @@ pub const fn opt(name: &'static str, kind: Kind) -> Arg {
 
 use Kind::{Function, Text};
 
+/// Native Windows controller authority, never a command-line or log value.
+#[cfg(windows)]
+pub(crate) const CONTROLLER: Arg = opt("controller", Kind::Text)
+    .from_stdin("--controller-stdin")
+    .required();
+
 /// A Commit message.
 pub const MESSAGE: Arg = opt("message", Text).redact();
 /// The progress function of a long call.

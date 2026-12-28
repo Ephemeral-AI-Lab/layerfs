@@ -21,6 +21,44 @@ says how the first call creates one and why a folder that is not a LayerFS
 2.0 home is refused rather than written; [the root and its
 home](#the-root-and-its-home) says where a call looks for its home.
 
+## Windows record checks
+
+The Windows [record tests](../../../../control/crates/layerfs-home/tests/windows_home.rs)
+use an isolated NTFS folder whose owner supplied a private inheritable
+ACL. The caller must establish that property before using these operations.
+The [Windows file code](../../../../control/crates/layerfs-home/src/disk/windows.rs)
+accepts absolute drive paths, rejects named streams and reparse points,
+and holds each ancestor without delete sharing. It does not establish the
+volume type, drive mapping or ACL. Windows credential saves, credential
+removal, Unix traversal permission changes, filesystem capacity, log cursor
+identity and log reset are unavailable. The operating system user and SYSTEM
+are the only principals granted access in the Windows test fixture.
+
+A [home lock](../../../../control/crates/layerfs-home/src/lock/home_windows.rs)
+can be taken again by its thread with the same spelling. Windows grants
+a single exclusive open or returns a failure immediately. The wait values
+in the Unix table below do not describe this check. The
+[entity lock](../../../../control/crates/layerfs-home/src/lock/entity_windows.rs)
+also pins its parent chain. Its handle closes on release or process exit.
+The file stays in place. A caller needing a file ID or deletion gets an
+explicit refusal. An abandoned name alone never identifies an owner.
+
+A record write creates a new temporary file, writes its full value and
+renames it once. On failure after creation the refusal gives the retained
+temporary path in `NOT_CLEANED`. The generation counter uses an exclusive
+open and leaves unparseable state alone. An intent can identify this
+process by PID and a per-process random marker. An explicitly unowned
+intent or zero PID has no user process. Another owner's state is unknown
+and blocks recovery. A reused PID does not establish ownership.
+
+The [Windows NFS daemon stage](../../engine/daemon/control-calls.md#windows-direct-nfs)
+uses a private input stream. The [Windows CLI](../../api/sdk/windows-nfs.md)
+uses home.init and home.get with this local home. Its call trace records
+the caller and a validated host Workspace handle. It records sizes for
+private controller JSON and rename arguments. A pasted UNC share in the
+Workspace field is refused before constructing the log arguments.
+The home does not start a machine or own a drive mapping.
+
 ## Picture
 
 ```text

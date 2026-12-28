@@ -17,6 +17,7 @@ use layerfs_home::record::token;
 use layerfs_home::reply::outcome::{failed, refused, Outcome};
 use layerfs_machine::record::machine::{MachineRecord, HOME_ID};
 use layerfs_protocol::sdk::{hex, SdkRefusal, SdkValue};
+#[cfg(unix)]
 use layerfs_sandbox::record::SandboxRecord;
 use std::path::{Path, PathBuf};
 
@@ -31,6 +32,13 @@ use std::path::{Path, PathBuf};
 /// `layerfs.json` atomically and never rewrites, moves or initializes the
 /// data (layerfs-project#752, c6).
 pub fn init(home: &Path, adopt: bool) -> Outcome {
+    #[cfg(windows)]
+    if adopt {
+        return Err(refused(
+            "Unsupported",
+            "Windows cannot adopt an existing home",
+        ));
+    }
     if layerfs_home::disk::guest::is_root(home) {
         return Err(refused(
             "InvalidInput",
@@ -222,7 +230,16 @@ fn recorded(home: &Path) -> Result<Recorded, SdkRefusal> {
             recorded.names.push((path, vm.to_owned()));
         }
     }
-    for name in paths::names(&home.join("sandbox")).map_err(failed)? {
+    let sandboxes = paths::names(&home.join("sandbox")).map_err(failed)?;
+    #[cfg(windows)]
+    if !sandboxes.is_empty() {
+        return Err(refused(
+            "Unsupported",
+            "cannot recover provider names from Windows Sandbox records",
+        ));
+    }
+    #[cfg(unix)]
+    for name in sandboxes {
         let Some(record) = SandboxRecord::read(home, &name)? else {
             continue;
         };

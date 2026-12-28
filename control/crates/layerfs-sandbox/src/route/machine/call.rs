@@ -110,30 +110,7 @@ pub enum StoreUrl {
     Unused,
 }
 
-/// A Commit `message` as a request carries it. The untyped request checked
-/// it for every operation (`dispatch::checked`), so every request has one.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub enum Message {
-    /// Not sent.
-    #[default]
-    Absent,
-    /// Sent as null.
-    Null,
-    /// Sent as text.
-    Text(String),
-    /// Sent as another value: refused before any effect.
-    NotText,
-}
-
-impl Message {
-    /// The message as text, when it is.
-    pub fn text(&self) -> Option<&str> {
-        match self {
-            Self::Text(text) => Some(text),
-            _ => None,
-        }
-    }
-}
+pub use super::message::Message;
 
 /// One host operation with its own fields; the operation is its variant.
 #[derive(Clone, Debug, PartialEq)]

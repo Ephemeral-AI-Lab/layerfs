@@ -29,7 +29,7 @@ impl WorkspaceApi<'_> {
     /// [`Self::bind`] of Branch `branch` of project `project`, found by the
     /// daemon on the Workspace's own Store reader (#64). A missing project or
     /// Branch is the daemon's `SdkRefused` answer, kept as it came.
-    pub(crate) fn bind_named(
+    pub fn bind_named(
         &mut self,
         workspace: WorkspaceId,
         project: &str,

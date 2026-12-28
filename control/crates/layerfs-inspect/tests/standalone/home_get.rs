@@ -39,6 +39,26 @@ fn bundle_commits_match_mismatch_or_cannot_tell() {
     assert!(b.get_text("path").is_some() && b.get("dir").is_none());
     assert!(got.get("warnings").is_none());
 
+    #[cfg(windows)]
+    {
+        let bin = build.join("bin");
+        let exe = bin.join("layerfs-service.exe");
+        let daemon = got.get("daemon").unwrap();
+        assert_eq!(daemon.get_text("path"), exe.to_str());
+        assert_eq!(daemon.get_text("source"), Some("env:LAYERFS_BUILD"));
+        assert_eq!(daemon.get("present"), Some(&SdkValue::Bool(false)));
+        std::fs::create_dir(&bin).unwrap();
+        let marker = |commit: &str| format!("layerfs-build-identity:{commit}:clean");
+        std::fs::write(bin.join("layerfs-daemon.exe"), marker(THEIRS)).unwrap();
+        std::fs::write(&exe, marker(OURS)).unwrap();
+        let both = get(&home, clean, With::default()).unwrap();
+        let daemon = both.get("daemon").unwrap();
+        assert_eq!(daemon.get_text("path"), exe.to_str());
+        assert_eq!(daemon.get("present"), Some(&SdkValue::Bool(true)));
+        assert_eq!(daemon.get_text("commit"), Some(OURS));
+        assert_eq!(daemon.get("matches"), Some(&SdkValue::Bool(true)));
+    }
+
     let manifest = |head: &str, dirty: bool| {
         std::fs::write(
             bundle.join("bundle.json"),
@@ -125,6 +145,7 @@ fn a_binary_names_its_build_after_the_marker() {
 /// `--with tree` (layerfs-project#227 §3.1): null while the home is not
 /// ready; then the home's lists, each node keyed by its kind and carrying
 /// its `id`, the built-in machines among them.
+#[cfg(unix)]
 #[test]
 fn the_tree_section_is_the_home_s_full_tree() {
     let home = folder("tree");
@@ -155,4 +176,22 @@ fn the_tree_section_is_the_home_s_full_tree() {
     };
     assert_eq!(workers[0].get_text("id"), Some("worker:docker"));
     let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(windows)]
+#[test]
+fn asking_for_a_worker_tree_is_refused_before_creating_a_home() {
+    let missing = std::env::temp_dir().join(format!("tree-missing-{}", std::process::id()));
+    assert!(!missing.exists());
+    let with = With {
+        platforms: false,
+        tree: true,
+    };
+    let error = get(&missing, Build::default(), with).unwrap_err();
+    assert_eq!(error.code, "Unsupported");
+    assert_eq!(
+        error.message,
+        "Windows home inspection cannot query a worker's Sandbox tree"
+    );
+    assert!(!missing.exists());
 }

@@ -26,54 +26,7 @@ use layerfs_protocol::sdk::SdkValue;
 /// table; None when the call or an argument is not in it.
 pub type Argv<'a> = dyn Fn(&Step) -> Option<Vec<String>> + 'a;
 
-/// `--fail-on`: the rollup status that makes the command exit 1.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum FailOn {
-    /// Never (the default).
-    #[default]
-    Never,
-    /// An `error` anywhere.
-    Error,
-    /// A `warning` or worse.
-    Warning,
-    /// A `not_checked`, a `warning` or an `error`.
-    NotChecked,
-}
-
-impl FailOn {
-    /// Every choice, as the flag takes them.
-    pub const ALL: [FailOn; 4] = [
-        FailOn::Never,
-        FailOn::Error,
-        FailOn::Warning,
-        FailOn::NotChecked,
-    ];
-
-    /// Its word.
-    pub fn word(self) -> &'static str {
-        match self {
-            FailOn::Never => "never",
-            FailOn::Error => "error",
-            FailOn::Warning => "warning",
-            FailOn::NotChecked => "not_checked",
-        }
-    }
-
-    /// The choice whose word is `word`.
-    pub fn named(word: &str) -> Option<FailOn> {
-        Self::ALL.into_iter().find(|f| f.word() == word)
-    }
-
-    /// Whether a rollup of `status` makes the command exit 1.
-    pub fn fails(self, status: Status) -> bool {
-        match self {
-            FailOn::Never => false,
-            FailOn::Error => status.rank() >= Status::Error.rank(),
-            FailOn::Warning => status.rank() >= Status::Warning.rank(),
-            FailOn::NotChecked => status.rank() >= Status::NotChecked.rank(),
-        }
-    }
-}
+pub use super::verdict::FailOn;
 
 /// The short form.
 pub fn short(report: &Report, argv: &Argv<'_>) -> SdkValue {

@@ -2,6 +2,11 @@
 
 > **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
 
+On native Windows, the experimental CLI uses the
+[controller calls](../sdk/windows-nfs.md). Its secret text option,
+`--controller-stdin`, has no inline or file form. The detailed mount
+answer contains a private UNC path. Keep that output in the controller.
+
 The `layerfs` command, the Node binding and the MCP server: each turns its own input into one call of the table, makes it once, and shows the answer, refusal and events in its own form.
 
 | | |

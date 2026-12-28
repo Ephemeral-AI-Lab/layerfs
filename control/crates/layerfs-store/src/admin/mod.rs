@@ -4,12 +4,21 @@
 #[cfg(feature = "store-fault")]
 #[doc(hidden)]
 pub mod fault;
+pub(crate) mod formats;
+#[cfg(unix)]
 pub mod host_worker;
+pub mod input;
+#[cfg(unix)]
 pub mod maintenance;
+#[cfg(unix)]
 pub mod open;
 pub mod record;
+#[cfg(unix)]
 pub mod route;
 pub mod stage;
+#[cfg(unix)]
 pub mod status;
+#[cfg(unix)]
 pub mod verify;
+#[cfg(unix)]
 pub mod with_users;

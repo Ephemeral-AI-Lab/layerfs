@@ -4,8 +4,11 @@
 //! machine's worker (`machine`) and a mount's daemon (`place`).
 pub mod daemon;
 #[doc(hidden)]
+#[cfg(unix)]
 pub mod direct;
+#[cfg(unix)]
 pub mod inspect;
 #[doc(hidden)]
 pub mod machine;
+#[cfg(unix)]
 pub mod place;

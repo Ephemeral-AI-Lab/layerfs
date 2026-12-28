@@ -28,7 +28,7 @@ pub struct Build<'a> {
     pub dirty: bool,
 }
 
-/// The text a binary carries to name its build (`layerfs-daemon`):
+/// The text a daemon executable carries to name its build:
 /// the marker, then `<commit>:clean`, `<commit>:dirty` or `unknown`.
 pub const BUILD_MARKER: &[u8] = b"layerfs-build-identity:";
 
@@ -81,6 +81,13 @@ pub(super) fn state(
 /// null unless the home is ready (there are no records of this layout to
 /// read).
 pub fn get(home: &Path, build: Build<'_>, with: With) -> Outcome {
+    #[cfg(windows)]
+    if with.tree {
+        return Err(layerfs_home::reply::outcome::refused(
+            "Unsupported",
+            "Windows home inspection cannot query a worker's Sandbox tree",
+        ));
+    }
     let shown = home.display().to_string();
     let (state, layout, message) = match state(home) {
         Ok((Found::Current, layout)) => (State::Ready, layout, None),
@@ -165,6 +172,7 @@ pub fn get(home: &Path, build: Build<'_>, with: With) -> Outcome {
     if with.platforms {
         value = with_field(value, "platforms", platforms(home)?);
     }
+    #[cfg(unix)]
     if with.tree {
         let tree = match ready {
             true => crate::tree::build::tree(home, &crate::node::kind::Id::home(), true)?,
@@ -177,14 +185,14 @@ pub fn get(home: &Path, build: Build<'_>, with: With) -> Outcome {
 
 /// `--with platforms`: `{ host, items }`, one row per platform this build
 /// knows with what it is missing here ([`layerfs_machine::platforms`]).
-#[cfg(feature = "machine")]
+#[cfg(all(feature = "machine", unix))]
 fn platforms(home: &Path) -> Outcome {
     layerfs_machine::platforms(home)
 }
 
 /// Without the `machine` feature (the guest worker's build) there are no
 /// machine adapters to ask.
-#[cfg(not(feature = "machine"))]
+#[cfg(not(all(feature = "machine", unix)))]
 fn platforms(_home: &Path) -> Outcome {
     Err(layerfs_home::reply::outcome::refused(
         "Unsupported",
@@ -249,7 +257,7 @@ fn bundle_value(build: Build<'_>) -> SdkValue {
 
 /// The daemon the host machine runs, as its Sandbox launch chooses it: the
 /// one of the build this CLI sits in ([`layerfs_machine::host_daemon_place`]:
-/// on macOS `layerfs-daemon` beside the CLI, on Linux its bundle's; or the
+/// beside the CLI on macOS or Windows, in the bundle on Linux, or the
 /// test hook's), with the build it names; read from files only. No record
 /// chooses another: a `daemon` an older home's record still holds is
 /// ignored.
@@ -302,8 +310,9 @@ impl HostDaemon {
     /// `DaemonMissing`'s message.
     pub fn missing(&self) -> String {
         format!(
-            "no host machine daemon at {}; the host machine runs the `layerfs-daemon` of the build this `layerfs` sits in: put it there",
-            self.path.display()
+            "no host machine daemon at {}; the host machine runs the `{}` of the build this `layerfs` sits in: put it there",
+            self.path.display(),
+            layerfs_machine::setup::bundle::DAEMON
         )
     }
 
@@ -375,15 +384,15 @@ pub fn native_start_of(daemon: &HostDaemon, build: Build<'_>, refusal: SdkRefusa
     };
     let message = format!(
         "{}. {said}; the host daemon is the one of the build this `layerfs` sits in, so that \
-         build folder has to hold this build's `layerfs-daemon`",
-        refusal.message
+         build folder has to hold this build's `{}`",
+        refusal.message,
+        layerfs_machine::setup::bundle::DAEMON
     );
     layerfs_home::reply::outcome::with_fix(SdkRefusal { message, ..refusal }, "layerfs home doctor")
 }
 
-/// The host machine's daemon (macOS only; null elsewhere): the one beside
-/// this CLI ([`HostDaemon::of`]).
-#[cfg(target_os = "macos")]
+/// The host machine's daemon on macOS and Windows ([`HostDaemon::of`]).
+#[cfg(any(target_os = "macos", windows))]
 fn daemon_value(build: Build<'_>) -> SdkValue {
     let Some(daemon) = HostDaemon::of() else {
         return SdkValue::Null;
@@ -402,7 +411,7 @@ fn daemon_value(build: Build<'_>) -> SdkValue {
     ])
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn daemon_value(_build: Build<'_>) -> SdkValue {
     SdkValue::Null
 }

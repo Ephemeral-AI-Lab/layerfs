@@ -6,8 +6,11 @@
 //! writer moves it whether it holds the home lock, an entity lock or none.
 //! Reading it takes no lock. Moving it is best effort: a count that cannot
 //! be written changes no outcome.
+#[cfg(unix)]
 use crate::lock::flock;
+#[cfg(unix)]
 use std::fs::OpenOptions;
+#[cfg(unix)]
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -18,8 +21,11 @@ pub fn file(home: &Path) -> PathBuf {
 
 /// The home's generation: 0 until its first record change is counted.
 pub fn read(home: &Path) -> i64 {
-    std::fs::read_to_string(file(home))
-        .ok()
+    #[cfg(unix)]
+    let text = std::fs::read_to_string(file(home));
+    #[cfg(windows)]
+    let text = crate::disk::windows::text(&file(home));
+    text.ok()
         .and_then(|text| text.trim().parse().ok())
         .unwrap_or(0)
 }
@@ -27,6 +33,7 @@ pub fn read(home: &Path) -> i64 {
 /// A record of `home` was written or removed: the generation moves by one.
 /// Nothing is counted in a folder that is not a LayerFS home (a machine's
 /// worker root keeps records too), and the home is never created here.
+#[cfg(unix)]
 pub fn moved(home: &Path) {
     if !home.join("layerfs.json").is_file() {
         return;
@@ -54,6 +61,39 @@ pub fn moved(home: &Path) {
     // shorter one over a longer one
     let _ = file.write_all_at(now.saturating_add(1).to_string().as_bytes(), 0);
     flock::unlock(&file);
+}
+
+/// Make one best-effort increment under a single Windows exclusive open.
+/// A corrupt counter or an I/O error cannot authorize resetting the count.
+#[cfg(windows)]
+pub fn moved(home: &Path) {
+    use crate::disk::windows;
+    use std::io::{Read, Seek, Write};
+    if windows::reader(&home.join("layerfs.json")).is_err() {
+        return;
+    }
+    let Ok(mut held) = windows::exclusive(&file(home), false) else {
+        return;
+    };
+    let mut text = String::new();
+    if (&held.file).take(21).read_to_string(&mut text).is_err() || text.len() > 20 {
+        return;
+    }
+    let current = if text.is_empty() {
+        0
+    } else {
+        let Ok(n) = text.trim().parse::<i64>() else {
+            return;
+        };
+        if n < 0 {
+            return;
+        }
+        n
+    };
+    let next = current.saturating_add(1).to_string();
+    if held.file.rewind().is_ok() && held.file.write_all(next.as_bytes()).is_ok() {
+        let _ = held.file.set_len(next.len() as u64);
+    }
 }
 
 /// Entity record `path` was written ([`super::write_entity`] calls this

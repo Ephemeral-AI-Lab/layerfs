@@ -244,7 +244,8 @@ pub fn begin_stop(
                 format!("Store {store} has a pending host worker close fence"),
             ));
         }
-        return Err(crate::admin::record::settle::busy(
+        return Err(layerfs_home::record::settle::busy(
+            "Store",
             store,
             &held,
             "its process ended and it is not settled yet",

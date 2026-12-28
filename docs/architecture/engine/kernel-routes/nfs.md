@@ -110,6 +110,13 @@ MNT and the original deadline under the record lock. A late wake cannot
 turn a timeout into success. Only a server opened for UNC accepts this
 release.
 
+The Windows [registration regression](../../../../engine/crates/layerfs-nfs/tests/windows_admission.rs)
+holds a connection during worker setup in an isolated test executable.
+It checks that closing refuses before registration resumes and that
+the established peer can still use the export. The fixture pauses a
+thread-name allocation and fails at setup if that allocation changes.
+The release build has no allocation gate.
+
 A successful seal prevents new dispatch. On shutdown, the acceptor closes
 the peer sockets and wakes their workers. The caller joins them and releases
 the kernel. A refused library seal leaves admission open. After an admitted
@@ -139,6 +146,14 @@ yields for the first 200 microseconds. For the remainder of the first
 1 ms. This gives an active reader time to consume a directory reply.
 Thereafter the worker parks for up to 16 ms per wait. Cancellation wakes
 a parked worker. Scheduling can extend the requested intervals.
+
+The opt-in Rust SDK case
+`system_unc_sdk_lists_every_directory_across_restart` creates 311 named
+directories through Windows, spanning several directory replies. It
+requires every expected name and directory type exactly once in both
+the writable view and the reopened read-only view. It also checks the
+original SDK file, the independent protocol read, path-specific UMNT
+replies, explicit close and the committed version in a fresh process.
 
 The Windows tests in [windows_export.rs](../../../../engine/crates/layerfs-nfs/tests/windows_export.rs)
 exercise a real KernelMount, including a caller-owned spill sentinel and
@@ -178,6 +193,8 @@ different fixtures (127.0.99.99 and 127.0.100.100). Each compares handles
 and verifies the published namespace after a daemon restart. A failed
 Windows rename must fail that test even when the original name survives
 Commit. No failed operation is repeated or translated into copy and delete.
+The [Windows controller tests](../../api/sdk/windows-nfs.md#checks-and-limits)
+separately exercise an explicit handle-based rename on a fresh export.
 
 The opt-in `system_unc_idle_requests_after_last_read` observation uses
 127.0.104.104 and the same client and Store prerequisites. The export

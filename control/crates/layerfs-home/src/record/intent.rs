@@ -37,7 +37,7 @@ pub struct Op {
 pub enum Standing {
     /// Its owner is alive: the operation still runs.
     Running,
-    /// Its owner is gone and its outcome was not known.
+    /// Ownership or the outcome of a departed owner is unknown.
     Unresolved,
     /// Its owner is gone after a certain outcome: it holds nothing.
     Stale,
@@ -53,6 +53,18 @@ impl Op {
             ("name", SdkValue::text(name)),
             ("phase", SdkValue::text(phase)),
             ("args", args),
+            #[cfg(windows)]
+            (
+                "owner",
+                disk::with_field(
+                    owner(),
+                    "incarnation",
+                    SdkValue::text(process::incarnation().ok_or_else(|| {
+                        refused("Failed", "cannot establish local operation owner")
+                    })?),
+                ),
+            ),
+            #[cfg(unix)]
             ("owner", owner()),
             ("started", now.clone()),
             ("updated", now),
@@ -168,9 +180,34 @@ impl Op {
         }
     }
 
-    /// Whether its owner is the process it names: by id, kernel start
-    /// time and boot, so a reused id is not its owner.
+    /// Whether its owner is the process it names, using kernel process facts.
+    #[cfg(unix)]
     pub fn owner_alive(&self) -> bool {
+        self.owner_state() == Some(true)
+    }
+
+    /// Only a positively gone owner permits recovery. A Windows record
+    /// from another process cannot establish that condition.
+    pub fn owner_gone(&self) -> bool {
+        self.owner_state() == Some(false)
+    }
+
+    // On Windows a different process cannot be classified as live or dead.
+    fn owner_state(&self) -> Option<bool> {
+        #[cfg(windows)]
+        {
+            let owner = self.fields.get("owner")?;
+            // A null owner and the explicit zero-PID sentinel cannot
+            // designate a user process. A missing field remains unknown.
+            if owner == &SdkValue::Null || owner.get_int("pid") == Some(0) {
+                return Some(false);
+            }
+            if self.pid() != i64::from(std::process::id())
+                || owner.get_text("incarnation")? != process::incarnation()?
+            {
+                return None;
+            }
+        }
         if self.pid() == i64::from(std::process::id())
             && ENDED_IN_PROCESS.get().is_some_and(|ended| {
                 ended
@@ -179,22 +216,29 @@ impl Op {
                     .contains(self.id())
             })
         {
-            return false;
+            return Some(false);
         }
-        (self.fields.get("owner")).is_some_and(process::recorded_alive)
+        #[cfg(unix)]
+        {
+            Some((self.fields.get("owner")).is_some_and(process::recorded_alive))
+        }
+        #[cfg(windows)]
+        {
+            Some(true)
+        }
     }
 
     /// Whether this process owns it.
     pub fn mine(&self) -> bool {
-        self.pid() == i64::from(std::process::id()) && self.owner_alive()
+        self.pid() == i64::from(std::process::id()) && self.owner_state() == Some(true)
     }
 
-    /// What it means for a new operation (see [`Standing`]).
+    /// What this intent means for a new operation. Unknown owners stay unresolved.
     pub fn standing(&self) -> Standing {
-        match (self.owner_alive(), self.uncertain()) {
-            (true, _) => Standing::Running,
-            (false, true) => Standing::Unresolved,
-            (false, false) => Standing::Stale,
+        match (self.owner_state(), self.uncertain()) {
+            (Some(true), _) => Standing::Running,
+            (Some(false), false) => Standing::Stale,
+            _ => Standing::Unresolved,
         }
     }
 
@@ -217,6 +261,10 @@ impl Op {
             "sandbox" => "Sandbox",
             other => other,
         };
+        #[cfg(windows)]
+        if self.owner_state().is_none() {
+            return Err(refused("Unresolved","Windows cannot establish the intent owner's liveness. The record was left in place."));
+        }
         let mut refusal = match self.standing() {
             Standing::Stale => return Ok(()),
             Standing::Running => refused(

@@ -41,7 +41,7 @@ fn word(arg: &Arg, value: &SdkValue) -> Option<SdkValue> {
     Some(match (arg.kind, value) {
         (Kind::Function, _) => return None,
         // an input the CLI left unread for its route: its size is not known
-        (Kind::Content | Kind::Json, _) if layerfs_store::admin::host_worker::write::deferred() => {
+        (Kind::Content | Kind::Json, _) if layerfs_store::admin::input::deferred() => {
             SdkValue::text("<input>")
         }
         (Kind::Content, SdkValue::Text(text)) => bytes(text.len()),

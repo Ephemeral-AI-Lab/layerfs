@@ -421,18 +421,6 @@ fn deploy(deploy: &Deploy) -> SdkValue {
     map(fields)
 }
 
-impl Message {
-    /// A request's `message` field as sent (`None`: not sent).
-    pub fn read(value: Option<&SdkValue>) -> Self {
-        match value {
-            None => Self::Absent,
-            Some(SdkValue::Null) => Self::Null,
-            Some(SdkValue::Text(text)) => Self::Text(text.clone()),
-            Some(_) => Self::NotText,
-        }
-    }
-}
-
 impl Host {
     /// What opens its Store in this process (layerfs-project#109): the
     /// fields [`Host::to_args`] gives them.

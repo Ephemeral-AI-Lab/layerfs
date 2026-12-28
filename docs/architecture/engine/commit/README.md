@@ -274,7 +274,7 @@ including after loss of a later uncommitted edit. An interrupted Commit
 with a lost answer still has an unknown outcome. No Windows system-client
 write-back boundary or same-mount Commit is claimed.
 
-The [test controller](../daemon/control-calls.md#letterless-unc)
+The [Windows UNC controller](../../api/sdk/windows-nfs.md#one-write-and-commit)
 checks delivery and closes the attachment before the explicit Commit.
 This drain preserves the binding. Only a separate clean unmount ends it.
 Two simultaneous exports have separate overlays. Closing one export

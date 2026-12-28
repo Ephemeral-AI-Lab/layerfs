@@ -171,7 +171,7 @@ pub fn call_cli(
     scope: Option<&Scope>,
     name: &str,
     args: SdkValue,
-    input: Option<layerfs_store::admin::host_worker::write::Input>,
+    input: Option<layerfs_store::admin::input::Input>,
     events: &mut dyn FnMut(SdkValue),
 ) -> Outcome {
     call_cli_with_stop(families, scope, name, args, input, events, &Stop::new())
@@ -183,16 +183,17 @@ pub fn call_cli_with_stop(
     scope: Option<&Scope>,
     name: &str,
     args: SdkValue,
-    input: Option<layerfs_store::admin::host_worker::write::Input>,
+    input: Option<layerfs_store::admin::input::Input>,
     events: &mut dyn FnMut(SdkValue),
     stop: &Stop,
 ) -> Outcome {
     let front = FrontEnd::Cli;
-    layerfs_store::admin::host_worker::write::with_input(input, || {
+    layerfs_store::admin::input::with_input(input, || {
         call_from(families, None, scope, name, args, events, front, stop)
     })
 }
 
+#[cfg(unix)]
 /// Whether the CLI defers the input of write `name` to `project`: true only
 /// for a host-machine sqlite Store whose worker endpoint fits (the call's
 /// route is still chosen at its boundary; a deferred input it does not
@@ -204,6 +205,12 @@ pub fn cli_defers(name: &str, project: &str) -> bool {
     )) && matches!(name, "file.write" | "file.apply")
         && home(None)
             .is_ok_and(|home| layerfs_store::admin::host_worker::write::likely(&home, project))
+}
+
+/// A Windows host has no Unix Store worker to consume deferred input.
+#[cfg(windows)]
+pub fn cli_defers(_name: &str, _project: &str) -> bool {
+    false
 }
 
 enum FrontEnd {
@@ -281,7 +288,7 @@ fn call_from(
     // a call refused for a nameless machine names the chain of what is on
     // it, read on the refusal path alone (UI2-8); a build without the
     // machine calls (a worker) has no machines
-    #[cfg(feature = "machine")]
+    #[cfg(all(feature = "machine", unix))]
     let outcome = outcome.map_err(|refusal| match home(home_path) {
         Ok(home) => layerfs_machine::with_users::nameless_chain(
             &home,
@@ -530,6 +537,18 @@ fn scoped(
     // the Workspace and Sandbox the call names, for its log line; the
     // Workspace's id is noted by the route that resolves the handle
     if let Some(workspace) = args.get_text("workspace") {
+        // A pasted UNC share is a bearer credential. Keep malformed handles
+        // out of both the Workspace field and the reconstructed command line.
+        #[cfg(windows)]
+        if !workspace
+            .strip_prefix("host:")
+            .is_some_and(layerfs_home::names::is_workspace_id)
+        {
+            return Err(refused(
+                "InvalidInput",
+                "use the host:<id> returned by the Windows mount",
+            ));
+        }
         layerfs_home::log::calls::note_workspace(workspace);
         if let Some((sandbox, _)) = workspace.split_once(':') {
             layerfs_home::log::calls::note_sandbox(sandbox);
@@ -577,6 +596,9 @@ fn scoped(
     }
     let mut context =
         Context::with_stop(home, log.tag.clone(), asked.clone(), events, stop.clone());
+    #[cfg(windows)]
+    let value = (spec.run)(&mut context, &args)?;
+    #[cfg(unix)]
     let value =
         layerfs_store::admin::open::cache::with_one_shot(log.client == Client::Cli, || {
             layerfs_store::admin::host_worker::read::with_cli(log.host_reads, || {
@@ -596,6 +618,7 @@ fn scoped(
     })
 }
 
+#[cfg(unix)]
 /// What a process calls before it exits: closes every Store it holds open
 /// with no call running (`close_idle`), so a sqlite Store leaves no
 /// write-ahead log behind, and ends its idle Sandbox daemon sessions inside
@@ -613,4 +636,10 @@ pub fn close() -> usize {
         layerfs_home::log::trace::step("sessions");
         closed
     })
+}
+
+/// This build keeps no Store cache or pooled Unix daemon session.
+#[cfg(windows)]
+pub fn close() -> usize {
+    0
 }

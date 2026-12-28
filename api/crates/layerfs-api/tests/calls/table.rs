@@ -666,6 +666,12 @@ fn the_source_is_one_file_per_call_under_its_family() {
             .iter()
             .map(|c| format!("{}.rs", c.call))
             .collect();
+        #[cfg(unix)]
+        if family.name == "workspace" {
+            // This file belongs to the separately checked Windows table.
+            assert!(layerfs_api::find("workspace.rename").is_none());
+            expected.push("rename.rs".to_owned());
+        }
         expected.sort();
         let mut files = Vec::new();
         call_files(&src.join(family.name), &mut files);

@@ -5,7 +5,7 @@
 pub mod bundle;
 #[cfg(all(feature = "machine", unix))]
 pub(crate) mod bundle_install;
-#[cfg(feature = "machine")]
+#[cfg(all(feature = "machine", unix))]
 pub(crate) mod default_image;
 #[cfg(all(feature = "machine", unix))]
 pub(crate) mod facts;

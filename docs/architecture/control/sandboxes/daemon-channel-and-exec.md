@@ -79,6 +79,69 @@ one before it.
 
 No step is retried, rebound or re-attached on the caller's behalf.
 
+### Windows NFS on an authenticated connection
+
+Windows builds expose [WorkspaceApi](../../../../control/crates/layerfs-sandbox/src/route/daemon/workspace/mount.rs)
+on one caller-owned Control. The caller authenticates the connection and checks
+Hello. The Windows path does not start a machine, create a Sandbox or open the
+Unix connection pool. A logical bind supplies a Workspace token.
+[windows_nfs](../../../../control/crates/layerfs-sandbox/src/route/daemon/workspace/windows.rs)
+requests a direct export or an export with loopback discovery. The private
+endpoint is delivered to the controller. Status stays Attaching without a Ready
+receipt. Neither endpoint delivery nor the first MOUNT reply establishes a
+Windows drive mapping.
+
+The [UNC offer](../../engine/daemon/control-calls.md#letterless-unc)
+has a distinct mode and no letter. The caller constructs its private root
+from the authenticated offer, ensures the Windows writes are flushed and
+closed, verifies the server view and sends ClosedUnc exactly once. This
+mode cannot claim drive ownership or be substituted for a direct connection.
+An optional ObserveUnc sample carries a reply count and no endpoint. The
+channel rejects a different token, mount or reply kind. Probes can affect
+the count, so the caller remains responsible for checking its writers.
+The Rust controller API does not install or start the Windows NFS client.
+
+The [Windows CLI](../../api/sdk/windows-nfs.md) supplies its
+[authority](../../../../control/crates/layerfs-workspace/src/route/windows/authority.rs)
+over a private input pipe. Each [call](../../../../control/crates/layerfs-workspace/src/route/windows.rs)
+connects once to the selected local daemon, authenticates and verifies the
+expected instance and ControlReady phase. The startup timeout ends after
+Hello. A missing endpoint or a changed instance gives Unavailable.
+There is no connection retry, command replay or local registration of keys.
+
+Rename requires ForRename on the exact writable UNC attachment. The channel
+matches the token, mount, mode and endpoint. The [controller](../../../../control/crates/layerfs-sandbox/src/route/daemon/workspace/windows.rs)
+opens the named source and sends ObserveUnc before the one OS operation.
+It cannot target a drive, different host, absolute destination or
+replacement name. A disconnected client keeps an uncertain result.
+
+[WindowsNfsDrive](../../../../control/crates/layerfs-sandbox/src/route/daemon/workspace/windows_drive.rs)
+adds the controller’s local checks for a discovery offer. The caller owns the
+ordinary-user and reserved-volume preflight, the slot lock and the actual
+system operations. Keep the export name off command lines and out of logs.
+The controller checks vacancy before the single mount attempt and compares
+the current MRxNfs device, letter, loopback address and complete share after
+success. It saves the full target including the logon marker. A path check
+observes one instant and cannot lock the Windows namespace.
+
+A detach consumes that receipt. It requires the unchanged device before the
+ordinary unmount, a successful result and a vacant slot afterward. Only then
+can the controller send the returned Detached request once. Failed or
+uncertain attempts leave custody with the caller. Dropping a receipt
+never calls the operating system. This helper supplies no system mount
+implementation or kernel Ready receipt.
+
+The [reply check](../../../../control/crates/layerfs-sandbox/src/route/daemon/channel/windows.rs)
+correlates the token, requested access and optional drive letter for an offer,
+or the token and mount number for a close. A retained reply must name that
+binding. Lost or mismatched replies retire the channel without resending.
+A direct client closes before Finish. For discovery, the caller must verify
+the exact mapping, ordinary unmount and vacant slot before Detached. Commit
+requires the export to have finished. Terminal unmount and physical cleanup
+remain separate observations. Windows preserves the overlay and reports the
+cleanup failure. The public machine CLI and the language bindings do not
+acquire a native drive through this interface.
+
 ## `exec/`: commands and cancel
 
 ```text
