@@ -51,7 +51,8 @@ tool, and for a Rust change the Linux mount proof (write
 over the warm build of `main`
 ([Rust example](../../develop-in-layerfs/examples/rust-layerfs.md#a-task)):
 the clippy line on the whole workspace, never narrowed, then
-`python3 tools/run_tests.py default`, once, without and with `--mount`: every
+`python3 tools/run_tests.py default`, once, without and with `--mount` (with Docker,
+`python3 tools/test_container.py default` does both and sets up what they need): every
 test but the load tests
 ([three tiers](https://github.com/Ephemeral-AI-Lab/layerfs/blob/main/docs/develop/test-speed.md#1-three-tiers)).
 While you work, `run_tests.py quick` after each edit is enough. Say in the pull

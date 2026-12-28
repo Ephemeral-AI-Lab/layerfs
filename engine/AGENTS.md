@@ -294,6 +294,8 @@ cargo +1.85.1 test --locked --workspace --tests --no-run
 # as root in a Linux container of its own:
 python3 tools/run_tests.py default
 python3 tools/run_tests.py default --mount
+# with Docker, this runs both and sets up the container and the PostgreSQL:
+python3 tools/test_container.py default
 cargo +1.85.1 clippy --locked --workspace --all-targets -- -D warnings
 cargo +1.85.1 fmt --all -- --check
 python3 -B tools/check_product_boundary.py
