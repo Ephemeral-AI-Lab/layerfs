@@ -1,3 +1,4 @@
+mod cancel_stop;
 mod chain;
 mod fused_commit_upgraded;
 mod guards;
