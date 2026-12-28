@@ -286,8 +286,8 @@ def main():
         print(f"  off by default: {off}, load tests or tests run by hand")
     if args.tier == "quick":
         print("  not run: the parts that use what you changed; `default` runs them before the merge")
-    # quick may change nothing that mounts; any other run without a test is no pass
-    empty = not runner.passed and (keys or not args.mount)
+    # what quick runs may mount nothing; any other run without a test is no pass
+    empty = not runner.passed and (keys or not (args.tier == "quick" and args.mount))
     return int(bool(runner.failed or tools or empty))
 
 

@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+pub use super::connection::INGRESS;
 pub(super) use super::write_queue::Held;
 
 /// Whether this worker was built with its test fault switches.

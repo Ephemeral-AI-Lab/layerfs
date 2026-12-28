@@ -15,7 +15,7 @@ apply, and the covering checks still run once at final identity.
 | --- | --- | --- | --- |
 | **quick** | the tests of the parts you changed, each under 0.5 s, and about 30 basic checks of the whole product | after each edit | yes |
 | **default** | every test but the load tests, mounts too | once, on the final version | yes |
-| **load** | tests that need heavy load or a fast machine: many callers at once, limits on time and memory | before a release, or when asked | no |
+| **load** | tests that need heavy load or a fast machine: many callers at once, limits on time and memory; and long measurements that check nothing | before a release, or when asked | no |
 
 One command builds and runs a tier, and says at the end what it did not run:
 
