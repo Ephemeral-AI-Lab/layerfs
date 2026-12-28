@@ -272,10 +272,10 @@ impl Small {
         let made = if cfg!(target_os = "macos") {
             let dmg = format!("{i}.dmg");
             run(&[
-                "hdiutil", "create", "-size", "96m", "-fs", "APFS", "-volname", "lfs7n", &dmg,
+                "hdiutil", "create", "-size", "256m", "-fs", "APFS", "-volname", "lfs7n", &dmg,
             ]) && run(&["hdiutil", "attach", "-nobrowse", "-mountpoint", m, &dmg])
         } else {
-            run(&["truncate", "-s", "96M", i])
+            run(&["truncate", "-s", "256M", i])
                 && run(&["mkfs.ext4", "-q", i])
                 && run(&["mount", "-o", "loop", i, m])
         };
@@ -292,7 +292,11 @@ impl Drop for Small {
                 .args(["detach", m, "-force"])
                 .output()
         } else {
-            std::process::Command::new("umount").arg(m).output()
+            // Lazy: a worker that still ends keeps the volume busy, and a
+            // volume left mounted takes a loop device from the next run.
+            std::process::Command::new("umount")
+                .args(["-l", m])
+                .output()
         };
         let _ = std::fs::remove_dir(&self.mount);
         let _ = std::fs::remove_file(&self.image);
@@ -314,6 +318,10 @@ fn a_write_past_the_free_space_is_a_definite_capacity_refusal() {
         b"w\n",
     );
     let before = commits(path, "shop/api", "work");
+    // room that comes back after the refusal: a Store refuses every write
+    // that would leave less than 64 MiB free
+    let filler = small.mount.join("filler");
+    std::fs::write(&filler, vec![1; 160 << 20]).unwrap();
     // patterned, so neither compression nor deduplication makes it fit; a
     // file off the small volume, so it streams to the worker unspooled
     let input = small.mount.with_extension("input");
@@ -339,6 +347,7 @@ fn a_write_past_the_free_space_is_a_definite_capacity_refusal() {
     assert!(!found);
     assert_eq!(home.ping().get_text("state"), Some("ready"));
     assert!(retained(path).is_empty());
+    std::fs::remove_file(&filler).unwrap();
     ok(
         path,
         &["file", "write", "shop/api", "work", "/after"],

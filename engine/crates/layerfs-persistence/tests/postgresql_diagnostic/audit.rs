@@ -269,12 +269,11 @@ fn lock_wait_cancellation_releases_backend_work_and_snapshot() {
     };
     let writer =
         PostgresHandles::create(&selection, StoragePolicy::frozen_default(), &authority).unwrap();
-    let deadline = Instant::now() + Duration::from_millis(250);
     let reader = PostgresHandles::open_diagnostic(
         &selection,
         &authority.binding_key,
         authority.cursor_key,
-        Some(deadline),
+        None,
         &mut fixture_resolver,
     )
     .unwrap();
@@ -284,7 +283,9 @@ fn lock_wait_cancellation_releases_backend_work_and_snapshot() {
     ))
     .unwrap();
     let mut observations = Vec::new();
+    // Only the wait for the lock runs against the deadline, not the setup.
     let started = Instant::now();
+    let deadline = started + Duration::from_millis(250);
     assert!(reader
         .diagnose(
             Options {
