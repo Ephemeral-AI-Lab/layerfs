@@ -11,4 +11,6 @@ pub(crate) mod batch;
 pub(crate) mod close;
 pub(crate) mod explain;
 pub(crate) mod metrics;
+#[cfg(windows)]
+mod windows;
 pub(crate) mod workspace;

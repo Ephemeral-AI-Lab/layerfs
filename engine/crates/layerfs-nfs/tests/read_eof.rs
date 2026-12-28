@@ -1,4 +1,7 @@
 //! A late attribute observation must not determine the end of an NFS READ.
+// The Store fixture uses the Unix daemon and its mount helpers.
+#![cfg(unix)]
+
 #[allow(dead_code)]
 #[path = "support/client.rs"]
 mod client;

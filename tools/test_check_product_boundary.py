@@ -517,6 +517,21 @@ class ProductBoundaryTests(unittest.TestCase):
             )
         )
 
+    def test_windows_service_depends_only_on_the_daemon_and_forbids_unsafe(self):
+        package = '[package]\nname="layerfs-service"\n'
+        windows = package + "[target.'cfg(windows)'.dependencies]\n"
+        self.assertFalse(dependency_violations(windows + 'layerfs-daemon={path="../layerfs-daemon"}'))
+        for name in ("layerfs-machine", "layerfs-nfs", "layerfs-overlay", "layerfs-store-service"):
+            self.assertTrue(dependency_violations(windows + f'{name}={{path="../{name}"}}'))
+        daemon = '[package]\nname="layerfs-daemon"\n[dependencies]\n'
+        self.assertTrue(dependency_violations(daemon + 'layerfs-service={path="../layerfs-service"}'))
+        entry = Path("engine/crates/layerfs-service/src/main.rs")
+        safe = "#![forbid(unsafe_code)]\n"
+        self.assertFalse(unsafe_violations(entry, safe + "fn main() {}"))
+        self.assertTrue(unsafe_violations(entry, "fn main() {}"))
+        self.assertTrue(unsafe_violations(entry, safe + "fn main() { unsafe { f(); } }"))
+        self.assertTrue(unsafe_violations(entry.with_name("lib.rs"), "pub fn run() {}"))
+
     def test_control_layer_edges(self):
         # core < engine < control < api (#535, #101 D-6): an engine crate
         # reaching a control crate is an upward edge, production or dev.
@@ -859,7 +874,7 @@ class ProductBoundaryTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("")
             self.assertEqual(
-                [str(p.relative_to(core / "crates" / "store")) for p in production_files(core.parent)],
+                [p.relative_to(core / "crates" / "store").as_posix() for p in production_files(core.parent)],
                 ["sql/schema.sql", "src/lib.rs", "src/sql/query.sql"],
             )
 
@@ -873,7 +888,7 @@ class ProductBoundaryTests(unittest.TestCase):
                 path.write_text("")
             (package / "Cargo.toml").write_text('[package]\nname="layerfs-api"\n')
             self.assertEqual(
-                [str(p.relative_to(package)) for p in production_files(root)],
+                [p.relative_to(package).as_posix() for p in production_files(root)],
                 ["src/fs/read.rs", "src/lib.rs"],
             )
 
@@ -910,12 +925,12 @@ class ProductBoundaryTests(unittest.TestCase):
             (root / "api/crates/layerfs-node/Cargo.toml").write_text('[package]\nname="layerfs-node"\n')
             for package in ("node", "mcp"):
                 (root / "api" / package / "package.json").write_text('{"name":"x"}\n')
-            everything = [str(p.relative_to(root)) for p in production_files(core.parent)]
+            everything = [p.relative_to(root).as_posix() for p in production_files(core.parent)]
             self.assertIn("api/crates/layerfs-node/src/lib.rs", everything)
             self.assertIn("api/node/src/index.js", everything)
             self.assertIn("api/mcp/src/server.js", everything)
             self.assertEqual(
-                [str(p.relative_to(root)) for p in production_files(core.parent, include_sdk=False)],
+                [p.relative_to(root).as_posix() for p in production_files(core.parent, include_sdk=False)],
                 ["core/crates/store/src/lib.rs"],
             )
 
@@ -943,7 +958,7 @@ class ProductBoundaryTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("")
             self.assertEqual(
-                [str(p.relative_to(root)) for p in production_files(root)],
+                [p.relative_to(root).as_posix() for p in production_files(root)],
                 [
                     "api/mcp/src/server.js",
                     "api/node/src/deep/values.js",
@@ -969,7 +984,7 @@ class ProductBoundaryTests(unittest.TestCase):
             for path in production_files(root):
                 reasons = violations(path, path.read_text())
                 if reasons:
-                    reported[str(path.relative_to(root))] = [line for line, _ in reasons]
+                    reported[path.relative_to(root).as_posix()] = [line for line, _ in reasons]
             self.assertEqual(reported, {"api/mcp/src/server.js": [1000], "api/node/src/index.js": [1000]})
 
 
@@ -1227,7 +1242,7 @@ class BareThreadStart(unittest.TestCase):
             for path in production_files(root):
                 lines = [line for line, _ in violations(path, path.read_text())]
                 if lines:
-                    scanned[str(path.relative_to(root))] = lines
+                    scanned[path.relative_to(root).as_posix()] = lines
             self.assertEqual(
                 scanned, {"core/crates/store/src/inner/spawn.rs": [1], "core/crates/store/src/lib.rs": [1]}
             )

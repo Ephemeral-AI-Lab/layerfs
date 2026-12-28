@@ -51,3 +51,18 @@ pub fn public_key(private: &[u8; 32]) -> ChannelResult<[u8; 32]> {
         .try_into()
         .map_err(|_| ChannelError::Invalid("public key width"))
 }
+
+/// Request 128 fresh bits from the pinned resolver's OS random source for
+/// one Windows Commit attempt or one private NFS export. No key is generated.
+#[cfg(windows)]
+pub fn fresh_nonce() -> std::io::Result<[u8; 16]> {
+    use snow::resolvers::CryptoResolver;
+    let mut source = snow::resolvers::DefaultResolver
+        .resolve_rng()
+        .ok_or_else(|| std::io::Error::other("OS random source unavailable"))?;
+    let mut bytes = [0; 16];
+    source
+        .try_fill_bytes(&mut bytes)
+        .map_err(std::io::Error::other)?;
+    Ok(bytes)
+}

@@ -139,7 +139,7 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
             token,
             writeback: false,
             name: Some("feature-login".into()),
-            target: Some("/home/agent/work tree".into()),
+            target: Some(super::host_path("/home/agent/work tree")),
             allow_other: false,
         },
         // host mode `--allow-other` (#1207), with and without a target
@@ -154,7 +154,7 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
             token,
             writeback: true,
             name: Some("feature-login".into()),
-            target: Some("/home/agent/work tree".into()),
+            target: Some(super::host_path("/home/agent/work tree")),
             allow_other: true,
         },
         Request::Drain(token),
@@ -265,7 +265,12 @@ fn commands_are_bounded_exact_and_reject_every_truncated_prefix() {
         };
         assert!(call.encode().is_err(), "{target:?}");
     }
-    assert_eq!(checked_mount_target("/a/b"), Ok("/a/b"));
+    let valid = super::host_path("/a/b");
+    assert_eq!(checked_mount_target(&valid), Ok(valid.as_str()));
+    #[cfg(windows)]
+    for path in ["C:/", "C:/a/../b", "C:/a/./b", "C:/a\0b"] {
+        assert!(checked_mount_target(path).is_err(), "{path:?}");
+    }
 }
 /// Without a target the attach record keeps the bytes it had before the
 /// field existed; with one it is a separate kind.
@@ -291,7 +296,8 @@ fn an_attach_without_a_target_keeps_its_original_record() {
     };
     let plain = |target: Option<String>| attach(target, false);
     let without = plain(None);
-    let with = plain(Some("/mnt/work".into()));
+    let path = super::host_path("/mnt/work");
+    let with = plain(Some(path.clone()));
     let kind = 5 + 8;
     assert_eq!(without[kind], 22);
     assert_eq!(with[kind], 23);
@@ -300,13 +306,13 @@ fn an_attach_without_a_target_keeps_its_original_record() {
     // `allow_other` (#1207) is its own pair of kinds and changes no other
     // byte, so a mount without it sends what it always sent
     let shared = attach(None, true);
-    let shared_at = attach(Some("/mnt/work".into()), true);
+    let shared_at = attach(Some(path.clone()), true);
     assert_eq!(shared[kind], 24);
     assert_eq!(shared_at[kind], 25);
     assert_eq!(shared[..kind], without[..kind]);
     assert_eq!(shared[kind + 1..], without[kind + 1..]);
     assert_eq!(shared_at[kind + 1..], with[kind + 1..]);
-    for (bytes, target) in [(&shared, None), (&shared_at, Some("/mnt/work"))] {
+    for (bytes, target) in [(&shared, None), (&shared_at, Some(path.as_str()))] {
         match Call::decode(bytes).unwrap().request {
             Request::AttachWith {
                 allow_other,

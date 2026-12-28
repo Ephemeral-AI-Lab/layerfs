@@ -18,10 +18,14 @@
 #![forbid(unsafe_code)]
 
 pub mod apple_double;
+#[cfg(windows)]
+mod discovery;
 pub mod kernel;
 pub(crate) mod procedures;
 pub mod protocol;
 mod server;
+#[cfg(windows)]
+mod windows_stream;
 
 pub use kernel::Released;
 pub use procedures::program::TRANSFER_WINDOW;

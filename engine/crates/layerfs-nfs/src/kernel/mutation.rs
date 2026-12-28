@@ -613,7 +613,10 @@ impl Kernel {
             Kept::Workspace => PathName::from_bytes(new_name).map_err(|_| Status::Inval)?,
             _ => self.checked(new_name, true)?,
         };
-        if names::silly(new_name) {
+        // Windows exports have no Unix client temporary-name convention.
+        // Even names matching that pattern go through the atomic rename
+        // below, including UNC's no-replace check for a sibling.
+        if !cfg!(windows) && names::silly(new_name) {
             // The client renamed a file it still has open: only a regular
             // file keeps such a name, so this case reads the entry once.
             let source = self.existing(from, name)?.ok_or(Status::NoEnt)?;
@@ -656,7 +659,15 @@ impl Kernel {
             Expect::Nothing,
             tickets,
             |_| {
-                rename::rename(from, source_name, to, destination_name, 0).map(MutationInput::Named)
+                let no_replace = from == to && self.sibling_no_replace();
+                rename::rename(
+                    from,
+                    source_name,
+                    to,
+                    destination_name,
+                    u32::from(no_replace),
+                )
+                .map(MutationInput::Named)
             },
         )?;
         self.finish_unlink(to, new_name, retire, published.detached.clone());

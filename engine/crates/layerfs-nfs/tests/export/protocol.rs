@@ -1,10 +1,11 @@
 //! XDR, RPC record marking, call headers and file handles through the public
 //! API, and the export's transfer window: 256 KiB per call, one engine write
 //! window and two bounded read windows.
-use crate::client;
-use crate::rig;
-use crate::spy;
-use client::{Client, OK};
+#[cfg(unix)]
+use crate::{
+    client::{Client, OK},
+    rig, spy,
+};
 use layerfs_nfs::{
     protocol::{
         handle::{HandleError, SqliteHandles, HANDLE_BYTES},
@@ -13,19 +14,24 @@ use layerfs_nfs::{
     },
     TRANSFER_WINDOW,
 };
+use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::{
     fs,
-    io::{self, Read, Write},
     net::TcpListener,
     path::{Path, PathBuf},
     sync::{atomic::Ordering, Arc},
     time::Duration,
 };
 
+#[cfg(unix)]
 const UID: u32 = 501;
+#[cfg(unix)]
 const GID: u32 = 20;
 /// The export's one transfer window, as bytes: one WRITE call, one job.
+#[cfg(unix)]
 const WINDOW: usize = TRANSFER_WINDOW as usize;
+#[cfg(unix)]
 const FILE_SYNC: u32 = 2;
 // One transfer is a whole number of engine read windows and fits one RPC
 // record, and the claims of one write window still cover its smallest chunks.
@@ -495,9 +501,12 @@ fn handles_are_stable_per_mount_and_stale_after_it() {
         Err(HandleError::Stale)
     );
 }
+// The two transfer tests below use the Unix Store and daemon fixture.
+#[cfg(unix)]
 fn temp(label: &str) -> PathBuf {
     std::env::temp_dir().join(format!("layerfs-nfs-p{}-{label}", std::process::id()))
 }
+#[cfg(unix)]
 fn source(root: &Path) {
     fs::create_dir_all(root.join("src")).unwrap();
     fs::write(root.join("README.md"), b"# fixture\n").unwrap();
@@ -509,6 +518,7 @@ fn pattern(seed: u32, length: usize) -> Vec<u8> {
         .collect()
 }
 /// One `fattr3`, skipped field by field.
+#[cfg(unix)]
 fn attr(reader: &mut Reader<'_>) {
     for _ in 0..5 {
         reader.u32().unwrap();
@@ -529,6 +539,7 @@ fn attr(reader: &mut Reader<'_>) {
 /// The FSINFO answer for `handle`: (rtmax, rtpref, wtmax, wtpref, dtpref,
 /// properties); `rtmult`, `wtmult`, `maxfilesize` and `time_delta` are checked
 /// here.
+#[cfg(unix)]
 fn fsinfo(c: &mut Client, handle: &[u8]) -> (u32, u32, u32, u32, u32, u32) {
     let mut arguments = Writer::new();
     arguments.opaque(handle);
@@ -560,6 +571,7 @@ fn fsinfo(c: &mut Client, handle: &[u8]) -> (u32, u32, u32, u32, u32, u32) {
     (read.0, read.1, write.0, write.1, preference, properties)
 }
 
+#[cfg(unix)]
 #[test]
 fn fsinfo_declares_the_transfer_window_over_bounded_engine_windows() {
     assert_eq!(TRANSFER_WINDOW, 256 * 1024);
@@ -588,6 +600,7 @@ fn fsinfo_declares_the_transfer_window_over_bounded_engine_windows() {
     fs::remove_dir_all(base).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn a_whole_transfer_window_write_and_read_travel_in_one_call() {
     let base = temp("transfer");

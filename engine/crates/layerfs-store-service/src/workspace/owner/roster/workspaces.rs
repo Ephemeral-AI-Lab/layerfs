@@ -67,11 +67,19 @@ pub(crate) fn start(path: &Path, profile: ProfileConfig, config: OwnerConfig) ->
         reported = true;
         let db = created.result.map_err(OwnerError::Overlay)?;
         let actual = db.profile().clone();
+        #[cfg(not(windows))]
         let allocation = db.allocation().map_err(OwnerError::Overlay)?;
+        #[cfg(not(windows))]
+        let template_bytes = allocation.logical_bytes;
+        #[cfg(windows)]
+        let template_bytes = db.logical_bytes().map_err(OwnerError::Overlay)?;
         let receipt = Arc::get_mut(&mut startup).expect("unshared startup receipt");
         receipt.sql = db.diagnostics();
         receipt.allocation = db.allocation_work();
-        receipt.allocation_state = Some(Ok(allocation));
+        #[cfg(not(windows))]
+        {
+            receipt.allocation_state = Some(Ok(allocation));
+        }
         let template_file = db.close_database_file().map_err(OwnerError::Overlay)?;
         let template_origin = template_file.allocation_work();
         let reclaimer = Reclaimer::start().map_err(OwnerError::Io)?;
@@ -80,7 +88,7 @@ pub(crate) fn start(path: &Path, profile: ProfileConfig, config: OwnerConfig) ->
             template: path.to_owned(),
             profile,
             config,
-            template_bytes: allocation.logical_bytes,
+            template_bytes,
             template_file: Mutex::new(template_file),
             template_origin,
             state: Mutex::new(State {
@@ -111,6 +119,7 @@ pub(crate) fn start(path: &Path, profile: ProfileConfig, config: OwnerConfig) ->
 
 /// Deletes the file of an open that failed with `cause`: nothing uses it.
 /// False when a file stays: `path` was taken before, or the deletion failed.
+#[cfg(not(windows))]
 fn remove_unopened(path: &Path, cause: &OwnerError) -> bool {
     use std::io::ErrorKind;
     let taken = matches!(cause, OwnerError::Overlay(OverlayError::Io(error))
@@ -122,6 +131,13 @@ fn remove_unopened(path: &Path, cause: &OwnerError) -> bool {
                 _ => Err(error),
             })
             .is_ok()
+}
+
+// On Windows even a path rejected before create can name a pre-existing
+// stream. Without a verified handle an error cannot confer deletion rights.
+#[cfg(windows)]
+fn remove_unopened(_path: &Path, _cause: &OwnerError) -> bool {
+    false
 }
 
 impl Workspaces {
@@ -181,13 +197,18 @@ impl Workspaces {
                 "zero incarnation",
             )));
         }
-        let physical = self
-            .template_file
-            .lock()
-            .map_err(|_| OwnerError::Stopped)?
-            .allocation()
-            .map_err(OwnerError::Overlay)?;
-        if physical.logical_bytes != self.template_bytes {
+        let bytes = {
+            let file = self.template_file.lock().map_err(|_| OwnerError::Stopped)?;
+            #[cfg(windows)]
+            let bytes = file.logical_bytes().map_err(OwnerError::Overlay)?;
+            #[cfg(not(windows))]
+            let bytes = file
+                .allocation()
+                .map_err(OwnerError::Overlay)?
+                .logical_bytes;
+            bytes
+        };
+        if bytes != self.template_bytes {
             return Err(OwnerError::Overlay(layerfs_overlay::OverlayError::Invalid(
                 "template size",
             )));

@@ -284,16 +284,15 @@ impl RequestServices for FilesystemPort {
         if let Err(fenced) = self.fenced(true) {
             return ready(Err(fenced));
         }
-        // The bytes of an examined write, for the chunk it may have carried.
-        // An appending write was not examined.
+        // Keep the pass's own receipt. A slot may already describe a
+        // different request by the time the owner returns, even at the
+        // same offset and length.
         let written = match &request.input {
             KernelInput::Write {
-                position: Position::At(offset),
+                position: Position::At(_),
                 data,
                 cached: false,
-            } if data.len() >= RECOGNIZE_BYTES => {
-                Some((request.serial, (*offset, offset + data.len() as u64)))
-            }
+            } => Some(data.receipt()),
             _ => None,
         };
         let visit = self
@@ -310,11 +309,9 @@ impl RequestServices for FilesystemPort {
             },
             true,
         );
-        if let (Some((serial, range)), Ok(reply)) = (written, &reply) {
+        if let (Some(receipt), Ok(reply)) = (written, &reply) {
             if let Ok(JobOutcome::Applied { publication, .. }) = &reply.get().result {
-                let route = self.0.workspace().route();
-                let slots = self.0.recognizer();
-                slots.published(route, serial, range, publication.revision());
+                receipt.published(publication.revision());
             }
         }
         ready(reply)
@@ -352,11 +349,18 @@ impl RequestServices for FilesystemPort {
                     }
                 };
             }
+            let data = match outcome {
+                Recognition::Decided(claims) => {
+                    let data = data.with_receipt(run.receipt());
+                    match claims {
+                        Some(claims) => data.claimed(claims),
+                        None => data,
+                    }
+                }
+                Recognition::NeedsBase => data,
+            };
             slots.put(route, serial, run, &work);
-            Ok(match outcome {
-                Recognition::Decided(Some(claims)) => data.claimed(claims),
-                _ => data,
-            })
+            Ok(data)
         })
     }
     fn forget(

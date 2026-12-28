@@ -16,14 +16,20 @@
 //! (`COMMITTED …`) and serves an independent view of the committed Branch
 //! read-only on `<view-port>` (`VIEW …`); `<work-dir>.unmount` runs a
 //! control Unmount without discard (`UNMOUNT …`), and on success stops.
+#[cfg(unix)]
 #[allow(dead_code)]
 #[path = "../tests/support/rig.rs"]
 mod rig;
+#[cfg(unix)]
 use layerfs_daemon::workspace::{ExportServing, ExportServingConfig, Helper, Mounter};
+#[cfg(unix)]
 use layerfs_history::WorkspaceId;
+#[cfg(unix)]
 use layerfs_protocol::daemon::{CommitControl, Reply, Request, UnmountControl};
+#[cfg(unix)]
 use std::{net::TcpListener, path::PathBuf, sync::Arc, time::Duration};
 
+#[cfg(unix)]
 fn main() {
     let arguments: Vec<String> = std::env::args().collect();
     if arguments.len() != 7 {
@@ -172,4 +178,10 @@ fn main() {
     drop(service);
     let (_, outstanding) = rig.stop(released);
     println!("STOPPED outstanding_readers={outstanding}");
+}
+
+#[cfg(not(unix))]
+fn main() -> std::process::ExitCode {
+    eprintln!("This example needs the Unix Store and mount helpers.");
+    std::process::ExitCode::FAILURE
 }

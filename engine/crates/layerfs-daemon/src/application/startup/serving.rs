@@ -62,7 +62,9 @@ fn write_back() -> Option<Helper> {
 /// NFS serving for the native route, from the protected setup and the
 /// declared helper overrides. Nothing is mounted until an explicit Attach.
 pub(super) fn assemble_export(setup: &DaemonSetup) -> std::io::Result<Option<Arc<ExportServing>>> {
-    if !nfs_route(setup) {
+    // The Windows control route owns a direct endpoint per binding.
+    // Never start the Unix helpers, acquire a mount home or reclaim it.
+    if cfg!(windows) || !nfs_route(setup) {
         return Ok(None);
     }
     let mounts = Path::new(&setup.mounts);
@@ -138,6 +140,9 @@ pub fn service(
     store.set_serial_low_water(serial_low_water);
     if let Some(folder) = std::path::Path::new(overlay).parent() {
         let scratch = layerfs_persistence::MergeScratch::local(folder.to_path_buf());
+        // Windows starts in a fresh folder. Files retained by any
+        // previous process must stay in their owner's custody.
+        #[cfg(not(windows))]
         scratch.sweep();
         store.set_merge_scratch(scratch);
     }

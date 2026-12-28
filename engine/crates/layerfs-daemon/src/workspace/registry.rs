@@ -19,6 +19,9 @@ use std::{
 };
 pub(crate) struct Binding {
     pub kernel: Kernel,
+    /// A Windows direct attachment stays under the binding's admission.
+    #[cfg(windows)]
+    pub pending_nfs: Option<Box<super::nfs::windows::Direct>>,
     pub workspace: Arc<BoundWorkspace>,
     pub snapshot: BranchSnapshot,
     pub activity: Activity,
@@ -76,6 +79,9 @@ pub struct Service {
     pub(super) entries: Mutex<BTreeMap<WorkspaceId, Entry>>,
     /// Absent for a control-only Service: Attach is then refused before effects.
     pub(super) kernel: Option<Arc<KernelServing>>,
+    /// Set only by the native foreground launcher, never by a network caller.
+    #[cfg(windows)]
+    pub(crate) windows_identity: Option<(u32, u32)>,
     /// NFS serving (native route); when present, Attach serves NFS.
     pub(super) export: Option<Arc<super::nfs::export::ExportServing>>,
     /// What the last stopped export gave back, for diagnostics.
@@ -137,6 +143,8 @@ impl Service {
             capacity: owner.configuration().namespaces,
             entries: Mutex::new(BTreeMap::new()),
             kernel: None,
+            #[cfg(windows)]
+            windows_identity: None,
             export: None,
             released: Mutex::new(None),
             changes: Changes::default(),

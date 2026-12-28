@@ -12,11 +12,14 @@
 //! every engine reference, revokes the engine mounts and removes
 //! `<work-dir>`. Mount on Linux with, for example:
 //! `mount -t nfs -o vers=3,proto=tcp,port=P,mountport=P,mountproto=tcp,nolock HOST:/ DIR`.
+#[cfg(unix)]
 #[allow(dead_code)]
 #[path = "../tests/support/rig.rs"]
 mod rig;
+#[cfg(unix)]
 use std::{net::TcpListener, path::PathBuf, time::Duration};
 
+#[cfg(unix)]
 fn main() {
     let mut arguments: Vec<String> = std::env::args().collect();
     let writable = arguments.last().is_some_and(|last| last == "write");
@@ -100,4 +103,10 @@ fn main() {
     let (_, outstanding) = rig.stop(released);
     println!("STOPPED outstanding_readers={outstanding}");
     drop(std::fs::remove_file(stop));
+}
+
+#[cfg(not(unix))]
+fn main() -> std::process::ExitCode {
+    eprintln!("This example needs the Unix Store and mount helpers.");
+    std::process::ExitCode::FAILURE
 }

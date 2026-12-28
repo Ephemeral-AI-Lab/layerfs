@@ -16,6 +16,7 @@ const LOG_EVERY: Duration = Duration::from_secs(10);
 /// peer gave up before it was accepted. `None` for every other failure
 /// (`EBADF`, `EINVAL`, `ENOTSOCK`: the listener is not one), which ends the
 /// accept loop and the daemon.
+#[cfg(unix)]
 pub(super) fn passing(error: &io::Error) -> Option<&'static str> {
     use nix::libc::{ECONNABORTED, EINTR, EMFILE, ENFILE, ENOBUFS, ENOMEM};
     match error.raw_os_error()? {
@@ -25,6 +26,25 @@ pub(super) fn passing(error: &io::Error) -> Option<&'static str> {
         ENOMEM => Some("ENOMEM"),
         ECONNABORTED => Some("ECONNABORTED"),
         EINTR => Some("EINTR"),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn passing(error: &io::Error) -> Option<&'static str> {
+    // Winsock accept can exhaust per-process descriptors or system
+    // buffers without invalidating this listener. No call was admitted.
+    match error.raw_os_error() {
+        Some(10024) => return Some("WSAEMFILE"),
+        Some(10055) => return Some("WSAENOBUFS"),
+        _ => {}
+    }
+    match error.kind() {
+        // Winsock can report a peer reset while the connection is still
+        // queued. No request was admitted and the listener remains valid.
+        io::ErrorKind::ConnectionReset => Some("ConnectionReset"),
+        io::ErrorKind::ConnectionAborted => Some("ConnectionAborted"),
+        io::ErrorKind::Interrupted => Some("Interrupted"),
         _ => None,
     }
 }

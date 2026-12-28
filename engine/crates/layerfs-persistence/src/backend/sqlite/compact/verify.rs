@@ -55,7 +55,7 @@ ORDER BY b.branch_id";
 /// read. Path bytes are percent-encoded so `?`, `#` and `%` do not misdirect
 /// the URI (§7 step 6).
 #[cfg(unix)]
-pub(crate) fn immutable_uri(path: &Path) -> String {
+pub(crate) fn immutable_uri(path: &Path) -> HistoryResult<String> {
     use std::os::unix::ffi::OsStrExt;
     let mut uri = String::from("file:");
     for byte in path.as_os_str().as_bytes() {
@@ -70,14 +70,19 @@ pub(crate) fn immutable_uri(path: &Path) -> String {
         }
     }
     uri.push_str("?immutable=1");
-    uri
+    Ok(uri)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn immutable_uri(_path: &Path) -> HistoryResult<String> {
+    Err(HistoryError::Unsupported("SQLite Store compaction"))
 }
 
 pub(crate) fn open_immutable(path: &Path) -> HistoryResult<Connection> {
     #[cfg(unix)]
     {
         let connection = Connection::open_with_flags(
-            immutable_uri(path),
+            immutable_uri(path)?,
             OpenFlags::SQLITE_OPEN_READ_ONLY
                 | OpenFlags::SQLITE_OPEN_URI
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,

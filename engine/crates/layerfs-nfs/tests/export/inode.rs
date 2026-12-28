@@ -24,6 +24,8 @@ fn the_fileid_is_the_rule_both_kernel_routes_share() {
             uid: UID,
             gid: GID,
             fsid: 9,
+            #[cfg(windows)]
+            hide_write_bits: false,
         };
         for serial in [1, 2, 3, 15, 70, 71, 72, 1 << 62, u64::MAX - 1] {
             assert_eq!(

@@ -63,8 +63,10 @@ const WINDOW: u32 = layerfs_nfs::TRANSFER_WINDOW;
 pub use super::helper::{Helper, HELPER_WAIT, REAP_WAIT};
 
 /// Stale inodes one install refreshes through the mount point at most.
+#[cfg(unix)]
 pub const REFRESHED: usize = 4096;
 /// `0` turns the post-install refresh off (see [`Service::installed_export`]).
+#[cfg(unix)]
 pub const REFRESH: &str = "LAYERFS_NFS_REFRESH";
 
 /// One mode-preserving chmod of each path below `root`, through the host's
@@ -75,6 +77,7 @@ pub const REFRESH: &str = "LAYERFS_NFS_REFRESH";
 /// the export answers it without a change; a client chmod to another mode is
 /// still applied, and stays (see `layerfs_nfs::kernel::refresh`). Stops when
 /// the export is gone.
+#[cfg(unix)]
 fn refresh(root: &std::path::Path, refresher: &layerfs_nfs::Refresher, paths: &[(u64, PathBuf)]) {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     for (serial, path) in paths {
@@ -334,7 +337,7 @@ fn receipt(token: WorkspaceToken, directory: String, mount: KernelMount, port: u
         },
     }
 }
-pub(super) fn kernel_failure(
+pub(in crate::workspace) fn kernel_failure(
     code: ControlCode,
     phase: &'static str,
     detail: impl Into<String>,
@@ -347,10 +350,58 @@ pub(super) fn kernel_failure(
     }))
 }
 /// Where a failed export Attach leaves the entry.
-enum Stop {
+pub(super) enum Stop {
     Unattached(Failure),
     Unknown(Failure),
     Retained(Box<ExportKept>),
+}
+impl Stop {
+    pub(super) fn from_failure(failure: Failure) -> Self {
+        if failure.uncertain() {
+            Stop::Unknown(failure)
+        } else {
+            Stop::Unattached(failure)
+        }
+    }
+}
+pub(super) fn prepare_root(workspace: &BoundWorkspace) -> Result<u64, Stop> {
+    // The same preparation as the FUSE Attach: the root serial, then the
+    // initial authoritative serial range before any request can create.
+    let operation = workspace
+        .operation()
+        .map_err(|error| Stop::Unattached(Failure::Workspace(error)))?;
+    let root = operation
+        .workspace()
+        .base()
+        .map(|base| base.root().root_inode().serial())
+        .map_err(|error| Stop::Unattached(Failure::Workspace(error)))?;
+    if let Err(error) = operation.workspace().prepare_serials(operation.ports()) {
+        let failure = match operation.ports().failure() {
+            Ok(Some(cause)) => match cause.as_ref() {
+                crate::store::PortError::History(error) => Failure::History(error.clone()),
+                _ => Failure::Workspace(error),
+            },
+            Ok(None) | Err(_) => Failure::Workspace(error),
+        };
+        return Err(Stop::from_failure(failure));
+    }
+    drop(operation);
+    Ok(root)
+}
+impl Service {
+    pub(super) fn settle_export_failure(&self, token: WorkspaceToken, stop: Stop) -> Failure {
+        match stop {
+            Stop::Unattached(failure) => {
+                self.settle(token, Kernel::Unattached, Activity::Idle);
+                failure
+            }
+            Stop::Unknown(failure) => {
+                self.settle(token, Kernel::Attaching, Activity::Uncertain);
+                failure
+            }
+            Stop::Retained(kept) => self.settle_kept(token, *kept),
+        }
+    }
 }
 impl Service {
     /// Attach over NFS: Ready is acknowledged only after the export serves
@@ -361,6 +412,13 @@ impl Service {
         token: WorkspaceToken,
         (name, target): (Option<&str>, Option<&str>),
     ) -> Result<Success, Failure> {
+        if !cfg!(unix) {
+            return Err(kernel_failure(
+                ControlCode::Invalid,
+                "attach:nfs",
+                "the Unix NFS mount helper is unavailable on this host",
+            ));
+        }
         let workspace = self.admit_export(token)?;
         self.guard_custody(token, || {
             #[cfg(feature = "daemon-fault")]
@@ -371,23 +429,14 @@ impl Service {
                     self.settle(token, Kernel::Exported(Box::new(exported)), Activity::Idle);
                     Ok(Success::reply(reply))
                 }
-                Err(Stop::Unattached(failure)) => {
-                    self.settle(token, Kernel::Unattached, Activity::Idle);
-                    Err(failure)
-                }
-                Err(Stop::Unknown(failure)) => {
-                    self.settle(token, Kernel::Attaching, Activity::Uncertain);
-                    Err(failure)
-                }
-                Err(Stop::Retained(kept)) => {
-                    let custody = kept.custody(token);
-                    self.settle(token, Kernel::ExportKept(kept), Activity::Uncertain);
-                    Err(Failure::Retained(Box::new(custody)))
-                }
+                Err(stop) => Err(self.settle_export_failure(token, stop)),
             }
         })
     }
-    fn admit_export(&self, token: WorkspaceToken) -> Result<Arc<BoundWorkspace>, Failure> {
+    pub(super) fn admit_export(
+        &self,
+        token: WorkspaceToken,
+    ) -> Result<Arc<BoundWorkspace>, Failure> {
         let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
         let value = bound_mut(&mut entries, token)?;
         if let Kernel::ExportKept(kept) = &value.kernel {
@@ -435,34 +484,7 @@ impl Service {
                 "mount directory exceeds the control record bound",
             )));
         };
-        let unknown = |failure: Failure| {
-            if failure.uncertain() {
-                Stop::Unknown(failure)
-            } else {
-                Stop::Unattached(failure)
-            }
-        };
-        // The same preparation as the FUSE Attach: the root serial, then the
-        // initial authoritative serial range before any request can create.
-        let operation = workspace
-            .operation()
-            .map_err(|error| Stop::Unattached(Failure::Workspace(error)))?;
-        let root = operation
-            .workspace()
-            .base()
-            .map(|base| base.root().root_inode().serial())
-            .map_err(|error| Stop::Unattached(Failure::Workspace(error)))?;
-        if let Err(error) = operation.workspace().prepare_serials(operation.ports()) {
-            let failure = match operation.ports().failure() {
-                Ok(Some(cause)) => match cause.as_ref() {
-                    crate::store::PortError::History(error) => Failure::History(error.clone()),
-                    _ => Failure::Workspace(error),
-                },
-                Ok(None) | Err(_) => Failure::Workspace(error),
-            };
-            return Err(unknown(failure));
-        }
-        drop(operation);
+        let root = prepare_root(workspace)?;
         if let Err(error) = (!adopted)
             .then(|| std::fs::create_dir(&directory))
             .transpose()
@@ -479,7 +501,7 @@ impl Service {
             Ok(mount) => mount,
             Err(failure) => {
                 remove(&directory);
-                return Err(unknown(failure));
+                return Err(Stop::from_failure(failure));
             }
         };
         let started = export_path().and_then(|path| {
@@ -553,7 +575,7 @@ impl Service {
     }
     /// No client mount and no export of this attempt remains: revoke its
     /// engine mount so the entry returns to Unattached.
-    fn unwind_export(
+    pub(super) fn unwind_export(
         &self,
         workspace: &BoundWorkspace,
         mount: KernelMount,
@@ -609,29 +631,34 @@ impl Service {
         })?;
         // `LAYERFS_NFS_REFRESH=0` leaves the client to its own revalidation
         // (`actimeo`, close-to-open): the comparison without the refresh.
-        if std::env::var(REFRESH).is_ok_and(|value| value == "0") {
-            return Ok(true);
-        }
-        let mut stale = std::collections::BTreeSet::new();
-        // A walk that stops (at the bound, or failing) refreshes what it found;
-        // the rest is revalidated on the client's own schedule.
-        let _ = workspace.stale_after_install(shown, installed, |found| {
-            stale.insert(match found {
-                crate::store::Stale::Inode(serial) => serial,
-                crate::store::Stale::Entry { parent, .. } => parent,
-            });
-            if stale.len() >= REFRESHED {
-                return Err(std::io::Error::other("refresh bound"));
+        #[cfg(not(unix))]
+        let _ = (workspace, shown, installed, directory);
+        #[cfg(unix)]
+        {
+            if std::env::var(REFRESH).is_ok_and(|value| value == "0") {
+                return Ok(true);
             }
-            Ok(())
-        });
-        let paths = server.refresh(stale);
-        if !paths.is_empty() {
-            let root = PathBuf::from(directory);
-            let refresher = server.refresher();
-            let _ = std::thread::Builder::new()
-                .name("layerfs-nfs-refresh".into())
-                .spawn(move || refresh(&root, &refresher, &paths));
+            let mut stale = std::collections::BTreeSet::new();
+            // A walk that stops (at the bound, or failing) refreshes what it found;
+            // the rest is revalidated on the client's own schedule.
+            let _ = workspace.stale_after_install(shown, installed, |found| {
+                stale.insert(match found {
+                    crate::store::Stale::Inode(serial) => serial,
+                    crate::store::Stale::Entry { parent, .. } => parent,
+                });
+                if stale.len() >= REFRESHED {
+                    return Err(std::io::Error::other("refresh bound"));
+                }
+                Ok(())
+            });
+            let paths = server.refresh(stale);
+            if !paths.is_empty() {
+                let root = PathBuf::from(directory);
+                let refresher = server.refresher();
+                let _ = std::thread::Builder::new()
+                    .name("layerfs-nfs-refresh".into())
+                    .spawn(move || refresh(&root, &refresher, &paths));
+            }
         }
         Ok(true)
     }
