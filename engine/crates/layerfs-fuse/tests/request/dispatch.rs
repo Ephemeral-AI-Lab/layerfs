@@ -206,11 +206,15 @@ fn panic_keeps_its_original_future_and_leaves_the_peer_usable() {
         ),
         (0, 1)
     );
-    assert_eq!(f.mounts[0].finish(), Err(DispatchError::Busy));
     assert_eq!(
         f.mounts[0].stopped_by().as_deref(),
         Some("a request panicked")
     );
+    f.mounts[0].finish().unwrap();
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(f.mounts[0].stopped_by(), None);
+    assert_eq!(f.mounts[0].work().unwrap().retained, 0);
+    assert_eq!(f.mounts[0].receive().err(), Some(DispatchError::Stale));
     assert_eq!(f.mounts[1].stopped_by(), None);
     f.mounts[1]
         .receive()
@@ -293,6 +297,7 @@ fn ready_request_keeps_its_permit_until_the_future_is_dropped() {
         });
         entered.recv_timeout(Duration::from_secs(3)).unwrap();
         let during = mount.wait_quiescent(Instant::now()).unwrap();
+        let finish = mount.finish();
         let admission = retained.then(|| mount.receive().err());
         let failure_during_drop = retained.then(|| mount.inspect_failure(0, original_error));
         release.send(()).unwrap();
@@ -309,6 +314,7 @@ fn ready_request_keeps_its_permit_until_the_future_is_dropped() {
             (during.active, during.completed, during.retained),
             (1, 0, usize::from(retained)),
         );
+        assert_eq!(finish, Err(DispatchError::Busy));
         assert_eq!(during.terminal, retained);
         // The cause alone, on one line.
         let cause = retained.then(|| "the cause".to_owned());
@@ -322,6 +328,9 @@ fn ready_request_keeps_its_permit_until_the_future_is_dropped() {
             assert_eq!(admission.unwrap(), Some(DispatchError::Stopped));
             assert!(failure_during_drop.unwrap().unwrap());
             assert!(mount.inspect_failure(0, original_error).unwrap());
+            mount.finish().unwrap();
+            assert_eq!(mount.work().unwrap().retained, 0);
+            assert_eq!(mount.work().unwrap().completed, 0);
         }
     }
 }

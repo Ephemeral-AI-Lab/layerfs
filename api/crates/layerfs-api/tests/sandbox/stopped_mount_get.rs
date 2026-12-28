@@ -1,10 +1,10 @@
-//! Maintainer review test (Branch `review-1560`): `sandbox.get`'s top-level
-//! `workspaces` rows must show a FUSE mount that a failed kernel request
-//! stopped as `broken` with `reason: failed` and no `fix`, and show an older
-//! daemon/worker item without `mountStopped` as before (`ready`). Drives the
-//! public `sandbox.get` call through a mock machine worker whose
-//! `sandbox.list_workspaces` answer carries the `mountStopped` field, so the
-//! `get.rs` `workspace()` wiring itself is covered.
+//! Maintainer review test (Branch `review-1560`, #469): `sandbox.get`'s
+//! top-level `workspaces` rows must show a broken Workspace (a FUSE mount
+//! that a failed kernel request stopped) as `broken` with `reason: failed`
+//! and the discarding, forced unmount as its `fix`, and show an item without
+//! `broken` as before (`ready`). Drives the public `sandbox.get` call through
+//! a mock machine worker whose `sandbox.list_workspaces` answer carries the
+//! `broken` field, so the `get.rs` `workspace()` wiring itself is covered.
 
 use layerfs_api::home::{self, paths, write_record};
 use layerfs_protocol::sdk::SdkValue;
@@ -48,7 +48,7 @@ fn ws_item(name: &str, activity: &str, stopped: Option<bool>) -> SdkValue {
         ("pendingMerge".to_owned(), SdkValue::Bool(false)),
     ];
     if let Some(s) = stopped {
-        fields.push(("mountStopped".to_owned(), SdkValue::Bool(s)));
+        fields.push(("broken".to_owned(), SdkValue::Bool(s)));
     }
     SdkValue::Map(fields.into_iter().collect())
 }
@@ -156,7 +156,7 @@ fn sandbox_get(home: &Path) -> SdkValue {
 }
 
 #[test]
-fn sandbox_get_projects_a_stopped_fuse_mount_as_broken_without_fix() {
+fn sandbox_get_projects_a_broken_workspace_as_broken_with_the_discarding_force_fix() {
     let items = Arc::new(Mutex::new(vec![ws_item("w1", "idle", Some(true))]));
     let addr = mock_worker(items.clone());
 
@@ -201,12 +201,13 @@ fn sandbox_get_projects_a_stopped_fuse_mount_as_broken_without_fix() {
     assert_eq!(rows.len(), 1, "{got:?}");
     assert_eq!(rows[0].get_text("state"), Some("broken"), "{rows:?}");
     assert_eq!(rows[0].get_text("reason"), Some("failed"), "{rows:?}");
-    assert!(
-        matches!(rows[0].get("fix"), None | Some(SdkValue::Null)),
-        "stopped mount must carry no force-unmount fix: {rows:?}"
+    assert_eq!(
+        rows[0].get_text("fix"),
+        Some("layerfs workspace unmount s1:w1 --discard --force"),
+        "{rows:?}"
     );
 
-    // Guard of pre-existing behavior (also passes without the fix): an older daemon/worker without `mountStopped` still reads as ready.
+    // An item without `broken` still reads as ready.
     *items.lock().unwrap() = vec![ws_item("w1", "idle", None)];
     let older = sandbox_get(&home);
     let rows = match older.get("workspaces") {

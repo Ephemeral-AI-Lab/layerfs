@@ -447,6 +447,11 @@ impl Application {
                     Ok(request) => request,
                     Err(cause) => {
                         let received = Some(bytes.to_vec());
+                        // A client of another build is told so before the
+                        // close; the decode failure stays this connection's.
+                        if let Some(answer) = layerfs_protocol::daemon::version_refusal(bytes) {
+                            let _ = connection.send.send(&answer);
+                        }
                         let fence_error = connection.send.close().err();
                         return Err(ConnectionFailure {
                             slot,

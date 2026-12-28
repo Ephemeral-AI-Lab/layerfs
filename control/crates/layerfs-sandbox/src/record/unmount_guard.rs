@@ -520,10 +520,11 @@ fn restore(attempt: &Attempt) -> Result<(), SdkRefusal> {
 /// before its admission/capability, a logical Close the caller can still
 /// retry (`force:close`, only a pre-detach entry), and the registry lock
 /// itself (`registry`, a poison after the status probe). The Workspace
-/// still serves, and the next call must reach the daemon, whose own guards
-/// decide it. `force:detached` is post-detach and deliberately absent: the
-/// record becomes the detached terminal instead.
-const BEFORE_EFFECT: [&str; 9] = [
+/// stays as it was; the next call must reach the daemon. An unmount of a broken
+/// Workspace without `--discard`/`--force` is before any effect
+/// (`workspace:broken`); `force:detached` is post-detach and becomes the terminal.
+const BEFORE_EFFECT: [&str; 10] = [
+    "workspace:broken",
     "unmount:drain",
     "unmount:flush",
     "unmount:writeback",

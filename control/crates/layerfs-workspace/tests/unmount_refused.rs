@@ -91,6 +91,7 @@ fn status() -> WorkspaceStatus {
         local: None,
         // a Status record carries an engine observation or its refusal
         local_failure: Some(refusal("observe")),
+        broken: None,
         kernel: Some(MountStatus {
             phase: MountPhase::Ready,
             ready: Some(ReadyMount {

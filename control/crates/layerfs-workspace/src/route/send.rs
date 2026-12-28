@@ -526,6 +526,22 @@ pub fn commit(home: &Path, events: &mut Events<'_>, request: &CommitRequest) -> 
         detail: request.detail,
     };
     changing(events, at, call, request.message.clone())
+        .map_err(|refusal| broken_fix(refusal, &request.ws))
+}
+
+/// A refusal of an operation on `ws` because the Workspace is broken, with
+/// the discarding forced unmount it needs; any other refusal as it came.
+pub fn broken_fix(refusal: SdkRefusal, ws: &str) -> SdkRefusal {
+    match refusal.detail.get_text("phase") {
+        Some(layerfs_sandbox::route::daemon::refusal::BROKEN) => {
+            let ws = shell_word(ws);
+            with_fix(
+                refusal,
+                format!("layerfs workspace unmount {ws} --discard --force"),
+            )
+        }
+        _ => refusal,
+    }
 }
 
 /// A refused `workspace.unmount` of `ws` with its `fix`. Uncommitted changes
@@ -541,6 +557,7 @@ pub fn commit(home: &Path, events: &mut Events<'_>, request: &CommitRequest) -> 
 /// [`held_fix`]. `discard` is whether the refused call discarded; `nfs`
 /// whether the Workspace's Sandbox serves it over NFS (its record's route).
 pub fn unmount_fix(refusal: SdkRefusal, ws: &str, discard: bool, nfs: bool) -> SdkRefusal {
+    let refusal = broken_fix(refusal, ws);
     let ws = shell_word(ws);
     let commit = format!("layerfs workspace commit {ws}");
     if refusal.code == "Dirty" {

@@ -5,6 +5,7 @@ mod connect_heard;
 mod exec_busy;
 mod exec_running;
 mod exec_start_race;
+mod hello_eof_refusal;
 mod host_frame;
 mod pool_admission;
 mod pool_recovery;

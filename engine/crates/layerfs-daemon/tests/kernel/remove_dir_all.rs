@@ -132,7 +132,7 @@ fn stopped_by(harness: &Harness, token: WorkspaceToken) -> Option<String> {
     rows.iter()
         .find(|row| row.get_text("workspace") == Some(&id))
         .expect("the Workspace's row")
-        .get_text("stopped")
+        .get_text("broken")
         .map(str::to_owned)
 }
 

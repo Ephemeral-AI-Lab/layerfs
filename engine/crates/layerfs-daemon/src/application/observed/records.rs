@@ -389,7 +389,6 @@ fn operation_code(operation: &Request) -> u64 {
         Request::Locate(_) => 10,
         Request::ForceUnmount { .. } => 11,
         Request::Observed { .. } => 12,
-        Request::Cleanup(_) => 13,
         Request::Sdk(_) => 15,
         Request::MountNamed { .. } => 16,
         Request::MountPlaced { .. } => 17,

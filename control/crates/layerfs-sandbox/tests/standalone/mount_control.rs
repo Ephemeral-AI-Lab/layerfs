@@ -274,7 +274,7 @@ fn an_original_local_unknown_blocks_another_commit_and_normal_unmount() {
         let original = serve::serve_one(&service, connection, |_, _, _| {
             Err(layerfs_store_service::store::CommitError::Workspace(
                 layerfs_vfs::WorkspaceError::Overlay(layerfs_overlay::OverlayError::Uncertain {
-                    cause: Box::new(layerfs_overlay::OverlayError::Quarantined),
+                    cause: Box::new(layerfs_overlay::OverlayError::Broken),
                     completion: None,
                 }),
             ))
@@ -663,10 +663,12 @@ fn forced_unmount_refuses_a_workspace_without_a_connection_before_any_effect() {
     }
     // The SDK operation on a live binding carries the same logical success.
     let (live, _binding) = mount(&mut client, last, branch);
-    assert!(layerfs_sandbox::internal::workspace(&mut client)
-        .unmount(live, true)
-        .unwrap()
-        .is_none());
+    assert_eq!(
+        layerfs_sandbox::internal::workspace(&mut client)
+            .unmount(live, true)
+            .unwrap(),
+        layerfs_sandbox::Unmounted::Closed
+    );
     // A last live binding closes normally to end the worker loop.
     let (final_token, _snapshot) = mount(&mut client, last, branch);
     close(&mut client, final_token);

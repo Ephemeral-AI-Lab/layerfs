@@ -3,7 +3,7 @@
 //! at most 2 MiB that goes whole) in its own transaction, counted only in the
 //! maintenance totals.
 use super::super::{
-    jobs::retain_panic,
+    jobs::{retain_panic, OwnerError},
     state::{HandBack, Shared, State},
     work::Running,
 };
@@ -30,8 +30,8 @@ const ROOM_FLOOR: u64 = 64 << 20;
 /// holds it and no failure stopped it.
 fn serving<'a>(shared: &Shared, state: &'a State) -> Option<&'a Overlay> {
     let serves = !state.stopping
-        && state.failure.is_none()
-        && state.maintenance_error.is_none()
+        && shared.broken.get().is_none()
+        && state.no_space_maintenance.is_none()
         && shared.held.load(Ordering::Acquire) == 0;
     state.db.as_deref().filter(|_| serves)
 }
@@ -46,17 +46,15 @@ pub fn due(shared: &Shared, state: &State) -> bool {
 /// else than its next step. That step was rolled back as a whole, so the
 /// queue is what it was, and the reclaim thread takes the same item when the
 /// capture hands the queue over. A capture asks once, before it waits: a step
-/// refused again is retained again and ends the capture. Every other failure
-/// stays, and so does this one in an engine that has closed itself since, or
-/// while an unmount holds the queue and no step would run.
+/// refused again is retained again and ends the capture. It stays in an
+/// engine that has broken since, or while an unmount holds the queue and no
+/// step would run. Any other failure broke the Workspace.
 pub fn ask_again(shared: &Shared, state: &mut State) {
-    let full = |cause: &Arc<OverlayError>| cause.is_no_space();
-    let open = |db: &Overlay| !db.quarantined();
-    if state.maintenance_error.as_ref().is_some_and(full)
-        && state.db.as_deref().is_some_and(open)
+    if state.no_space_maintenance.is_some()
+        && state.db.is_some()
         && shared.held.load(Ordering::Acquire) == 0
     {
-        state.maintenance_error = None;
+        state.no_space_maintenance = None;
     }
 }
 /// Whether a mutation runs the queue before itself: work is ready and the
@@ -80,7 +78,7 @@ pub fn make_room<'a>(
     mut state: MutexGuard<'a, State>,
 ) -> LockResult<MutexGuard<'a, State>> {
     while short(shared, &state) {
-        let (progressed, disposals) = step_locked(&mut state);
+        let (progressed, disposals) = step_locked(shared, &mut state);
         state.work.maintenance_caller_jobs = state.work.maintenance_caller_jobs.saturating_add(1);
         shared.leave(state);
         drop(disposals);
@@ -93,9 +91,9 @@ pub fn make_room<'a>(
 }
 /// Runs one step of a `due` Workspace. Returns whether it progressed, and the
 /// detached reply allocations the caller drops after the lock. A failed step
-/// is retained as the maintenance failure and no step follows it, unless it
-/// was refused for lack of space and a capture asks again (`ask_again`).
-pub fn step(state: &mut State) -> (bool, OpenDisposals) {
+/// breaks the Workspace, unless it was refused for lack of space: then no
+/// step follows it until a capture asks again (`ask_again`).
+pub fn step(shared: &Shared, state: &mut State) -> (bool, OpenDisposals) {
     let State {
         db: Some(db),
         work,
@@ -133,12 +131,16 @@ pub fn step(state: &mut State) -> (bool, OpenDisposals) {
             true
         }
         Ok(Ok(None)) => false,
+        Ok(Err(cause)) if cause.is_no_space() && !db.broken() => {
+            state.no_space_maintenance = Some(Arc::new(cause));
+            false
+        }
         Ok(Err(cause)) => {
-            state.maintenance_error = Some(Arc::new(cause));
+            shared.break_with(state, OwnerError::Overlay(cause));
             false
         }
         Err(panic) => {
-            retain_panic(state, panic);
+            retain_panic(shared, state, panic);
             false
         }
     };
@@ -147,17 +149,19 @@ pub fn step(state: &mut State) -> (bool, OpenDisposals) {
     }
     (progressed, disposals)
 }
-fn step_locked(state: &mut State) -> (bool, OpenDisposals) {
-    match catch_unwind(AssertUnwindSafe(|| step(state))) {
+fn step_locked(shared: &Shared, state: &mut State) -> (bool, OpenDisposals) {
+    match catch_unwind(AssertUnwindSafe(|| step(shared, state))) {
         Ok(outcome) => outcome,
         Err(_) => {
-            if state.maintenance_error.is_none() {
-                state.maintenance_error =
-                    Some(Arc::new(OverlayError::Invalid("reclaim step panicked")));
-            }
+            stepping_panicked(shared, state);
             (false, OpenDisposals::default())
         }
     }
+}
+/// A panic outside the step's own guard breaks the Workspace.
+pub(super) fn stepping_panicked(shared: &Shared, state: &mut State) {
+    let cause = OverlayError::Invalid("reclaim step panicked");
+    shared.break_with(state, OwnerError::Overlay(cause));
 }
 
 /// Runs `body` under `shared.state` inside `catch_unwind` without releasing
@@ -182,10 +186,7 @@ fn guarded_step(
     let (keep_going, disposals) = match catch_unwind(AssertUnwindSafe(|| body(&mut state))) {
         Ok(outcome) => outcome,
         Err(_) => {
-            if state.maintenance_error.is_none() {
-                state.maintenance_error =
-                    Some(Arc::new(OverlayError::Invalid("reclaim step panicked")));
-            }
+            stepping_panicked(shared, &mut state);
             (false, OpenDisposals::default())
         }
     };
@@ -206,7 +207,7 @@ pub fn turn(shared: &Shared) -> bool {
             shared.parked.store(true, Ordering::Release);
             return (false, OpenDisposals::default());
         }
-        let (progressed, disposals) = step(state);
+        let (progressed, disposals) = step(shared, state);
         let again = progressed && due(shared, state);
         (again, disposals)
     })
@@ -234,7 +235,7 @@ pub fn assist(shared: &Arc<Shared>) {
             if state.owed <= OWED_LIMIT || !due(shared, state) {
                 return (false, OpenDisposals::default());
             }
-            let (_, disposals) = step(state);
+            let (_, disposals) = step(shared, state);
             state.work.maintenance_caller_jobs =
                 state.work.maintenance_caller_jobs.saturating_add(1);
             (true, disposals)

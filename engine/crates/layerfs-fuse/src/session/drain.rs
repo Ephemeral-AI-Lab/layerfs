@@ -40,8 +40,8 @@ impl KernelSession {
             Err(errno) => Err(errno),
         }
     }
-    /// Establishes that every created loop is joined and no received, running
-    /// or retained request remains, then releases the mount. Waits are bounded
+    /// Establishes that every created loop is joined and no request is
+    /// still active, then releases the mount. Waits are bounded
     /// observations: expiry keeps the whole owner and fabricates nothing.
     pub fn drain(mut self) -> Result<Box<Drained>, Box<Undrained>> {
         if !self.is_detached() {
@@ -54,9 +54,9 @@ impl KernelSession {
         }
     }
     /// The half both terminal paths share: no request still running, every
-    /// created loop joined, the owner and watcher returned, and no received or
-    /// retained request left. A receive loop runs its request itself, so a
-    /// running request is observed first: it is what keeps its loop unjoined.
+    /// created loop joined, the owner and watcher returned. A failed request
+    /// stays available for inspection until release after detach. Each loop
+    /// runs its own request, so a running request keeps its loop unjoined.
     /// After a known detach and idle requests, remove the private directory
     /// before waiting for loops: rmdir also detaches copies in other mount
     /// namespaces, which can otherwise keep the kernel receive loops alive.
@@ -102,7 +102,7 @@ impl KernelSession {
             }
         }
         match self.queue.wait_quiescent(deadline) {
-            Ok(work) if work.active == 0 && work.retained == 0 => Ok(work),
+            Ok(work) if work.active == 0 => Ok(work),
             Ok(_) => Err(stop(DrainStage::Requests, None)),
             Err(lane) => Err(Stop {
                 stage: DrainStage::Lane,

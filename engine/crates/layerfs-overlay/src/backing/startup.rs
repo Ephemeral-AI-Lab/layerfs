@@ -170,7 +170,7 @@ fn initialize(path: &Path, config: ProfileConfig, template: Option<&Path>) -> Cr
             open: RefCell::new(crate::open::OpenState::default()),
             work: RefCell::new(*sql.borrow()),
             payload_work: Cell::new(crate::PayloadWork::default()),
-            quarantined: Cell::new(false),
+            broken: Cell::new(false),
             workspace: Cell::new(None),
             maintenance_ready: Cell::new(false),
             orphan_seen: Cell::new(false),

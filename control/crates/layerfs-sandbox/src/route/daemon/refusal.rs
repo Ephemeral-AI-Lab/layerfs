@@ -10,6 +10,20 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 /// A daemon control refusal with its stable code, when the failure is one.
 pub fn refusal(failure: &OperationFailure) -> Option<SdkRefusal> {
     match &failure.cause {
+        // A broken Workspace: its daemon's detail is the cause alone.
+        OperationCause::Remote(refused) if refused.phase == BROKEN => Some(SdkRefusal {
+            code: "Failed".to_owned(),
+            message: format!(
+                "Workspace broken: {}; uncommitted changes are lost; unmount it with \
+                 --discard --force and mount a new Workspace",
+                refused.detail
+            ),
+            detail: SdkValue::map([
+                ("phase", SdkValue::text(BROKEN)),
+                ("broken", SdkValue::Bool(true)),
+                ("cause", SdkValue::text(refused.detail.as_str())),
+            ]),
+        }),
         OperationCause::Remote(refused) => Some(SdkRefusal {
             code: format!("{:?}", refused.code),
             message: refused.detail.clone(),
@@ -167,6 +181,9 @@ fn with_attempted(mut refusal: SdkRefusal) -> SdkRefusal {
     layerfs_home::reply::outcome::with_next(refusal, ATTEMPTED, SdkValue::Bool(true))
 }
 
+/// The phase of the daemon's refusal of an operation on a broken Workspace.
+pub const BROKEN: &str = "workspace:broken";
+
 /// The key that marks an uncertain refusal: its request was sent.
 pub const ATTEMPTED: &str = "attempted";
 
@@ -197,12 +214,11 @@ fn unreadable(request: &layerfs_protocol::daemon::Request) -> SdkRefusal {
 /// The refusal of a daemon whose Hello this build could not read (a daemon
 /// of another LayerFS build, one-root §3.4): [`unreadable`]'s for a read.
 pub(crate) fn unreadable_hello() -> SdkRefusal {
-    unreadable(&layerfs_protocol::daemon::Request::Hello(
-        layerfs_protocol::daemon::HelloRequest {
-            expected_instance: None,
-            wait_for_store: false,
-        },
-    ))
+    let said = "the Sandbox's daemon closed or answered in a form this LayerFS build cannot read: it runs another build with a different control protocol, which `layerfs home doctor` names";
+    layerfs_home::reply::outcome::with_fix(
+        layerfs_home::reply::outcome::refused("Failed", said),
+        "layerfs home doctor",
+    )
 }
 
 /// A retained teardown stage as the machine's unmount record writes it.

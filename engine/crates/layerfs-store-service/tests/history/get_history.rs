@@ -93,7 +93,7 @@ fn workspaces_name_branches_beyond_the_first_page() {
         binding,
         activity: "idle",
         mounted: true,
-        mount_stopped: false,
+        broken: None,
         directory: Some("/workspaces/4".into()),
         dirty: None,
         pending_merge: false,
@@ -112,7 +112,8 @@ fn workspaces_name_branches_beyond_the_first_page() {
         workspaces[0].get("headMovedSinceMount"),
         Some(&SdkValue::Bool(true))
     );
-    assert_eq!(workspaces[0].get("mountStopped"), None);
+    assert_eq!(workspaces[0].get("broken"), None);
+    assert_eq!(workspaces[0].get("brokenCause"), None);
     fixture.cleanup();
 }
 
@@ -154,7 +155,7 @@ fn the_workspaces_alone_are_the_snapshot_s_workspaces() {
         binding,
         activity: "idle",
         mounted: true,
-        mount_stopped: n == 1,
+        broken: (n == 1).then(|| "stopped".to_owned()),
         directory: Some(format!("/workspaces/{n}")),
         dirty: Some((n as u64, 2)),
         pending_merge: n % 2 == 1,
@@ -190,8 +191,9 @@ fn the_workspaces_alone_are_the_snapshot_s_workspaces() {
     let Some(SdkValue::List(listed)) = alone.get("workspaces") else {
         panic!("{alone:?}")
     };
-    assert_eq!(listed[0].get("mountStopped"), Some(&SdkValue::Bool(true)));
-    assert_eq!(listed[1].get("mountStopped"), None);
+    assert_eq!(listed[0].get("broken"), Some(&SdkValue::Bool(true)));
+    assert_eq!(listed[0].get_text("brokenCause"), Some("stopped"));
+    assert_eq!(listed[1].get("broken"), None);
     let SdkValue::Map(fields) = &alone else {
         panic!("{alone:?}")
     };
