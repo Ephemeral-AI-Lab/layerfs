@@ -37,13 +37,11 @@ fn sent(call: Call, message: Message) -> Sent {
 fn a_frame_keeps_the_untyped_request_s_fields_and_order() {
     let exec = Call::Exec {
         path: Some("/w/1".to_owned()),
-        directory: None,
         command: Some("ls".to_owned()),
         cwd: None,
         env: Vec::new(),
         stdin: None,
         exec_id: None,
-        workspace: None,
         tag: None,
         caller: None,
     };
@@ -184,13 +182,11 @@ fn a_frame_reads_back_to_its_request() {
         },
         Call::Exec {
             path: Some("/w".to_owned()),
-            directory: Some("/w".to_owned()),
             command: Some("true".to_owned()),
             cwd: Some("src".to_owned()),
             env: vec!["A=1".to_owned()],
             stdin: Some(b"in\n".to_vec()),
             exec_id: Some("e1".to_owned()),
-            workspace: Some("ab".repeat(32)),
             tag: Some("dsh:s1".to_owned()),
             caller: Some("dsh_root_task".to_owned()),
         },
@@ -198,7 +194,6 @@ fn a_frame_reads_back_to_its_request() {
             path: Some("w2".to_owned()),
             exec_id: Some("e1".to_owned()),
             grace_ms: Some(250),
-            workspace: None,
         },
         Call::Commit {
             path: Some("/w".to_owned()),
@@ -446,13 +441,11 @@ fn a_worker_refuses_a_scoped_call_outside_its_scope() {
         [
             Call::Exec {
                 path: path.clone(),
-                directory: None,
                 command: Some("true".to_owned()),
                 cwd: None,
                 env: Vec::new(),
                 stdin: None,
                 exec_id: None,
-                workspace: None,
                 tag: None,
                 caller: None,
             },
@@ -460,7 +453,6 @@ fn a_worker_refuses_a_scoped_call_outside_its_scope() {
                 path: path.clone(),
                 exec_id: None,
                 grace_ms: None,
-                workspace: None,
             },
             Call::Commit {
                 path: path.clone(),

@@ -4,17 +4,17 @@
 //! its Workspaces by its daemon, on the route its other calls take. What the
 //! answer says decides the state: a list is `ready`, a machine that says the
 //! Sandbox does not run is `broken` `lost`, a daemon that admits no control
-//! connection is `broken` `not_answering`, and a machine or forward that does
+//! connection is `broken` `not_answering`, and a machine that does
 //! not answer is `unknown` with when its state was last known. The record
 //! is written only when that changes its `reason` (which moves the home's
 //! generation); when the state was observed is noted in `observed.json`
 //! beside it, which does not.
 use super::super::family::named;
 use super::super::record::{self, SandboxRecord};
-use super::super::route::direct;
 use super::state::machine_state;
 use crate::route::machine::send::reach;
 use crate::route::machine::Call;
+use layerfs_home::disk;
 use layerfs_home::record::observed;
 use layerfs_home::reply::events::Events;
 use layerfs_home::reply::state::{Reason, State};
@@ -182,7 +182,7 @@ enum Found {
     Listed(SdkValue),
     /// A broken state with the sentence behind it.
     Broken(Reason, String),
-    /// The machine or the forward did not answer: why.
+    /// The machine did not answer: why.
     Unanswered(String),
 }
 
@@ -251,17 +251,13 @@ fn found(
     events: &mut Events<'_>,
     record: &SandboxRecord,
 ) -> Result<Found, SdkRefusal> {
-    // one reached directly lists its daemon's Workspaces from here (#535 G4)
-    let listed = match direct::forwarded(record) {
-        true => direct::list(home, record),
-        false => reach(
-            home,
-            events,
-            record,
-            Call::ListWorkspaces { path: None },
-            crate::route::machine::dispatch::unclosing,
-        ),
-    };
+    let listed = reach(
+        home,
+        events,
+        record,
+        Call::ListWorkspaces { path: None },
+        crate::route::machine::dispatch::unclosing,
+    );
     Ok(match listed {
         Ok(Ok(answer)) => Found::Listed(answer),
         Ok(Err(refusal)) if refusal.code == "NoSuchSandbox" => Found::Broken(
@@ -270,11 +266,10 @@ fn found(
         ),
         // a route that runs the call in a machine's worker, or here, is told
         // by the pool it dialed: `Capacity` on `daemon_control_slot`, with
-        // the counts the admission notice carried and no `code`. It reads as
-        // the forwarded route's down Sandbox (#649), from the same detail.
+        // the counts the admission notice carried and no `code` (#649).
         Ok(Err(refusal)) if slot_refused(&refusal) => {
             let tagged = SdkRefusal {
-                detail: direct::down_detail("Capacity", refusal.detail.clone()),
+                detail: down_detail("Capacity", refusal.detail.clone()),
                 ..refusal.clone()
             };
             Found::Broken(Reason::NotAnswering, not_answering(&tagged))
@@ -285,7 +280,7 @@ fn found(
         // did not answer the read in its bound (`Unavailable`; a read
         // changes nothing, so its unknown outcome is harmless), nor did a
         // daemon that gave no answer in time (busy, `place::no_answer`,
-        // one-root §3.4a): as an unanswered forward
+        // one-root §3.4a): as unanswered
         Ok(Err(refusal))
             if refusal.detail.get_bool("retryable")
                 || refusal.detail.get_bool("unanswered")
@@ -294,8 +289,8 @@ fn found(
             Found::Unanswered(refusal.message)
         }
         Ok(Err(refusal)) => return Err(refusal),
-        // a forwarded daemon that refused the dial with its capacity notice
-        // answered; any other unanswered dial says nothing of the Sandbox
+        // a daemon that refused the dial with its capacity notice answered;
+        // any other unanswered dial says nothing of the Sandbox
         Err(Unreached(why)) => match Down::of(&why) {
             Some(_) => Found::Broken(Reason::NotAnswering, not_answering(&why)),
             None => Found::Unanswered(why.message),
@@ -352,21 +347,25 @@ fn slot_refused(refusal: &SdkRefusal) -> bool {
 /// Sandbox whose Workspace list just answered (#540): read once, best
 /// effort, never failing a get (#543).
 fn capacity(home: &Path, events: &mut Events<'_>, record: &SandboxRecord) -> Option<CapacityModel> {
-    // the forwarded daemon is dialed from here, its machine's from its worker:
-    // either route reads it with the connection the Workspace list lent
-    let answer = if direct::forwarded(record) {
-        direct::capacity(home, record)
-    } else {
-        reach(
-            home,
-            events,
-            record,
-            Call::Capacity,
-            crate::route::machine::dispatch::unclosing,
-        )
-        .ok()?
-    };
+    // read with the connection the Workspace list lent
+    let answer = reach(
+        home,
+        events,
+        record,
+        Call::Capacity,
+        crate::route::machine::dispatch::unclosing,
+    )
+    .ok()?;
     Some(CapacityModel::parse(&answer.ok()?))
+}
+
+/// Tags a capacity refusal's notice counts with the refusal code they came
+/// from. Every other refusal has no counts to keep.
+fn down_detail(code: &str, detail: SdkValue) -> SdkValue {
+    match code {
+        "Capacity" => disk::with_field(detail, "code", SdkValue::text("Capacity")),
+        _ => SdkValue::Null,
+    }
 }
 
 /// Workspace `item` of Sandbox `sandbox`, as its daemon answered it.

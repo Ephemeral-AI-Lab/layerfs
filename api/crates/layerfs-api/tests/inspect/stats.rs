@@ -195,20 +195,14 @@ fn local_sandbox(root: &Path, name: &str, machine: &str, process: LocalProcess) 
 }
 
 /// Sandbox `name` on machine `machine` as the home records it: reached
-/// through that machine's worker, or (`forwarded`) with its daemon's port
-/// carried to this host, the home keeping what reaches it.
-fn worker_sandbox(home: &Path, name: &str, machine: &str, forwarded: bool) {
-    let mut fields = vec![
+/// through that machine's worker.
+fn worker_sandbox(home: &Path, name: &str, machine: &str) {
+    let fields = vec![
         ("name", t(name)),
         ("layout", SdkValue::Int(4)),
         ("machine", t(machine)),
         ("id", t(name)),
     ];
-    if forwarded {
-        let forward = map(&[("address", t("127.0.0.1:1")), ("machine", t(machine))]);
-        let daemon = map(&[("name", t("layerfs-0a1b2c3d-s")), ("forward", forward)]);
-        fields.extend([("runtime", t("namespaces")), ("daemon", daemon)]);
-    }
     write_record(&paths::sandbox_record(home, name), &map(&fields)).unwrap();
 }
 
@@ -546,9 +540,9 @@ fn a_worker_answers_its_machine_s_stats_and_who_it_is_and_writes_nothing() {
     let started = home::now_ms();
     let (scratch, home, root) = boxed("worker");
     let (bytes, allocated) = store_files(&root);
-    worker_sandbox(&home, "s1", "box", false);
-    worker_sandbox(&home, "s2", "box", false);
-    worker_sandbox(&home, "s3", "box", false);
+    worker_sandbox(&home, "s1", "box");
+    worker_sandbox(&home, "s2", "box");
+    worker_sandbox(&home, "s3", "box");
     local_sandbox(&root, "s1", layerfs_home::names::HOST_MACHINE, me());
     local_sandbox(&root, "s2", layerfs_home::names::HOST_MACHINE, ended());
     // `s3`: the worker holds no record of it
@@ -628,8 +622,7 @@ fn a_stopped_machine_is_unavailable_and_its_sandboxes_are_not_known() {
     home::open(&home).unwrap();
     machine_record(&home, "box", "docker", None);
     store_record(&home, "box");
-    worker_sandbox(&home, "s1", "box", false);
-    worker_sandbox(&home, "s2", "box", true);
+    worker_sandbox(&home, "s1", "box");
     settle(&home);
     let before = files(&home, false);
     let (code, message) = stats(&home, "box").unwrap_err();
@@ -647,7 +640,7 @@ fn a_stopped_machine_is_unavailable_and_its_sandboxes_are_not_known() {
         .unwrap();
     machine_record(&home, "box", "docker", Some((nowhere, "k")));
     store_record(&home, "box");
-    worker_sandbox(&home, "s1", "box", false);
+    worker_sandbox(&home, "s1", "box");
     settle(&home);
     let before = files(&home, false);
     let at = Instant::now();
@@ -656,25 +649,6 @@ fn a_stopped_machine_is_unavailable_and_its_sandboxes_are_not_known() {
     assert!(at.elapsed() < Duration::from_secs(3), "{:?}", at.elapsed());
     assert_eq!(files(&home, false), before);
     std::fs::remove_dir_all(home).unwrap();
-}
-
-#[test]
-fn a_forwarded_sandbox_s_process_is_checked_in_its_machine() {
-    let _turn = crate::serial();
-    let (scratch, home, root) = boxed("forwarded");
-    // the home reaches the daemon directly: its record holds the forward
-    // and no process; the daemon record with the process is the worker's
-    worker_sandbox(&home, "s1", "box", true);
-    local_sandbox(&root, "s1", layerfs_home::names::HOST_MACHINE, me());
-    settle(&home);
-    let (before, guest) = (files(&home, true), files(&root, false));
-    assert_eq!(counts(&stats(&home, "box").unwrap()), "1 of 1: s1=true");
-    assert_eq!(files(&home, true), before);
-    assert_eq!(files(&root, false), guest);
-    // its daemon ended in the machine
-    local_sandbox(&root, "s1", layerfs_home::names::HOST_MACHINE, ended());
-    assert_eq!(counts(&stats(&home, "box").unwrap()), "0 of 1: s1=false");
-    std::fs::remove_dir_all(scratch).unwrap();
 }
 
 /// `machine stats --with space` (`machine.space` before the call surface
@@ -690,8 +664,8 @@ fn a_worker_answers_its_machine_s_space_and_writes_nothing() {
     let (scratch, home, root) =
         boxed_behind("space", |worker| relayed(worker, Arc::clone(&answers)));
     store_files(&root);
-    worker_sandbox(&home, "s1", "box", false);
-    worker_sandbox(&home, "s2", "box", false);
+    worker_sandbox(&home, "s1", "box");
+    worker_sandbox(&home, "s2", "box");
     local_sandbox(&root, "s1", layerfs_home::names::HOST_MACHINE, me());
     let run = paths::run_root(&root).join("layerfs-0a1b2c3d-s1");
     std::fs::create_dir_all(run.join("overlay")).unwrap();

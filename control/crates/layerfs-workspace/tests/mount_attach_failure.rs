@@ -275,7 +275,6 @@ fn host(home: &Path, sandbox: &str, daemon: Option<String>) -> Host {
         }),
         postgresql: None,
         message: Message::Absent,
-        started: None,
         reach_hint: None,
         others: Vec::new(),
     }

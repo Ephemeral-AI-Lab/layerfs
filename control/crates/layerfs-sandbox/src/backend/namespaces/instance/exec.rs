@@ -96,15 +96,6 @@ impl Sandbox {
         outcome
     }
 
-    /// The stop handle of command `exec` of Workspace `workspace`: its
-    /// group follows from this Sandbox's and the two ids, so whoever holds
-    /// the command keeps no table of them.
-    pub fn exec_stop(&self, workspace: &str, exec: &str) -> Option<Stop> {
-        (stop::component(workspace) && stop::component(exec)).then(|| Stop::Cgroup {
-            path: cgroup::exec_path(&self.cgroup, workspace, exec),
-        })
-    }
-
     /// Forgets the commands of Workspace `workspace`, which is gone: their
     /// group ([`cgroup::remove_workspace`]).
     pub fn forget_workspace(&self, workspace: &str) {

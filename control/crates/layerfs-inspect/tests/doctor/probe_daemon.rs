@@ -646,29 +646,6 @@ fn a_handshake_or_hello_that_does_not_complete_is_not_checked() {
     server.join().unwrap();
 }
 
-#[test]
-fn a_forwarded_daemon_whose_keys_are_not_its_forwards_is_daemon_answer() {
-    let home = home();
-    fake::sandbox(
-        &home,
-        "vm1",
-        SdkValue::map([(
-            "forward",
-            SdkValue::map([
-                ("address", fake::t("127.0.0.1:4001")),
-                ("machine", fake::t("vm1")),
-            ]),
-        )]),
-    );
-    fake::keys(&home, "127.0.0.1:4002", vec![51; 32]);
-    let verdict = daemon_probe(&home);
-    finding(&verdict, Status::Error, "daemon.answer");
-    assert_eq!(
-        evidence(&verdict, "cause"),
-        SdkValue::text("endpoint_not_forwards")
-    );
-}
-
 /// Ephemeral-AI-Lab/layerfs#1277: a daemon that answers and was started
 /// before `store connect` last changed its Store is a warning, told from the
 /// home's records.

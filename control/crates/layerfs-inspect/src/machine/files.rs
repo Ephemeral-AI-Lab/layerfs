@@ -19,7 +19,6 @@
 //!   folders is `InvalidInput`.
 use super::super::files::roots;
 use super::super::files::walk::{answer, FilesRequest, Rules, Scope};
-use layerfs_home::disk::with_field;
 use layerfs_home::names::MachineName;
 use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_protocol::sdk::SdkValue;
@@ -43,24 +42,7 @@ const SYSTEM: [&str; 4] = ["proc", "sys", "dev", "run"];
 pub fn machine_files(home: &Path, machine: &MachineName, request: &FilesRequest) -> Outcome {
     request.check(CALL)?;
     let name = machine.as_str();
-    let mut args = request.request("machine", name);
-    // a folder listing names a Workspace mount by its record, and the
-    // records of a Sandbox whose daemon the home reaches directly are
-    // here: they go with the request
-    if request.path.is_some() {
-        let mut sent = Vec::new();
-        for sandbox in layerfs_sandbox::record::sandboxes(home)? {
-            if sandbox.machine() == name && layerfs_sandbox::route::direct::forwarded(&sandbox) {
-                if let SdkValue::List(items) = roots::recorded(&sandbox.dir(home))? {
-                    sent.extend(items);
-                }
-            }
-        }
-        if !sent.is_empty() {
-            sent.truncate(roots::MOST);
-            args = with_field(args, "workspaces", SdkValue::List(sent));
-        }
-    }
+    let args = request.request("machine", name);
     crate::ask(home, name, KIND, args)
 }
 

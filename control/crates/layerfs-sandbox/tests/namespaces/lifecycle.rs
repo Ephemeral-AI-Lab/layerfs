@@ -915,7 +915,6 @@ fn a_cancelled_command_and_what_it_started_leave_its_own_group_empty() {
             path: group.clone()
         }
     );
-    assert_eq!(sandbox.exec_stop("ws1", "e1"), Some(stop.clone()));
     std::thread::sleep(Duration::from_millis(300));
     // the same exec id is refused while it runs
     let (mut out, mut err) = (Vec::new(), Vec::new());

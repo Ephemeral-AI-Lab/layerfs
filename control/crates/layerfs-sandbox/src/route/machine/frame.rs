@@ -130,18 +130,15 @@ fn fields(call: &Call, sent: &Message, sandbox: Option<&str>) -> Vec<(&'static s
         }
         Call::Exec {
             path,
-            directory,
             command,
             cwd,
             env,
             stdin,
             exec_id,
-            workspace,
             tag,
             caller,
         } => {
             fields.push(("path", opt(path)));
-            fields.extend(directory.as_deref().map(|d| ("directory", text(d))));
             fields.push(("command", opt(command)));
             fields.extend(message(sent).map(|m| ("message", m)));
             said = true;
@@ -152,7 +149,6 @@ fn fields(call: &Call, sent: &Message, sandbox: Option<&str>) -> Vec<(&'static s
             }
             fields.extend(stdin.clone().map(|bytes| ("stdin", SdkValue::Bytes(bytes))));
             fields.extend(exec_id.as_deref().map(|id| ("execId", text(id))));
-            fields.extend(workspace.as_deref().map(|w| ("workspace", text(w))));
             fields.extend(tag.as_deref().map(|t| ("tag", text(t))));
             fields.extend(caller.as_deref().map(|c| ("caller", text(c))));
         }
@@ -160,12 +156,10 @@ fn fields(call: &Call, sent: &Message, sandbox: Option<&str>) -> Vec<(&'static s
             path,
             exec_id,
             grace_ms,
-            workspace,
         } => {
             fields.push(("path", opt(path)));
             fields.push(("execId", opt(exec_id)));
             fields.extend(grace_ms.map(|ms| ("graceMs", SdkValue::Int(ms))));
-            fields.extend(workspace.as_deref().map(|w| ("workspace", text(w))));
         }
         Call::Commit {
             path,
@@ -355,7 +349,6 @@ fn call(op: Op, more: &SdkValue) -> Call {
         },
         Op::Exec => Call::Exec {
             path: text("path"),
-            directory: text("directory"),
             command: text("command"),
             cwd: text("cwd"),
             env: match more.get("env") {
@@ -373,7 +366,6 @@ fn call(op: Op, more: &SdkValue) -> Call {
                 _ => None,
             },
             exec_id: text("execId"),
-            workspace: text("workspace"),
             tag: text("tag"),
             caller: text("caller"),
         },
@@ -381,7 +373,6 @@ fn call(op: Op, more: &SdkValue) -> Call {
             path: text("path"),
             exec_id: text("execId"),
             grace_ms: more.get_int("graceMs"),
-            workspace: text("workspace"),
         },
         Op::Commit => Call::Commit {
             path: text("path"),

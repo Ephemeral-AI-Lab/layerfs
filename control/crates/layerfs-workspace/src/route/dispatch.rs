@@ -88,13 +88,11 @@ pub fn call(host: Host, call: Call) -> Outcome {
             workspace::status(&host, path.as_deref(), listing)
         }
         Call::Exec {
-            directory,
             command,
             cwd,
             env,
             stdin,
             exec_id,
-            workspace,
             tag,
             caller,
             ..
@@ -103,27 +101,21 @@ pub fn call(host: Host, call: Call) -> Outcome {
             &crate::exec::run::Exec {
                 path: path.as_deref(),
                 name: record.as_ref().and_then(|record| record.name()),
-                directory: directory.as_deref(),
                 command: command.as_deref(),
                 cwd: cwd.as_deref(),
                 env: &env,
                 stdin: stdin.as_deref(),
                 exec_id: exec_id.as_deref(),
-                workspace: workspace.as_deref(),
                 tag: tag.as_deref(),
                 caller: caller.as_deref(),
             },
         ),
         Call::ExecCancel {
-            exec_id,
-            grace_ms,
-            workspace,
-            ..
+            exec_id, grace_ms, ..
         } => crate::exec::cancel::call(
             &host,
             path.as_deref(),
             (exec_id.as_deref(), grace_ms),
-            workspace.as_deref(),
         ),
         _ => layerfs_sandbox::route::machine::dispatch::call(
             host,

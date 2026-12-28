@@ -250,7 +250,6 @@ fn host(home: &Path, deploy: &Deploy) -> Host {
         deploy: Some(deploy.clone()),
         postgresql: Some(postgresql),
         message: Message::Absent,
-        started: None,
         reach_hint: None,
         others: Vec::new(),
     }

@@ -763,14 +763,7 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
     };
     // its running commands (D-10): `Busy`, or with `force` cancelled first
     let wsid = layerfs_protocol::sdk::hex(&token.workspace.to_bytes());
-    let unreached = &mut layerfs_sandbox::exec::settle::unreached;
-    layerfs_sandbox::exec::settle::settle(
-        &state.directory,
-        &state.id,
-        Some(&wsid),
-        force,
-        unreached,
-    )?;
+    layerfs_sandbox::exec::settle::settle(&state.directory, &state.id, Some(&wsid), force)?;
     // One short deadline, not the full admission wait: a Workspace unmount
     // must not hold the folder guard while a refusing daemon keeps the
     // ordinary 60 s control wait running (#540).

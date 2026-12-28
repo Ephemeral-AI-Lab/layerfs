@@ -5,7 +5,7 @@
 //! a name (a path is no handle a call takes); a close names the Sandbox and
 //! has no fix line.
 use layerfs_sandbox::exec::id::ExecId;
-use layerfs_sandbox::exec::settle::{settle, unreached};
+use layerfs_sandbox::exec::settle::settle;
 use layerfs_sandbox::record::exec::{ExecRecord, Running};
 use std::path::{Path, PathBuf};
 
@@ -24,14 +24,14 @@ fn running(dir: &Path, id: &str, workspace: &str, name: Option<&str>) -> Running
         None,
         "sleep 20",
     );
-    Running::start(dir, "box", &made, &mut unreached).unwrap()
+    Running::start(dir, "box", &made).unwrap()
 }
 
 #[test]
 fn an_unmount_refusal_names_the_workspace_and_the_cli_spellings() {
     let dir = folder("named");
     let held = running(&dir, "e-named", "aa", Some("web"));
-    let refused = settle(&dir, "box", Some("aa"), false, &mut unreached).unwrap_err();
+    let refused = settle(&dir, "box", Some("aa"), false).unwrap_err();
     assert_eq!(refused.code, "Busy");
     assert_eq!(
         refused.message,
@@ -53,7 +53,7 @@ fn an_unmount_refusal_names_the_workspace_and_the_cli_spellings() {
 fn a_workspace_with_no_name_is_named_by_its_path_and_a_close_by_its_sandbox() {
     let dir = folder("unnamed");
     let held = running(&dir, "e-unnamed", "bb", None);
-    let refused = settle(&dir, "box", Some("bb"), false, &mut unreached).unwrap_err();
+    let refused = settle(&dir, "box", Some("bb"), false).unwrap_err();
     assert_eq!(
         refused.message,
         "Workspace box:/layerfs/workspaces/web still runs 1 command(s): cancel them with \
@@ -62,7 +62,7 @@ fn a_workspace_with_no_name_is_named_by_its_path_and_a_close_by_its_sandbox() {
     // a path is no handle `workspace cancel` takes: no fix line to run
     assert_eq!(refused.detail.get_text("fix"), None);
 
-    let closed = settle(&dir, "box", None, false, &mut unreached).unwrap_err();
+    let closed = settle(&dir, "box", None, false).unwrap_err();
     assert_eq!(
         closed.message,
         "Sandbox box still runs 1 command(s): cancel them with `layerfs workspace cancel` \
