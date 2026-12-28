@@ -115,8 +115,29 @@ pub struct StoreService {
     /// The overlay owner, or where the first `bind` starts it.
     overlay: Mutex<Overlay>,
     capacity: usize,
-    bound: AtomicUsize,
+    bound: Arc<AtomicUsize>,
     retained: Mutex<Vec<Retained>>,
+}
+
+/// One call's hold on the service's Workspace-call capacity. The admission is
+/// given back when the bound Workspace closes, and when a call unwinds before it
+/// closes: a panic between a successful bind and the close must not keep the
+/// admission, or the capacity fills and every later write of the service is
+/// refused (#1659).
+pub struct Admission {
+    bound: Arc<AtomicUsize>,
+}
+
+impl Admission {
+    fn new(bound: Arc<AtomicUsize>) -> Self {
+        Self { bound }
+    }
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        self.bound.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// A service's overlay owner: not started yet (the template it starts
@@ -161,7 +182,7 @@ impl StoreService {
             opened,
             overlay: Mutex::new(overlay),
             capacity,
-            bound: AtomicUsize::new(0),
+            bound: Arc::new(AtomicUsize::new(0)),
             retained: Mutex::new(Vec::new()),
         }
     }
@@ -307,12 +328,12 @@ impl StoreService {
         branch: BranchId,
         timing: &TimingScope<'_, Active>,
     ) -> Result<Arc<BoundWorkspace>, SdkRefusal> {
-        let owner = self.admit().map_err(crate::lookup::failed)?;
+        let (owner, admission) = self.admit().map_err(crate::lookup::failed)?;
         let bound = crate::telemetry::phase(timing, "store.bind", || {
             self.store
                 .bind_private(owner, BindRequest { workspace, branch })
         });
-        self.bound_or_released(bound).map_err(|refusal| {
+        self.bound_or_released(bound, admission).map_err(|refusal| {
             crate::lookup::bind_admission(&refusal)
                 .unwrap_or_else(|| crate::lookup::failed(refusal))
         })
@@ -327,7 +348,7 @@ impl StoreService {
         branch: &str,
         timing: &TimingScope<'_, Active>,
     ) -> Result<Arc<BoundWorkspace>, NamedBindFailure> {
-        let owner = self.admit().map_err(NamedBindFailure::Admission)?;
+        let (owner, admission) = self.admit().map_err(NamedBindFailure::Admission)?;
         let request = NamedBindRequest {
             workspace,
             project: project.to_owned(),
@@ -337,7 +358,7 @@ impl StoreService {
         let bound = crate::telemetry::phase(timing, "store.bind", || {
             (self.store).bind_named_private(owner, request, &looked_up)
         });
-        self.bound_or_released(bound)
+        self.bound_or_released(bound, admission)
             .map_err(|refusal| NamedBindFailure::Bind {
                 refusal: Box::new(refusal),
                 looked_up: looked_up.get(),
@@ -348,7 +369,7 @@ impl StoreService {
     /// overlay owner if no call has yet, then refuses while the call capacity
     /// is full. A start that fails refuses this call alone. Each Workspace has
     /// an overlay file of its own, so one that broke refuses no other call.
-    fn admit(&self) -> Result<OwnerClient, String> {
+    fn admit(&self) -> Result<(OwnerClient, Admission), String> {
         let owner = self.owner()?;
         let admitted = self
             .bound
@@ -358,19 +379,21 @@ impl StoreService {
         if admitted.is_err() {
             return Err("Capacity: Store call Workspace capacity".to_owned());
         }
-        Ok(owner)
+        Ok((owner, Admission::new(self.bound.clone())))
     }
 
-    /// The bound Workspace, or the refusal with its admission given back.
+    /// The bound Workspace carrying its admission, or the refusal with the
+    /// admission given back when this returns.
     fn bound_or_released(
         &self,
         bound: Result<BindSuccess, BindRefusal>,
+        admission: Admission,
     ) -> Result<Arc<BoundWorkspace>, BindRefusal> {
-        bound
-            .map(|success| Arc::new(success.workspace))
-            .inspect_err(|_| {
-                self.bound.fetch_sub(1, Ordering::AcqRel);
-            })
+        bound.map(|success| {
+            let mut workspace = success.workspace;
+            workspace.admission = Some(admission);
+            Arc::new(workspace)
+        })
     }
 
     /// Closes a private Workspace, gives its admission back and retires its
@@ -386,7 +409,6 @@ impl StoreService {
         let closed = workspace
             .close_private(release)
             .map_err(|error| format!("{error:?}"));
-        self.bound.fetch_sub(1, Ordering::AcqRel);
         let retired = self.owner().and_then(|owner| {
             owner
                 .retire_namespace(workspace.route().namespace())
@@ -473,6 +495,14 @@ impl StoreService {
     /// uncertain, which only an operator settles.
     fn gave_up(&self, workspace: &BoundWorkspace) -> bool {
         (workspace.gc_op).is_some_and(|op| self.store.history().gc_release_lost(&op).is_ok())
+    }
+
+    /// How many private Workspaces this service has admitted and not yet
+    /// given back: a call's admission lives from its bind until its Workspace
+    /// closes or drops, so a call that unwinds before its close still gives
+    /// its admission back (#1659).
+    pub fn bound(&self) -> usize {
+        self.bound.load(Ordering::Acquire)
     }
 
     /// How many private Workspaces were kept with an uncertain Commit.

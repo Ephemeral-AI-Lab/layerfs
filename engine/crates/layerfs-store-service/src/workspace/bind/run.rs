@@ -266,6 +266,7 @@ impl Store {
                 gc_op,
                 admitted: (gc_op.is_some() && self.batched_chain_reads())
                     .then(|| Arc::new(std::sync::atomic::AtomicBool::new(true))),
+                admission: None,
                 committing: std::sync::atomic::AtomicBool::new(false),
                 producer: Default::default(),
                 pending: std::sync::Mutex::new(None),
