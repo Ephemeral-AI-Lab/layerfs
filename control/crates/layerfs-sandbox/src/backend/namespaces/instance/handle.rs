@@ -290,6 +290,8 @@ impl Sandbox {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(self.io(error)),
         }
+        #[cfg(feature = "sandbox-fault")]
+        crate::lifecycle::destroy::gate::reach("destroy:AfterCgroupKill");
         let wait = Duration::from_secs(u64::from(timeout_seconds)).max(KILL_WAIT);
         let killed = Instant::now();
         let (mut asked, mut freeing) = (false, None);
@@ -319,7 +321,10 @@ impl Sandbox {
                 FREEING.retain(helper);
             }
         }
-        ended
+        ended?;
+        #[cfg(feature = "sandbox-fault")]
+        crate::lifecycle::destroy::gate::reach("destroy:AfterKillProven");
+        Ok(())
     }
 
     /// Starts one run of the helper's `free` stage, which ends the FUSE

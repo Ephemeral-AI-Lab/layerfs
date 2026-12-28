@@ -340,6 +340,14 @@ fn reach_held(
         (Op::SandboxClose, Ok(answer)) => Ok(crate::lifecycle::mount_intents::end_handed(
             home, record, answer,
         )),
+        (Op::SandboxClose, Err(mut refusal)) if refusal.detail.get_bool("containerGone") => {
+            refusal.detail = crate::lifecycle::mount_intents::end_handed(
+                home,
+                record,
+                std::mem::take(&mut refusal.detail),
+            );
+            Err(refusal)
+        }
         (Op::Unmount, Ok(answer)) => Ok(crate::lifecycle::mount_intents::end_reclaimed_handed(
             home, record, answer,
         )),

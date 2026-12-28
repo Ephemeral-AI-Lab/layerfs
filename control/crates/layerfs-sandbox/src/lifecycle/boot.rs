@@ -713,14 +713,8 @@ fn abandon(
 /// saying what is left.
 fn abandon_environment(id: &str, cause: String, sandbox: Option<Box<Sandbox>>) -> SdkRefusal {
     let container = sandbox.as_ref().map(|s| s.identity().to_string());
-    let left = sandbox.and_then(|mut sandbox| {
-        let removed = sandbox.stop(1).and_then(|()| sandbox.delete());
-        removed.err().map(|error| {
-            format!(
-                "its runtime {} could not be stopped and removed: {error}",
-                sandbox.identity()
-            )
-        })
+    let left = sandbox.and_then(|sandbox| {
+        crate::lifecycle::destroy::abandon(sandbox).err()
     });
     let (code, message, removed) = match left {
         None => ("Failed", cause, container.is_some()),
