@@ -24,10 +24,11 @@ use layerfs_content::filesystem::tree::attribute::{read_portable, AttributeReadW
 use layerfs_content::filesystem::tree::entries::EntryFacts;
 use layerfs_content::filesystem::SymlinkTarget;
 use layerfs_content::object::inode_leaf::InodeKind;
-use layerfs_content::AuthenticatedObjects;
+use layerfs_content::{AuthenticatedObjects, ContentError};
 use layerfs_history::LayerStackRecord;
 use layerfs_overlay::IndexedOperationRecordScope;
 use layerfs_vfs::Operation;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// The tree a copy reads from: one Commit's, with the project's markers
@@ -106,16 +107,28 @@ fn open(reader: &dyn AuthenticatedObjects, entry: &EntryFacts) -> Result<FileVie
 }
 
 /// One window of `file` from `offset`, at most an overlay read window.
-fn window(reader: &dyn AuthenticatedObjects, file: &FileView, offset: u64) -> Result<Vec<u8>> {
+fn window<'a>(
+    reader: &dyn AuthenticatedObjects,
+    file: &'a FileView,
+    offset: u64,
+) -> Result<Cow<'a, [u8]>> {
     let end = file
         .logical_len()
         .min(offset + layerfs_overlay::READ_WINDOW as u64);
-    let mut bytes = Vec::with_capacity((end - offset) as usize);
-    let read = crate::telemetry::timed("files.copy", |timing| {
-        (timing.child("read")).run(|scope| file.read_range(reader, offset..end, &mut bytes, scope))
-    });
-    read.map_err(args::content)?;
-    Ok(bytes)
+    crate::telemetry::timed("files.copy", |timing| {
+        timing.child("read").run(|scope| {
+            if let Some(body) = file.whole_file_bytes()? {
+                return body
+                    .get(offset as usize..end as usize)
+                    .map(Cow::Borrowed)
+                    .ok_or(ContentError::InvalidRecord("whole-file range"));
+            }
+            let mut bytes = Vec::with_capacity((end - offset) as usize);
+            file.read_range(reader, offset..end, &mut bytes, scope)?;
+            Ok(Cow::Owned(bytes))
+        })
+    })
+    .map_err(args::content)
 }
 
 impl Mutation<'_> {

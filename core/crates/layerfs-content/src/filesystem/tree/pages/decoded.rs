@@ -292,6 +292,25 @@ fn collect<W, P>(
     Ok(found.into_iter().flatten().collect())
 }
 
+fn decode_page(
+    cache: Option<&DecodedPages>,
+    id: ObjectId,
+    role: Role,
+    canonical: &[u8],
+) -> ContentResult<Arc<Decoded>> {
+    if canonical.len() > MAXIMUM_PAGE_BYTES {
+        return Err(ContentError::ObjectLimitExceeded {
+            limit: MAXIMUM_PAGE_BYTES,
+            actual: canonical.len(),
+        });
+    }
+    let page = Arc::new(role.decode(canonical)?);
+    if let Some(cache) = cache {
+        cache.put(id, page.clone())?;
+    }
+    Ok(page)
+}
+
 /// The decoded pages of `ids`, in order: kept ones from the reader's cache,
 /// the rest read as one batch, size-checked, decoded with `role`'s grammar
 /// and kept. Without a cache every page is read and decoded, as before.
@@ -302,19 +321,7 @@ pub(crate) fn pages(
 ) -> ContentResult<Vec<Arc<Decoded>>> {
     let cache = reader.decoded_pages();
     let kept = |id: &ObjectId| cache.map_or(Ok(None), |cache| cache.get(*id, role));
-    let decode = |id: &ObjectId, canonical: &[u8]| {
-        if canonical.len() > MAXIMUM_PAGE_BYTES {
-            return Err(ContentError::ObjectLimitExceeded {
-                limit: MAXIMUM_PAGE_BYTES,
-                actual: canonical.len(),
-            });
-        }
-        let page = Arc::new(role.decode(canonical)?);
-        if let Some(cache) = cache {
-            cache.put(*id, page.clone())?;
-        }
-        Ok(page)
-    };
+    let decode = |id: &ObjectId, bytes: &[u8]| decode_page(cache, *id, role, bytes);
     collect(reader, ids, |id| *id, kept, decode)
 }
 
@@ -327,12 +334,8 @@ pub(crate) fn page(
     if let Some(page) = cached_page(reader, id, role)? {
         return Ok(page);
     }
-    pages(reader, &[id], role)?
-        .pop()
-        .ok_or(ContentError::BatchCardinality {
-            requested: 1,
-            returned: 0,
-        })
+    let body = reader.read_canonical_shared(id)?;
+    decode_page(reader.decoded_pages(), id, role, &body)
 }
 
 type PageAhead = (Arc<Decoded>, Vec<(ObjectId, crate::object::DeferredError)>);
@@ -350,19 +353,7 @@ pub(crate) fn page_ahead(
         return Ok((page, Vec::new()));
     }
     let cache = reader.decoded_pages();
-    let decode = |id: ObjectId, canonical: &[u8]| -> ContentResult<Arc<Decoded>> {
-        if canonical.len() > MAXIMUM_PAGE_BYTES {
-            return Err(ContentError::ObjectLimitExceeded {
-                limit: MAXIMUM_PAGE_BYTES,
-                actual: canonical.len(),
-            });
-        }
-        let page = Arc::new(role.decode(canonical)?);
-        if let Some(cache) = cache {
-            cache.put(id, page.clone())?;
-        }
-        Ok(page)
-    };
+    let decode = |id, bytes: &[u8]| decode_page(cache, id, role, bytes);
     let mut missing = Vec::new();
     if cache.is_some() && reader.batches_read_ahead() {
         for &id in ahead {

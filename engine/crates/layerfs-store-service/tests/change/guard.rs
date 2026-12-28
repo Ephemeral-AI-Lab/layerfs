@@ -289,3 +289,85 @@ fn a_refused_change_is_named_by_its_index_op_and_path() {
     assert_eq!(refusal.detail.get_text("to"), Some("/b"));
     fixture.cleanup();
 }
+
+#[test]
+fn guarded_siblings_keep_sorted_conflicts_and_distinct_parents() {
+    let fixture = Fixture::new("guard-siblings", |source| {
+        for dir in ["a", "ab"] {
+            fs::create_dir(source.join(dir)).unwrap();
+            for name in ["first", "last"] {
+                fs::write(source.join(dir).join(name), b"original").unwrap();
+            }
+        }
+        6
+    });
+    fixture.fork("feat");
+    let since = head(&write(&fixture, "/base", "base", &[]));
+    write(&fixture, "/a/last", "changed", &[]);
+    write(&fixture, "/ab/first", "changed", &[]);
+    let changes = ["/ab/last", "/a/last", "/a/first", "/ab/first", "/a/new"]
+        .map(|path| support::write(path, "mine"));
+    let refusal = refused(
+        &fixture,
+        "file.apply",
+        vec![
+            ("changes", SdkValue::List(changes.into())),
+            ("unchangedSince", t(&since)),
+        ],
+    );
+    assert_eq!(conflicts(&refusal), ["/a/last", "/ab/first"]);
+    assert_eq!(read(&fixture, "/a/first"), "original");
+    fixture.cleanup();
+}
+
+#[test]
+fn guarded_siblings_resolve_absent_parents_and_leaves_per_snapshot() {
+    let fixture = Fixture::new("guard-absent-siblings", |source| {
+        fs::write(source.join("keep"), b"same").unwrap();
+        1
+    });
+    fixture.fork("feat");
+    let since = head(&write(&fixture, "/base", "base", &[]));
+    write(&fixture, "/added/z", "new child", &[]);
+    write(&fixture, "/z", "new root file", &[]);
+    // Several first names are absent at both snapshots. Only the
+    // head has /added, so its listing must never serve the earlier tree.
+    let changes = ["/z", "/added/z", "/added/a", "/y", "/keep", "/missing"]
+        .map(|path| support::write(path, "mine"));
+    let refusal = refused(
+        &fixture,
+        "file.apply",
+        vec![
+            ("changes", SdkValue::List(changes.into())),
+            ("unchangedSince", t(&since)),
+        ],
+    );
+    assert_eq!(conflicts(&refusal), ["/added/z", "/z"]);
+    assert_eq!(read(&fixture, "/added/z"), "new child");
+    assert_eq!(read(&fixture, "/keep"), "same");
+    fixture.cleanup();
+}
+
+#[test]
+fn a_recreated_path_is_visible_only_above_its_frontier() {
+    let fixture = Fixture::new("guard-frontier", |source| {
+        fs::write(source.join("a"), "original").unwrap();
+        1
+    });
+    fixture.fork("feat");
+    let since = head(&write(&fixture, "/base", "base", &[]));
+    fixture.call("project.hide_path", vec![("path", t("/a"))]);
+    write(&fixture, "/a", "original", &[]);
+    let refusal = refused(
+        &fixture,
+        "file.write",
+        vec![
+            ("path", t("/a")),
+            ("content", t("mine")),
+            ("unchangedSince", t(&since)),
+        ],
+    );
+    assert_eq!(conflicts(&refusal), ["/a"]);
+    assert_eq!(read(&fixture, "/a"), "original");
+    fixture.cleanup();
+}

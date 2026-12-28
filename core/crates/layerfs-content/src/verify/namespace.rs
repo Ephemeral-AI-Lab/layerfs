@@ -39,7 +39,7 @@ pub(super) fn directory(
                 if !filled_page(canonical.len()) {
                     return Err(ContentError::NonCanonicalPagePartition);
                 }
-                let (first, last) = match &child {
+                let bounds = match &child {
                     DirectoryPage::Leaf { entries } => {
                         for (_, serial) in entries {
                             InodeIdentity::new(inode_scope, *serial)?;
@@ -47,23 +47,18 @@ pub(super) fn directory(
                                 return Err(ContentError::InvalidRecord("root directory binding"));
                             }
                         }
-                        (
-                            entries.first().map(|row| &row.0),
-                            entries.last().map(|row| &row.0),
-                        )
+                        super::children::bounds(entries)
                     }
-                    DirectoryPage::Branch { children, .. } => (
-                        children.first().map(|row| &row.0),
-                        children.last().map(|row| &row.0),
-                    ),
+                    DirectoryPage::Branch { children, .. } => super::children::bounds(children),
                 };
-                if child.level().checked_add(1) != Some(level) || last != Some(&maximum) {
-                    return Err(ContentError::InvalidRecord("directory child summary"));
-                }
-                if first.is_some_and(|first| previous.as_ref().is_some_and(|prior| first <= prior))
-                {
-                    return Err(ContentError::NonCanonicalOrdering);
-                }
+                super::children::check_child(
+                    bounds,
+                    child.level(),
+                    level,
+                    previous.as_ref(),
+                    &maximum,
+                    "directory child summary",
+                )?;
                 count = count
                     .checked_add(child.subtree_count())
                     .ok_or(ContentError::LengthOverflow)?;

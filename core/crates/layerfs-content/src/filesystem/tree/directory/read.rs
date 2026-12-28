@@ -60,39 +60,68 @@ pub fn lookup_counted(
     name: &PathName,
     work: &mut DirectoryReadWork,
 ) -> ContentResult<Option<u64>> {
-    let mut id = root.0;
-    let mut expected = None;
-    let mut minimum: Option<PathName> = None;
+    let mut cursor = Binding::new(root.0);
     loop {
-        let decoded = load(reader, id, expected.as_ref(), minimum.as_ref(), work)?;
-        let wire = decoded.directory_wire()?;
-        match wire.level {
-            0 => {
-                let found = wire.entries.binary_search_by(|entry| entry.key.cmp(name));
-                return Ok(found
-                    .ok()
-                    .map(|at| wire.entries[at].value.expect("directory leaf value")));
-            }
-            level => {
-                let index = wire.entries.partition_point(|entry| entry.key < *name);
-                let Some(entry) = wire.entries.get(index) else {
-                    return Ok(None);
-                };
-                minimum = index
-                    .checked_sub(1)
-                    .map(|previous| wire.entries[previous].key.clone())
-                    .or(minimum);
-                id = entry
-                    .child
-                    .ok_or(ContentError::InvalidRecord("directory child"))?;
-                expected = Some((
-                    level
-                        .checked_sub(1)
-                        .ok_or(ContentError::MappingDepthExceeded)?,
-                    entry.key.clone(),
-                ));
-            }
+        work.pages_read = work.pages_read.saturating_add(1);
+        work.read_waves = work.read_waves.saturating_add(1);
+        let decoded = decoded::page(reader, cursor.id, Role::Directory)?;
+        match cursor.step(&decoded, name)? {
+            BindingStep::Leaf(answer) => return Ok(answer),
+            BindingStep::PastEnd => return Ok(None),
+            BindingStep::Child => {}
         }
+    }
+}
+
+/// One root-to-name descent. Point and history reads use the same fences
+/// even when several historical roots share a decoded child.
+pub(crate) struct Binding {
+    pub(crate) id: ObjectId,
+    expected: Option<(u8, PathName)>,
+    minimum: Option<PathName>,
+}
+
+pub(crate) enum BindingStep {
+    Leaf(Option<u64>),
+    PastEnd,
+    Child,
+}
+
+impl Binding {
+    pub(crate) fn new(id: ObjectId) -> Self {
+        Self {
+            id,
+            expected: None,
+            minimum: None,
+        }
+    }
+
+    pub(crate) fn step(
+        &mut self,
+        decoded: &Decoded,
+        name: &PathName,
+    ) -> ContentResult<BindingStep> {
+        let wire = checked_binding(decoded, self.expected.as_ref(), self.minimum.as_ref())?;
+        if wire.level == 0 {
+            let found = wire.entries.binary_search_by(|entry| entry.key.cmp(name));
+            return Ok(BindingStep::Leaf(
+                found
+                    .ok()
+                    .map(|at| wire.entries[at].value.expect("directory leaf value")),
+            ));
+        }
+        let at = wire.entries.partition_point(|entry| entry.key < *name);
+        let Some(entry) = wire.entries.get(at) else {
+            return Ok(BindingStep::PastEnd);
+        };
+        if at > 0 {
+            self.minimum = Some(wire.entries[at - 1].key.clone());
+        }
+        self.id = entry
+            .child
+            .ok_or(ContentError::InvalidRecord("directory child"))?;
+        self.expected = Some((wire.level - 1, entry.key.clone()));
+        Ok(BindingStep::Child)
     }
 }
 
@@ -341,7 +370,7 @@ fn list_with(
     if ahead {
         visit_after_bytes_ahead(reader, root, after, work, &mut take)?;
     } else {
-        visit_after(reader, root, after, work, &mut take)?;
+        visit_after(reader, root, after, work, |k, v, _| take(k, v))?;
     }
     Ok(page)
 }
@@ -353,22 +382,23 @@ pub fn visit_after_bytes(
     root: DirectoryRoot,
     after: Option<&[u8]>,
     work: &mut DirectoryReadWork,
-    each: impl FnMut(&PathName, u64) -> ContentResult<bool>,
+    mut each: impl FnMut(&PathName, u64) -> ContentResult<bool>,
 ) -> ContentResult<()> {
     if after.is_some_and(|key| key.len() > 255) {
         return Err(ContentError::PathLimitExceeded);
     }
-    visit_after(reader, root, after, work, each)
+    visit_after(reader, root, after, work, |k, v, _| each(k, v))
 }
 
 /// Visits names in byte order after a cursor its caller checked. The traversal keeps its
 /// directory-page stack until the last name or the callback's first false.
+/// The final callback argument marks the first visited row in each leaf.
 pub(crate) fn visit_after(
     reader: &dyn AuthenticatedObjects,
     root: DirectoryRoot,
     after: Option<&[u8]>,
     work: &mut DirectoryReadWork,
-    mut each: impl FnMut(&PathName, u64) -> ContentResult<bool>,
+    mut each: impl FnMut(&PathName, u64, bool) -> ContentResult<bool>,
 ) -> ContentResult<()> {
     // The branch pages above the next page, each at the row that names it.
     let mut above: Vec<(Arc<Decoded>, usize)> = Vec::new();
@@ -388,8 +418,9 @@ pub(crate) fn visit_after(
                 .partition_point(|entry| entry.key.as_bytes() <= cursor)
         });
         if wire.level == 0 {
-            for entry in &wire.entries[from..] {
-                if !each(&entry.key, entry.value.expect("directory leaf value"))? {
+            for (i, entry) in wire.entries[from..].iter().enumerate() {
+                let serial = entry.value.expect("directory leaf value");
+                if !each(&entry.key, serial, i == 0)? {
                     return Ok(());
                 }
             }
@@ -630,20 +661,6 @@ fn checked_binding<'d>(
         return Err(ContentError::NonCanonicalOrdering);
     }
     Ok(wire)
-}
-
-fn load(
-    reader: &dyn AuthenticatedObjects,
-    id: ObjectId,
-    expected: Option<&(u8, PathName)>,
-    minimum: Option<&PathName>,
-    work: &mut DirectoryReadWork,
-) -> ContentResult<Arc<Decoded>> {
-    work.pages_read = work.pages_read.saturating_add(1);
-    work.read_waves = work.read_waves.saturating_add(1);
-    let decoded = decoded::page(reader, id, Role::Directory)?;
-    checked_binding(&decoded, expected, minimum)?;
-    Ok(decoded)
 }
 
 /// [`root_shape`] of each of `roots`, in order, read as one grouped demand

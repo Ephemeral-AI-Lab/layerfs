@@ -57,6 +57,15 @@ fn postgresql_large_export_and_historical_copy() {
     );
 }
 
+#[test]
+fn postgresql_single_file_export() {
+    check_export(
+        "single",
+        |source| fs::write(source.join("one"), b"one").unwrap(),
+        false,
+    );
+}
+
 fn check_export(tag: &str, populate: impl FnOnce(&Path), copy: bool) {
     let Ok(url) = std::env::var("LAYERFS_TEST_POSTGRES_URL") else {
         eprintln!("NOT_RUN: LAYERFS_TEST_POSTGRES_URL is unset");
@@ -106,6 +115,19 @@ fn check_export(tag: &str, populate: impl FnOnce(&Path), copy: bool) {
             work.writer.round_trips + work.readers.iter().map(|r| r.round_trips).sum::<u64>()
         };
         let before = total();
+        if tag == "single" {
+            ok(
+                &home,
+                "project.export",
+                &[
+                    project.clone(),
+                    ("path", t("/one")),
+                    ("destination", t(dest.to_str().unwrap())),
+                ],
+            );
+            assert_eq!(total() - before, 21, "single-file project.export");
+            return Ok(());
+        }
         ok(
             &home,
             "project.export",
@@ -137,7 +159,11 @@ fn check_export(tag: &str, populate: impl FnOnce(&Path), copy: bool) {
         Ok(())
     })
     .unwrap();
-    check_tree(&source, &dest);
+    if tag == "single" {
+        assert_eq!(fs::read(&dest).unwrap(), b"one");
+    } else {
+        check_tree(&source, &dest);
+    }
     if copy {
         let copied = dir.join("copy");
         ok(

@@ -267,7 +267,9 @@ with its markers (`copy_at::Sources`). The source path is looked up there
 walked with the read calls' bounded `Walker` (one directory window per
 level; hidden entries skipped), and each entry made in the overlay: a
 folder or file with the source's mode, a symlink with its target, a file's
-bytes read through one `FileView` per file in `READ_WINDOW` pieces; a file
+bytes read through one `FileView` per file in `READ_WINDOW` pieces.
+New files and in-place refills borrow each whole-file piece directly from
+the view. Only chunked files need a separate source buffer. A file
 with several names (`namespace_ref_count` > 1) is linked through the same
 operation-record map. The bytes stay in the Store process; the overlay has
 no operation that binds a committed content root to a new inode, so they
@@ -366,6 +368,17 @@ when such a refusal asks (#818 W1). When the bind kept none (no admission,
 or markers charging over `KEPT_REMOVAL_BYTES`), the call reads the markers
 and the node's serial and opens the tree first, as before, so a failed
 marker read still refuses every change (SPEC D16).
+
+Whiteout derivation checks marker order once. With many distinct sorted
+markers it looks up slash-boundary ancestors by binary search over earlier
+rows. Smaller, unordered or duplicate input keeps the linear frontier scan.
+Diff and search share component-order cursor descent. An initial diff reuses
+the resolved entry and starts a walk memo only for visible scopes.
+Guarded writes resolve one marker frontier per path and compare it to both
+snapshots' serials. They still look up hidden entries in order, so invalid
+objects keep the same refusal precedence. Consecutive siblings reuse the
+parent's listing root or its absence separately in each snapshot, even when
+the first child is absent.
 
 ### Branch history
 
