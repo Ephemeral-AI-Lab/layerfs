@@ -409,10 +409,24 @@ impl Overlay {
     pub fn allocation_work(&self) -> crate::AllocationWork {
         self.allocation.work()
     }
+    /// Size of the retained database file, independent of disk allocation.
+    #[cfg(windows)]
+    pub fn logical_bytes(&self) -> OverlayResult<u64> {
+        self.available()?;
+        self.allocation.logical_bytes().map_err(|cause| {
+            self.quarantined.set(true);
+            OverlayError::Uncertain {
+                cause: Box::new(cause),
+                completion: None,
+            }
+        })
+    }
     pub fn allocation(&self) -> OverlayResult<crate::AllocationState> {
         self.available()?;
         match self.allocation.state() {
             Ok(state) => Ok(state),
+            #[cfg(windows)]
+            Err(OverlayError::UnsupportedPlatform) => Err(OverlayError::UnsupportedPlatform),
             Err(cause) => {
                 self.quarantined.set(true);
                 Err(OverlayError::Uncertain {
@@ -504,7 +518,7 @@ impl Overlay {
             self.tickets.withdraw(revision);
         }
         if wrote {
-            if let Err(observation) = self.allocation.state() {
+            if let Err(observation) = self.allocation.check_after_rollback() {
                 self.quarantined.set(true);
                 return Err(OverlayError::Uncertain {
                     cause: Box::new(failed),

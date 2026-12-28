@@ -14,7 +14,7 @@
 #[cfg(target_os = "macos")]
 pub(crate) mod mount_table;
 pub mod network;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod process;
 pub mod runtime;
 pub mod share;

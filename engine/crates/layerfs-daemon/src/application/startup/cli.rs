@@ -1,8 +1,10 @@
 //! Thin actual deployment CLI; no launcher or shell command mode.
+#[cfg(unix)]
 use super::{
     super::{Application, ApplicationError},
     config,
 };
+#[cfg(unix)]
 use std::{
     io::{self, Write},
     net::TcpListener,
@@ -12,6 +14,7 @@ use std::{
 
 /// Runs the Linux filesystem application from one protected configuration file.
 /// Args/env carry no key and no command; ordinary runtime execution is separate.
+#[cfg(unix)]
 pub fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -28,6 +31,7 @@ pub const NEW_SESSION: &str = "--new-session";
 /// `--flush-volume <dir>`: flush the volume mounted there and end. The daemon
 /// runs itself so for the NFS write-back it may have to give up.
 pub const FLUSH_VOLUME: &str = "--flush-volume";
+#[cfg(unix)]
 fn run() -> Result<(), ApplicationError> {
     let usage = || {
         ApplicationError::Io(io::Error::new(

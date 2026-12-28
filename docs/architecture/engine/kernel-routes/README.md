@@ -55,6 +55,11 @@ for every other row, Windows included
 host mode on Linux takes `fuse-user` instead: FUSE mounted for an ordinary
 user through `fusermount3` ([FUSE](fuse.md#the-fuse-user-route-fusermountrs)).
 
+An experimental [Windows direct TCP stage](nfs.md#windows-tcp-export)
+exists below that support table. Its private controller receives an
+endpoint while the Workspace remains in Attach. The supported host routes
+and their kernel readiness requirements are unchanged.
+
 ## What it does
 
 ### Ports (`ports.rs`)

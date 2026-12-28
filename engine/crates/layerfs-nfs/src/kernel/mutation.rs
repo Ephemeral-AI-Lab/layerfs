@@ -656,7 +656,15 @@ impl Kernel {
             Expect::Nothing,
             tickets,
             |_| {
-                rename::rename(from, source_name, to, destination_name, 0).map(MutationInput::Named)
+                let no_replace = from == to && self.sibling_no_replace();
+                rename::rename(
+                    from,
+                    source_name,
+                    to,
+                    destination_name,
+                    u32::from(no_replace),
+                )
+                .map(MutationInput::Named)
             },
         )?;
         self.finish_unlink(to, new_name, retire, published.detached.clone());

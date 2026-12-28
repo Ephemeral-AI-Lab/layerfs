@@ -70,6 +70,11 @@ impl Call {
                 out.byte(13)?;
                 put_token(&mut out, *token)?;
             }
+            #[cfg(windows)]
+            Request::WindowsNfs(control) => {
+                out.byte(26)?;
+                control.put(&mut out)?;
+            }
             Request::EndSession => out.byte(8)?,
             Request::Hello(value) => {
                 out.byte(7)?;
@@ -255,6 +260,8 @@ impl Call {
                 }
             }
             13 => Request::Cleanup(token(&mut input)?),
+            #[cfg(windows)]
+            26 => Request::WindowsNfs(super::WindowsNfsControl::read(&mut input)?),
             8 => Request::EndSession,
             7 => Request::Hello(crate::daemon::hello::request(&mut input)?),
             1 => Request::Mount {
@@ -501,6 +508,9 @@ impl MountPlace {
 /// One explicitly requested control operation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Request {
+    /// Prepare or finish the Windows direct TCP stage of an NFS attachment.
+    #[cfg(windows)]
+    WindowsNfs(super::WindowsNfsControl),
     /// Execute one ordinary control once and report its existing numeric work
     /// to the daemon's diagnostic sink. No observation preference is retained.
     /// Nested observations, Hello and EndSession are invalid.
@@ -767,6 +777,9 @@ pub struct ControlRefusal {
 /// Original command result. Bound is engine/Store preparation; Ready is kernel readiness.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Reply {
+    /// A private TCP endpoint or the acknowledgment of its drain and revoke.
+    #[cfg(windows)]
+    WindowsNfs(super::WindowsNfsReply),
     /// One exact namespace cleanup observation; it drives no maintenance work.
     Cleanup {
         /// Original requested namespace/incarnation, returned without redirection.

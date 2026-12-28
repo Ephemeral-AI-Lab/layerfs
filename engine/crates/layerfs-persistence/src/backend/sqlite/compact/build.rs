@@ -703,6 +703,7 @@ pub(crate) fn build(
     let cache = cache_kib(sorts, CACHE_KIB);
     let index_cache = cache_kib(sorts, INDEX_CACHE_KIB);
     let store = &facts.path;
+    let source_uri = immutable_uri(store)?;
     let target = compact_path(store);
     let visited = visited_path(store);
     // The mark already streamed the §6.3 visited set into `visited`; only the
@@ -747,7 +748,7 @@ pub(crate) fn build(
         .busy_timeout(std::time::Duration::ZERO)
         .map_err(db_error)?;
     connection
-        .execute("ATTACH DATABASE ?1 AS src", params![immutable_uri(store)])
+        .execute("ATTACH DATABASE ?1 AS src", params![source_uri])
         .map_err(db_error)?;
     // §7 step 2: the sealed source is mapped, not paged through the default
     // no-mmap profile.

@@ -16,6 +16,7 @@ const LOG_EVERY: Duration = Duration::from_secs(10);
 /// peer gave up before it was accepted. `None` for every other failure
 /// (`EBADF`, `EINVAL`, `ENOTSOCK`: the listener is not one), which ends the
 /// accept loop and the daemon.
+#[cfg(unix)]
 pub(super) fn passing(error: &io::Error) -> Option<&'static str> {
     use nix::libc::{ECONNABORTED, EINTR, EMFILE, ENFILE, ENOBUFS, ENOMEM};
     match error.raw_os_error()? {
@@ -25,6 +26,15 @@ pub(super) fn passing(error: &io::Error) -> Option<&'static str> {
         ENOMEM => Some("ENOMEM"),
         ECONNABORTED => Some("ECONNABORTED"),
         EINTR => Some("EINTR"),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn passing(error: &io::Error) -> Option<&'static str> {
+    match error.kind() {
+        io::ErrorKind::ConnectionAborted => Some("ConnectionAborted"),
+        io::ErrorKind::Interrupted => Some("Interrupted"),
         _ => None,
     }
 }

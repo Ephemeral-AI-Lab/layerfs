@@ -32,8 +32,109 @@ Run the same selection without `--no-run` within the repository test
 timeout. On Windows these targets check the export policy, wire format,
 handles and AppleDouble codec without a Store. The Unix integration
 fixtures stay in their original targets. The two Store examples exit with
-an explanation on other hosts. Windows Store, Overlay, daemon and client
-mount support still need separate validation.
+an explanation on other hosts.
+
+### Windows TCP export
+
+The Windows daemon can also serve the [direct client stage](../daemon/control-calls.md#windows-direct-nfs)
+of a bound Workspace. It uses this same server and the existing mount ports.
+The Windows [connection reader](../../../../engine/crates/layerfs-nfs/src/windows_stream.rs)
+can stop even during a partial RPC record. A named connection cannot be
+evicted to claim successful completion. The controller closes its direct
+clients first. The server checks worker health and seals admission under
+the connection lock after all peers have left. Failure retains custody.
+
+The server library can explicitly publish a loopback
+[Portmapper v2 service](../../../../engine/crates/layerfs-nfs/src/discovery.rs)
+over UDP and TCP on the same port. It advertises the TCP port for MOUNT3
+and NFSv3 only. It cannot register other services, forward calls or return
+the export path. An occupied socket refuses publication. Discovery is off
+by default. The [daemon's opt-in discovery stage](../daemon/control-calls.md#optional-discovery-for-the-controller)
+keeps the advertised export separate from direct completion. The
+MOUNT handler identifies a grant only for the configured path. The
+connection records the grant only after a successful reply write.
+A listening socket alone proves neither a Windows mapping nor client flush.
+
+On read-only Windows UNC and drive exports, fattr3 masks all three write
+bits so the redirector sees a read-only object. The NFS procedures still
+enforce read-only policy. Direct clients and stored inode modes are unchanged.
+
+On Windows, each export counts successful reply writes to complete UMNT
+calls naming its path, using the same trailing slash rule as MNT. UMNTALL
+and calls for other paths do not count. Neither a probe nor a later
+increment identifies the client or proves the last handle has closed.
+
+A separate [UNC controller](../daemon/control-calls.md#letterless-unc)
+can close after checking its writers even when the Windows redirector keeps
+idle TCP sockets. The stream admits the first bytes of a record before
+decoding. It holds that admission through any buffered successors and the
+last reply and publication ticket. Closing and admission use the same short
+lock. A partial record, a lost reply or an active request prevents a clean
+UNC drain. The worker ends its reply stream even when the accept loop
+holds a control socket. Sealing prevents new dispatch. Shutdown still has to join every
+worker and release the kernel. Direct and drive clients must still disconnect.
+
+[Server::start_windows_unc](../../../../engine/crates/layerfs-nfs/src/server.rs)
+selects no replacement for same-directory RENAME requests.
+NFSv3 does not carry the Windows no-replace flag. Every client of this
+UNC export therefore gets the same rule, including a direct NFS client.
+The [kernel mutation](../../../../engine/crates/layerfs-nfs/src/kernel/mutation.rs)
+sets the existing VFS no-replace flag inside the operation. It does not
+check the destination in a separate lookup. A collision returns NFS3ERR_EXIST
+(17) with both entries intact. Windows error 17 in a path-based rename is
+a different failure. Drive exports, ordinary direct servers and Unix
+retain their existing rename semantics.
+
+The Windows socket worker checks cancellation before each transfer of
+the remaining bytes. When a nonblocking transfer would wait, the worker
+yields for the first 200 microseconds. For the remainder of the first
+32 ms it requests sleeps starting at 250 microseconds and doubling up to
+1 ms. This gives an active reader time to consume a directory reply.
+Thereafter the worker parks for up to 16 ms per wait. Cancellation wakes
+a parked worker. Scheduling can extend the requested intervals.
+
+The Windows tests in [windows_export.rs](../../../../engine/crates/layerfs-nfs/tests/windows_export.rs)
+exercise a real KernelMount, including a caller-owned spill sentinel and
+listener shutdown. The [daemon tests](../../../../engine/crates/layerfs-daemon/tests/windows_nfs.rs)
+cover NFSv3 and PostgreSQL over loopback. The [service tests](../../../../engine/crates/layerfs-service/tests/windows_service.rs)
+own process startup and the [system client cases](../../../../engine/crates/layerfs-service/tests/windows_service/system.rs).
+Run the opt-in tests serially. When transferring the tests, verify the
+binaries and set `LAYERFS_TEST_DAEMON` to the absolute path of the matching
+`layerfs-service.exe`. A local service test uses Cargo's own executable.
+Both discovery cases require exclusive loopback TCP and UDP port
+111 on 127.0.0.1 and 127.0.0.2. The concurrent view test uses the same
+address selection as the controller and checks that each transport releases
+its socket before reopening a committed version. Host drive support, same-mount
+Commit and the public Windows API remain outside this stage.
+
+The opt-in test `process::system::system_unc_writes_and_reopens_the_committed_version`
+requires a private PostgreSQL database and a non-elevated Windows session
+with Client for NFS running and both anonymous IDs at their defaults. Only
+on such a host, set `LAYERFS_TEST_WINDOWS_UNC=default-ids` for this test.
+It uses port 111 on 127.0.87.87 and 127.0.88.88, no drive letters. It checks
+the original file, Windows writes, directory operations and an independent
+server read before close and Commit. A new daemon must observe the Commit
+and a read-only Windows view. Cleanup failures retain the overlay files.
+The companion `system_unc_parallel_commit_and_loss_of_the_dirty_peer` test
+uses the same preconditions and port 111 on 127.0.91.91, 127.0.92.92 and
+127.0.93.93. It compares different bytes under one filename in two live
+views, then interrupts the daemon while the second view is dirty. The
+fresh view must recover only the published version. Both tests require
+fresh fixtures and check that the test's own listeners go away.
+
+Two more opt-in tests separate nested Windows filesystem renames (addresses
+127.0.97.97 and 127.0.98.98) from explicit NFSv3 RENAME operations on
+different fixtures (127.0.99.99 and 127.0.100.100). Each compares handles
+and verifies the published namespace after a daemon restart. A failed
+Windows rename must fail that test even when the original name survives
+Commit. No failed operation is repeated or translated into copy and delete.
+
+The opt-in `system_unc_idle_requests_after_last_read` observation uses
+127.0.104.104 and the same client and Store prerequisites. The export
+stays available while the test observes requests after the Windows file
+closes, up to 55 seconds. An UMNT already counted at close can be from
+the initial mount probe. Only additional requests count during idle.
+A late UMNT or its absence grants no authority to drop dirty data.
 
 ## Server (`server.rs`, `kernel.rs`, `read.rs`, `block.rs`)
 

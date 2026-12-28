@@ -125,6 +125,15 @@ committed chunks and turns matches into `WriteClaims`, stored as reference
 pieces instead of bytes. A pass that finds nothing, or cannot read a page,
 leaves the write unchanged
 ([`file/recognize.rs`](../../../../engine/crates/layerfs-vfs/src/operations/file/recognize.rs)).
+A chunk that crosses the end of one request is carried to the request that
+begins where that one ended. The claim that completes it reaches back over
+the chunk's bytes the carrying request stored and, before them, only over
+that request's own claim (#1637), under that request's revision. A request
+written from the end backward keeps the end of the chunk it begins in; the
+request that ends where it began completes that chunk, and its claim
+reaches past its own end no further than the keeping request's own bytes,
+under that request's revision. The overlay honours either part only while
+nothing else was published to the file.
 
 | Recognition constant | Value |
 | --- | --- |

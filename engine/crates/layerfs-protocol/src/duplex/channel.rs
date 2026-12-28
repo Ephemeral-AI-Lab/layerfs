@@ -69,14 +69,15 @@ impl Connection {
     pub fn is_quarantined(&self) -> bool {
         self.receive.shared.ready().is_err()
     }
-    /// Clears explicit handshake I/O waits on the actual shared socket before long-lived operations.
+    /// Clear the handshake wait on each stream that performs the I/O.
+    /// A Winsock duplicate can retain the timeout it had when cloned.
     /// An original policy-change error quarantines/fences this owner once.
     pub fn clear_io_waits(&self) -> ChannelResult<()> {
         self.receive.shared.ready()?;
         self.receive
             .stream
             .set_read_timeout(None)
-            .and_then(|()| self.receive.stream.set_write_timeout(None))
+            .and_then(|()| self.send.stream.set_write_timeout(None))
             .map_err(|error| self.receive.shared.fail(&self.receive.stream, error.into()))
     }
     pub(super) fn new(

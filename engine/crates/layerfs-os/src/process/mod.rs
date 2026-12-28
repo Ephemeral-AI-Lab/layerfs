@@ -17,6 +17,7 @@ mod darwin;
 #[cfg(unix)]
 mod exit_on;
 pub mod heap;
+#[cfg(unix)]
 mod identity;
 #[cfg(unix)]
 mod inherit;
@@ -30,6 +31,7 @@ pub use super::mount_table::mount_table;
 pub use darwin::{boot, processes, stat, sync_volume_wait};
 #[cfg(unix)]
 pub use exit_on::exit_on;
+#[cfg(unix)]
 pub use identity::{pid, LocalProcess, Stat};
 #[cfg(unix)]
 pub use inherit::close_inherited;

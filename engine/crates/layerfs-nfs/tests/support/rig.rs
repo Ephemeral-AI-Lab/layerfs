@@ -194,6 +194,8 @@ impl Rig {
                 uid,
                 gid,
                 read_only,
+                #[cfg(windows)]
+                windows_client: false,
                 refuse_apple_double: true,
                 lookups_held: self.lookups_held,
                 cookies_held: self.cookies_held,
@@ -266,6 +268,8 @@ impl Rig {
                 uid,
                 gid,
                 read_only: true,
+                #[cfg(windows)]
+                windows_client: false,
                 refuse_apple_double: true,
                 lookups_held: self.lookups_held,
                 cookies_held: self.cookies_held,

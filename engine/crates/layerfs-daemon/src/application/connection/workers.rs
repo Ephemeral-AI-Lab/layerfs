@@ -385,41 +385,24 @@ impl Application {
         let timeout = Some(Duration::from_millis(u64::from(
             self.setup.limits.handshake_ms,
         )));
-        let socket_failure = |cause| ConnectionFailure {
+        let opening_failure = |cause| ConnectionFailure {
             slot,
             received: None,
             original: None,
-            cause: ApplicationError::Io(cause),
+            cause,
             fence_error: None,
             diagnostic_error: None,
         };
+        let socket_failure = |cause| opening_failure(ApplicationError::Io(cause));
+        let channel_failure = |cause| opening_failure(ApplicationError::Channel(cause));
         stream.set_read_timeout(timeout).map_err(socket_failure)?;
         stream.set_write_timeout(timeout).map_err(socket_failure)?;
-        // Keep one descriptor to clear admission I/O waits after the first owned request.
-        let settings = stream.try_clone().map_err(socket_failure)?;
         let mut connection =
-            transport::accept(stream, &self.setup.private_key, self.setup.control_peer).map_err(
-                |cause| ConnectionFailure {
-                    slot,
-                    received: None,
-                    original: None,
-                    cause: ApplicationError::Channel(cause),
-                    fence_error: None,
-                    diagnostic_error: None,
-                },
-            )?;
-        // Publish one socket fence so the accept loop can reclaim this slot
-        // when its worker parks in `receive()` past `idle_ttl` (#547).
-        let fence = connection
-            .close_handle()
-            .map_err(|cause| ConnectionFailure {
-                slot,
-                received: None,
-                original: None,
-                cause: ApplicationError::Channel(cause),
-                fence_error: None,
-                diagnostic_error: None,
-            })?;
+            transport::accept(stream, &self.setup.private_key, self.setup.control_peer)
+                .map_err(channel_failure)?;
+        // Keep the first receive under the handshake deadline. The close
+        // handle only fences a parked or expired connection (#547).
+        let fence = connection.close_handle().map_err(channel_failure)?;
         self.set_fence(ticket, fence);
         let mut first = true;
         loop {
@@ -467,11 +450,13 @@ impl Application {
                 started + Duration::from_millis(u64::from(self.setup.limits.request_deadline_ms));
             self.mark_inflight(ticket, started, deadline);
             if first {
-                if let Err(cause) = settings
-                    .set_read_timeout(None)
-                    .and_then(|()| settings.set_write_timeout(None))
-                {
-                    let mut failure = socket_failure(cause);
+                // A cloned control socket cannot clear both live Winsock
+                // timeouts. Apply the policy to the actual channel owners.
+                if let Err(cause) = connection.clear_io_waits() {
+                    let mut failure = match cause {
+                        transport::ChannelError::Io(io) => socket_failure(io),
+                        other => channel_failure(other),
+                    };
                     failure.original = Some(request);
                     return Err(failure);
                 }

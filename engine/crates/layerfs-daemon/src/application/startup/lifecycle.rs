@@ -264,6 +264,15 @@ impl Application {
                 &quiet,
             )
         });
+        #[cfg(windows)]
+        let service = service.map(|mut service| {
+            // The foreground setup is the only source of the NFS identity.
+            // Control messages carry no uid/gid override.
+            Arc::get_mut(&mut service)
+                .expect("unshared startup service")
+                .windows_identity = Some((setup.command_uid, setup.command_gid));
+            service
+        });
         let phase = if service.is_some() {
             DaemonPhase::ControlReady
         } else {

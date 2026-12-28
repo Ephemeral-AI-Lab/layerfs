@@ -57,6 +57,16 @@ pub(crate) struct PackSpillFolder {
 }
 
 impl PackSpills for PackSpillFolder {
+    // No local disk was admitted on these hosts. Even a direct caller may
+    // not create a spill without the capacity check.
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fn open(&self) -> Result<Option<Box<dyn PackSpill>>, PersistenceError> {
+        Err(PersistenceError::Refused {
+            status: "Unsupported: pack spill filesystem".to_owned(),
+        })
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn open(&self) -> Result<Option<Box<dyn PackSpill>>, PersistenceError> {
         // Checked once, before the Save's first spilled pack. A folder removed
         // since assembly, or a disk without room for what every pack spill in

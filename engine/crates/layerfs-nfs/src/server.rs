@@ -56,6 +56,9 @@ pub struct ExportConfig {
     pub gid: u32,
     /// Changing procedures answer `NFS3ERR_ROFS`.
     pub read_only: bool,
+    /// Present read-only attributes to the Windows system client.
+    #[cfg(windows)]
+    pub windows_client: bool,
     /// Keep macOS AppleDouble `._*` names out of the Workspace: a regular
     /// file lives in the export's memory, any other kind is refused (see
     /// [`crate::apple_double`]).
@@ -88,6 +91,8 @@ impl ExportConfig {
             uid,
             gid,
             read_only: false,
+            #[cfg(windows)]
+            windows_client: false,
             refuse_apple_double: cfg!(unix),
             lookups_held: crate::kernel::LOOKUPS_HELD,
             cookies_held: crate::kernel::COOKIES_HELD,
@@ -199,6 +204,14 @@ struct Shared {
     config: ExportConfig,
     counters: Counters,
     stopping: AtomicBool,
+    #[cfg(windows)]
+    worker_failed: AtomicBool,
+    #[cfg(windows)]
+    mount_replied: AtomicBool,
+    #[cfg(windows)]
+    unmount_replies: AtomicU64,
+    #[cfg(windows)]
+    records: crate::windows_stream::Records,
     exited: AtomicBool,
     joined: AtomicBool,
     /// In the order they were accepted.
@@ -239,6 +252,8 @@ pub struct Server {
     /// gives its descriptor back to connect with, in a process that may have
     /// no other left.
     spare: Option<TcpListener>,
+    #[cfg(windows)]
+    mapper: Option<crate::discovery::Mapper>,
 }
 impl Server {
     /// Serves the engine mount `mount` over `services` on `listener`.
@@ -248,13 +263,69 @@ impl Server {
         mount: KernelMount,
         config: ExportConfig,
     ) -> io::Result<Self> {
+        Self::start_for_client(
+            listener,
+            services,
+            mount,
+            config,
+            #[cfg(windows)]
+            false,
+        )
+    }
+
+    /// Unlisted Windows UNC export. Ordinary NFS and drive exports keep
+    /// their normal replacement rules. Only UNC protects same-parent names.
+    #[cfg(windows)]
+    pub fn start_windows_unc(
+        listener: TcpListener,
+        services: Arc<dyn MountServices>,
+        mount: KernelMount,
+        config: ExportConfig,
+    ) -> io::Result<Self> {
+        if !config.windows_client {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a Windows UNC client configuration",
+            ));
+        }
+        Self::start_for_client(listener, services, mount, config, true)
+    }
+
+    fn start_for_client(
+        listener: TcpListener,
+        services: Arc<dyn MountServices>,
+        mount: KernelMount,
+        config: ExportConfig,
+        #[cfg(windows)] unc: bool,
+    ) -> io::Result<Self> {
         config.check_host()?;
         let address = listener.local_addr()?;
+        #[cfg(windows)]
+        {
+            let name = config.path.strip_prefix('/').unwrap_or_default();
+            if !address.is_ipv4()
+                || !address.ip().is_loopback()
+                || name.is_empty()
+                || name.len() > 255
+                || !name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected IPv4 loopback and a single export name",
+                ));
+            }
+        }
         let spare = listener.try_clone()?;
         let kernel = Kernel::new(services, mount, config.uid, config.gid)
             .refusing_apple_double(config.refuse_apple_double)
             .holding(config.lookups_held)
             .holding_cookies(config.cookies_held);
+        #[cfg(windows)]
+        let kernel = kernel
+            .hiding_write_bits(config.windows_client && config.read_only)
+            .windows_unc(unc);
         kernel.configure_companions(
             config.companion_spill_dir.clone(),
             config.companion_resident_bytes,
@@ -266,6 +337,14 @@ impl Server {
             config,
             counters: Counters::default(),
             stopping: AtomicBool::new(false),
+            #[cfg(windows)]
+            worker_failed: AtomicBool::new(false),
+            #[cfg(windows)]
+            mount_replied: AtomicBool::new(false),
+            #[cfg(windows)]
+            unmount_replies: AtomicU64::new(0),
+            #[cfg(windows)]
+            records: crate::windows_stream::Records::default(),
             exited: AtomicBool::new(false),
             joined: AtomicBool::new(false),
             connections: Mutex::default(),
@@ -279,8 +358,125 @@ impl Server {
             shared,
             accept: Some(accept),
             spare: Some(spare),
+            #[cfg(windows)]
+            mapper: None,
         })
     }
+    /// Publish this export's TCP port for MOUNT and NFS v3 over loopback.
+    /// The system client queries 111. Port zero selects a test endpoint.
+    /// A collision leaves the data server running and does not claim either socket.
+    #[cfg(windows)]
+    pub fn publish_port(&mut self, port: u16) -> io::Result<SocketAddr> {
+        if self.mapper.is_some() || !self.serving() {
+            return Err(io::Error::other("expected one live unpublished export"));
+        }
+        let mapper = crate::discovery::Mapper::start(self.address, port)?;
+        mapper.check()?;
+        let address = mapper.address();
+        self.mapper = Some(mapper);
+        Ok(address)
+    }
+
+    /// This export answered a valid MOUNT3 MNT and the reply write
+    /// succeeded. This alone proves neither a drive mapping nor a flush.
+    #[cfg(windows)]
+    pub fn mount_replied(&self) -> bool {
+        self.shared.mount_replied.load(Ordering::Acquire)
+    }
+
+    /// Successfully answered UMNT calls for this exact path. These can
+    /// include Windows probes. Never use the count as permission to detach.
+    #[cfg(windows)]
+    pub fn unmount_replies(&self) -> u64 {
+        self.shared.unmount_replies.load(Ordering::Acquire)
+    }
+
+    /// A snapshot of the accept and discovery threads. This cannot establish
+    /// that a client mounted the export or that a drive is still mapped.
+    #[cfg(windows)]
+    pub fn serving(&self) -> bool {
+        !self.shared.stopping.load(Ordering::Acquire)
+            && !self.shared.worker_failed.load(Ordering::Acquire)
+            && self
+                .accept
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished())
+            && self
+                .mapper
+                .as_ref()
+                .is_none_or(|mapper| mapper.check().is_ok())
+    }
+
+    /// After the synchronous direct client explicitly finishes, wait for its
+    /// connection threads to end. No peer is disconnected to prove this.
+    /// Both admission and the empty check linearize under the connection lock.
+    /// This is not a Windows client flush or an NFS drive detach.
+    #[cfg(windows)]
+    pub fn seal_direct(&mut self, wait: Duration) -> io::Result<()> {
+        if self.mapper.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "discovery is still published",
+            ));
+        }
+        let since = Instant::now();
+        loop {
+            let peers = self
+                .shared
+                .connections
+                .lock()
+                .map_err(|_| io::Error::other("NFS connection state unavailable"))?;
+            let finished = peers.iter().all(|peer| peer.thread.is_finished());
+            if !self.serving() {
+                return Err(io::Error::other("NFS server did not stay healthy"));
+            }
+            if finished {
+                self.shared.stopping.store(true, Ordering::Release);
+                return Ok(());
+            }
+            drop(peers);
+            let remaining = wait.saturating_sub(since.elapsed());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "NFS client still connected",
+                ));
+            }
+            thread::sleep(remaining.min(WAKE_PAUSE));
+        }
+    }
+
+    /// Only for a controller that explicitly closed and verified its UNC
+    /// writers. A redirector may keep idle sockets. Reject partial records
+    /// and unknown replies, and prevent dispatch of any later bytes. This
+    /// cannot establish whether the OS has dirty buffers of its own.
+    #[cfg(windows)]
+    pub fn seal_unc(&mut self) -> io::Result<()> {
+        if self.mapper.is_some() || !self.serving() || !self.mount_replied() {
+            return Err(io::Error::other(
+                "expected a healthy, mounted UNC export without discovery",
+            ));
+        }
+        self.shared.records.seal()?;
+        self.shared.stopping.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Report listener and worker errors to a caller that needs a checked detach.
+    #[cfg(windows)]
+    pub fn stop_discovery(&mut self) -> io::Result<()> {
+        if let Some(mut mapper) = self.mapper.take() {
+            mapper.shutdown()?;
+        }
+        Ok(())
+    }
+
+    /// Whether this export refuses all changes.
+    #[cfg(windows)]
+    pub fn read_only(&self) -> bool {
+        self.shared.config.read_only
+    }
+
     pub fn local_addr(&self) -> SocketAddr {
         self.address
     }
@@ -357,6 +553,8 @@ impl Server {
             return Released::default();
         };
         self.shared.stopping.store(true, Ordering::Release);
+        #[cfg(windows)]
+        drop(self.stop_discovery());
         // From here an accept that starts returns at once, so it cannot take
         // the spare descriptor and wait with it; only one already waiting
         // needs the wake below.
@@ -383,6 +581,8 @@ impl Server {
         );
         for connection in &connections {
             drop(connection.control.shutdown(Shutdown::Both));
+            #[cfg(windows)]
+            connection.thread.thread().unpark();
         }
         for connection in connections {
             drop(connection.thread.join());
@@ -406,6 +606,13 @@ fn accept_loop(listener: &TcpListener, shared: &Arc<Shared>) {
             .connections
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        // A direct drain may have sealed admission after accept returned
+        // and before this thread acquired the lock.
+        #[cfg(windows)]
+        if shared.stopping.load(Ordering::Acquire) {
+            shared.exited.store(true, Ordering::Release);
+            return;
+        }
         // A closed connection's thread has ended, but its entry still holds a
         // descriptor; forget it, above all when none was left to accept with.
         connections.retain(|connection| !connection.thread.is_finished());
@@ -450,6 +657,8 @@ fn give_way(connections: &mut Vec<Connection>) -> bool {
         control, thread, ..
     } = connections.remove(at);
     drop(control.shutdown(Shutdown::Both));
+    #[cfg(windows)]
+    thread.thread().unpark();
     drop(thread.join());
     true
 }
@@ -470,7 +679,17 @@ fn names_export(shared: &Shared, record: &[u8]) -> bool {
         _ => false,
     }
 }
-fn connection(mut stream: TcpStream, shared: &Shared, standing: &Standing) {
+fn connection(stream: TcpStream, shared: &Shared, standing: &Standing) {
+    #[cfg(windows)]
+    let _exit = crate::windows_stream::WorkerExit(&shared.worker_failed);
+    #[cfg(not(windows))]
+    let mut stream = stream;
+    #[cfg(windows)]
+    let Ok(mut stream) = crate::windows_stream::Stream::new(stream, &shared.records, || {
+        shared.stopping.load(Ordering::Acquire) || standing.ended()
+    }) else {
+        return;
+    };
     let mut records = rpc::Records::new();
     let mut named = false;
     while let Ok(Some(record)) = records.read(&mut stream) {
@@ -485,8 +704,11 @@ fn connection(mut stream: TcpStream, shared: &Shared, standing: &Standing) {
             named = true;
         }
         let mut tickets = Tickets::default();
-        let Some(reply) = answer(shared, &record, &mut tickets) else {
+        let mut observed = mount::Answer::Other;
+        let Some(reply) = answer(shared, &record, &mut tickets, &mut observed) else {
             tickets.replied(&shared.kernel);
+            #[cfg(windows)]
+            stream.completed(records.buffered());
             continue;
         };
         // The single reply attempt, then the release of every ticket it
@@ -496,6 +718,16 @@ fn connection(mut stream: TcpStream, shared: &Shared, standing: &Standing) {
         if sent.is_err() {
             return;
         }
+        #[cfg(windows)]
+        match observed {
+            mount::Answer::Grant => shared.mount_replied.store(true, Ordering::Release),
+            mount::Answer::Unmount => {
+                shared.unmount_replies.fetch_add(1, Ordering::Release);
+            }
+            mount::Answer::Other => {}
+        }
+        #[cfg(windows)]
+        stream.completed(records.buffered());
     }
 }
 /// A verifier no earlier export of this process or machine is likely to
@@ -511,7 +743,12 @@ fn fresh_verifier() -> [u8; 8] {
 }
 /// The reply to one record, or none when the record is not a call.
 /// Mutations the call decided go to `tickets`.
-fn answer(shared: &Shared, record: &[u8], tickets: &mut Tickets) -> Option<Vec<u8>> {
+fn answer(
+    shared: &Shared,
+    record: &[u8],
+    tickets: &mut Tickets,
+    observed: &mut mount::Answer,
+) -> Option<Vec<u8>> {
     let started = Instant::now();
     let (call, mut arguments) = match rpc::parse_call(record) {
         Ok(parsed) => parsed,
@@ -538,7 +775,8 @@ fn answer(shared: &Shared, record: &[u8], tickets: &mut Tickets) -> Option<Vec<u
             call.procedure,
             &mut arguments,
             &mut out,
-        ),
+        )
+        .map(|reply| *observed = reply),
         (program::PROGRAM, _) => Err(Accept::ProgramMismatch { low: 3, high: 3 }),
         (mount::PROGRAM, _) => Err(Accept::ProgramMismatch { low: 3, high: 3 }),
         _ => Err(Accept::ProgramUnavailable),
