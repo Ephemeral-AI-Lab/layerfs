@@ -74,15 +74,15 @@ pub struct Identity {
     pub fsid: u64,
 }
 impl Identity {
-    /// POSIX link count, as the FUSE adapter projects it: a directory's is
-    /// derived (0 once removed, else two plus its child directories); any
-    /// other kind's is its namespace reference count.
+    /// POSIX link count, as the FUSE adapter projects it: a directory's is 0
+    /// once removed (non-root) and 1 for every live directory (including the
+    /// root); any other kind's is its namespace reference count.
     pub fn nlink(self, value: &ViewStat) -> u32 {
         if value.kind == InodeKind::Directory {
             if value.namespace_refs == 0 && value.serial != self.root {
                 0
             } else {
-                u32::try_from(value.subdirs.saturating_add(2)).unwrap_or(u32::MAX)
+                1
             }
         } else {
             u32::try_from(value.namespace_refs).unwrap_or(u32::MAX)

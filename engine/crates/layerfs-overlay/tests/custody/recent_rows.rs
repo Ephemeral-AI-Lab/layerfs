@@ -36,7 +36,6 @@ fn node(serial: u64, kind: InodeKind, size: u64, stamp: i64) -> Inode {
         inherited_cutoff: 0,
         born: 0,
         entries: if directory { stamp as u64 } else { 0 },
-        subdirs: 0,
     }
 }
 /// A name of the test; every fourth is as long as a name can be.

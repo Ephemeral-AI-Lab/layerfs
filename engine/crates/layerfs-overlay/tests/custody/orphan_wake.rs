@@ -228,7 +228,6 @@ fn lookup_and_unlink(db: &Overlay, mount: KernelMount, source: BaseSource, seria
                 inherited_cutoff: 0,
                 born: 0,
                 entries: 0,
-                subdirs: 0,
             }),
             value: (),
         })
@@ -249,7 +248,6 @@ fn lookup_and_unlink(db: &Overlay, mount: KernelMount, source: BaseSource, seria
                     inherited_cutoff: 0,
                     born: 0,
                     entries: 0,
-                    subdirs: 0,
                 }],
                 ..Changes::default()
             },

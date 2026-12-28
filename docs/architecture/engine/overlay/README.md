@@ -77,7 +77,7 @@ Workspaces share no connection, file, pager or lock.
 
 | Table | Holds | Source |
 | --- | --- | --- |
-| `fs_inode` | One row per changed inode per generation: kind, mode, mtime, nlink, size, `inherited_cutoff`, `born`, `entries`, `subdirs`, shrink `epoch`/`height`, `referenced`, content `sequence` | [`schema.sql`](../../../../engine/crates/layerfs-overlay/sql/schema.sql) |
+| `fs_inode` | One row per changed inode per generation: kind, mode, mtime, nlink, size, `inherited_cutoff`, `born`, `entries`, shrink `epoch`/`height`, `referenced`, content `sequence` | [`schema.sql`](../../../../engine/crates/layerfs-overlay/sql/schema.sql) |
 | `fs_entry` | One row per changed name per generation; `inode` NULL is a whiteout; `inherited` says the lower view binds the name | same |
 | `fs_data`, `fs_truncate`, `fs_data_ref`, `fs_digest` | Changed bytes, shrink staircase, reference pieces and append digests: see [Payload](payload.md) | same |
 | `fs_predecessor` | The file a rename put this one in place of: an advisory delta base, never a fact about bytes. Kept only for a file with an inode row and deleted with its last one (`drop_inode`), as `fs_digest` rows are with theirs | [`predecessor.rs`](../../../../engine/crates/layerfs-overlay/src/namespace/predecessor.rs) |
@@ -85,7 +85,7 @@ Workspaces share no connection, file, pager or lock.
 | `commit_record` | Indexed operation records, value at most 65 536 bytes | same |
 
 All tables are `STRICT`; the file carries `application_id` 1279676210 and
-`user_version` 39, read back at open. No Workspace row exists: the bound
+`user_version` 40, read back at open. No Workspace row exists: the bound
 Workspace's `WorkspaceState` lives in memory.
 
 | Profile setting | Value | Source |

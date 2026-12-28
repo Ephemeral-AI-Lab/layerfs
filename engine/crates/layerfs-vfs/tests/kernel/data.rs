@@ -59,7 +59,6 @@ fn hold(b: &Bench, mount: KernelMount, serial: u64, kind: InodeKind) {
         inherited_cutoff: 0,
         born: 0,
         entries: 0,
-        subdirs: 0,
     };
     b.overlay
         .observe_kernel_visit(mount, 1, None, Some(b"file"), |_, _| {

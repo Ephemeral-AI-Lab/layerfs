@@ -558,7 +558,6 @@ impl<'a> Writer<'a> {
             inherited_cutoff: self.base.fixture.bytes.len() as u64,
             born: 0,
             entries: 0,
-            subdirs: 0,
         };
         let changes = Changes {
             inodes: vec![inode],

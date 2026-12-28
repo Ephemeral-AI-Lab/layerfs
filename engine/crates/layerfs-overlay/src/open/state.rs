@@ -49,7 +49,6 @@ impl OrphanMap {
         self.reserved += 1;
         inode.inherited_cutoff = inode.size;
         inode.entries = 0;
-        inode.subdirs = 0;
         self.deferred.put(
             key,
             DeferredOrphan {

@@ -22,7 +22,6 @@ fn inode(serial: u64, kind: InodeKind) -> Inode {
         inherited_cutoff: 0,
         born: 1,
         entries: 0,
-        subdirs: 0,
     }
 }
 

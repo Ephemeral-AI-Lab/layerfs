@@ -345,6 +345,38 @@ pub trait AuthenticatedObjects {
         false
     }
 
+    /// Reads `demanded` and, when [`Self::reads_each_at_once`] holds, warms
+    /// speculative `ahead` objects in one demand without letting an ahead
+    /// failure fail `demanded`.
+    fn read_canonical_shared_ahead(
+        &self,
+        demanded: ObjectId,
+        ahead: &[ObjectId],
+    ) -> ContentResult<(Arc<Vec<u8>>, Vec<Option<ContentResult<Arc<Vec<u8>>>>>)> {
+        if ahead.is_empty() || !self.reads_each_at_once() {
+            return Ok((
+                self.read_canonical_shared(demanded)?,
+                vec![None; ahead.len()],
+            ));
+        }
+        let mut ids = Vec::with_capacity(1 + ahead.len());
+        ids.push(demanded);
+        ids.extend_from_slice(ahead);
+        let mut results = self.read_canonical_each(&ids)?.into_iter();
+        let first = results.next().ok_or(ContentError::BatchCardinality {
+            requested: ids.len(),
+            returned: 0,
+        })??;
+        let rest: Vec<_> = results.map(|value| Some(value.map(Arc::new))).collect();
+        if rest.len() != ahead.len() {
+            return Err(ContentError::BatchCardinality {
+                requested: ids.len(),
+                returned: 1 + rest.len(),
+            });
+        }
+        Ok((Arc::new(first), rest))
+    }
+
     /// Decoded pages this provider keeps for reuse (#364): a read that
     /// finds a page there skips its copy and decode, never a check that
     /// depends on where the page was found. None keeps nothing.

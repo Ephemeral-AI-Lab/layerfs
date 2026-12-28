@@ -102,7 +102,6 @@ impl Overlay {
                 &0_i64,
                 &0_i64,
                 &0_i64,
-                &0_i64,
                 &(state.revision + 1),
             ],
             128,
@@ -130,7 +129,7 @@ impl Overlay {
             return Ok(Some(inode.clone()));
         }
         drop(open);
-        self.query(StatementKind::Inode,"SELECT inode,kind,mode,mtime_seconds,mtime_nanoseconds,nlink,size,inherited_cutoff,born,entries,subdirs
+        self.query(StatementKind::Inode,"SELECT inode,kind,mode,mtime_seconds,mtime_nanoseconds,nlink,size,inherited_cutoff,born,entries
             FROM fs_inode WHERE inode=?1 AND generation=-1",&[&serial],16,inode::decode).map(|mut rows|rows.pop())
     }
     /// After a transaction deleted orphan rows: the engine's exact count of

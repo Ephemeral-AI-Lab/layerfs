@@ -1,10 +1,15 @@
 //! Demand reads through current public content APIs, without a base-tree mirror.
-use crate::base::{inode_memo::Extent, streams::Sibling};
+use crate::base::{
+    inode_memo::Extent,
+    streams::{Sibling, SIBLING_PREFETCH_MIN_CACHE},
+    walk::SiblingScan,
+};
 use crate::{CanonicalClient, WorkspaceResult};
 use layerfs_content::file::mapping::{FileState, ReadStream};
 use layerfs_content::filesystem::tree::attribute::PortableMetadata;
 use layerfs_content::filesystem::tree::directory::read::{
-    list_after, lookup_counted, lookup_many as names_in, root_shapes, DirectoryReadWork,
+    list_after, list_after_bytes_ahead, lookup_counted, lookup_many as names_in, root_shape,
+    root_shapes, DirectoryReadWork,
 };
 use layerfs_content::filesystem::tree::inode::{
     lookup, lookup_many, rows_after, visit_many, InodeReadWork, InodeTable,
@@ -26,6 +31,18 @@ use std::{io::Write, ops::Range, sync::Arc};
 pub(crate) const SIBLING_LENGTHS: usize = 128;
 /// Encoded listing bytes of that window. One row is at most 265 bytes.
 const SIBLING_BYTES: usize = 64 * 1024;
+/// Sibling window sizes for a confirmed sequential scan of a multi-leaf
+/// directory: exact multiples of `1 + SIBLING_LENGTHS` (129) minus `first`,
+/// bounded at 1,032 files per demand.
+const SEQUENTIAL_SIBLING_FIRST: usize = 4 * (SIBLING_LENGTHS + 1) - 1;
+const SEQUENTIAL_SIBLING_MAX: usize = 8 * (SIBLING_LENGTHS + 1) - 1;
+const SEQUENTIAL_SIBLING_BYTES: usize = 512 * 1024;
+/// Cached entries checked after the previous window end to tolerate a few
+/// intervening subdirectories or symlinks during a sequential scan.
+const SEQUENTIAL_GAP_CHECK: usize = 8;
+/// Minimum continuation window before `list_after_bytes` warms ahead leaves.
+const LIST_AHEAD_MIN_ENTRIES: usize = 8;
+const LIST_AHEAD_MIN_BYTES: usize = 4096;
 
 /// A planned name's serial and value, if its directory binds it (#818 W6).
 pub type Planned = Option<(u64, InodeValue)>;
@@ -140,14 +157,107 @@ impl BaseView {
     ) -> WorkspaceResult<()> {
         self.look_at_files(parent);
         let directory = self.inode(parent)?.value;
-        let page = list_after(
-            self.client.as_ref(),
-            DirectoryRoot(directory.content_root),
-            Some(name),
-            SIBLING_LENGTHS,
-            SIBLING_BYTES,
-            &mut DirectoryReadWork::default(),
-        )?;
+        let dir_root = DirectoryRoot(directory.content_root);
+        let multi_leaf = !self.client.is_resident()
+            && self.client.cache_capacity() >= SIBLING_PREFETCH_MIN_CACHE
+            && root_shape(self.client.as_ref(), dir_root).is_ok_and(|(level, _)| level > 0);
+        let dir_key = (self.identity.0, parent);
+        let scan = if multi_leaf {
+            self.client
+                .state()?
+                .scans
+                .check_sibling_miss(dir_key, name.as_bytes())
+        } else {
+            SiblingScan::Reset
+        };
+        let (streak, mut prefetched_until) = match scan {
+            SiblingScan::Sequential {
+                streak,
+                prefetched_until,
+            } => (streak, prefetched_until),
+            SiblingScan::CheckAfter {
+                last_end,
+                streak,
+                prefetched_until,
+            } => {
+                let close = self
+                    .in_memory()
+                    .list_after_bytes(parent, Some(&last_end), SEQUENTIAL_GAP_CHECK, 4096)
+                    .is_ok_and(|gap| {
+                        gap.entries
+                            .iter()
+                            .any(|(entry, _)| entry.as_bytes() == name.as_bytes())
+                    });
+                if close {
+                    (streak, prefetched_until)
+                } else {
+                    (0, None)
+                }
+            }
+            SiblingScan::Reset => (0, None),
+        };
+        let (window_entries, window_bytes, ahead) = match streak {
+            0 => (SIBLING_LENGTHS, SIBLING_BYTES, false),
+            1 => (SEQUENTIAL_SIBLING_FIRST, SEQUENTIAL_SIBLING_BYTES, true),
+            _ => (SEQUENTIAL_SIBLING_MAX, SEQUENTIAL_SIBLING_BYTES, true),
+        };
+        let page = if ahead {
+            list_after_bytes_ahead(
+                self.client.as_ref(),
+                dir_root,
+                Some(name.as_bytes()),
+                window_entries,
+                window_bytes,
+                &mut DirectoryReadWork::default(),
+            )?
+        } else {
+            list_after(
+                self.client.as_ref(),
+                dir_root,
+                Some(name),
+                window_entries,
+                window_bytes,
+                &mut DirectoryReadWork::default(),
+            )?
+        };
+        if ahead {
+            let crossed = match (&prefetched_until, page.entries.last()) {
+                (None, _) => true,
+                (Some(until), Some((last, _))) => last.as_bytes() > until.as_slice(),
+                (Some(until), None) => name.as_bytes() > until.as_slice(),
+            };
+            if crossed {
+                let from = prefetched_until.as_deref().unwrap_or(name.as_bytes());
+                if let Some(until) = self.warm_directory_inodes(parent, Some(from)) {
+                    prefetched_until = Some(until);
+                }
+            }
+        }
+        if multi_leaf {
+            let last_end = page.entries.last().map(|(n, _)| n.as_bytes().to_vec());
+            let expected_next = if page.continuation.is_some() {
+                last_end.as_deref().and_then(|cursor| {
+                    self.in_memory()
+                        .list_after_bytes(parent, Some(cursor), 1, 512)
+                        .ok()
+                        .and_then(|next| {
+                            next.entries
+                                .into_iter()
+                                .next()
+                                .map(|(n, _)| n.as_bytes().to_vec())
+                        })
+                })
+            } else {
+                None
+            };
+            self.client.state()?.scans.record_sibling_window(
+                dir_key,
+                streak,
+                last_end,
+                expected_next,
+                prefetched_until,
+            );
+        }
         let serials: Vec<u64> = page.entries.iter().map(|(_, serial)| *serial).collect();
         let mut roots = vec![first.value.content_root];
         let mut siblings = Vec::new();
@@ -227,11 +337,7 @@ impl BaseView {
                 )?)
             }
             InodeKind::Symlink => Extent::Length(self.link_length(value)?),
-            InodeKind::Directory => {
-                let all = self.entries(value)?;
-                let directories = self.subdirs_among(value, all)?;
-                Extent::Entries { all, directories }
-            }
+            InodeKind::Directory => Extent::Entries(self.entries(value)?),
         };
         self.client
             .remember_extent(self.table().root, serial, extent);
@@ -318,23 +424,16 @@ impl BaseView {
         )
     }
     /// Serials one planned level's inode wave asks for (#818 W6), as many
-    /// as a listed page's (`PAGE_ROWS`): the caller's names, and the
-    /// children of the directories whose counts the level derives while
-    /// they fit.
+    /// as a listed page's (`PAGE_ROWS`).
     pub const PLAN_SERIALS: usize = 1_024;
     /// One level of a planned path walk (#818 W6): the root pages of the
     /// directories in `wanted` as one grouped demand (`root_shapes`), its
     /// names looked up in them (a name below a root page descends as
-    /// [`Self::child`] does), and one inode wave for the children found and,
-    /// of each directory whose root page holds all its entries and whose
-    /// child-directory count is not remembered, all its children, whose
-    /// count it then remembers as [`Self::subdirs`] derives it. That is the
-    /// wave a full stat of the directory reads, once for the level. Per
+    /// [`Self::child`] does), and one inode wave for the children found. Per
     /// directory, per name: the child's serial and value, or `None`. The
     /// reads fill the client's caches; a later lookup gives its own answer.
     /// At most `MAXIMUM_READ_DEMANDS` directories and
-    /// [`Self::PLAN_SERIALS`] names; a directory's children join the wave
-    /// only while it stays within that bound.
+    /// [`Self::PLAN_SERIALS`] names.
     pub fn plan_level(
         &self,
         wanted: &[(InodeValue, Vec<PathName>)],
@@ -344,35 +443,15 @@ impl BaseView {
             .iter()
             .map(|(directory, _)| DirectoryRoot(directory.content_root))
             .collect();
-        let shapes = root_shapes(client, &roots)?;
+        let _shapes = root_shapes(client, &roots)?;
         let work = &mut DirectoryReadWork::default();
-        let (mut found, mut serials, mut listed) = (Vec::new(), Vec::new(), Vec::new());
-        for (((_, names), root), (level, count)) in wanted.iter().zip(roots).zip(shapes) {
+        let (mut found, mut serials) = (Vec::new(), Vec::new());
+        for ((_, names), root) in wanted.iter().zip(roots) {
             let names = names_in(client, root, names, work)?;
             found.push((serials.len(), names));
             serials.extend(found[found.len() - 1].1.iter().flatten());
-            let fits = serials.len() as u64 + count <= Self::PLAN_SERIALS as u64;
-            if level != 0 || count == 0 || !fits || client.is_resident() {
-                continue;
-            }
-            if client.directory_count(self.count_key(root.0))?.is_some() {
-                continue;
-            }
-            let page = list_after(client, root, None, count as usize, usize::MAX, work)?;
-            if page.continuation.is_none() && page.entries.len() as u64 == count {
-                listed.push((root.0, serials.len(), page.entries.len()));
-                serials.extend(page.entries.iter().map(|(_, serial)| *serial));
-            }
         }
         let values = self.values(&serials)?;
-        for (root, start, length) in listed {
-            let mut count = 0_u64;
-            for value in &values[start..start + length] {
-                let value = value.ok_or(ContentError::InvalidRecord("bound inode is absent"))?;
-                count += u64::from(value.kind == InodeKind::Directory);
-            }
-            client.remember_directory_count(self.count_key(root), count)?;
-        }
         Ok(found
             .into_iter()
             .map(|(start, names)| {
@@ -418,14 +497,26 @@ impl BaseView {
         if value.kind != InodeKind::Directory {
             return Err(ContentError::WrongLogicalRole);
         }
-        layerfs_content::filesystem::tree::directory::read::list_after_bytes(
-            self.client.as_ref(),
-            DirectoryRoot(value.content_root),
-            after,
-            entries,
-            bytes,
-            &mut DirectoryReadWork::default(),
-        )
+        let root = DirectoryRoot(value.content_root);
+        let work = &mut DirectoryReadWork::default();
+        let sequential = after.is_some_and(|cursor| !cursor.is_empty())
+            && entries >= LIST_AHEAD_MIN_ENTRIES
+            && bytes >= LIST_AHEAD_MIN_BYTES;
+        if sequential
+            && !self.client.is_resident()
+            && self.client.cache_capacity() >= SIBLING_PREFETCH_MIN_CACHE
+        {
+            list_after_bytes_ahead(self.client.as_ref(), root, after, entries, bytes, work)
+        } else {
+            layerfs_content::filesystem::tree::directory::read::list_after_bytes(
+                self.client.as_ref(),
+                root,
+                after,
+                entries,
+                bytes,
+                work,
+            )
+        }
     }
     /// Bindings recorded by a directory's root page: one authenticated object,
     /// no listing. This is the exact base entry count of that directory.

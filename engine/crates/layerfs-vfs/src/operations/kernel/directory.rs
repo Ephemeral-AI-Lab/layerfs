@@ -11,9 +11,8 @@
 //! names that reply sends and not for the rest of the window, so those counts
 //! follow the tree's depth and the reply's size and not the number of listed
 //! names. What those batches
-//! do not cover is per entry and unchanged here: a non-inline metadata root,
-//! a listed subdirectory's child-directory count, and a symlink's target are
-//! still read once for each entry that needs them. The request then fills its
+//! do not cover is per entry and unchanged here: a non-inline metadata root
+//! and a symlink's target are still read once for each entry that needs them. The request then fills its
 //! reply and a publishing visit records exactly the accepted names. Nothing
 //! is held between the two visits or after the reply.
 use crate::list::ListedNames;
@@ -235,8 +234,8 @@ impl KernelDirectoryWindow {
     /// will not send. Those batches are not the whole
     /// cost of an entry:
     /// [`base_facts`] still reads an inherited inode's non-inline metadata
-    /// root, a listed subdirectory's child-directory count and a symlink's
-    /// target once per entry that needs them, as the base route always did.
+    /// root and a symlink's target once per entry that needs them, as the base
+    /// route always did.
     pub fn finish_with(
         self,
         base: Option<&BaseView>,
@@ -269,7 +268,20 @@ impl KernelDirectoryWindow {
             // Names and kinds only: a re-sent reply that publishes fewer
             // names than this window lists reads no fact of one it will not
             // send. `facts` reads what the truncated reply does send.
-            (_, Some(base)) => listing(base, &page, merge(base, &page)?, false)?,
+            (_, Some(base)) => {
+                let listed = merge(base, &page)?;
+                if page.after.is_some()
+                    && !listed.entries.is_empty()
+                    && page
+                        .local
+                        .parent_inode
+                        .as_ref()
+                        .is_none_or(|row| row.born == 0)
+                {
+                    base.warm_directory_inodes(page.local.parent, page.after.as_deref());
+                }
+                listing(base, &page, listed, false)?
+            }
             (_, None) => {
                 return Err(
                     ContentError::InvalidRecord("kernel directory window without its base").into(),
@@ -426,18 +438,13 @@ fn inherited_values(
     Ok(values)
 }
 /// The facts of one inherited name: its base inode, the metadata every
-/// attribute carries, its content length and, for a directory, the count its
-/// POSIX link count is derived from. The metadata root, a directory's child
-/// directory count and a symlink's target are read here one entry at a time:
-/// the base has no batch port for them, and this route adds none.
+/// attribute carries and its content length. The metadata root and a
+/// symlink's target are read here one entry at a time: the base has no batch
+/// port for them, and this route adds none.
 fn base_facts(base: &BaseView, serial: u64, value: InodeValue) -> WorkspaceResult<ViewStat> {
     let stat =
         base.stat_resolved_with_lengths(Resolved { serial, value }, base.client().as_ref())?;
-    let subdirs = match stat.value.kind {
-        InodeKind::Directory => base.subdirs(stat.value)?,
-        _ => 0,
-    };
-    Ok(ViewStat::of_base(stat, subdirs))
+    Ok(ViewStat::of_base(stat))
 }
 /// The local row of one listed serial at this window's view, when it has one.
 fn local_row(page: &KernelDirectoryPage, serial: u64) -> Option<&layerfs_overlay::Inode> {
@@ -522,8 +529,8 @@ fn missing_local_inodes(
 /// demand for each level of the inode tree the cache does not already answer,
 /// answered in listing order. Kinds alone cost no length demand, which belongs
 /// to a reply's facts. With `facts` each entry also shows what memory answers
-/// about it: its local row, or its base value with the metadata, length and
-/// child-directory count this daemon's caches hold. Anything else is absent
+/// about it: its local row, or its base value with the metadata and length
+/// this daemon's caches hold. Anything else is absent
 /// here, and the request's one Store read supplies it.
 fn listing(
     base: &BaseView,
