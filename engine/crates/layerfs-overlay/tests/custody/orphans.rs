@@ -37,6 +37,25 @@ fn bytes(db: &Overlay, open: OpenFile, base: &[u8]) -> Vec<u8> {
     }
     data
 }
+/// `request` still names its open descriptor: a second open under it is refused.
+fn refuses_a_second_open(db: &Overlay, request: u64, inode: &Inode) {
+    let mount = db.retained_kernel_mount().unwrap().unwrap();
+    let finished = || {
+        Ok(KernelDecision::Finished {
+            inode: Some(inode.clone()),
+            value: (),
+        })
+    };
+    let lookup = db.observe_kernel_visit(mount, 1, None, Some(b"f"), |_, _| finished());
+    lookup.result.unwrap();
+    let again = db.open_kernel_visit(mount, request, inode.serial, true, |_, _| finished());
+    assert!(matches!(
+        again.result,
+        Err(OverlayError::Invalid("duplicate open request"))
+    ));
+    assert!(again.open_candidate.is_none());
+    db.kernel_forget(mount, inode.serial, 1).unwrap();
+}
 #[test]
 fn independent_orphan_survives_many_installs_and_failures() {
     let temp = Temp::new();
@@ -46,6 +65,7 @@ fn independent_orphan_survives_many_installs_and_failures() {
     let mut file = File::new(&db, source, i64::MAX as u64, pattern(8199, 3));
     file.write(4000, b"before unlink");
     let open = kernel_open_file(&db, 1, &file.inode(file.expect.len() as u64), true);
+    refuses_a_second_open(&db, 1, &file.inode(file.expect.len() as u64));
     let mut removed = file.inode(file.expect.len() as u64);
     removed.nlink = 0;
     let p = db
@@ -739,6 +759,7 @@ fn a_failed_release_keeps_exact_custody_until_terminal_file_disposal() {
     db.check_file(open, true).unwrap();
     assert_eq!(probes(&db), 1);
     assert!(view(&db) == file.expect);
+    refuses_a_second_open(&db, 1, &file.inode(SIZE));
     let sealed = db
         .read_captured(reader, ORPHAN, 0, 131072)
         .unwrap()

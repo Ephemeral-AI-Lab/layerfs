@@ -6,7 +6,9 @@ pub struct OpenStateCounts {
     pub kernel_entries: u64,
     pub directory_parents: u64,
     pub file_handles: u64,
+    /// Always 0: kept so that observations keep their fields and order.
     pub file_reads: u64,
+    /// Always 0, as above.
     pub lookup_owners: u64,
     pub file_custody: u64,
     pub orphan_files: u64,

@@ -110,7 +110,7 @@ impl Overlay {
     pub(crate) fn release_class(&self, source: BaseSource) -> OverlayResult<()> {
         if source.class != 0 && source.class != 4 {
             return Err(OverlayError::Invalid(
-                "file read source requires file-read release",
+                "a visit source has no owner to release",
             ));
         }
         Ok(())

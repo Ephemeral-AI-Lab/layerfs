@@ -192,10 +192,9 @@ impl Overlay {
             return Ok(());
         }
         self.insert_orphan_inode(serial, inode, state)?;
-        // Migration serves a descriptor or a reader. Under kernel lookups
-        // alone (including cap overflow) nothing is queued: the last lookup's
-        // release queues the orphan's item and an earlier open or read queues
-        // it then.
+        // Migration serves a descriptor. Under kernel lookups alone (including
+        // cap overflow) nothing is queued: the last lookup's release queues
+        // the orphan's item, or an earlier open does.
         if users != 0 {
             self.enqueue(ORPHAN, serial, DOMAIN)?;
         }

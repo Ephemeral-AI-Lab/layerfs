@@ -78,11 +78,11 @@ last unlink (nlink 0) of serial s
       nothing    FORGET removes the orphan in memory (no txn)
       cells      one DELETE for the cells, with those of its neighbours
       unknown    finish_release looks, as below
-    open / read / write / SETATTR / migration: materialize fs_inode(-1) first
-  descriptor/reader holds s, or deferred count >= 4,096:
+    open / write / SETATTR / migration: materialize fs_inode(-1) first
+  descriptor holds s, or deferred count >= 4,096:
     orphans[s] = Orphan{root, top=active, floor=installed, deferred=None}
     insert fs_inode(s, generation -1)  (metadata and size, no byte copy)
-    descriptor or reader holds it -> queue ORPHAN(s)
+    descriptor holds it -> queue ORPHAN(s)
 ORPHAN steps (held)   move one page of the newest lower layer into
                       generation -1, or release that layer
 last reference goes   finish_release: up to one step's page inline,
@@ -173,8 +173,8 @@ is still queued with the file.
 ```text
 close()             closed = true; no new mutation or acquisition;
                     queued maintenance is not drained
-cleanup_state()     Live | Held (kernel, files, readers, lookups, capture,
-                    base readers, tickets, owners) | Queued | Gone
+cleanup_state()     Live | Held (kernel, capture, base readers, tickets,
+                    owners) | Queued | Gone
 retire(namespace)   Backing.terminal(); checked close_database()
                     -> Backing.closed(); last Arc<Backing> dropped
                     -> identity re-checked, remove_file, slot removed
