@@ -43,6 +43,9 @@ mod mounted;
 mod mutating;
 mod patterns;
 #[cfg(target_os = "linux")]
+#[path = "../support/kernel/reclaim.rs"]
+mod reclaim;
+#[cfg(target_os = "linux")]
 #[allow(dead_code)]
 #[path = "../support/mounted_commit.rs"]
 mod rig;
