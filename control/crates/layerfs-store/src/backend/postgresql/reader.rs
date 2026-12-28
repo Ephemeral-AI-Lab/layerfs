@@ -1,9 +1,9 @@
 //! A PostgreSQL Store's host read session (#65): the one read-only session
 //! a process holds for a Sandbox's host operations on a PostgreSQL Store.
 //! A status finds its Branch's head on it, on every route: through a
-//! machine's worker, in this process, and straight to a forwarded
-//! Sandbox's daemon ([`branch`]). A mount reads nothing here: its daemon
-//! checks the Store and finds the Branch by name (#64); one that ends a
+//! machine's worker or in this process ([`branch`]). A mount reads nothing
+//! here: its daemon checks the Store and finds the Branch by name (#64);
+//! one that ends a
 //! daemon first, or whose daemon does not start, asks the server on a
 //! session of its own ([`reach_in_time`]). The full Store service
 //! (writer, control reader, overlay template) opens only for Store calls
@@ -201,8 +201,8 @@ pub fn reach_in_time(
 
 /// The id and head of Branch `name` of project `project`, read on this
 /// process's held session of the PostgreSQL Store `record` keyed by `key`,
-/// dialled with `postgresql` (a forwarded Sandbox's status reads its head
-/// here, not through a Store service): one light-checked connection
+/// dialled with `postgresql` (a Sandbox's status reads its head here, not
+/// through a Store service): one light-checked connection
 /// at most, and none when this process already holds a usable one. The
 /// refusals are the Store service's lookup's.
 pub(crate) fn branch(

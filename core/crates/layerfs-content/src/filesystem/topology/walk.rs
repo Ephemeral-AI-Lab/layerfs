@@ -15,7 +15,7 @@ use crate::filesystem::tree::pages::format::NAME_LENGTH_BYTES;
 use crate::filesystem::tree::pages::DirectoryRoot;
 use crate::object::inode_leaf::InodeKind;
 use crate::object::{AuthenticatedObjects, ObjectId};
-use crate::IndexedConstructionBacking;
+use crate::IndexedEditBacking;
 
 /// Bindings counted per listing window and per guarded record batch.
 const WINDOW: usize = 64;
@@ -40,7 +40,7 @@ const WINDOW_BYTES: usize = WINDOW * (NAME_LENGTH_BYTES + 8 + MAXIMUM_NAME_BYTES
 /// `work` is reset at entry and reports only this attempted pass.
 pub fn qualify_root(
     reader: &dyn AuthenticatedObjects,
-    records: &mut dyn IndexedConstructionBacking,
+    records: &mut dyn IndexedEditBacking,
     context: &RootContext,
     work: &mut QualificationWork,
 ) -> ContentResult<QualifiedRoot> {

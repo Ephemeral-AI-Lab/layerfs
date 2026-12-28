@@ -25,10 +25,6 @@ enum Slot {
     Retiring {
         incarnation: [u8; 32],
     },
-    Failed {
-        cause: Arc<OwnerError>,
-        incarnation: [u8; 32],
-    },
 }
 pub(super) enum CleanupTarget {
     Client(OwnerClient),
@@ -140,32 +136,21 @@ impl Workspaces {
                 .as_ref()
                 .map(Owner::client)
                 .ok_or(OwnerError::Stopped),
-            Some(Slot::Failed { cause, .. }) => Err(OwnerError::Retained(cause.clone())),
             _ => Err(OwnerError::Overlay(layerfs_overlay::OverlayError::Stale)),
         }
     }
+    /// A namespace whose file could not be closed or deleted: the daemon's
+    /// log says so and its slot is free again, so no failure keeps one of
+    /// the daemon's Workspaces for good. Its number is never used again.
     fn fail(&self, namespace: i64, cause: OwnerError) -> OwnerError {
-        let cause = Arc::new(cause);
+        eprintln!("LAYERFS_OVERLAY_KEPT namespace {namespace}: {cause}");
         if let Ok(mut state) = self.state.lock() {
-            let incarnation = match state.slots.get(&namespace) {
-                Some(Slot::Starting(incarnation))
-                | Some(Slot::Live { incarnation, .. })
-                | Some(Slot::Retiring { incarnation, .. })
-                | Some(Slot::Failed { incarnation, .. }) => *incarnation,
-                None => [0; 32],
-            };
-            state.slots.insert(
-                namespace,
-                Slot::Failed {
-                    cause: cause.clone(),
-                    incarnation,
-                },
-            );
+            state.slots.remove(&namespace);
         }
-        OwnerError::Retained(cause)
+        OwnerError::Retained(Arc::new(cause))
     }
     /// The failure of an open whose namespace nobody has seen: its file is
-    /// deleted and its slot free again. A file that stays keeps the slot.
+    /// deleted and its slot free again. A file that stays is logged (`fail`).
     fn unopened(&self, namespace: i64, path: &Path, cause: OwnerError) -> OwnerError {
         if !remove_unopened(path, &cause) {
             return self.fail(namespace, cause);
@@ -204,10 +189,6 @@ impl Workspaces {
                     ..
                 }
                 | Slot::Retiring {
-                    incarnation: stored,
-                    ..
-                }
-                | Slot::Failed {
                     incarnation: stored,
                     ..
                 } => *stored == incarnation,
@@ -291,7 +272,6 @@ impl Workspaces {
                 incarnation: stored,
                 ..
             }) if *stored == incarnation => Ok(CleanupTarget::Queued),
-            Some(Slot::Failed { cause, .. }) => Err(OwnerError::Retained(cause.clone())),
             None => Ok(CleanupTarget::Gone),
             _ => Err(OwnerError::Overlay(layerfs_overlay::OverlayError::Stale)),
         }
@@ -395,22 +375,16 @@ impl Workspaces {
         _incarnation: [u8; 32],
         result: Result<(), (std::io::Error, std::fs::File)>,
     ) {
-        if let Ok(mut state) = self.state.lock() {
-            match result {
-                Ok(()) => {
+        match result {
+            Ok(()) => {
+                if let Ok(mut state) = self.state.lock() {
                     state.slots.remove(&namespace);
                     state.retired.closed_namespaces =
                         state.retired.closed_namespaces.saturating_add(1);
                 }
-                Err((cause, backing)) => {
-                    state.slots.insert(
-                        namespace,
-                        Slot::Failed {
-                            cause: Arc::new(OwnerError::Deletion { cause, backing }),
-                            incarnation: _incarnation,
-                        },
-                    );
-                }
+            }
+            Err((cause, backing)) => {
+                self.fail(namespace, OwnerError::Deletion { cause, backing });
             }
         }
     }

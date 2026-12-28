@@ -1,10 +1,11 @@
-//! The Status record keeps the bytes the 2.0.0 runtimes' daemons send
-//! (`layerfs_v2_0_0` at 7d2ac982c3). A CLI and a Sandbox daemon of
-//! different builds meet whenever a home switches runtime while Sandboxes
-//! run: a field added in the middle of this record made every Status
-//! exchange with an older daemon unreadable (RF re-check N-A). New
-//! Workspace facts travel elsewhere (the operator's changed-path answer);
-//! this test fails when the record's layout moves.
+//! The Status record keeps its bytes within one control protocol version
+//! (`LFSA\x03`, since `broken` was added, #469 steps 3–4). A CLI and a
+//! Sandbox daemon of different builds meet whenever a home switches runtime
+//! while Sandboxes run: a field added in the middle of this record made
+//! every Status exchange with an older daemon unreadable (RF re-check N-A).
+//! A change of its layout moves the protocol version, whose mismatch is
+//! refused readably at Hello; this test fails when the record's layout
+//! moves.
 use layerfs_content::ObjectId;
 use layerfs_history::{BranchId, BranchRecord, BranchSnapshot, CommitId, HistoryName, LayerId};
 use layerfs_history::{LayerStackId, WorkspaceId};
@@ -54,6 +55,7 @@ fn status(local: bool) -> WorkspaceStatus {
             published: None,
             detail: "engine row".into(),
         }),
+        broken: None,
         kernel: None,
     }
 }
@@ -65,7 +67,7 @@ fn frozen(reply: Reply) -> (String, usize) {
 }
 
 #[test]
-fn the_status_record_keeps_the_2_0_0_runtime_bytes() {
+fn the_status_record_keeps_its_bytes_within_the_protocol_version() {
     let observed = [
         frozen(Reply::Status(Box::new(status(true)))),
         frozen(Reply::Status(Box::new(status(false)))),
@@ -79,15 +81,15 @@ fn the_status_record_keeps_the_2_0_0_runtime_bytes() {
 /// Observed with a local observation, with an engine refusal, and Located.
 const FROZEN: [(&str, usize); 3] = [
     (
-        "a9b6d82abbd5e815b931afafcc3c39743344a743055f343b991d8d12c79979c8",
-        419,
-    ),
-    (
-        "48cd7025b905ca8066e02be423dc784e6fff52f2fa97504f71413e62e4d2017b",
-        360,
-    ),
-    (
-        "d75c427871c696461ce13b96a681668019b4406c14ff213a549d6b4c47f6b0cb",
+        "4eb5c8ae1756826994f665937e4cbeb38a95d53b67889d0e6975ca68c84c77c9",
         420,
+    ),
+    (
+        "a62c50cd8f0127dc803c4cc9d4ceb2b870528a60b78ec0329851c86d73befe76",
+        361,
+    ),
+    (
+        "007e77a968e42774c39ce49ceb271be62ab158b507ba68520b0176047a53b7af",
+        421,
     ),
 ];

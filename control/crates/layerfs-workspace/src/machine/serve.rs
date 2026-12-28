@@ -763,14 +763,7 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
     };
     // its running commands (D-10): `Busy`, or with `force` cancelled first
     let wsid = layerfs_protocol::sdk::hex(&token.workspace.to_bytes());
-    let unreached = &mut layerfs_sandbox::exec::settle::unreached;
-    layerfs_sandbox::exec::settle::settle(
-        &state.directory,
-        &state.id,
-        Some(&wsid),
-        force,
-        unreached,
-    )?;
+    layerfs_sandbox::exec::settle::settle(&state.directory, &state.id, Some(&wsid), force)?;
     // One short deadline, not the full admission wait: a Workspace unmount
     // must not hold the folder guard while a refusing daemon keeps the
     // ordinary 60 s control wait running (#540).
@@ -790,7 +783,7 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
         // the attempt's record is undone like a call that never connected.
         // One that was attempted may have run; without an answer, only a
         // pre-depart attempt may be restored (`finish` below).
-        let mut answered = |failure: Box<layerfs_sandbox::OperationFailure>| {
+        let answered = |failure: Box<layerfs_sandbox::OperationFailure>| {
             if let OperationCause::Exchange(exchange) = &failure.cause {
                 if exchange.attempted {
                     unanswered = true;
@@ -802,17 +795,12 @@ pub fn unmount(host: &Host, path: Option<&str>, discard: bool, force: bool) -> O
         };
         // Forced: one abort write ends the connection, also after a normal
         // unmount stalled at Join; uncommitted changes are dropped.
-        if force {
-            match api.unmount(token, true).map_err(&mut answered)? {
-                Some(outcome) => Ok(values::force_unmounted(&outcome)),
-                None => values::unmounted(&Unmounted::Closed),
-            }
+        let result = if force {
+            api.unmount(token, true)
         } else {
-            match api.unmount_checked(token, discard) {
-                Ok(answer) => values::unmounted(&answer),
-                Err(error) => Err(answered(error)),
-            }
-        }
+            api.unmount_checked(token, discard)
+        };
+        values::unmounted(&result.map_err(answered)?)
     })();
     let outcome = match outcome {
         // Only an admission refusal may be folded: the daemon answers

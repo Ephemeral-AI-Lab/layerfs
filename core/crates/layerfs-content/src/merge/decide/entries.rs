@@ -12,13 +12,13 @@ use crate::compare::bytes::same_content;
 use crate::compare::text::{
     as_text, MAXIMUM_MERGE_TEXT_BYTES, MAXIMUM_MERGE_TEXT_LINES, MAXIMUM_TEXT_BYTES,
 };
-use crate::compare::tree::{EntryFacts, TreeTable};
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::limits::{MAXIMUM_PATH_BYTES, MAXIMUM_PATH_COMPONENTS};
 use crate::filesystem::name::path::PathName;
 use crate::filesystem::root::FilesystemRootId;
 use crate::filesystem::tree::attribute::{read_portable, AttributeReadWork};
 use crate::filesystem::tree::directory::read::lookup;
+use crate::filesystem::tree::entries::{EntryFacts, TreeTable};
 use crate::filesystem::tree::pages::DirectoryRoot;
 use crate::merge::rule::lww::{Rule, Rules};
 use crate::merge::{Conflict, ConflictKind, LwwDecision};

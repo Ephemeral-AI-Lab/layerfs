@@ -147,11 +147,8 @@ impl Drop for RunningGuard<'_> {
                         poisoned.into_inner()
                     }
                 };
-                if state.maintenance_error.is_none() {
-                    state.maintenance_error = Some(Arc::new(
-                        layerfs_overlay::OverlayError::Invalid("reclaim turn panicked"),
-                    ));
-                }
+                let cause = layerfs_overlay::OverlayError::Invalid("reclaim turn panicked");
+                shared.break_with(&mut state, super::super::jobs::OwnerError::Overlay(cause));
                 shared.leave(state);
             }
             // Drop `shared` before `queue.running` clears so `forget` returns only

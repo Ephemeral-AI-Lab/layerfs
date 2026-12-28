@@ -14,6 +14,7 @@ use layerfs_daemon::workspace::fault::{arm, arm_reclaim, FaultPoint, ReclaimFaul
 use layerfs_daemon::workspace::{
     ExportServing, ExportServingConfig, Failure, Helper, Mounter, Service,
 };
+use layerfs_daemon::OwnerError;
 use layerfs_history::{BranchId, CommitOutcome, HistoryName, LayerStackId, WorkspaceId};
 use layerfs_protocol::daemon::{
     Activity, CommitControl, ControlCode, DetachDisposition, Reply, Request, TeardownStage,
@@ -171,6 +172,11 @@ fn status_activity(fixture: &Fixture, token: WorkspaceToken) -> Activity {
     state.activity
 }
 
+fn broken_word(fixture: &Fixture, token: WorkspaceToken) -> Option<String> {
+    let operation = fixture.service.operation(token).ok()?;
+    operation.overlay().broken(operation.workspace().route())
+}
+
 #[test]
 fn commit_panic_clears_committing_and_allows_force_unmount() {
     let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -307,7 +313,35 @@ fn post_publish_commit_panic_clears_committing_and_allows_force_unmount() {
         matches!(&forced, Failure::Kernel(k) if k.code == ControlCode::Unknown),
         "expected Unknown refusal, got: {forced:?}"
     );
-    let _ = overlay;
+    // A subsequent overlay failure permits discard, but cannot erase the
+    // publication that the original forced request had to leave in place.
+    let op = fixture.service.operation(token).unwrap();
+    op.overlay()
+        .call(
+            op.workspace().route(),
+            layerfs_daemon::ServiceClass::General,
+            None,
+            |_| -> Result<(), layerfs_overlay::OverlayError> { panic!("broken after publish") },
+        )
+        .unwrap_err();
+    drop(op);
+    let discarded = fixture
+        .service
+        .execute_control(&Request::Unmount(UnmountControl {
+            token,
+            discard: true,
+        }))
+        .unwrap();
+    assert_eq!(
+        discarded.reply,
+        Reply::UnmountedWithCommit(
+            token,
+            layerfs_protocol::daemon::CommitKnowledge::Published(Box::new(
+                state.published.unwrap()
+            ))
+        )
+    );
+    assert!(!overlay.exists());
     fixture.cleanup();
 }
 
@@ -369,25 +403,31 @@ fn reclaim_step_panic_clears_poison_and_running_deletes_overlay_and_continues() 
         let _guard = arm_reclaim(ReclaimFaultPoint::StepAfterMaintain);
         fixture.service.reclaim_after_commit(token_a);
         until("reclaim step failure recorded for Workspace A", || {
-            fixture
-                .sdk
-                .owner
-                .client()
-                .maintenance_failure()
-                .unwrap()
-                .is_some()
+            broken_word(&fixture, token_a).is_some_and(|why| why.contains("reclaim step panicked"))
         });
     }
 
-    // Unmount Workspace A: `shared.state` is not poisoned and `queue.running`
-    // is clear, so `Unmount` closes `db` cleanly and deletes A's overlay file.
-    let unmounted_a = fixture
+    // A panic broke Workspace A, so ordinary unmount is refused; `--discard`
+    // closes `db` cleanly though `shared.state` is not poisoned and
+    // `queue.running` is clear, and deletes A's overlay file.
+    let refused_a = fixture
         .service
         .execute_control(&Request::Unmount(UnmountControl {
             token: token_a,
             discard: false,
         }))
-        .expect("unmount after reclaim step panic must succeed");
+        .expect_err("a broken Workspace refuses an ordinary unmount");
+    assert!(
+        matches!(&refused_a, Failure::Kernel(k) if k.code == ControlCode::Failed && k.phase == "workspace:broken"),
+        "{refused_a:?}"
+    );
+    let unmounted_a = fixture
+        .service
+        .execute_control(&Request::Unmount(UnmountControl {
+            token: token_a,
+            discard: true,
+        }))
+        .expect("discarding unmount after reclaim step panic must succeed");
     assert_eq!(unmounted_a.reply, Reply::Unmounted(token_a));
     drop(unmounted_a);
     assert!(
@@ -403,20 +443,25 @@ fn reclaim_step_panic_clears_poison_and_running_deletes_overlay_and_continues() 
         let _loop_guard = arm_reclaim(ReclaimFaultPoint::TurnLoop);
         fixture.service.reclaim_after_commit(token_b);
         until("TurnLoop panic recorded and guard released", || {
-            fixture
-                .sdk
-                .owner
-                .client()
-                .maintenance_failure()
-                .unwrap()
-                .is_some()
+            broken_word(&fixture, token_b).is_some_and(|why| why.contains("reclaim turn panicked"))
         });
     }
-    let unmounted_b = fixture
+    let refused_b = fixture
         .service
         .execute_control(&Request::Unmount(UnmountControl {
             token: token_b,
             discard: false,
+        }))
+        .expect_err("a broken Workspace refuses an ordinary unmount");
+    assert!(
+        matches!(&refused_b, Failure::Kernel(k) if k.code == ControlCode::Failed && k.phase == "workspace:broken"),
+        "{refused_b:?}"
+    );
+    let unmounted_b = fixture
+        .service
+        .execute_control(&Request::Unmount(UnmountControl {
+            token: token_b,
+            discard: true,
         }))
         .expect("Workspace B unmount succeeds after TurnLoop panic");
     assert_eq!(unmounted_b.reply, Reply::Unmounted(token_b));
@@ -458,13 +503,20 @@ fn a_fold_stopped_by_a_panic_is_not_tried_again_by_a_commit() {
     let hold = client.hold_maintenance(route).unwrap();
     let capture = operation.overlay().capture(route).unwrap();
     operation.overlay().resolve_failed(route, capture).unwrap();
+    let overlay = fixture.overlay_path(token);
     let kept = {
         let _guard = arm_reclaim(ReclaimFaultPoint::StepBeforeMaintain);
         drop(hold);
+        let mut kept = None;
         until("the fold step fails", || {
-            client.maintenance_failure().unwrap().is_some()
+            if let Err(OwnerError::Retained(cause)) = client.maintenance_failure() {
+                kept = Some(cause);
+                true
+            } else {
+                false
+            }
         });
-        client.maintenance_failure().unwrap().unwrap()
+        kept.unwrap()
     };
     let steps = fixture.maintenance();
     for _ in 0..2 {
@@ -479,10 +531,19 @@ fn a_fold_stopped_by_a_panic_is_not_tried_again_by_a_commit() {
             }))
             .expect_err("the fold a Commit waits for is stopped");
         assert!(
-            format!("{refused:?}").contains("MaintenanceStopped"),
+            matches!(
+                &refused,
+                Failure::Kernel(k)
+                    if k.code == ControlCode::Failed
+                        && k.phase == "workspace:broken"
+                        && k.detail.contains("reclaim step panicked")
+            ),
             "{refused:?}"
         );
-        let now = client.maintenance_failure().unwrap().unwrap();
+        let now = match client.maintenance_failure() {
+            Err(OwnerError::Retained(cause)) => cause,
+            other => panic!("expected the retained broken cause, got: {other:?}"),
+        };
         assert!(Arc::ptr_eq(&kept, &now), "{kept:?} became {now:?}");
     }
     assert_eq!(fixture.maintenance(), steps, "a step ran");
@@ -495,6 +556,7 @@ fn a_fold_stopped_by_a_panic_is_not_tried_again_by_a_commit() {
         }))
         .expect("a stopped Workspace is unmounted with its changes discarded");
     assert_eq!(unmounted.reply, Reply::Unmounted(token));
+    assert!(!overlay.exists());
     fixture.cleanup();
 }
 
@@ -534,24 +596,35 @@ fn make_room_panic_preserves_state_lock_and_allows_unmount() {
         )
     };
     drop(view);
-    operation
-        .overlay()
-        .release_base_source(route, source)
-        .unwrap();
+    let released = operation.overlay().release_base_source(route, source);
     drop(operation);
     assert!(
-        matches!(outcome, Ok(Outcome::Applied { .. })),
-        "mutation must complete after make_room caught panic: {outcome:?}"
+        matches!(&outcome, Err(_)) && format!("{outcome:?}").contains("reclaim step panicked"),
+        "mutation must be refused after make_room panic broke the Workspace: {outcome:?}"
     );
     assert!(
-        fixture
-            .sdk
-            .owner
-            .client()
-            .maintenance_failure()
-            .unwrap()
-            .is_some(),
-        "make_room panic must record maintenance failure cleanly"
+        released.is_err() && format!("{released:?}").contains("reclaim step panicked"),
+        "the broken Workspace refuses base source release: {released:?}"
+    );
+    let broken = broken_word(&fixture, token).expect("make_room panic marks the Workspace broken");
+    assert!(broken.contains("reclaim step panicked"), "{broken:?}");
+    assert!(
+        matches!(
+            fixture.sdk.owner.client().maintenance_failure(),
+            Err(OwnerError::Retained(_))
+        ),
+        "make_room panic must record the broken cause cleanly"
+    );
+    let refused = fixture
+        .service
+        .execute_control(&Request::Unmount(UnmountControl {
+            token,
+            discard: false,
+        }))
+        .expect_err("a broken Workspace refuses an ordinary unmount");
+    assert!(
+        matches!(&refused, Failure::Kernel(k) if k.code == ControlCode::Failed && k.phase == "workspace:broken"),
+        "{refused:?}"
     );
     let unmounted = fixture
         .service

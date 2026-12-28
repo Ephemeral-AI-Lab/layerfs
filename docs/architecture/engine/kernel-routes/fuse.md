@@ -61,7 +61,7 @@ receive loop entered; a spawn or a probe of the mount is not that evidence.
     v                                  control; Written -> stop_service
  drain(): quiesce (no active request,     (fence stopped, parked woken)
    loops Joined, owner and watcher         |
-   joined, nothing retained) ->         force_drain(): quiesce, then one
+   joined) ------------------->         force_drain(): quiesce, then one
    release: queue.finish(), rmdir        plain detach if none yet
     v                         \            |
  Drained (receipt)      Undrained{stage}  <+  (owner kept)
@@ -109,10 +109,11 @@ The first request refused after a retained failure writes one stderr line
 (`daemon.log`), `LAYERFS_MOUNT_STOPPED <mount directory>: <cause>`, in one
 attempt and after its own reply, so a log that blocks does not hold the
 caller; a mount nobody uses after the failure gets no line. The doctor
-reports the same cause as [`workspace.activity`](../../control/doctor/checks.md), while `workspace status`
-(from the FUSE Status record's `work.retained`) and `sandbox get` (from `Kernel::stopped_by`)
-read the stopped mount as `broken` with no `fix` (`unresolved` for `uncertain`, `failed` otherwise;
-#1426, [`workspace.status`](../../api/sdk/workspace.md#workspacestatus), [`sandbox.get`](../../api/sdk/sandbox.md#sandboxget)). Both take only
+reports the same cause as [`workspace.activity`](../../control/doctor/checks.md), and the stopped
+mount makes the Workspace broken (`Binding::broken`, from `Kernel::stopped_by`): `workspace status`
+(from `WorkspaceStatus.broken`) and `sandbox get` (from the list's `broken`) read it as `broken`,
+`reason: failed`, `fix: layerfs workspace unmount <ws> --discard --force` (#1426, #469,
+[Control calls](../daemon/control-calls.md#broken-workspaces), [`workspace.status`](../../api/sdk/workspace.md#workspacestatus), [`sandbox.get`](../../api/sdk/sandbox.md#sandboxget)). Both take only
 the innermost cause: the outer errors print the request, which can hold file
 bytes.
 
@@ -124,7 +125,7 @@ A request that ends itself (fenced, failed base demand, stale serial) is
 | `MountRequests` | Per-mount request owner: counts, retained failures, parked threads, and its `Fence`. Each serving thread reuses one thread-local `Waker`. A completed future drops before the lock records completion and clears active state. A retained reply records its original error and stops admission before its future drops outside the lock. Its permit stays active through destruction, including unwinding. A poll panic transfers the future to retained custody. The transition to zero active requests notifies any quiescence waiters. | [`requests.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/requests.rs) |
 | `MountWork` | `active`, `retained`, `requests`, `completed`, `terminal` | [`work.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/work.rs) |
 | `stop_receive`, `stop_service` | Mark terminal. `stop_service` also stops the fence and unparks every running request. The last active request wakes any `wait_quiescent` callers, including while receiving remains open. | [`requests.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/requests.rs) |
-| `finish` | Releases the owner only when terminal with nothing active or retained; else `Busy` | [`requests.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/requests.rs) |
+| `finish` | Requires a terminal owner with no active requests. After detach and join it releases failed requests outside the lock. The drain receipt derives active and retained counts from the registered threads and failures before release. No failed request is retried or credited as completed. | [`requests.rs`](../../../../engine/crates/layerfs-fuse/src/dispatch/requests.rs) |
 
 A receive loop runs its request itself, so a request waiting on a Store
 reader holds its loop; two loops let one request proceed while another waits.
@@ -151,7 +152,7 @@ The mount's `requests` counter also includes inline replies and refusals.
 | --- | --- | --- |
 | Inode number | Root serial is inode 1; any other is serial + 1; 0 is `ESTALE`. NFS's `fileid` follows the same rule | [`number.rs`](../../../../core/crates/layerfs-content/src/filesystem/name/number.rs), [`attributes.rs`](../../../../engine/crates/layerfs-fuse/src/attributes.rs) |
 | Generation | The mount's `owner_id` | [`reply.rs`](../../../../engine/crates/layerfs-fuse/src/request/reply.rs) |
-| Link count | Directory: 0 once removed, else child directories + 2; others: namespace references | [`attributes.rs`](../../../../engine/crates/layerfs-fuse/src/attributes.rs) |
+| Link count | Directory: 0 once a non-root directory is removed, else 1 (root included); others: namespace references | [`attributes.rs`](../../../../engine/crates/layerfs-fuse/src/attributes.rs) |
 | Block size (`st_blksize`) | Empty regular file: 64 KiB (`EMPTY_FILE_BUFFER_BYTES`), so programs that size their buffers from it write a new file in fewer WRITEs; every other file: 4 KiB, because a program that seeks fills its whole buffer each time. It is a suggestion and says nothing about storage | [`attributes.rs`](../../../../engine/crates/layerfs-fuse/src/attributes.rs) |
 | Times | One stored mtime shows as atime, mtime, ctime and crtime | [`attributes.rs`](../../../../engine/crates/layerfs-fuse/src/attributes.rs) |
 

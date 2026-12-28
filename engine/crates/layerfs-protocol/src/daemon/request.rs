@@ -5,7 +5,7 @@ use crate::{
     wire::{Reader, Writer},
 };
 use layerfs_history::{BranchId, WorkspaceId};
-pub(crate) const MAGIC: &[u8] = b"LFSC\x01";
+pub(crate) const MAGIC: &[u8] = b"LFSC\x02";
 /// A named mount's project and Branch names travel as given, invalid ones
 /// too (the daemon refuses them as its lookup does), up to the field limit.
 const NAME_FIELD: usize = u16::MAX as usize;
@@ -63,10 +63,6 @@ impl Call {
         }
         match request {
             Request::Observed { .. } => return Err(ControlError("invalid observed operation")),
-            Request::Cleanup(token) => {
-                out.byte(13)?;
-                put_token(&mut out, *token)?;
-            }
             Request::EndSession => out.byte(8)?,
             Request::Hello(value) => {
                 out.byte(7)?;
@@ -208,9 +204,9 @@ impl Call {
         } else {
             tag
         };
-        // 5, 6 and 14 belonged to requests removed in #1696; never use them again.
+        // 5, 6 and 14 belonged to requests removed in #1696; 13 belonged to
+        // Cleanup removed in #469; never use them again.
         let request = match tag {
-            13 => Request::Cleanup(token(&mut input)?),
             8 => Request::EndSession,
             7 => Request::Hello(crate::daemon::hello::request(&mut input)?),
             1 => Request::Mount {
@@ -428,9 +424,6 @@ pub enum Request {
         /// connection. False keeps the original records-only observation.
         traced: bool,
     },
-    /// Observe physical cleanup of one allocated namespace without repeating
-    /// its terminal operation or retaining its deleted control binding.
-    Cleanup(WorkspaceToken),
     /// End this authenticated control session; no Workspace is closed.
     EndSession,
     /// Observe/wait for actual daemon startup, separate from a mount mount.
@@ -630,6 +623,9 @@ pub struct WorkspaceStatus {
     pub local: Option<LocalObservation>,
     /// Original engine observation refusal when local fields are unavailable.
     pub local_failure: Option<ControlRefusal>,
+    /// Why the Workspace is broken, when it is: its uncommitted changes are
+    /// lost, and only a discarding or forced unmount ends it.
+    pub broken: Option<String>,
     /// Kernel attachment block; absent from a daemon without kernel serving.
     pub kernel: Option<crate::daemon::mount::MountStatus>,
 }
@@ -668,13 +664,6 @@ pub struct ControlRefusal {
 /// Original command result. Bound is engine/Store preparation; Ready is kernel readiness.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Reply {
-    /// One exact namespace cleanup observation; it drives no maintenance work.
-    Cleanup {
-        /// Original requested namespace/incarnation, returned without redirection.
-        token: WorkspaceToken,
-        /// Existing indexed row/terminal-queue state at this observation.
-        state: CleanupObservation,
-    },
     /// Original control-session end acknowledgment; filesystem ownership is unchanged.
     SessionEnded,
     /// Original application startup observation; never mount Workspace Ready.
@@ -700,6 +689,8 @@ pub enum Reply {
     Status(Box<WorkspaceStatus>),
     /// Logical terminal close acknowledged; physical cleanup remains owner-driven.
     Unmounted(WorkspaceToken),
+    /// Logical close with outstanding Commit knowledge but no forced kernel facts.
+    UnmountedWithCommit(WorkspaceToken, crate::daemon::CommitKnowledge),
     /// [`Request::Drain`] finished: every page the kernel held dirty for a
     /// file open for writing reached the Workspace's overlay.
     Drained(WorkspaceToken),
@@ -723,20 +714,6 @@ pub enum Reply {
         /// Phase timing and diagnostics; never part of the operation result.
         telemetry: crate::sdk::SdkValue,
     },
-}
-/// Maintained cleanup state in the current daemon's allocated namespace domain.
-/// A live row must match the token incarnation; missing allocated rows are Gone.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CleanupObservation {
-    /// The exact existing namespace row is live rather than logically closed.
-    Live,
-    /// The exact row is closed but terminal reclamation is held by existing custody.
-    Held,
-    /// The exact closed row has terminal reclamation queued.
-    Queued,
-    /// No row exists within this daemon's allocated namespace domain. Absence
-    /// does not attest which historical incarnation previously occupied it.
-    Gone,
 }
 /// Correlated original reply; transport failure does not reverse its effects.
 #[derive(Clone, Debug, Eq, PartialEq)]

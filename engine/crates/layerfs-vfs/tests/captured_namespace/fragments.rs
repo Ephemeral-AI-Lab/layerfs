@@ -13,7 +13,7 @@ use layerfs_content::{filesystem::FilesystemRootId, ObjectId};
 use layerfs_overlay::OpenFile;
 use layerfs_vfs::{Operation, Outcome, Position};
 use oracle::{value, Model, Stamp};
-use producer::{build, hold};
+use producer::{build, hold, unhold};
 
 const NOW: Stamp = (T1.seconds, T1.nanoseconds);
 /// The changed window of the 400 000-byte base file, serial 8.
@@ -238,7 +238,7 @@ fn shaped(
     let content = value(&b.fixture.store, built.root, 8).content_root;
     let root = built.root;
     built.release(&b);
-    b.overlay.close_file(file).unwrap();
+    unhold(&b, file);
     (root, content)
 }
 fn same(first: (FilesystemRootId, ObjectId), others: &[(&str, (FilesystemRootId, ObjectId))]) {

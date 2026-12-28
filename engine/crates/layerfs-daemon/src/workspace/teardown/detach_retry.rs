@@ -115,6 +115,7 @@ impl Service {
         let drained = self.revoke(token, &workspace, mount, &observer, drained, &facts)?;
         // The retried facts go on: a Close failure keeps the original Commit
         // custody instead of recomputing it as Absent (#538).
-        self.close(token, &workspace, Some(drained), Some(facts), true)
+        let commit = facts.commit.clone();
+        self.close(token, &workspace, Some(drained), Some(facts), true, commit)
     }
 }

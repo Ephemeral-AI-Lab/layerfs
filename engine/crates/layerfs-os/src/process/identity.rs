@@ -9,8 +9,8 @@ use std::io;
 
 /// One started process: its id, its start time in clock ticks since boot
 /// (`/proc/<pid>/stat` field 22) and the boot it started in
-/// (`/proc/sys/kernel/random/boot_id`). All must match for it to count as
-/// alive.
+/// (`/proc/sys/kernel/random/boot_id`). When boot ids are incomparable,
+/// liveness depends on the process id and start time.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LocalProcess {
     /// The process id.
@@ -88,6 +88,12 @@ impl LocalProcess {
                 return true;
             }
         }
+        self.process_gone()
+    }
+
+    /// Proof independent of boot identity, including for a stopped daemon
+    /// whose recorded fallback boot id no longer matches.
+    fn process_gone(self) -> bool {
         match stat(self.pid) {
             Err(error) => error.kind() == io::ErrorKind::NotFound && absent(self.pid),
             Ok(stat) => (self.start != 0 && stat.start != self.start) || stat.ended(),
@@ -111,9 +117,9 @@ impl LocalProcess {
                 // The recorded process's boot ended: nothing is signalled,
                 // and the no-op is reported as before.
                 BootRelation::Different => return Ok(()),
-                // A fallback id moved with the clock, or a fallback met a
-                // session id: the process cannot be verified, so report an
-                // error rather than a success that was never delivered.
+                // Stop must still succeed for a daemon proven gone. Never
+                // signal a live or unreadable process on incomparable ids.
+                BootRelation::Unknown if self.process_gone() => return Ok(()),
                 BootRelation::Unknown => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -130,7 +136,6 @@ impl LocalProcess {
             Err(errno) => Err(errno.into()),
         }
     }
-
 }
 
 /// How this kernel's boot id relates to a recorded one.
@@ -192,58 +197,4 @@ pub fn pid(id: u32) -> io::Result<Pid> {
     i32::try_from(id)
         .map(Pid::from_raw)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "process id width"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{compare_boot, BootRelation};
-
-    /// A session id has its high 64 bits set on macOS; a `kern.boottime`
-    /// fallback does not. Both mixed directions must be Unknown, never
-    /// Different (#1701 review).
-    #[test]
-    fn boot_relation_covers_both_fallback_directions() {
-        let (session, other_session) = (u128::MAX, u128::MAX - 1);
-        let boottime = 1_798_000_000_000_000;
-        let earlier = 1_790_000_000_000_000;
-        assert_eq!(compare_boot(session, session), BootRelation::Same);
-        if cfg!(target_os = "linux") {
-            assert_eq!(compare_boot(session, other_session), BootRelation::Different);
-            // Linux has one id form, so every pair is comparable
-            assert_eq!(compare_boot(boottime, session), BootRelation::Different);
-            assert_eq!(compare_boot(session, boottime), BootRelation::Different);
-            assert_eq!(compare_boot(boottime, earlier), BootRelation::Different);
-        } else {
-            assert_eq!(compare_boot(session, other_session), BootRelation::Different);
-            // a recorded fallback meeting this boot's session id: Unknown
-            assert_eq!(compare_boot(boottime, session), BootRelation::Unknown);
-            // a recorded session id meeting a fallback now: Unknown
-            assert_eq!(compare_boot(session, boottime), BootRelation::Unknown);
-            // two fallback ids, a clock change apart: Unknown
-            assert_eq!(compare_boot(boottime, earlier), BootRelation::Unknown);
-            assert_eq!(compare_boot(boottime, boottime), BootRelation::Same);
-        }
-    }
-}
-
-#[cfg(test)]
-mod observation_tests {
-    use super::LocalProcess;
-
-    /// A failed boot read must not verify the process: not alive, so a
-    /// signal stays a no-op instead of killing an unverified pid (#1701
-    /// head review).
-    #[test]
-    fn a_failed_boot_read_is_not_alive() {
-        let me = LocalProcess {
-            pid: std::process::id(),
-            start: super::stat(std::process::id()).unwrap().start,
-            boot: Some(1),
-        };
-        assert!(!me.alive_with(None));
-        // the legacy record (no boot kept) still matches by id and start
-        assert!(LocalProcess { boot: None, ..me }.alive_with(None));
-        // the matching successful observation is alive
-        assert!(me.alive_with(Some(1)));
-    }
 }

@@ -4,7 +4,7 @@ use crate::{BoundWorkspace, OperationFailure, WorkspaceApi};
 use layerfs_history::{BranchId, WorkspaceId};
 pub use layerfs_project::store::install;
 use layerfs_protocol::{
-    daemon::{CleanupObservation, MountPlace, ReadyMount, WorkspaceStatus, WorkspaceToken},
+    daemon::{MountPlace, ReadyMount, WorkspaceStatus, WorkspaceToken},
     duplex::Connection,
 };
 use std::ops::{Deref, DerefMut};
@@ -80,13 +80,6 @@ impl InternalWorkspaceApi<'_> {
         workspace: WorkspaceId,
     ) -> Result<WorkspaceStatus, Box<OperationFailure>> {
         self.0.locate(workspace)
-    }
-    /// Observes automatic local physical reclamation once.
-    pub fn cleanup(
-        &mut self,
-        token: WorkspaceToken,
-    ) -> Result<CleanupObservation, Box<OperationFailure>> {
-        self.0.cleanup(token)
     }
 }
 /// Transfers the original terminal connection only for its fence proof.

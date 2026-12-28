@@ -3,7 +3,9 @@
 //! bounds found only around a match. A call scans each content once.
 use super::window::{self, after_last_newline, newlines, Line, Open};
 use layerfs_content::merge::{Rule, Rules};
-use layerfs_content::{compare::EntryFacts, file::FileView, AuthenticatedObjects, ObjectId};
+use layerfs_content::{
+    file::FileView, filesystem::tree::entries::EntryFacts, AuthenticatedObjects, ObjectId,
+};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::collections::HashMap;
 

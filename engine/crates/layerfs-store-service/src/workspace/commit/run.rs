@@ -31,10 +31,8 @@ pub(super) fn answered(snapshot: &BranchSnapshot) -> NodeId {
 /// A fresh Commit attempt (#776 R1): 16 bytes from the kernel's random
 /// source. A failed read fails the Commit before anything is published.
 fn fresh_attempt() -> Result<CommitAttempt, CommitError> {
-    use std::io::Read;
     let mut bytes = [0; 16];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut source| source.read_exact(&mut bytes))
+    layerfs_os::random::fill(&mut bytes)
         .map_err(|_| CommitError::Context("Commit attempt: /dev/urandom read failed"))?;
     Ok(CommitAttempt::from_bytes(bytes))
 }

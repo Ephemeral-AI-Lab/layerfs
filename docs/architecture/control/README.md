@@ -91,17 +91,16 @@ machine's worker, or in a Sandbox's daemon.
 | `backup.create` | uploads to the bucket | `store.file` `stage`, `read`, `unstage` | — | [`jobs/create.rs`](../../../control/crates/layerfs-store/src/backup/jobs/create.rs) |
 | `machine.*`, `store.create`, `store.connect`, `store.disconnect`, `store.detach`, `backup.connect`, `backup.disconnect`, `backup.list`, `backup.restore` | all of it | — | — | [Machines](machines/README.md), [Backups](backups/README.md) |
 | `sandbox.create`, `sandbox.remove` | records, intent | `sandbox.host` with the internal host ops `sandbox.create` and `sandbox.close` (the worker runs the same host code on its own `linux-host`) | started, stopped | [`send.rs`](../../../control/crates/layerfs-sandbox/src/route/machine/send.rs), [`remove.rs`](../../../control/crates/layerfs-sandbox/src/lifecycle/remove.rs), [`machine/call.rs`](../../../control/crates/layerfs-sandbox/src/route/machine/call.rs) |
-| `workspace.mount`, `commit`, `unmount`, `status` on a forwarded Sandbox | dials the daemon directly | — | serves it | [`direct.rs`](../../../control/crates/layerfs-sandbox/src/route/direct.rs) |
-| the same, not forwarded | — (local machine: dials the daemon) | `sandbox.host`; the worker dials the daemon | serves it | `route.rs` |
-| `workspace.exec` | checks the directory; keeps the command's record when forwarded (route `machine:<name>`) | runs `bash -c` through the Sandbox runtime (always the machine) | — | [`exec/call.rs`](../../../control/crates/layerfs-workspace/src/exec/call.rs) |
-| `workspace.cancel` (`--exec E` for one command) | where the record is: here when forwarded (then rides `sandbox.host`) | else here; an unreached worker answers `{outcome: "unknown"}`, nothing changed | — | `workspace/exec.rs`, [`exec/settle.rs`](../../../control/crates/layerfs-sandbox/src/exec/settle.rs) |
+| `workspace.mount`, `commit`, `unmount`, `status` | — (local machine: dials the daemon) | `sandbox.host`; the worker dials the daemon | serves it | `route.rs` |
+| `workspace.exec` | sends the command | runs `bash -c` through the Sandbox runtime (always the machine) | — | [`exec/call.rs`](../../../control/crates/layerfs-workspace/src/exec/call.rs) |
+| `workspace.cancel` (`--exec E` for one command) | where the record is | an unreached worker answers `{outcome: "unknown"}`, nothing changed | — | `workspace/exec.rs`, [`exec/settle.rs`](../../../control/crates/layerfs-sandbox/src/exec/settle.rs) |
 
 | Platform | sqlite Store calls on macOS / Linux / Windows | Workspace calls skip the worker? | Source |
 | --- | --- | --- | --- |
 | `host` | caller / caller / worker | yes (the daemon is on this host) | [`host/profile.rs`](../../../control/crates/layerfs-machine/src/platform/host/profile.rs) |
 | `docker` | worker / worker / — | no: ports publish only at container start | [`docker/adapter.rs`](../../../control/crates/layerfs-machine/src/platform/docker/adapter.rs) |
 | `apple-container` | worker / — / — | no: ports publish only at create | [`apple_container/adapter.rs`](../../../control/crates/layerfs-machine/src/platform/apple_container/adapter.rs) |
-| `lima` | worker / — / — | yes: an `ssh -L` forward | [`lima/adapter.rs`](../../../control/crates/layerfs-machine/src/platform/lima/adapter.rs) |
+| `lima` | worker / — / — | no | [`lima/adapter.rs`](../../../control/crates/layerfs-machine/src/platform/lima/adapter.rs) |
 
 The machine whose calls run in this process
 ([`layerfs_machine::in_process`](../../../control/crates/layerfs-machine/src/route/runs_here.rs):
@@ -119,8 +118,7 @@ is `Unavailable`, naming `layerfs machine start`. A build without the
 local and every other machine a worker. The daemon serves no Store calls:
 a mount's caller reads no Store (the daemon finds the Branch by name), and
 a status's head read takes the Store's own route
-([`executor.rs`](../../../control/crates/layerfs-store/src/admin/route/executor.rs),
-[`direct.rs`](../../../control/crates/layerfs-sandbox/src/route/direct.rs)).
+([`executor.rs`](../../../control/crates/layerfs-store/src/admin/route/executor.rs)).
 Store calls in a process pass the engine's kernel guard
 ([Stores and projects](stores-and-projects/README.md#invariants)). The
 worker and daemon wire records are in [Bridge](../engine/bridge/README.md)

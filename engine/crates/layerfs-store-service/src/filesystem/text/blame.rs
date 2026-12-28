@@ -17,7 +17,7 @@ use crate::{
     lookup::{self as args, Answer, Arg},
 };
 use layerfs_content::{
-    compare::{text::match_lines_with_exactness, EntryFacts},
+    compare::text::match_lines_with_exactness, filesystem::tree::entries::EntryFacts,
     object::inode_leaf::InodeKind,
 };
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};

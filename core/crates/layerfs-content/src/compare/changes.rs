@@ -27,12 +27,13 @@ use std::ops::Bound::{Included, Unbounded};
 use super::ahead::{self, Bounds, Folder};
 use super::climb::{self, Dirty, Frontiers};
 use super::pages::{Difference, DifferenceWork, ReadAhead, READ_AHEAD_PAGES};
-use super::tree::{inode_differences, join, EntryFacts, TreeTable};
+use super::tree::inode_differences;
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::name::path::PathName;
 use crate::filesystem::tree::directory::read::{
     list_after, lookup, lookup_many, DirectoryReadWork,
 };
+use crate::filesystem::tree::entries::{join, EntryFacts, TreeTable};
 use crate::filesystem::tree::pages::format::CompactDirectory;
 use crate::filesystem::tree::pages::DirectoryRoot;
 use crate::object::inode_leaf::{InodeKind, InodeValue};

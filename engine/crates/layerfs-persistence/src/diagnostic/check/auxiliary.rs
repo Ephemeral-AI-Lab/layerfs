@@ -98,15 +98,7 @@ pub(super) fn run(
     emit(observer,"store.advisory.file_digests.summary",if damaged>0{Outcome::Fail}else if incomplete{Outcome::Unknown}else{Outcome::Pass},format!("{digests} digest records {}; {stale} legitimately stale/unsaved roots; {damaged} damaged hints",if reader.is_some(){"fully streamed and compared where root exists"}else{"metadata checked; quick mode excludes logical-byte digest recomputation"}));
     Ok(())
 }
-fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(DIGITS[(byte >> 4) as usize] as char);
-        out.push(DIGITS[(byte & 15) as usize] as char);
-    }
-    out
-}
+use layerfs_content::object::hex::hex;
 
 fn signatures(
     view: &dyn View,

@@ -101,7 +101,7 @@ pub fn committed(answer: &SdkValue) -> SdkValue {
     ])
 }
 
-/// `workspace.unmount`: `{ ok, outcome, abort, detach, cleanup }`, a forced
+/// `workspace.unmount`: preserve the Commit notice and render a forced
 /// unmount's three steps lowercase.
 pub fn unmounted(answer: &SdkValue) -> SdkValue {
     let forced = answer.get_text("kind") == Some("ForceUnmounted");
@@ -122,6 +122,14 @@ pub fn unmounted(answer: &SdkValue) -> SdkValue {
         ("abort", step("abort")),
         ("detach", step("detach")),
         ("cleanup", step("cleanup")),
+        ("commit", take(answer, "commit")),
+        (
+            "warning",
+            SdkValue::opt_text(
+                (answer.get_text("commit") == Some("unknown"))
+                    .then_some("Commit outcome unknown. It may have landed."),
+            ),
+        ),
     ])
 }
 
@@ -137,21 +145,12 @@ fn snake(word: &str) -> String {
     out
 }
 
-/// A Workspace's state from its daemon's `activity` (as `sandbox.get`
-/// reads it) and whether a failed kernel request stopped its mount:
-/// `idle` is ready; attaching, committing and closing are busy
-/// with that operation, in the `phase` and since `since_ms` the daemon's
-/// changed-path read names; without them, the activity's own phase word
-/// and no time. A stopped mount is broken with no fix whatever its
-/// `activity`: it serves nothing, and a forced unmount is refused while
-/// the daemon retains its request; `workspace doctor` names the cause.
-/// `uncertain` keeps `reason: unresolved` and every other activity is
-/// `failed`. When the mount is still serving, `uncertain` is broken
-/// `unresolved` and `local_failure` broken `failed`, each fixed by a
-/// forced unmount of handle `ws`.
+/// A Workspace's state from its daemon's `activity` and `broken` flag:
+/// broken is `failed` with the discarding forced unmount; idle is ready;
+/// busy activities stay busy, `uncertain` unresolved, `local_failure` failed.
 pub fn state(
     activity: &str,
-    stopped: bool,
+    broken: bool,
     phase: Option<&str>,
     since_ms: Option<i64>,
     ws: &str,
@@ -161,14 +160,15 @@ pub fn state(
         phase: phase.unwrap_or(first).to_owned(),
         started_ms: since_ms,
     };
-    let fix = format!(
-        "layerfs workspace unmount {ws} --force",
-        ws = shell_word(ws)
-    );
+    let ws = shell_word(ws);
+    let fix = format!("layerfs workspace unmount {ws} --force");
     match activity {
-        "uncertain" => State::broken(Reason::Unresolved, (!stopped).then_some(fix.as_str())),
-        "local_failure" => State::broken(Reason::Failed, (!stopped).then_some(fix.as_str())),
-        _ if stopped => State::broken(Reason::Failed, None),
+        _ if broken => State::broken(
+            Reason::Failed,
+            Some(&format!("layerfs workspace unmount {ws} --discard --force")),
+        ),
+        "uncertain" => State::broken(Reason::Unresolved, Some(&fix)),
+        "local_failure" => State::broken(Reason::Failed, Some(&fix)),
         "attaching" => busy("mount", "attach"),
         "committing" => busy("commit", "publish"),
         "closing" => busy("unmount", "close"),
@@ -209,9 +209,9 @@ pub fn status(answer: &SdkValue, ws: &str) -> SdkValue {
         ),
     ];
     let since = answer.get_int("activitySinceMs");
-    let stopped = answer.get_bool("mountStopped");
+    let broken = answer.get_bool("broken");
     let phase = answer.get_text("activityPhase");
-    let state = state(&activity, stopped, phase, since, ws);
+    let state = state(&activity, broken, phase, since, ws);
     let companions = state.fields();
     for key in ["state", "op", "reason", "fix"] {
         let value = (companions.iter())

@@ -4,7 +4,9 @@ import argparse
 import contextlib
 import io
 import json
+import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -855,6 +857,146 @@ class MisshapenBlockTests(unittest.TestCase):
                 self.assertTrue(any(problem.startswith("evidence.json ") for problem in problems), problems)
                 self.assertTrue(evidence.check_evidence("Closes #7\n\n" + body, "", {"a.py": "1"}))
                 self.assertIn("needs-evidence", triage.plan(REPO, 7, item(body), EXISTING, [], None, set())["add"])
+
+
+class MalformedBlockTests(unittest.TestCase):
+    """Malformed evidence blocks are reported as problems, never uncaught exceptions (#1654)."""
+
+    @staticmethod
+    def wrap_raw(raw, version="1", sha="0" * 64):
+        return (
+            f"<!-- layerfs-evidence v{version} sha256={sha} -->\n```json\n{raw}\n```\n<!-- layerfs-evidence end -->\n"
+        )
+
+    def assert_damaged_issue(self, body, expected_prefix="evidence.json "):
+        full = body + "\nProposed labels: P2, fix\n"
+        got, problems = evidence.read_block(full)
+        self.assertIsNone(got)
+        self.assertTrue(any(p.startswith(expected_prefix) for p in problems), problems)
+        for problem in problems:
+            problem.encode("utf-8")
+        route, _, issue_problems = evidence.judge_issue(full, REPO, 7, EXISTING)
+        self.assertIsNone(route)
+        self.assertTrue(any(p.startswith(expected_prefix) for p in issue_problems), issue_problems)
+        self.assertTrue(evidence.check_evidence("Closes #7\n\n" + full, "", {"a.py": "1"}))
+        self.assertIn("needs-evidence", triage.plan(REPO, 7, item(full), EXISTING, [], None, set())["add"])
+        return problems
+
+    def test_lone_surrogate_in_evidence_json_is_reported(self):
+        self.assert_damaged_issue(self.wrap_raw('{"work":{"branch":"bad\\ud800branch"}}'))
+        made, _ = evidence.read_block(issue_block("gh:layerfs:7"))
+        raw = evidence.canonical(made).replace("file read", "file\\ud800read")
+        self.assert_damaged_issue(self.wrap_raw(raw))
+        made["environment"]["host"]["release"] = "bad\ud800"
+        shape = evidence.shape_problems(made)
+        self.assertTrue(any("UnicodeEncodeError" in p for p in shape), shape)
+
+    def test_oversized_marker_version_and_json_integer_are_reported(self):
+        problems = self.assert_damaged_issue(self.wrap_raw("{}", version="9" * 5000), expected_prefix="format ")
+        self.assertTrue(all(len(problem) < 200 for problem in problems), problems)
+        valid = issue_block("gh:layerfs:7")
+        huge_ver = valid.replace("<!-- layerfs-evidence v1 ", f"<!-- layerfs-evidence v{'9' * 5000} ", 1)
+        _, ver_problems = evidence.read_block(huge_ver)
+        self.assertTrue(any(p.startswith("format ") and len(p) < 200 for p in ver_problems), ver_problems)
+        self.assertIn(
+            "needs-evidence",
+            triage.plan(REPO, 7, item(huge_ver + "\nProposed labels: P2, fix\n"), EXISTING, [], None, set())["add"],
+        )
+        self.assert_damaged_issue(self.wrap_raw('{"x":' + "9" * 5000 + "}"))
+
+    def test_non_integer_or_non_canonical_format_is_rejected(self):
+        made, _ = evidence.read_block(issue_block("gh:layerfs:7"))
+        _, problems = evidence.read_block(raw_block(dict(made, format=True)))
+        self.assertTrue(any("format" in p for p in problems), problems)
+        leading_zero = issue_block("gh:layerfs:7").replace("<!-- layerfs-evidence v1 ", "<!-- layerfs-evidence v01 ", 1)
+        _, zero_problems = evidence.read_block(leading_zero)
+        self.assertIn("format 01 is not 1", zero_problems)
+
+    def test_huge_integers_that_overflow_rendering_are_reported(self):
+        base, _ = evidence.read_block(issue_block("gh:layerfs:7"))
+        bad_failure = {
+            "at": "2026-12-27T00:00:00Z",
+            "call": "workspace.exec",
+            "outcome": "failed",
+            "exit_code": 1,
+            "duration_ms": 10**400,
+        }
+        for name, mutate in (
+            ("failure duration_ms", lambda o: o["failures"].append(dict(bad_failure))),
+            (
+                "sandbox memory_bytes (gib)",
+                lambda o: o["environment"]["sandboxes"].append(
+                    {"name": "box", "machine": "linux-host", "memory_bytes": 10**400}
+                ),
+            ),
+            ("summary last_ms (span)", lambda o: o["summary"].__setitem__("last_ms", 10**400)),
+            ("summary time exec_ms", lambda o: o["summary"]["time"].__setitem__("exec_ms", 10**400)),
+            (
+                "summary speed p50_ms",
+                lambda o: o["summary"]["speed"].__setitem__(
+                    "branch", {"calls": 1, "p50_ms": 10**400, "p90_ms": 0, "p99_ms": 0}
+                ),
+            ),
+            (
+                "summary refused mixed huge int and float",
+                lambda o: o["summary"].__setitem__("refused", {"Busy": 10**400, "Other": 1.0}),
+            ),
+        ):
+            shape = json.loads(json.dumps(base))
+            mutate(shape)
+            with self.subTest(name):
+                problems = self.assert_damaged_issue(raw_block(shape))
+                self.assertTrue(any("OverflowError" in p for p in problems), problems)
+
+    def test_deeply_nested_json_recursion_error_is_reported(self):
+        self.assert_damaged_issue(self.wrap_raw("[" * 10000 + "0" + "]" * 10000))
+        if sys.version_info >= (3, 14):
+            made, _ = evidence.read_block(issue_block("gh:layerfs:7"))
+            raw = evidence.canonical(made).replace('"2.0.0"', "[" * 5000 + "0" + "]" * 5000, 1)
+            body = self.wrap_raw(raw)
+            outcome = {}
+
+            def run():
+                try:
+                    outcome["problems"] = self.assert_damaged_issue(body)
+                except (AssertionError, RecursionError) as error:
+                    outcome["error"] = error
+
+            previous = threading.stack_size(1024 * 1024)
+            try:
+                worker = threading.Thread(target=run)
+                worker.start()
+                worker.join()
+            finally:
+                threading.stack_size(previous)
+            if "error" in outcome:
+                raise outcome["error"]
+            self.assertIn("problems", outcome)
+            self.assertTrue(any("RecursionError" in p for p in outcome["problems"]), outcome["problems"])
+        valid = issue_block("gh:layerfs:7")
+        for fn in ("render", "digest"):
+            with self.subTest(fn), mock.patch.object(evidence, fn, side_effect=RecursionError("depth")):
+                problems = self.assert_damaged_issue(valid)
+                self.assertTrue(any("RecursionError" in p for p in problems), problems)
+
+    def test_malformed_pr_block_fails_check_cli_and_triage_without_crashing(self):
+        made, _ = evidence.read_block(pr_block([])[0])
+        made["final_checks"] = [
+            {"workspace": "box:task", "exit_code": 0, "outcome": "ok", "duration_ms": 10**400, "at": "t2"}
+        ]
+        body = "Closes #7\n\n" + raw_block(made) + "\nProposed labels: P2, fix\n"
+        out = io.StringIO()
+        args = argparse.Namespace(repo=REPO, pr=5, issue=None)
+        with (
+            mock.patch.object(evidence, "gh", return_value=json.dumps({"body": body})),
+            mock.patch.object(evidence, "repo_labels", return_value=EXISTING),
+            mock.patch.object(evidence, "pr_changes", return_value=(HEAD, "msg", {"a.py": "1"})),
+            contextlib.redirect_stdout(out),
+        ):
+            self.assertEqual(evidence.check(args), 1)
+            steps = triage.plan(REPO, 5, item(body, pr=True), EXISTING, [], None, set())
+        self.assertIn("FAIL evidence.json cannot be rendered: OverflowError", out.getvalue())
+        self.assertIn("needs-evidence", steps["add"])
 
 
 if __name__ == "__main__":

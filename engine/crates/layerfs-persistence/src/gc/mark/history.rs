@@ -8,12 +8,12 @@
 //! origin/displaced node) to its fixpoint. A retired Branch a retained node
 //! reaches is kept through that node with its own edges, and a deleted project
 //! is excluded because every history edge is stack-local.
-use super::super::spill::sort::{Item, Sorter, Space};
 use crate::backend::seam::{Param, Record};
 use crate::history::params;
 use crate::history::provider::HistoryProvider;
 use crate::history::statement::rows::cell;
 use crate::history::statement::transaction::Transaction;
+use crate::storage::spill::sort::{Item, Sorter, Space};
 use layerfs_content::ObjectId;
 use layerfs_history::error::{HistoryError, HistoryResult};
 use layerfs_history::identity::{BranchId, CommitId, LayerId, LayerStackId};

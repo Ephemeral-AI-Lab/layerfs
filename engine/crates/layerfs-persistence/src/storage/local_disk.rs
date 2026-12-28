@@ -1,7 +1,7 @@
 //! Whether a directory is on a local, disk-backed filesystem: the check a
 //! SQLite Store's directory passes before it is opened (the Store service's
 //! kernel guard), and the one a merge's spill directory passes before any
-//! merge spills there (`merge_spill.rs`: never tmpfs, never RAM).
+//! merge spills there (`merge_rows.rs`: never tmpfs, never RAM).
 use std::path::Path;
 
 /// Filesystems that hold a Store or a merge's spill: ext4, xfs and btrfs.

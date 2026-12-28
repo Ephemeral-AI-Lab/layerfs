@@ -31,7 +31,6 @@ pub fn local_host(home: &Path, sandbox: &str) -> Result<Host, SdkRefusal> {
         }),
         postgresql: None,
         message: Message::Absent,
-        started: None,
         reach_hint: None,
         others: Vec::new(),
     })
@@ -91,8 +90,7 @@ pub fn close(host: &Host, held: &[String]) -> Outcome {
     }
     // its running commands are each marked and cancelled first (D-10), so
     // they answer `cancelled`, not the exit of the runtime's kill
-    let unreached = &mut crate::exec::settle::unreached;
-    crate::exec::settle::settle(&directory, &id, None, true, unreached)?;
+    crate::exec::settle::settle(&directory, &id, None, true)?;
     crate::record::reopen::recorded(host, &id, &value)?.stop_now()?;
     // The runtime is confirmed stopped from here on: a later failure says so,
     // so the record shows it stopped instead of as it was.

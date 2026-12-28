@@ -37,19 +37,12 @@ use std::{
     fs::{File, OpenOptions},
     os::unix::fs::OpenOptionsExt,
     path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 /// The record version this build writes and the newest one it forces.
 const VERSION: i64 = 1;
 
-fn millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
-}
+use layerfs_os::clock::now_ms as millis;
 fn record(state: &SandboxState, token: WorkspaceToken) -> PathBuf {
     discovery::workspace_file(state, token).with_extension("unmount")
 }
@@ -527,10 +520,11 @@ fn restore(attempt: &Attempt) -> Result<(), SdkRefusal> {
 /// before its admission/capability, a logical Close the caller can still
 /// retry (`force:close`, only a pre-detach entry), and the registry lock
 /// itself (`registry`, a poison after the status probe). The Workspace
-/// still serves, and the next call must reach the daemon, whose own guards
-/// decide it. `force:detached` is post-detach and deliberately absent: the
-/// record becomes the detached terminal instead.
-const BEFORE_EFFECT: [&str; 9] = [
+/// stays as it was; the next call must reach the daemon. An unmount of a broken
+/// Workspace without `--discard`/`--force` is before any effect
+/// (`workspace:broken`); `force:detached` is post-detach and becomes the terminal.
+const BEFORE_EFFECT: [&str; 10] = [
+    "workspace:broken",
     "unmount:drain",
     "unmount:flush",
     "unmount:writeback",

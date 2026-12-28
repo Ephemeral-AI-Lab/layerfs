@@ -13,7 +13,6 @@
 //! side that ran them.
 use crate::lifecycle::remove::{remove, RemoveRequest, Removed};
 use crate::record::SandboxRecord;
-use crate::route::direct;
 use crate::route::machine::{Call, Host};
 use layerfs_home::disk::paths;
 use layerfs_home::lock::home as lock;
@@ -110,9 +109,6 @@ pub(crate) fn close_on(
 /// (the worker's start closed it, as after a VM or Engine restart). Any
 /// other answer, or none, says it may hold it still.
 fn lost_on_worker(home: &Path, record: &SandboxRecord) -> bool {
-    if direct::forwarded(record) {
-        return matches!(direct::list(home, record), Ok(Err(refusal)) if refusal.code == "NoSuchSandbox");
-    }
     let mut quiet = |_| {};
     let mut events = Events::new(&mut quiet);
     let read = crate::route::machine::send::reach(
@@ -161,7 +157,7 @@ pub(crate) fn ended(home: &Path, name: &str) -> Result<Vec<String>> {
     let Some(record) = SandboxRecord::read(home, name)? else {
         return Ok(Vec::new());
     };
-    direct::release(home, &record);
+    let _ = crate::lifecycle::registry::forget(&record.dir(home));
     let dir = record.dir(home);
     let left = crate::record::retire_reported(home, &record);
     if let Some(daemon) = record.daemon() {

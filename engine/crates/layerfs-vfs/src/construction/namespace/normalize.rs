@@ -497,14 +497,6 @@ pub(crate) fn values<P: OverlayCapturedNamespace + OverlayOperationRecords + ?Si
                 add(&mut shared.borrow_mut().work.tombstones_skipped, 1);
                 continue;
             }
-            if directory {
-                let mut owner = shared.borrow_mut();
-                if owner.directories.len() < crate::base::REMEMBERED_DIRECTORIES {
-                    owner
-                        .directories
-                        .push((inode.serial, inode.entries, inode.subdirs));
-                }
-            }
             let record = if fresh {
                 None
             } else {

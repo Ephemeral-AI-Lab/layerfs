@@ -15,10 +15,11 @@
 use super::lww::Rules;
 use crate::compare::bytes::same_content;
 use crate::compare::changes::{ChangeWalk, Pair, Plan};
-use crate::compare::tree::{same_metadata, same_value, EntryFacts, TreeTable};
+use crate::compare::tree::{same_metadata, same_value};
 use crate::compare::BindingHints;
 use crate::error::ContentResult;
 use crate::filesystem::tree::attribute::{read_portable, AttributeReadWork};
+use crate::filesystem::tree::entries::{EntryFacts, TreeTable};
 use crate::filesystem::FilesystemRootId;
 use crate::merge::Side;
 use crate::object::inode_leaf::InodeKind;

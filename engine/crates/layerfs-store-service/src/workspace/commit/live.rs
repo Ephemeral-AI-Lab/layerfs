@@ -30,7 +30,8 @@
 use crate::store::{BoundWorkspace, CommitError};
 use crate::{MutationHold, OwnerError};
 use layerfs_content::{
-    compare::{inode_differences, tree::locate, DifferenceWork, TreeTable},
+    compare::{inode_differences, DifferenceWork},
+    filesystem::tree::entries::{locate, TreeTable},
     filesystem::FilesystemRootId,
     object::inode_leaf::InodeKind,
     AuthenticatedObjects, ObjectId,

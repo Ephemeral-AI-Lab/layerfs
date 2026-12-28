@@ -377,25 +377,9 @@ fn owner_tokens(op: [u8; 16]) -> (String, String) {
             .unwrap_or(0);
         let boot = layerfs_os::process::boot()
             .map_or_else(|_| "unknown".to_owned(), |boot| format!("{boot:032x}"));
-        let namespace = {
-            #[cfg(target_os = "linux")]
-            {
-                std::fs::read_link("/proc/self/ns/pid")
-                    .ok()
-                    .and_then(|target| target.to_str().map(str::to_owned))
-                    .and_then(|text| {
-                        text.strip_prefix("pid:[")
-                            .and_then(|body| body.strip_suffix(']'))
-                            .and_then(|body| body.parse::<u64>().ok())
-                    })
-                    .map(|inode| format!("@ns:{inode}"))
-                    .unwrap_or_default()
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                String::new()
-            }
-        };
+        let namespace = layerfs_os::process::pid_namespace()
+            .map(|inode| format!("@ns:{inode}"))
+            .unwrap_or_default();
         (
             format!("pid:{pid}@{start}{namespace}"),
             format!("boot:{boot}:op:{suffix}"),

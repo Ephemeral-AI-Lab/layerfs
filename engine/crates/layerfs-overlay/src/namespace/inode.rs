@@ -16,7 +16,7 @@ pub(crate) fn kind(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<I
         _ => Err(rusqlite::Error::InvalidQuery),
     }
 }
-/// The first eleven columns of a row in the column order of `INODE_LOOKUP`.
+/// The first ten columns of a row in the column order of `INODE_LOOKUP`.
 pub(crate) fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Inode> {
     Ok(Inode {
         serial: unsigned(row, 0)?,
@@ -29,7 +29,6 @@ pub(crate) fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Inode> {
         inherited_cutoff: unsigned(row, 7)?,
         born: unsigned(row, 8)?,
         entries: unsigned(row, 9)?,
-        subdirs: unsigned(row, 10)?,
     })
 }
 /// The row of one known key in the column order of `INODE_ROW`, starting at
@@ -37,9 +36,9 @@ pub(crate) fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Inode> {
 /// and not read.
 fn row_at(row: &rusqlite::Row<'_>, at: usize, key: (i64, i64)) -> rusqlite::Result<LocalRow> {
     let kind = kind(row, at)?;
-    let (entries, subdirs) = match kind {
-        InodeKind::Directory => (unsigned(row, at + 12)?, unsigned(row, at + 13)?),
-        _ => (0, 0),
+    let entries = match kind {
+        InodeKind::Directory => unsigned(row, at + 12)?,
+        _ => 0,
     };
     Ok(LocalRow {
         inode: Inode {
@@ -53,7 +52,6 @@ fn row_at(row: &rusqlite::Row<'_>, at: usize, key: (i64, i64)) -> rusqlite::Resu
             inherited_cutoff: unsigned(row, at + 6)?,
             born: unsigned(row, at + 7)?,
             entries,
-            subdirs,
         },
         gen: key.1,
         epoch: row.get(at + 8)?,
@@ -77,7 +75,7 @@ pub(crate) fn check(inode: &Inode) -> OverlayResult<()> {
         || inode.mode & !allowed != 0
         || (inode.kind == InodeKind::Symlink && inode.mode != 0o777)
         || inode.mtime_nanoseconds >= 1_000_000_000
-        || (inode.kind != InodeKind::Directory && (inode.entries != 0 || inode.subdirs != 0))
+        || (inode.kind != InodeKind::Directory && inode.entries != 0)
     {
         return Err(OverlayError::Invalid("inode metadata"));
     }
@@ -88,7 +86,6 @@ pub(crate) fn check(inode: &Inode) -> OverlayResult<()> {
         inode.inherited_cutoff,
         inode.born,
         inode.entries,
-        inode.subdirs,
     ] {
         integer(value)?;
     }
@@ -105,7 +102,7 @@ pub(crate) fn check_name(parent: u64, name: &[u8]) -> OverlayResult<i64> {
 fn row_update(held: &Inode, inode: &Inode) -> (&'static str, &'static [usize]) {
     if held.kind != inode.kind || held.born != inode.born {
         InodeRow::UPDATE
-    } else if (held.entries, held.subdirs) == (inode.entries, inode.subdirs) {
+    } else if held.entries == inode.entries {
         InodeRow::FILE
     } else if (held.mode, held.nlink, held.size) == (inode.mode, inode.nlink, inode.size) {
         InodeRow::DIRECTORY
@@ -166,11 +163,11 @@ impl Overlay {
             self.query(kind, sql::INODE_LOOKUP, &range, 32, |row| {
                 Ok(LocalRow {
                     inode: decode(row)?,
-                    gen: row.get(11)?,
-                    epoch: row.get(12)?,
-                    height: row.get(13)?,
-                    referenced: row.get(14)?,
-                    sequence: row.get(15)?,
+                    gen: row.get(10)?,
+                    epoch: row.get(11)?,
+                    height: row.get(12)?,
+                    referenced: row.get(13)?,
+                    sequence: row.get(14)?,
                 })
             })
         };
@@ -293,7 +290,6 @@ impl Overlay {
                 integer(layer.cutoff)?,
                 integer(inode.born)?,
                 integer(inode.entries)?,
-                integer(inode.subdirs)?,
                 layer.epoch,
                 layer.height,
                 // The revision this job publishes: no later row write of

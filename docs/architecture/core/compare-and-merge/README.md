@@ -80,8 +80,8 @@ cover is not installed at all, clean or conflicted (`LiveConflict`,
 | --- | --- | --- |
 | `difference::<F>` | every differing key in key order; counts `pages_read`, `pages_shared`, `rows_compared` | [`pages.rs`](../../../../core/crates/layerfs-content/src/compare/pages.rs) |
 | `Difference::seek` | skips every key below a key without reading it: pages wholly before it are dropped, a page opened later keeps only rows at or after it | same |
-| `TreeTable::open` | one root decoded once: its `FilesystemRoot` and inode table | [`tree.rs`](../../../../core/crates/layerfs-content/src/compare/tree.rs) |
-| `inode_changes` / `inode_differences` | inodes whose value differs, ignoring / including reference count and metadata form | same |
+| `TreeTable::open` | one root decoded once: its `FilesystemRoot` and inode table | [`entries.rs`](../../../../core/crates/layerfs-content/src/filesystem/tree/entries.rs) |
+| `inode_changes` / `inode_differences` | inodes whose value differs, ignoring / including reference count and metadata form | [`tree.rs`](../../../../core/crates/layerfs-content/src/compare/tree.rs) |
 | `binding_changes`, `new_bindings` | names whose binding differs; bindings only `right` holds | same |
 | `ChangedDirectories`, `directory_bindings`, `listing_changes` | the directories whose listing an inode difference shows changed; their new bindings, or every rebound name, 128 directories a window with both root pages of a window read in one demand (#810) | same |
 | `root_changes` | Returns a bounded list of `Added`, `Removed` and `Modified` paths with a `truncated` flag. A retained directory's own portable metadata change is reported at its path independently of child bindings. A hard-linked file appears at its first breadth-first path. | same |
@@ -146,7 +146,7 @@ Paths are not stored in the tree, so a changed inode must be named.
 
 | Way | Used when | Gives up when | Source |
 | --- | --- | --- | --- |
-| `locate` | no hints, or hints could not name every inode | `limit` directories listed (breadth first); unnamed serials are absent | [`tree.rs`](../../../../core/crates/layerfs-content/src/compare/tree.rs) |
+| `locate` | no hints, or hints could not name every inode | `limit` directories listed (breadth first); unnamed serials are absent | [`entries.rs`](../../../../core/crates/layerfs-content/src/filesystem/tree/entries.rs) |
 | `name_from_hints` | caller passes `BindingHints` (the engine's history catalog) | fewer checked bindings than `namespace_ref_count`, depth 4,096, or more than 1,024 paths per inode | [`named.rs`](../../../../core/crates/layerfs-content/src/compare/named.rs) |
 
 The breadth-first walk reads each directory in one traversal of its pages and
