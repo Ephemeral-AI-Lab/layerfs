@@ -7,6 +7,7 @@
   run_tests.py load      the load tests, before a release or when asked
 
 A whole default or load run is two commands: this one, and the same with `--mount`.
+With Docker, tools/test_container.py runs both, and sets up all that is asked for below.
 
 `quick` finds the changed files with git: everything that differs from where this
 tree left `origin/main`, new files too (inside LayerFS that is the last sync from

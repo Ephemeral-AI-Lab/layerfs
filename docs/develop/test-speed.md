@@ -26,6 +26,17 @@ sudo python3 tools/run_tests.py default --mount   # the tests that mount FUSE: L
 python3 tools/run_tests.py load             # and with --mount, as default
 ```
 
+**With Docker, on Linux or a Mac, let one command set all of it up.** It starts the container and the
+PostgreSQL that the tests need, runs both halves, and removes them. Do not build a
+container by hand: a wrong one fails dozens of tests that have nothing wrong
+(68 on 2026-12-28).
+
+```bash
+python3 tools/test_container.py default     # both halves; or quick, or load
+```
+
+The first run compiles everything; the next one only what changed.
+
 **How quick knows what you changed.** It asks git which files differ from where
 the tree left `origin/main`; inside LayerFS that is the last sync from upstream.
 
@@ -70,7 +81,8 @@ planted in Commit (2026-12-26), the quick tests of the whole workspace found thr
 every turn of the slow ones a fourth, and only some turns the fifth. Of two more
 (2026-12-28), quick caught a Commit whose lost answer was read as success, and
 missed names listed in the wrong order during a Commit: only the tests that mount
-found that one. **So a default run is both commands, without and with `--mount`.**
+found that one. **So a default run is both commands, without and with `--mount`,** or
+`tools/test_container.py default`, which runs both.
 There is no CI: whoever merges runs the default tier first.
 
 - **After each fix,** run quick. §2 and §3 say what else a fix can affect.
