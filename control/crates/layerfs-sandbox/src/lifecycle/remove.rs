@@ -22,7 +22,6 @@
 //! is the safe outcome, a tombstone would prove a live mount dead.
 use super::super::family::named;
 use super::super::record::{self, SandboxRecord};
-use super::super::route::direct;
 use super::super::status::list::handle;
 use super::create::remove_folder;
 use crate::route::machine::send::{on_machine, Local};
@@ -264,9 +263,8 @@ fn removed(
     }
     // a local record this build does not read (RV3 FAIL 2, 3): its
     // identity cannot be checked, so nothing is signalled and no Store or
-    // daemon is resolved. A forwarded record is not local (records layout
-    // 4: a daemon entry names the forward): it goes on to its worker below
-    if let Some(daemon) = found.daemon().filter(|_| !direct::forwarded(&found)) {
+    // daemon is resolved
+    if let Some(daemon) = found.daemon() {
         if let Some(why) = crate::record::reopen::unread(daemon) {
             let first = crate::lifecycle::serve::unread_left(daemon, &why);
             return forget(&home, events, name, first, Worker::Ask, local);
@@ -312,29 +310,7 @@ fn removed(
         Some((_, handle)) => handle.clone(),
         None => format!("{name}:{path}"),
     };
-    let mut held = None;
-    // a Sandbox reached directly keeps its Workspace records here: its
-    // worker is told which it holds (#535 G4), and its commands' records
-    // are settled here (D-10: `Busy`, or cancelled first with `force`)
-    if direct::forwarded(&record) {
-        let settled = crate::exec::remote::settle(events, (&home, &record), None, force)
-            .and_then(|()| direct::held(&home, &record));
-        match settled {
-            Ok(paths) => held = Some(paths),
-            Err(refusal) => {
-                let _lock = layerfs_home::lock::home::take(&home)?;
-                let _sandbox = record::lock(&home, name)?;
-                if let Some(now) = SandboxRecord::read(&home, name)? {
-                    match &created {
-                        Some(created) => now.with_op(created),
-                        None => now.without_op(),
-                    }
-                    .write(&home)?;
-                }
-                return Err(shown(refusal, &handle_of));
-            }
-        }
-    }
+    let held = None;
     if first == "cancel" {
         if events.stopped() {
             return stopped_before_stop(&home, name, record.machine(), &op.at("cancel"));
@@ -386,7 +362,7 @@ fn removed(
         // remain. Its daemon may still run, so no tombstone is written
         Ok(value) if value.get_text("kind") == Some("Forgotten") && value.get("left").is_some() => {
             phase(events, "delete", None);
-            direct::release(&home, &record);
+            let _ = crate::lifecycle::registry::forget(&record.dir(&home));
             remove_folder(&dir)?;
             done(events);
             let left = match value.get("left") {
@@ -397,7 +373,7 @@ fn removed(
         }
         Ok(value) => {
             phase(events, "delete", None);
-            direct::release(&home, &record);
+            let _ = crate::lifecycle::registry::forget(&record.dir(&home));
             // only a close that stopped the runtime proves its mounts dead;
             // a retired docker record its side forgot left its container
             let unretired = match value.get_text("kind") {
@@ -432,7 +408,7 @@ fn removed(
         // daemon keys) inspected no runtime, so no tombstone is written
         Err(refusal) if refusal.code == "NoSuchSandbox" => {
             phase(events, "delete", None);
-            direct::release(&home, &record);
+            let _ = crate::lifecycle::registry::forget(&record.dir(&home));
             let reclaimed: Vec<String> = match refusal.detail.get("left") {
                 Some(SdkValue::List(items)) => texts(items).map(str::to_owned).collect(),
                 _ => Vec::new(),
@@ -605,7 +581,7 @@ fn forget(
     let dir = record.dir(home);
     {
         let _sandbox = record::lock(home, name)?;
-        direct::release(home, &record);
+        let _ = crate::lifecycle::registry::forget(&record.dir(home));
     }
     remove_folder(&dir)?;
     done(events);

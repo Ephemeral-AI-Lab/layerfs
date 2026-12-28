@@ -2,13 +2,11 @@
 //! the Store it serves, the Workspaces it holds at most (K, read when it
 //! starts), whether its start is known to have finished (`starting` is
 //! written under the home lock before the mount that starts it is sent, so
-//! a Store in-use check sees it from then on) and, where the home reaches
-//! that daemon directly (#535 G4), the forward of its port, and, for a
-//! PostgreSQL Store whose address or login changed since it was connected,
+//! a Store in-use check sees it from then on) and, for a PostgreSQL Store
+//! whose address or login changed since it was connected,
 //! which one its last mount dialled (`dials`, a token, never a login). One
 //! entry per Store: a Sandbox runs at most one daemon of each Store. As the Sandbox
 //! record does, it keeps unknown, null and mistyped fields as read.
-use super::daemon::Forward;
 use layerfs_home::record::fields::{self, Fields};
 use layerfs_protocol::sdk::SdkValue;
 
@@ -18,7 +16,6 @@ enum Field {
     Store(String),
     Workspaces(i64),
     State(String),
-    Forward(Forward),
     Dials(String),
 }
 
@@ -33,7 +30,6 @@ impl fields::Field for Field {
             "store" => Self::Store(fields::text(value)?),
             "workspaces" => Self::Workspaces(fields::int(value)?),
             "state" => Self::State(fields::text(value)?),
-            "forward" => Self::Forward(Forward::decode(value)?),
             "dials" => Self::Dials(fields::text(value)?),
             _ => return None,
         })
@@ -44,7 +40,6 @@ impl fields::Field for Field {
             Self::Store(_) => "store",
             Self::Workspaces(_) => "workspaces",
             Self::State(_) => "state",
-            Self::Forward(_) => "forward",
             Self::Dials(_) => "dials",
         }
     }
@@ -52,7 +47,6 @@ impl fields::Field for Field {
     fn encode(&self) -> SdkValue {
         match self {
             Self::Workspaces(n) => SdkValue::Int(*n),
-            Self::Forward(forward) => forward.encode(),
             Self::Store(text) | Self::State(text) | Self::Dials(text) => SdkValue::text(text),
         }
     }
@@ -138,20 +132,6 @@ impl DaemonEntry {
         if let Some(revision) = revision {
             self.fields.set(Field::Dials(revision.to_owned()));
         }
-        self
-    }
-
-    /// The forward of its daemon's port to this host (#535 G4), if any.
-    pub fn forward(&self) -> Option<&Forward> {
-        self.fields.get(|f| match f {
-            Field::Forward(forward) => Some(forward),
-            _ => None,
-        })
-    }
-
-    /// The entry with the forward of its daemon's port.
-    pub fn with_forward(mut self, forward: Forward) -> Self {
-        self.fields.set(Field::Forward(forward));
         self
     }
 }

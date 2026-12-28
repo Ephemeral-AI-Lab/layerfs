@@ -425,8 +425,7 @@ pub fn close(host: &Host, force: bool, held: &[String], drain: &dyn WorkspaceDra
     }
     let guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
     // its running commands (D-10): `Busy`, or with `force` cancelled first
-    let unreached = &mut crate::exec::settle::unreached;
-    crate::exec::settle::settle(&directory, &id, None, force, unreached)?;
+    crate::exec::settle::settle(&directory, &id, None, force)?;
     // every live daemon's Workspaces; a daemon found gone (it crashed) lost
     // its Workspaces with it and is only deleted below
     let stores = crate::record::discovery::daemon_stores(&directory)?;

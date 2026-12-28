@@ -143,7 +143,6 @@ impl Fixture {
                 ..PgSelection::default()
             }),
             message: Message::Absent,
-            started: None,
             reach_hint: None,
             others: Vec::new(),
         }

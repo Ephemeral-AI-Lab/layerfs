@@ -4,8 +4,6 @@
 //! Store's run in this process on a machine whose platform runs them
 //! locally (`native`, except on Windows, whose Stores are in its worker),
 //! else in that machine's worker, `docker` on every host included (G8).
-//! A Sandbox's daemon reached directly (G4) is not an executor here: its
-//! Workspace calls take that route in `sandbox/direct.rs`.
 use crate::admin::record::store::StoreRef;
 use layerfs_home::reply::outcome::shell_word;
 use layerfs_home::reply::outcome::{refused, with_fix, with_next, Outcome, FIX};

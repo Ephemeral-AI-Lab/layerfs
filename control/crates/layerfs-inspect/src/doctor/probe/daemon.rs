@@ -338,28 +338,6 @@ fn keys_of(home: &Path, sandbox: &str, store: &str) -> Result<Keys, Box<Verdict>
         )));
     };
     let saved_endpoint = (saved.get_text("endpoint")).and_then(|s| s.parse::<SocketAddr>().ok());
-    // behind a forward, its own entry's forward (records layout 4), else the
-    // record's
-    let forward = (record.daemon_of(store))
-        .and_then(|entry| entry.forward().and_then(|f| f.address()))
-        .or_else(|| (record.daemon()?.forward()?).address());
-    let forwarded = record.daemon().and_then(|d| d.forward()).is_some();
-    if forwarded && forward != saved_endpoint {
-        return Err(Box::new(silent(
-            "its saved endpoint is not its forward's",
-            SdkValue::map([
-                ("cause", SdkValue::text("endpoint_not_forwards")),
-                (
-                    "forward_address",
-                    SdkValue::opt_text(forward.map(|a| a.to_string())),
-                ),
-                (
-                    "saved_address",
-                    SdkValue::opt_text(saved_endpoint.map(|a| a.to_string())),
-                ),
-            ]),
-        )));
-    }
     let endpoint = saved_endpoint.filter(|a| a.ip().is_loopback() && a.port() != 0);
     match (
         endpoint,

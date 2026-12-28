@@ -348,7 +348,6 @@ fn the_close_forgets_docker_and_unread_records_without_a_tombstone() {
         deploy: None,
         postgresql: None,
         message: Message::Absent,
-        started: None,
         reach_hint: None,
         others: Vec::new(),
     };

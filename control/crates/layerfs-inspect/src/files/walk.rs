@@ -21,7 +21,6 @@
 //! table and what LayerFS keeps private from `roots::kept`, both before
 //! any `stat`.
 use super::roots::{self, Kept};
-use layerfs_home::disk::with_field;
 use layerfs_home::log::tail;
 use layerfs_home::reply::outcome::{failed, refused, Outcome};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -152,14 +151,7 @@ impl FilesRequest {
 pub fn sandbox_files(home: &Path, name: &str, request: &FilesRequest) -> Outcome {
     request.check(CALL)?;
     let record = layerfs_sandbox::family::sandbox_of(home, name)?;
-    let mut args = request.request("sandbox", name);
-    // the Workspace records of a Sandbox whose daemon the home reaches
-    // directly are here, and its run folder is in its machine: they go
-    // with the request, for the roots and for a listing that meets a
-    // Workspace mount
-    if layerfs_sandbox::route::direct::forwarded(&record) {
-        args = with_field(args, "workspaces", roots::recorded(&record.dir(home))?);
-    }
+    let args = request.request("sandbox", name);
     crate::ask(home, record.machine(), SANDBOX_FILES, args)
 }
 
