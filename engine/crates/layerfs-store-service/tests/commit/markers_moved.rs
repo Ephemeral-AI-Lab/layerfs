@@ -429,43 +429,58 @@ fn a_moved_conflicted_file_can_be_resolved_by_removing_it() {
     fixture.cleanup();
 }
 
-/// What a Workspace Commit does today when one side put a new file into a
-/// folder the other replaced with a file: the file that replaced the folder
-/// wins, there is no conflict and no `/.lww` decision, and the new file is in
-/// neither the Branch nor the Workspace. `branch merge` does the same
-/// (`by_serial.rs`, `a_directory_added_to_loses_to_the_file_that_replaced_it`).
-/// This records the behaviour; whether it is wanted is the owner's decision.
+/// Only the uncommitted addition needs protection. In the reverse
+/// direction the other side's file already belongs to Branch history.
 #[test]
-fn a_file_added_to_a_folder_replaced_by_a_file_goes_with_the_folder() {
+fn a_replaced_folder_cannot_swallow_an_unpublished_addition() {
     const ADDED: &[Change<'static>] = &[Change::Create("/src/lib/new.ts", b"new file\n")];
     const REPLACED: &[Change<'static>] = &[
         Change::Unlink("/src/lib/deep.ts"),
         Change::Rmdir("/src/lib"),
         Change::Create("/src/lib", b"now a file\n"),
     ];
-    for (name, ours, theirs) in [
-        ("we added, they replaced", ADDED, REPLACED),
-        ("we replaced, they added", REPLACED, ADDED),
+    for (name, ours, theirs, protect) in [
+        ("we added, they replaced", ADDED, REPLACED, true),
+        ("we replaced, they added", REPLACED, ADDED, false),
     ] {
         let fixture = fixture("folder-replaced");
         let workspace = live::bind(&fixture, 115, "lane");
         live::change(&workspace, ours);
         fixture.workspace_commit("lane", theirs, 116, || {});
         let result = commit(&workspace);
-        let report = result.as_ref().ok().and_then(|done| done.merge.clone());
-        published(name, result);
-        let report = report.expect("a merge ran");
-        assert!(report.conflicts.is_empty(), "{name}: {report:?}");
-        assert!(report.lww.is_empty(), "{name}: {report:?}");
-        let committed = |path| live::committed(&fixture, "lane", path);
-        assert_eq!(
-            committed("/src/lib").as_deref(),
-            Some("now a file\n"),
-            "{name}"
-        );
-        assert_eq!(committed("/src/lib/new.ts"), None, "{name}");
-        assert_eq!(live::live(&workspace, "/src/lib").unwrap(), b"now a file\n");
-        assert!(live::live(&workspace, "/src/lib/new.ts").is_err(), "{name}");
+        if protect {
+            let failure = result.unwrap_err();
+            assert!(
+                matches!(failure.error, CommitError::LocalFileLoss { .. }),
+                "{failure:?}"
+            );
+            assert!(failure.published.is_none() && failure.locally_settled);
+            assert!(!workspace.has_pending_merge().unwrap());
+            assert_eq!(
+                live::live(&workspace, "/src/lib/new.ts").unwrap(),
+                b"new file\n"
+            );
+            assert_eq!(
+                live::committed(&fixture, "lane", "/src/lib").as_deref(),
+                Some("now a file\n")
+            );
+            assert_eq!(live::committed(&fixture, "lane", "/src/lib/new.ts"), None);
+        } else {
+            let report = result.as_ref().ok().and_then(|done| done.merge.clone());
+            published(name, result);
+            let report = report.expect("a merge ran");
+            assert!(report.conflicts.is_empty(), "{name}: {report:?}");
+            assert!(report.lww.is_empty(), "{name}: {report:?}");
+            let committed = |path| live::committed(&fixture, "lane", path);
+            assert_eq!(
+                committed("/src/lib").as_deref(),
+                Some("now a file\n"),
+                "{name}"
+            );
+            assert_eq!(committed("/src/lib/new.ts"), None, "{name}");
+            assert_eq!(live::live(&workspace, "/src/lib").unwrap(), b"now a file\n");
+            assert!(live::live(&workspace, "/src/lib/new.ts").is_err(), "{name}");
+        }
         workspace.close().unwrap();
         fixture.cleanup();
     }

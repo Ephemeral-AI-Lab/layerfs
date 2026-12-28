@@ -357,3 +357,360 @@ fn an_included_rule_file_changed_at_the_head_is_reloaded() {
     workspace.close().unwrap();
     fixture.cleanup();
 }
+
+fn keeper_base(label: &str, old_files: usize) -> support::Fixture {
+    let f = support::Fixture::new(label, |dir| {
+        std::fs::create_dir(dir.join("d")).unwrap();
+        std::fs::write(dir.join("proof"), b"base\n").unwrap();
+        std::fs::create_dir(dir.join("bulk")).unwrap();
+        for i in 0..old_files {
+            std::fs::write(dir.join(format!("bulk/f{i}")), b"old\n").unwrap();
+        }
+        3 + old_files
+    });
+    f.fork("lane");
+    f
+}
+
+fn keeper_remove(path: &str) -> SdkValue {
+    SdkValue::map([
+        ("op", SdkValue::text("rm")),
+        ("path", SdkValue::text(path)),
+        ("recursive", SdkValue::Bool(true)),
+    ])
+}
+
+fn keeper_stopped(failure: &CommitFailure) {
+    assert!(
+        matches!(
+            failure.error,
+            layerfs_store_service::store::CommitError::LocalFileLoss { .. }
+        ),
+        "{failure:?}"
+    );
+    assert!(
+        failure.published.is_none() && failure.locally_settled,
+        "{failure:?}"
+    );
+}
+
+fn keeper_check_absent(fixture: &support::Fixture, path: &str) {
+    let missing = fixture
+        .try_call(
+            "file.read",
+            vec![
+                ("branch", SdkValue::text("lane")),
+                ("path", SdkValue::text(path)),
+            ],
+        )
+        .expect_err("removed file");
+    assert_eq!(missing.code, "NoSuchPath", "{path}: {missing:?}");
+}
+
+#[test]
+fn keeper_other_side_only_can_remove_its_own_intermediate_addition() {
+    tmp();
+    let fixture = Rc::new(keeper_base("keeper-lane-peer", 0));
+    let workspace = live::bind(&fixture, 24, "lane");
+    live::change(&workspace, &[Change::Create("/keep", b"local\n")]);
+    fixture.apply("lane", vec![write_change("/other", b"peer\n")]);
+    assert_eq!(
+        live::committed(&fixture, "lane", "/other").as_deref(),
+        Some("peer\n")
+    );
+    let other = Rc::clone(&fixture);
+    let (answer, _) = commit_in_the_lane(&workspace, move || {
+        other.apply(
+            "lane",
+            vec![
+                keeper_remove("/other"),
+                write_change("/separate", b"later\n"),
+            ],
+        );
+    });
+    let done = answer.unwrap();
+    assert!(matches!(
+        done.history,
+        Some(CommitOutcome::Committed { .. })
+    ));
+    assert!(done.merge.unwrap().lane_paths.is_some());
+    assert_eq!(
+        live::committed(&fixture, "lane", "/keep").as_deref(),
+        Some("local\n")
+    );
+    assert_eq!(live::live(&workspace, "/keep").unwrap(), b"local\n");
+    assert_eq!(
+        live::committed(&fixture, "lane", "/separate").as_deref(),
+        Some("later\n")
+    );
+    keeper_check_absent(&fixture, "/other");
+    workspace.close().unwrap();
+    Rc::try_unwrap(fixture).ok().unwrap().cleanup();
+}
+
+#[test]
+fn keeper_second_head_move_cannot_drop_the_original_capture() {
+    tmp();
+    let fixture = Rc::new(keeper_base("keeper-lane", 0));
+    let workspace = live::bind(&fixture, 21, "lane");
+    live::change(&workspace, &[Change::Create("/d/keep", b"local\n")]);
+    fixture.apply("lane", vec![write_change("/other", b"first\n")]);
+    let other = Rc::clone(&fixture);
+    let (answer, _) = commit_in_the_lane(&workspace, move || {
+        other.apply(
+            "lane",
+            vec![keeper_remove("/d"), write_change("/d", b"file\n")],
+        );
+    });
+    keeper_stopped(&answer.unwrap_err());
+    assert_eq!(live::live(&workspace, "/d/keep").unwrap(), b"local\n");
+    assert_eq!(
+        live::committed(&fixture, "lane", "/d").as_deref(),
+        Some("file\n")
+    );
+    assert_eq!(
+        live::committed(&fixture, "lane", "/other").as_deref(),
+        Some("first\n")
+    );
+    assert!(!workspace.has_pending_merge().unwrap());
+    workspace.close().unwrap();
+    Rc::try_unwrap(fixture).ok().unwrap().cleanup();
+}
+
+#[test]
+fn keeper_preexisting_pending_local_base_is_not_the_published_base() {
+    tmp();
+    let fixture = keeper_base("keeper-pending", 0);
+    let workspace = live::bind(&fixture, 22, "lane");
+    live::change(
+        &workspace,
+        &[
+            Change::Create("/d/keep", b"local\n"),
+            Change::Write("/proof", b"ours\n"),
+        ],
+    );
+    fixture.apply("lane", vec![write_change("/proof", b"peer\n")]);
+    let pending = workspace.commit_captured(&options()).unwrap();
+    assert!(pending.history.is_none());
+    let paths = workspace.pending_conflicts().unwrap().unwrap();
+    assert_eq!(paths, ["/proof"]);
+    assert_eq!(live::live(&workspace, "/d/keep").unwrap(), b"local\n");
+    live::change(&workspace, &[Change::SaveOver("/proof", b"resolved\n")]);
+    fixture.apply(
+        "lane",
+        vec![keeper_remove("/d"), write_change("/d", b"file\n")],
+    );
+    let refused = workspace.commit_captured(&options()).unwrap_err();
+    keeper_stopped(&refused);
+    assert_eq!(workspace.pending_conflicts().unwrap(), Some(paths));
+    assert_eq!(live::live(&workspace, "/d/keep").unwrap(), b"local\n");
+    assert_eq!(live::live(&workspace, "/proof").unwrap(), b"resolved\n");
+    assert_eq!(
+        live::committed(&fixture, "lane", "/d").as_deref(),
+        Some("file\n")
+    );
+    assert_eq!(
+        live::committed(&fixture, "lane", "/proof").as_deref(),
+        Some("peer\n")
+    );
+    workspace.close().unwrap();
+    fixture.cleanup();
+}
+
+#[test]
+fn keeper_more_than_one_window_of_real_deletions_still_works() {
+    tmp();
+    for endangered in [false, true] {
+        let fixture = keeper_base(
+            if endangered {
+                "keeper-wide-risk"
+            } else {
+                "keeper-wide-ok"
+            },
+            530,
+        );
+        let workspace = live::bind(&fixture, 23, "lane");
+        let path = if endangered { "/d/keep" } else { "/keep" };
+        live::change(&workspace, &[Change::Create(path, b"local\n")]);
+        fixture.apply(
+            "lane",
+            vec![
+                keeper_remove("/bulk"),
+                keeper_remove("/d"),
+                write_change("/d", b"file\n"),
+            ],
+        );
+        let result = workspace.commit_captured(&options());
+        if endangered {
+            keeper_stopped(&result.unwrap_err());
+            assert_eq!(live::live(&workspace, "/bulk/f3").unwrap(), b"old\n");
+        } else {
+            assert!(matches!(
+                result.unwrap().history,
+                Some(CommitOutcome::Committed { .. })
+            ));
+            assert!(live::live(&workspace, "/bulk/f3").is_err());
+            assert_eq!(
+                live::committed(&fixture, "lane", path).as_deref(),
+                Some("local\n")
+            );
+        }
+        assert_eq!(live::live(&workspace, path).unwrap(), b"local\n");
+        assert_eq!(live::committed(&fixture, "lane", "/bulk/f3"), None);
+        for i in 0..530 {
+            keeper_check_absent(&fixture, &format!("/bulk/f{i}"));
+        }
+        assert_eq!(
+            live::committed(&fixture, "lane", "/d").as_deref(),
+            Some("file\n")
+        );
+        workspace.close().unwrap();
+        fixture.cleanup();
+    }
+}
+
+// Each side can remove a different name. Check the bytes in the live
+// Workspace even when the competing change also causes a text conflict.
+#[test]
+fn missing_last_name_never_installs_even_a_conflicted_merge() {
+    tmp();
+    for (label, links, mixed) in [
+        ("child", false, false),
+        ("child-mixed", false, true),
+        ("links", true, false),
+        ("links-mixed", true, true),
+    ] {
+        let f = support::Fixture::new(&format!("protect-{label}"), |root| {
+            std::fs::create_dir(root.join("d")).unwrap();
+            std::fs::write(root.join("proof"), b"base\n").unwrap();
+            if links {
+                std::fs::write(root.join("d/f"), b"base\n").unwrap();
+                std::fs::hard_link(root.join("d/f"), root.join("h")).unwrap();
+                4
+            } else {
+                2
+            }
+        });
+        f.fork("lane");
+        let ws = live::bind(&f, 41, "lane");
+        let (path, mut peer) = if links {
+            live::change(
+                &ws,
+                &[Change::Unlink("/d/f"), Change::Write("/h", b"mine\n")],
+            );
+            ("/h", vec![keeper_remove("/h")])
+        } else {
+            live::change(&ws, &[Change::Create("/d/f", b"mine\n")]);
+            (
+                "/d/f",
+                vec![keeper_remove("/d"), write_change("/d", b"file\n")],
+            )
+        };
+        if mixed {
+            live::change(&ws, &[Change::Write("/proof", b"mine\n")]);
+            peer.push(write_change("/proof", b"peer\n"));
+        }
+        f.apply("lane", peer);
+        let failure = ws.commit_captured(&options()).unwrap_err();
+        keeper_stopped(&failure);
+        assert!(!ws.has_pending_merge().unwrap());
+        assert_eq!(live::live(&ws, path).unwrap(), b"mine\n");
+        if mixed {
+            assert_eq!(live::live(&ws, "/proof").unwrap(), b"mine\n");
+        }
+        ws.close().unwrap();
+        f.cleanup();
+    }
+}
+
+#[test]
+fn identical_independent_creates_keep_their_bytes() {
+    tmp();
+    let f = keeper_base("agree-add", 0);
+    let ws = live::bind(&f, 42, "lane");
+    live::change(&ws, &[Change::Create("/d/same", b"identical\n")]);
+    f.apply("lane", vec![write_change("/d/same", b"identical\n")]);
+    let success = ws.commit_captured(&options()).unwrap();
+    assert!(success.history.is_some());
+    assert_eq!(live::live(&ws, "/d/same").unwrap(), b"identical\n");
+    ws.close().unwrap();
+    f.cleanup();
+}
+
+#[test]
+fn another_head_cannot_drop_an_equal_addition() {
+    use layerfs_history::HistoryError;
+    use layerfs_store_service::store::CommitError;
+    tmp();
+    let fixture = Rc::new(keeper_base("agree-then-drop", 0));
+    let ws = live::bind(&fixture, 43, "lane");
+    live::change(
+        &ws,
+        &[
+            Change::Create("/d/same", b"identical\n"),
+            Change::Create("/keep", b"local\n"),
+        ],
+    );
+    fixture.apply("lane", vec![write_change("/d/same", b"identical\n")]);
+    let peer = Rc::clone(&fixture);
+    let (result, _) = commit_in_the_lane(&ws, move || {
+        peer.apply(
+            "lane",
+            vec![keeper_remove("/d"), write_change("/d", b"file\n")],
+        );
+    });
+    let failure = result.unwrap_err();
+    assert!(
+        matches!(
+            failure.error,
+            CommitError::History(HistoryError::HeadMoved(_)) | CommitError::LocalFileLoss { .. }
+        ),
+        "{failure:?}"
+    );
+    assert!(failure.locally_settled && failure.published.is_none());
+    assert!(!ws.has_pending_merge().unwrap());
+    assert_eq!(live::live(&ws, "/d/same").unwrap(), b"identical\n");
+    assert_eq!(live::live(&ws, "/keep").unwrap(), b"local\n");
+    keeper_check_absent(&fixture, "/keep");
+    assert_eq!(
+        live::committed(&fixture, "lane", "/d").as_deref(),
+        Some("file\n")
+    );
+    ws.close().unwrap();
+    Rc::try_unwrap(fixture).ok().unwrap().cleanup();
+}
+
+#[test]
+fn last_writer_rules_cannot_discard_an_unpublished_inode() {
+    tmp();
+    let path = "/governed.txt";
+    for save_over in [false, true] {
+        let f = support::Fixture::new("guard-rule", rules_base(None));
+        f.fork("lane");
+        let ws = live::bind(&f, 44, "lane");
+        let (edit, peer) = if save_over {
+            (
+                Change::SaveOver(path, b"local edit\n"),
+                write_change(path, b"peer edit\n"),
+            )
+        } else {
+            (Change::Write(path, b"local edit\n"), keeper_remove(path))
+        };
+        live::change(&ws, &[edit, Change::Mtime(path, 125)]);
+        f.apply("lane", vec![peer]);
+        let failure = ws.commit_captured(&options()).unwrap_err();
+        keeper_stopped(&failure);
+        assert_eq!(live::live(&ws, path).unwrap(), b"local edit\n");
+        assert!(!ws.has_pending_merge().unwrap());
+        if save_over {
+            assert_eq!(
+                live::committed(&f, "lane", path).as_deref(),
+                Some("peer edit\n")
+            );
+        } else {
+            keeper_check_absent(&f, path);
+        }
+        ws.close().unwrap();
+        f.cleanup();
+    }
+}

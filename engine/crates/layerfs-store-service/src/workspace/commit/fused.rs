@@ -56,7 +56,7 @@ pub(super) struct Reread {
     pub(super) merge: Option<MergeReport>,
     /// The `.lww` rules `merge` loaded, for the in-lane step's reuse check.
     pub(super) rules: Option<LoadedRules>,
-    pub(super) changed: Vec<u64>,
+    pub(super) changed: super::protection::Changes,
 }
 
 /// Adds a merge Save's counts to the Commit's: its objects, records, packs
@@ -265,7 +265,7 @@ impl BoundWorkspace {
                 logical,
                 merge: None,
                 rules: None,
-                changed: Vec::new(),
+                changed: super::protection::Changes::default(),
             });
         }
         let save = storage.begin_save().map_err(CommitError::Storage)?;
@@ -291,7 +291,13 @@ impl BoundWorkspace {
         })?;
         // Read as stored, as on the separate path (`run.rs`).
         let changed = phase(timing, "merge.changed", || {
-            super::live::changed_serials(&reader, root, merged)
+            self.checked_changes(
+                &reader,
+                snapshot,
+                via,
+                super::protection::Stage::First(root),
+                merged,
+            )
         })?;
         reader.leave();
         Ok(Reread {

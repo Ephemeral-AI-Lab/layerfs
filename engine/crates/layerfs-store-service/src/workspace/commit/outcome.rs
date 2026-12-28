@@ -62,6 +62,12 @@ pub enum CommitError {
     /// Previously conflicted files still hold marker blocks; nothing is
     /// published.
     Markers(Vec<String>),
+    /// Refused before publication or installation. Path discovery is
+    /// bounded and never runs in the publication lane.
+    LocalFileLoss {
+        serial: u64,
+        path: Option<String>,
+    },
     /// The head moved again after the merge, by more paths than the
     /// in-lane merge takes; nothing is published (#355).
     LaneMerge {

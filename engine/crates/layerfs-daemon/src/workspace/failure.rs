@@ -249,6 +249,10 @@ fn commit(error: &CommitError) -> (ControlCode, Option<MovedState>, String) {
         CommitError::Context(reason) => (*reason).into(),
         CommitError::History(error) => error.to_string(),
         CommitError::Markers(paths) => format!("{} files still hold conflict markers", paths.len()),
+        CommitError::LocalFileLoss { serial, path } => format!(
+            "LocalFileLoss: automatic merge would remove the last name of an unpublished local file (inode {serial}{}). Nothing was published or installed. Keep the Workspace mounted and save the file separately.",
+            path.as_ref().map_or(String::new(), |p|format!(", {p:?}"))
+        ),
         CommitError::LiveConflict { paths } => format!(
             "files changed during the Commit overlap what the merge changed{}; nothing was published, commit again",
             match paths.first() {

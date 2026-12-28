@@ -314,6 +314,7 @@ impl BoundWorkspace {
                 // What a merge changed against our candidate, for the check of
                 // rows written since the capture (`live.rs`).
                 let mut changed = Vec::new();
+                let mut adopted = false;
                 let root = if moved && !force {
                     let (root, report, rules) = phase(timing, "merge", || {
                         self.merge_candidate(&save, &snapshot, &current, candidate, via)
@@ -396,9 +397,17 @@ impl BoundWorkspace {
                 // the root from before the merge's times, and no page those
                 // rewrote is published unread (#1409).
                 if merge.is_some() {
-                    changed = phase(timing, "merge.changed", || {
-                        super::live::changed_serials(&reader, candidate, root)
+                    let checked = phase(timing, "merge.changed", || {
+                        self.checked_changes(
+                            &reader,
+                            &snapshot,
+                            via,
+                            super::protection::Stage::First(candidate),
+                            root,
+                        )
                     })?;
+                    adopted = checked.adopted;
+                    changed = checked.serials;
                 }
                 reader.leave();
                 // Rows written since the capture are checked first here,
@@ -498,7 +507,8 @@ impl BoundWorkspace {
                         Some(report) => {
                             merge = Some(report);
                             merge_rules = again.rules;
-                            changed = again.changed;
+                            adopted = again.changed.adopted;
+                            changed = again.changed.serials;
                             // The fallback's merge gets the same unheld check
                             // before the lane as a first merge (#776 R3).
                             if !changed.is_empty() {
@@ -580,6 +590,11 @@ impl BoundWorkspace {
                     {
                         (current, root, logical)
                     } else {
+                        // A second merge could remove the replacement of an
+                        // equal local add. Pin its proven head instead.
+                        if adopted {
+                            return Err(expected_moved(answered(&current), &now));
+                        }
                         // The in-lane step has its own Save; its count and
                         // hints cover only what it changed in the result.
                         let step_save = storage.begin_save().map_err(CommitError::Storage)?;
@@ -620,7 +635,16 @@ impl BoundWorkspace {
                             )
                         })?;
                         let step_changed = phase(timing, "merge.lane.changed", || {
-                            super::live::changed_serials(&reader, root, stepped)
+                            self.checked_changes(
+                                &reader,
+                                &snapshot,
+                                via,
+                                super::protection::Stage::Lane {
+                                    captured: candidate,
+                                    previous: root,
+                                },
+                                stepped,
+                            )
                         })?;
                         if !step.conflicts.is_empty() {
                             // The stepped root is saved and will not be published.
@@ -639,7 +663,7 @@ impl BoundWorkspace {
                             step.written_truncated = written.truncated;
                             step.marked = written.marked;
                         }
-                        changed = super::live::union(&changed, &step_changed);
+                        changed = super::live::union(&changed, &step_changed.serials);
                         merge = Some(match merge.take() {
                             Some(first) => MergeReport {
                                 from: first.from,

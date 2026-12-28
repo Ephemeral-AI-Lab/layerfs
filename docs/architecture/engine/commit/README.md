@@ -121,6 +121,31 @@ writing out, mapped stores included.
 is a different install, placing a sealed Store file into a project volume; see
 [Project Init](../project-init/README.md).
 
+### Unpublished files in an automatic merge
+
+Before publishing or installing a merge (including one with conflicts),
+[the last-name check](../../../../engine/crates/layerfs-store-service/src/workspace/commit/protection.rs)
+uses the same inode differences as the live-row check. A regular file or
+symlink in the capture that is new or has changed kind or content since
+the published base must keep a name. A surviving hard link or rename
+counts. A pending conflicted view is not a publication. A known publication
+folded back after writeback uses its recorded merge base.
+
+Only disappeared non-directory rows need extra lookups. They are read
+in windows of 512, against the original capture even if the head moves
+again. Outside the writer lane a bounded directory search can also prove
+that both sides independently created the same single-link regular file
+at the same vacant path with matching content and mode. After relying on
+that equivalence a second head move refuses publication. In the lane
+there is no path search. Unproven loss refuses the operation with
+`LocalFileLoss`, leaving the live view in place and reporting a path when
+available. Read errors propagate.
+
+This check makes no recovery copy. It does not cover overwrites that
+retain the inode, metadata-only edits, empty directories, explicit discard,
+or merges of already committed Branches. The ordinary no-merge path
+does not run the check.
+
 ### Custody and settle
 
 ```text

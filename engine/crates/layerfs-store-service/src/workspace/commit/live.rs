@@ -30,11 +30,10 @@
 use crate::store::{BoundWorkspace, CommitError};
 use crate::{MutationHold, OwnerError};
 use layerfs_content::{
-    compare::{inode_differences, DifferenceWork},
     filesystem::tree::entries::{locate, TreeTable},
     filesystem::FilesystemRootId,
     object::inode_leaf::InodeKind,
-    AuthenticatedObjects, ObjectId,
+    ObjectId,
 };
 use layerfs_vfs::WorkspaceError;
 use std::{
@@ -46,10 +45,10 @@ use std::{
 /// Paths a `LiveConflict` names, at most.
 pub const LIVE_CONFLICT_PATHS: usize = 16;
 /// Directories one path search lists, at most.
-const LOCATE_DIRECTORIES: usize = 4096;
+pub(super) const LOCATE_DIRECTORIES: usize = 4096;
 /// Changed serials one owner job probes, at most: the Workspace's lock is
 /// held for one short job, never the whole check.
-const OVERLAP_WINDOW: usize = 512;
+pub(super) const OVERLAP_WINDOW: usize = 512;
 /// How long released kernel references may take to go (FORGET is sent
 /// asynchronously), at most; a readiness wait, not a retry.
 const RELEASE_WAIT: Duration = Duration::from_millis(100);
@@ -63,36 +62,6 @@ pub(super) type KernelRoots = Option<(ObjectId, FilesystemRootId, FilesystemRoot
 /// A held check: the hold, the overlapping serials and, for a writeback
 /// Workspace, the changed serials the kernel may keep referencing.
 pub(super) type HeldLive = (MutationHold, Vec<u64>, Option<Arc<[u64]>>);
-
-/// Serials whose stored inode value (content, metadata, link count, a
-/// directory's listing) differs between two roots, or that only one holds,
-/// in serial order. Work follows the difference, not the tree.
-pub(super) fn changed_serials(
-    reader: &dyn AuthenticatedObjects,
-    from: FilesystemRootId,
-    to: FilesystemRootId,
-) -> Result<Vec<u64>, CommitError> {
-    let mut changed = Vec::new();
-    if from == to {
-        return Ok(changed);
-    }
-    let (before, after) = (
-        TreeTable::open(reader, from).map_err(CommitError::from)?,
-        TreeTable::open(reader, to).map_err(CommitError::from)?,
-    );
-    inode_differences(
-        reader,
-        Some(&before),
-        &after,
-        &mut DifferenceWork::default(),
-        |serial, _, _| {
-            changed.push(serial);
-            Ok(())
-        },
-    )
-    .map_err(CommitError::from)?;
-    Ok(changed)
-}
 
 /// The sorted union of two sorted serial lists.
 pub(super) fn union(first: &[u64], second: &[u64]) -> Vec<u64> {
