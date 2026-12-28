@@ -3,21 +3,9 @@
 //! The daemon serves each authenticated connection on its own worker, so
 //! concurrent callers need separate connections: one shared connection made
 //! every call wait for the one before it, a 1 ms read behind a whole Commit. A
-//! Sandbox keeps up to [`CONNECTIONS`] connections and opens one only when
-//! every open one is busy. Each exchange runs whole on one connection, sent
-//! once. A connection whose exchange failed, or whose channel an application
-//! fence (`daemon::fence`) shut down, is quarantined by its `Control` and is
-//! closed rather than reused; the failed call is never sent again.
-//! When the daemon admits no more connections, the Sandbox keeps the ones it
-//! has and callers take turns on them, each waiting at most [`LEND_WAIT`]
-//! before it is refused `Busy`. That lower limit holds for [`RECOVER`]; then
-//! the limit is [`CONNECTIONS`] again, so a long-lived process is not held
-//! to a spike's limit, and a refused open lowers it once more. Opening a
-//! connection is not an attempt of any operation: nothing is sent before
-//! the connection is ready. The daemon's reserved slot, which it gives a
-//! connection when every ordinary one is taken and closes after one request,
-//! is no connection of a pool: its Hello says so ([`DaemonPhase::Recovery`]),
-//! it is given back at once and the open counts as refused.
+//! Sandbox keeps up to [`CONNECTIONS`] concurrent connections and opens one
+//! only when every open one is busy, keeping at most [`MAX_IDLE`] idle on
+//! return. Excess or failed connections close outside the pool lock.
 use crate::internal::Control;
 use crate::route::daemon::channel::fence::Fence;
 use layerfs_home::reply::outcome::{failed, refused};
@@ -32,10 +20,14 @@ use std::ops::{Deref, DerefMut};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// Most control connections one process keeps to one Sandbox. A Sandbox this
-/// binding creates admits [`crate::lifecycle::serve::DAEMON_CONNECTIONS`]; the rest
-/// stay for other processes.
+/// Most concurrent control connections one process opens to one Sandbox.
 pub const CONNECTIONS: usize = 6;
+
+/// Most idle control connections one process retains per Sandbox.
+pub const MAX_IDLE: usize = 1;
+
+/// Bound for ending an excess idle connection outside the pool lock.
+const EXCESS_END: Duration = Duration::from_millis(250);
 
 /// How to open another connection to the same daemon instance.
 #[derive(Clone)]
@@ -200,25 +192,12 @@ fn notice_refusal(notice: AdmissionNotice) -> SdkRefusal {
     match notice.reason {
         AdmissionReason::NoPoolSlot => SdkRefusal {
             code: "Capacity".to_owned(),
-            message: format!(
-                "the Sandbox's daemon has no vacant control slot: {} pool slot(s) and {} reserved slot(s) are vacant, with {} retained failure record(s). The call was not admitted; retrying is safe",
-                notice.pool_vacant, notice.reserved_vacant, notice.retained
-            ),
+            message: "the Sandbox's daemon has no vacant control slot. The call was not admitted; retrying is safe"
+                .to_owned(),
             detail: SdkValue::map([
                 ("resource", SdkValue::text("daemon_control_slot")),
-                ("retained", SdkValue::Int(i64::from(notice.retained))),
-                ("pool_vacant", SdkValue::Int(i64::from(notice.pool_vacant))),
-                (
-                    "reserved_vacant",
-                    SdkValue::Int(i64::from(notice.reserved_vacant)),
-                ),
                 ("retryable", SdkValue::Bool(true)),
-                // An idle pool slot becomes reclaimable after the daemon's
-                // `idle_ttl`, so retry after that, not sooner.
-                (
-                    "retry_after",
-                    SdkValue::Int(i64::from(crate::lifecycle::serve::IDLE_TTL_MS)),
-                ),
+                ("retry_after", SdkValue::Int(500)),
                 ("admission", SdkValue::text(notice.reason.as_str())),
             ]),
         },
@@ -228,7 +207,6 @@ fn notice_refusal(notice: AdmissionNotice) -> SdkRefusal {
                 .to_owned(),
             detail: SdkValue::map([
                 ("resource", SdkValue::Null),
-                ("retained", SdkValue::Null),
                 ("retryable", SdkValue::Bool(true)),
                 ("retry_after", SdkValue::Int(500)),
                 ("admission", SdkValue::text("starting")),
@@ -248,30 +226,6 @@ fn notice_refusal(notice: AdmissionNotice) -> SdkRefusal {
                 ("retry_after", SdkValue::Int(500)),
             ]),
         },
-    }
-}
-
-/// The refusal of an open the daemon answered on its reserved slot: every
-/// ordinary one is taken. Only Hello was sent, so nothing was attempted. An
-/// admission notice's refusal names the resource and its counts, which
-/// `sandbox.get` reads as a daemon that does not answer; this one answered,
-/// so neither is named.
-fn reserved_refusal() -> SdkRefusal {
-    SdkRefusal {
-        code: "Capacity".to_owned(),
-        message: "the Sandbox's daemon has no vacant control slot: other calls hold every ordinary one. The call was not admitted; retrying is safe"
-            .to_owned(),
-        detail: SdkValue::map([
-            ("retryable", SdkValue::Bool(true)),
-            (
-                "retry_after",
-                SdkValue::Int(i64::from(crate::lifecycle::serve::IDLE_TTL_MS)),
-            ),
-            (
-                "admission",
-                SdkValue::text(AdmissionReason::NoPoolSlot.as_str()),
-            ),
-        ]),
     }
 }
 
@@ -303,8 +257,8 @@ impl Dial {
     /// at `deadline` rather than kept waiting. The connection keeps those I/O
     /// waits for the one bounded call made on it. Nothing is retried and no
     /// admission wait applies: a daemon that refuses or does not answer is
-    /// reported as it came. The daemon's reserved slot will do for that one
-    /// call when it is of the recovery set, as the capacity read is.
+    /// reported as it came. All control connections share the single pool
+    /// limit.
     pub fn open_within(&self, within: Duration) -> Result<(Control, Fence), SdkRefusal> {
         let deadline = Instant::now() + within;
         let remaining = || {
@@ -343,12 +297,7 @@ impl Dial {
             }))
             .map_err(hello_failed)?;
         match hello {
-            Reply::Hello(status)
-                if matches!(
-                    status.phase,
-                    DaemonPhase::ControlReady | DaemonPhase::Recovery
-                ) =>
-            {
+            Reply::Hello(status) if status.phase == DaemonPhase::ControlReady => {
                 Ok((control, fence))
             }
             _ => Err(refused("StaleSandbox", "saved daemon is not ControlReady")),
@@ -371,9 +320,7 @@ impl Dial {
 
     /// [`Dial::hello_once`], with the connection kept when the daemon
     /// answered Hello ready (`ControlReady`): its I/O waits cleared, it is a
-    /// pool's first connection, so a reopen takes no second control slot. One
-    /// on the reserved slot (`Recovery`) is ended: the daemon answers, and a
-    /// connection for the calls that follow is still to be waited for.
+    /// pool's first connection, so a reopen takes no second control slot.
     pub fn hello_kept(&self, within: Duration) -> (Heard, Option<Control>) {
         let deadline = Instant::now() + within;
         let remaining = || {
@@ -497,10 +444,6 @@ impl Dial {
             .map_err(hello_failed)?
         {
             Reply::Hello(status) if status.phase == DaemonPhase::ControlReady => Ok(control),
-            Reply::Hello(status) if status.phase == DaemonPhase::Recovery => {
-                end_session(control);
-                Err(reserved_refusal())
-            }
             _ => Err(refused("StaleSandbox", "saved daemon is not ControlReady")),
         }
     }
@@ -551,6 +494,23 @@ fn end_session(mut control: Control) {
     }
 }
 
+/// Sends one bounded `EndSession` on an idle healthy connection and drops it.
+/// If the fence cannot be armed, drops it unsent.
+fn close_idle(mut control: Control, deadline: Instant) -> bool {
+    if control.is_failed() || Instant::now() >= deadline {
+        return false;
+    }
+    let Ok(handle) = control.close_handle() else {
+        return false;
+    };
+    let Ok(fence) = Fence::channel(handle, deadline) else {
+        return false;
+    };
+    let ended = matches!(control.call(Request::EndSession), Ok(Reply::SessionEnded));
+    drop(fence);
+    ended
+}
+
 impl Controls {
     /// Whether this Sandbox's daemon answers on its recorded endpoint (one
     /// look, one-root §3.4a), taking no new control slot when it can: an
@@ -599,7 +559,7 @@ impl Controls {
         let (heard, kept) = self.dial.hello_kept(within);
         if let Some(control) = kept {
             let mut pool = self.held();
-            if pool.open < pool.limit {
+            if pool.open < pool.limit && pool.idle.len() < MAX_IDLE {
                 pool.open += 1;
                 pool.idle.push(control);
                 drop(pool);
@@ -732,22 +692,10 @@ impl Controls {
         // the pool has room again: a waiting call may open its own
         self.freed.notify_all();
         let mut ended = 0;
-        for mut control in idle {
-            if control.is_failed() || Instant::now() >= deadline {
-                continue;
-            }
-            // an idle connection has no I/O waits, so the fence is its bound
-            let Ok(handle) = control.close_handle() else {
-                continue;
-            };
-            // one that cannot be armed closes the connection unfenced, unsent
-            let Ok(fence) = Fence::channel(handle, deadline) else {
-                continue;
-            };
-            if matches!(control.call(Request::EndSession), Ok(Reply::SessionEnded)) {
+        for control in idle {
+            if close_idle(control, deadline) {
                 ended += 1;
             }
-            drop(fence);
         }
         ended
     }
@@ -773,18 +721,27 @@ impl Drop for Lease<'_> {
         };
         let mut pool = self.controls.held();
         // Quarantined when failed: its own failure or its channel's fence
-        // ended it, and a later call may open another. It is closed after
-        // the pool's lock is released.
-        let failed = if control.is_failed() {
+        // ended it, and a later call may open another. Keep at most `MAX_IDLE`
+        // healthy idle connections per process; close excess outside the lock.
+        let closing = if control.is_failed() {
             pool.open -= 1;
-            Some(control)
-        } else {
+            Some((control, false))
+        } else if pool.idle.len() < MAX_IDLE {
             pool.idle.push(control);
             None
+        } else {
+            pool.open -= 1;
+            Some((control, true))
         };
         drop(pool);
-        drop(failed);
         self.controls.freed.notify_one();
+        match closing {
+            Some((control, true)) => {
+                close_idle(control, Instant::now() + EXCESS_END);
+            }
+            Some((control, false)) => drop(control),
+            None => {}
+        }
     }
 }
 

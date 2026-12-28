@@ -8,17 +8,14 @@ const MAGIC: &[u8] = b"LFSD\x09";
 /// Explicit daemon startup resources; these are windows/admission, not file caps.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DaemonLimits {
-    /// Ordinary control connections; one additional slot is reserved for startup.
+    /// Maximum simultaneous control connections admitted by the daemon.
     pub connections: u16,
     /// Maximum blocking I/O wait during authentication and the first metadata record.
     /// Cleared before product operations; never applies to commands.
     pub handshake_ms: u32,
-    /// A control connection that stays parked in `receive()` (no operation in
-    /// flight) this long is reclaimable when admission is refused (#547 slice 4).
+    /// Retained for the `LFSD\x09` record layout; unused (no idle eviction).
     pub idle_ttl_ms: u32,
-    /// A decoded request whose execution is still in flight this long is
-    /// expired: its slot is freed, its socket is closed and the caller
-    /// observes `Unavailable { outcome: unknown }` (#547 slice 5).
+    /// Retained for the `LFSD\x09` record layout; unused (no request expiry).
     pub request_deadline_ms: u32,
     /// Shared immutable cache allowance, separate from whole-process memory.
     pub cache_bytes: u64,

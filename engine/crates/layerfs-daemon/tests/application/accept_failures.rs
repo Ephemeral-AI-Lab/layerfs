@@ -347,8 +347,8 @@ fn accept_failed(descriptors: u64) -> bool {
     ));
     // Only `session.operator` and `again` remain open once the dropped
     // workers observe EOF and finish.
-    let expected_running = 2;
-    let expected_vacant = i64::from(CONNECTIONS) - expected_running;
+    let expected_open = 2;
+    let expected_limit = i64::from(CONNECTIONS);
     let deadline = Instant::now() + Duration::from_secs(5);
     let model = loop {
         let model = match answer(
@@ -361,20 +361,15 @@ fn accept_failed(descriptors: u64) -> bool {
             Reply::Sdk(value) => CapacityModel::parse(&value),
             other => panic!("unexpected capacity reply: {other:?}"),
         };
-        if (model.admission.pool_running == expected_running
-            && model.admission.pool_vacant == expected_vacant
-            && model.admission.reserved_running == 0
-            && model.admission.reserved_vacant == 1)
+        if (model.open == expected_open && model.limit == expected_limit)
             || Instant::now() >= deadline
         {
             break model;
         }
         thread::sleep(Duration::from_millis(20));
     };
-    assert_eq!(model.admission.pool_running, expected_running);
-    assert_eq!(model.admission.pool_vacant, expected_vacant);
-    assert_eq!(model.admission.reserved_running, 0);
-    assert_eq!(model.admission.reserved_vacant, 1);
+    assert_eq!(model.open, expected_open);
+    assert_eq!(model.limit, expected_limit);
     if let Some(directory) = &session.mounted {
         content_unchanged(directory);
         assert!(matches!(

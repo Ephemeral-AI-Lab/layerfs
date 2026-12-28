@@ -1,6 +1,5 @@
-//! One startup lifecycle owner, Store transfer and bounded connection custody.
-use super::super::connection::retained::{RetainedFailures, RetainedSnapshot};
-use super::super::connection::slots::{SlotClass, SlotCounts, SlotTicket, Slots};
+//! One startup lifecycle owner, Store transfer and bounded connection admission.
+use super::super::connection::slots::{SlotCounts, Slots};
 use super::super::table::Table;
 use super::super::ApplicationError;
 use super::session::SessionRead;
@@ -22,7 +21,6 @@ use layerfs_storage::ReservationBlocks;
 use std::{
     sync::{Arc, Condvar},
     thread::JoinHandle,
-    time::Instant,
 };
 
 pub(crate) struct Startup {
@@ -35,21 +33,9 @@ pub(crate) struct Startup {
 pub(crate) struct State {
     pub startup: Startup,
     pub slots: Slots,
-    pub retained: RetainedFailures,
-    /// One detached or joined worker per slot. A slot taken from its worker
-    /// (expired, reclaimed, idle-reaped) is detached by `State::detach`, so
-    /// the accept loop only ever joins a worker that released its slot itself.
+    /// One worker handle per slot, joined only after that worker released its
+    /// own slot and the slot is admitted again.
     pub workers: Vec<Option<JoinHandle<()>>>,
-}
-impl State {
-    /// Detaches the worker of each slot that was freed while the worker may
-    /// still run: its eventual finish is stale, and the accept loop must never
-    /// join a worker that a request or a Store/fence wait still holds.
-    pub(in crate::application) fn detach(&mut self, tickets: &[SlotTicket]) {
-        for ticket in tickets {
-            self.workers[ticket.index] = None;
-        }
-    }
 }
 /// One real daemon application; Store/Overlay are initialized once and reused.
 pub struct Application {
@@ -65,11 +51,6 @@ pub struct Application {
     pub(super) export: Option<Arc<crate::workspace::ExportServing>>,
     pub(crate) state: Table<State>,
     pub(crate) changed: Condvar,
-    /// Per-slot socket fences, keyed by the admission generation that owns
-    /// them: the accept loop closes one to reclaim an idle slot or to expire
-    /// an in-flight request (#547 slices 4-5). A generation key lets a stale
-    /// worker's late `clear_fence` skip a newer worker's fence.
-    pub(crate) fences: Table<Vec<Option<(u64, transport::CloseHandle)>>>,
     /// What served control outcomes said about the Store session (D11).
     pub(crate) session: super::session::SessionFacts,
     /// Commits answered and unmounts, after which the daemon process gives
@@ -269,7 +250,7 @@ impl Application {
         } else {
             DaemonPhase::InstallPending
         };
-        let count = usize::from(l.connections) + 1;
+        let count = usize::from(l.connections);
         Ok(Arc::new(Self {
             setup,
             instance,
@@ -286,11 +267,9 @@ impl Application {
                     install_failure: None,
                 },
                 slots: Slots::new(count),
-                retained: RetainedFailures::default(),
                 workers: (0..count).map(|_| None).collect(),
             }),
             changed: Condvar::new(),
-            fences: Table::new((0..count).map(|_| None).collect()),
             session: super::session::SessionFacts::default(),
             quiet,
         }))
@@ -332,22 +311,10 @@ impl Application {
     pub(crate) fn hello(
         &self,
         request: HelloRequest,
-        class: SlotClass,
     ) -> Result<DaemonStatus, crate::workspace::Failure> {
         use crate::workspace::Failure;
         use layerfs_protocol::daemon::ControlCode;
         let mut state = self.state.lock();
-        if class == SlotClass::Reserved
-            && matches!(
-                state.startup.phase,
-                DaemonPhase::InstallPending | DaemonPhase::Installing
-            )
-        {
-            return Err(Failure::Rejected(
-                ControlCode::Capacity,
-                "startup control cannot occupy reserved installer slot",
-            ));
-        }
         if request
             .expected_instance
             .is_some_and(|i| i != self.instance)
@@ -368,23 +335,12 @@ impl Application {
                 .wait(state)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
-        let (mut status, session) = self.observation(&state);
+        let (status, session) = self.observation(&state);
         drop(state);
-        // The reserved slot closes after one request, so the caller is told
-        // now: what it would send after that could not be told from a
-        // request that was lost.
-        if class == SlotClass::Reserved && status.phase == DaemonPhase::ControlReady {
-            status.phase = DaemonPhase::Recovery;
-        }
         Ok(finished(status, session))
     }
-    /// The bounded retained-failure store, pruned at this observation.
-    pub fn retained_connection_failures(&self) -> RetainedSnapshot {
-        let mut state = self.state.lock();
-        state.retained.snapshot(Instant::now())
-    }
 
-    /// Vacant and in-use control slots, by class.
+    /// Open and maximum control connections.
     pub fn connection_slots(&self) -> SlotCounts {
         let state = self.state.lock();
         state.slots.counts()

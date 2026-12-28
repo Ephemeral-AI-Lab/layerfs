@@ -75,7 +75,7 @@ impl Application {
                     StoreSession::NotOpen
                 });
             }
-            DaemonPhase::ControlReady | DaemonPhase::Recovery => {}
+            DaemonPhase::ControlReady => {}
         }
         let Some(service) = startup.service.as_ref() else {
             return SessionRead::Known(StoreSession::NotOpen);

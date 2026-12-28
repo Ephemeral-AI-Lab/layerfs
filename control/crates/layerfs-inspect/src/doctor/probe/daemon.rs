@@ -168,7 +168,7 @@ pub fn judge(store: &str, status: &DaemonStatus) -> Verdict {
         ])
     };
     match status.phase {
-        DaemonPhase::ControlReady | DaemonPhase::Recovery => {}
+        DaemonPhase::ControlReady => {}
         DaemonPhase::Retained => {
             return Verdict::found(
                 Status::Error,
@@ -242,7 +242,7 @@ pub fn phase_word(phase: DaemonPhase) -> &'static str {
         DaemonPhase::InstallPending => "not_installed",
         DaemonPhase::Installing => "installing",
         DaemonPhase::Retained => "retained",
-        DaemonPhase::ControlReady | DaemonPhase::Recovery => "ready",
+        DaemonPhase::ControlReady => "ready",
     }
 }
 

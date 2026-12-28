@@ -64,37 +64,23 @@ pub struct Down {
     pub code: String,
     /// The exhausted resource, e.g. `daemon_control_slot`.
     pub resource: String,
-    /// Pool slots vacant when the daemon refused.
-    pub pool_vacant: i64,
-    /// Reserved slots vacant when the daemon refused.
-    pub reserved_vacant: i64,
-    /// Retained failure records visible when the daemon refused.
-    pub retained: i64,
 }
 
 impl Down {
-    /// The partial model a refusal's detail carries, when it carries every
-    /// count. A detail without the capacity fields (a legacy EOF, or a
-    /// remote refusal collapsed to `{phase}`) has none, and `None` is
-    /// returned rather than zeros.
+    /// The refusal detail when it names both the refusal code and resource.
     pub fn of(refusal: &SdkRefusal) -> Option<Self> {
         let detail = &refusal.detail;
         Some(Self {
             code: detail.get_text("code")?.to_owned(),
             resource: detail.get_text("resource")?.to_owned(),
-            pool_vacant: detail.get_int("pool_vacant")?,
-            reserved_vacant: detail.get_int("reserved_vacant")?,
-            retained: detail.get_int("retained")?,
         })
     }
 
-    /// The sentence a `not_answering` state answers as its `message`: what
-    /// the refusing daemon said, with its counts.
+    /// The sentence a `not_answering` state answers as its `message`.
     pub fn sentence(&self, said: &str) -> String {
         format!(
-            "its daemon admits no control connection: {said} ({} on {}: {} pool and {} reserved \
-             slots vacant, {} failures retained)",
-            self.code, self.resource, self.pool_vacant, self.reserved_vacant, self.retained
+            "its daemon admits no control connection: {said} ({} on {})",
+            self.code, self.resource
         )
     }
 }

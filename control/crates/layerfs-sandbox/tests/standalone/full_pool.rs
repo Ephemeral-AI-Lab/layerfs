@@ -17,15 +17,14 @@ mod daemon_binary;
 #[path = "../../../../../engine/crates/layerfs-daemon/tests/support/install/host.rs"]
 mod support;
 use layerfs_history::{CommitOutcome, WorkspaceId};
-use layerfs_protocol::daemon::{HelloRequest, Reply, Request, WorkspaceToken, OPERATION};
-use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_protocol::daemon::{HelloRequest, Reply, Request, WorkspaceToken};
+use layerfs_protocol::sdk::SdkRefusal;
 use layerfs_protocol::{
     duplex,
     provision::daemon_setup::{DaemonLimits, DaemonSetup},
     DaemonStore, KernelRoute,
 };
 use layerfs_sandbox::internal::{workspace, Control};
-use layerfs_sandbox::route::daemon::channel::operator;
 use layerfs_sandbox::route::daemon::channel::pool::{Controls, Dial, Heard};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
@@ -285,22 +284,6 @@ fn a_process_that_holds_a_connection_takes_turns_on_it() {
         commit(&mut lent, daemon.token);
     }
     drop((held, controls));
-    daemon.stop();
-}
-
-/// The reserved slot still does what it is for: the capacity read, one
-/// bounded request, is answered while every ordinary slot is taken.
-#[test]
-fn the_capacity_read_is_answered_on_the_reserved_slot() {
-    let daemon = Daemon::start("full-pool-recovery");
-    let held = daemon.fill();
-    let (mut control, fence) = daemon.dial.open_within(WAIT).unwrap();
-    let model = operator::call(&mut control, OPERATION, SdkValue::Null).unwrap();
-    let running = model
-        .get("admission")
-        .and_then(|a| a.get_int("pool_running"));
-    assert_eq!(running, Some(i64::from(SLOTS)), "{model:?}");
-    drop((fence, control, held));
     daemon.stop();
 }
 

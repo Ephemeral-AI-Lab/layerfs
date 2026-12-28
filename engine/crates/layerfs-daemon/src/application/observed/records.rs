@@ -1,7 +1,6 @@
 //! Explicit per-control numeric observations of existing counters only.
 pub(crate) use super::schema::{commit_parts, namespace_values, save_values, storage_values};
 
-use super::super::connection::slots::SlotClass;
 use super::super::Application;
 use crate::workspace::{Failure, Success};
 use layerfs_protocol::daemon::{Call, ControlCode, Request};
@@ -146,7 +145,7 @@ pub(super) type Observed = (
     Option<SdkValue>,
 );
 impl Application {
-    pub(crate) fn observed_control(&self, call: &Call, slot: usize, class: SlotClass) -> Observed {
+    pub(crate) fn observed_control(&self, call: &Call, slot: usize) -> Observed {
         let operation = match call.request.without_observation() {
             Ok(operation) => operation,
             Err(_) => {
@@ -195,7 +194,7 @@ impl Application {
         let saves_before = saves.as_ref().map(|store| store.save_counters());
         let observed_before = observing.elapsed();
         let recording = traced.then(crate::telemetry::Recording::start);
-        let outcome = self.control_operation(operation, class);
+        let outcome = self.control_operation(operation);
         let reports = recording.map(crate::telemetry::Recording::finish);
         let observed_after = std::time::Instant::now();
         let sql = sessions
