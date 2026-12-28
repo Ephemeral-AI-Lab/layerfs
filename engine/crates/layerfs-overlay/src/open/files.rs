@@ -46,17 +46,15 @@ impl OpenState {
 pub(crate) struct FileReferences {
     pub opens: u64,
     pub lookups: u64,
-    pub readers: u64,
 }
 impl FileReferences {
     pub fn total(self) -> u64 {
-        self.opens + self.lookups + self.readers
+        self.opens + self.lookups
     }
     pub fn change(&mut self, kind: ReferenceKind, add: bool) -> OverlayResult<()> {
         let value = match kind {
             ReferenceKind::File => &mut self.opens,
             ReferenceKind::Lookup => &mut self.lookups,
-            ReferenceKind::Reader => &mut self.readers,
         };
         *value = if add {
             value.checked_add(1)

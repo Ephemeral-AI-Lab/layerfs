@@ -5,7 +5,7 @@
 use crate::support::fixture as payload_support;
 
 use layerfs_overlay::*;
-use payload_support::{File, Temp};
+use payload_support::{kernel_close_open_file, kernel_open_file, File, Temp};
 
 /// Maintenance turns that are enough for every drain here (each takes a few).
 const TURNS: usize = 256;
@@ -45,7 +45,7 @@ fn sealed(db: &Overlay, hold: bool) -> (File<'_>, Capture, Option<CapturedReader
 /// `open`: its orphan reads the sealed generation, so it waits for it.
 fn unlink(db: &Overlay, file: &File, open: bool) -> Option<OpenFile> {
     let source = db.acquire_base_source(2).unwrap();
-    let held = open.then(|| db.open_file(source, 1, &file.inode(12), true).unwrap());
+    let held = open.then(|| kernel_open_file(db, 1, &file.inode(12), true));
     let mut removed = file.inode(12);
     removed.nlink = 0;
     let publication = db
@@ -82,7 +82,7 @@ fn settle_while_held(label: &str, settle: impl FnOnce(&Overlay, Capture), seed: 
     db.release_captured_reader(reader).unwrap();
     let released = idle(&db);
     let after_release = waiting(&db);
-    db.close_file(open).unwrap();
+    kernel_close_open_file(&db, open).unwrap();
     let closed = idle(&db);
     let end = db.resources().unwrap();
 
@@ -153,7 +153,7 @@ fn a_released_reader_does_not_wake_an_orphan_while_the_capture_still_awaits_its_
     db.install(capture, [164; 32]).unwrap();
     let installed = idle(&db);
     let after = waiting(&db);
-    db.close_file(open).unwrap();
+    kernel_close_open_file(&db, open).unwrap();
     let closed = idle(&db);
 
     assert!(ends, "a release before the install: the drain does not end");
@@ -178,7 +178,7 @@ fn install_wakes_an_orphan_that_only_the_capture_held_back() {
     db.install(capture, [166; 32]).unwrap();
     let installed = idle(&db);
     let after = waiting(&db);
-    db.close_file(open).unwrap();
+    kernel_close_open_file(&db, open).unwrap();
     let closed = idle(&db);
 
     assert!(parked, "the orphan parks behind the capture");
@@ -265,7 +265,7 @@ fn deferred_orphan_across_commit_generation_move_and_generation_held() {
         let temp = Temp::new();
         let db = temp.db();
         db.open_workspace([169; 32]).unwrap();
-        let mount = db.create_kernel_mount(1).unwrap();
+        let mount = db.create_kernel_mount_named(1, false).unwrap();
         let source = db.acquire_base_source(1).unwrap();
         lookup_and_unlink(&db, mount, source, 70, 64);
         assert_eq!(db.deferred_orphan_counts(), (1, 1));
@@ -290,7 +290,7 @@ fn deferred_orphan_across_commit_generation_move_and_generation_held() {
         let temp = Temp::new();
         let db = temp.db();
         db.open_workspace([171; 32]).unwrap();
-        let mount = db.create_kernel_mount(1).unwrap();
+        let mount = db.create_kernel_mount_named(1, false).unwrap();
         let source = db.acquire_base_source(1).unwrap();
         lookup_and_unlink(&db, mount, source, 71, 64);
         assert_eq!(db.deferred_orphan_counts(), (1, 1));
@@ -318,7 +318,7 @@ fn deferred_orphan_across_commit_generation_move_and_generation_held() {
         let temp = Temp::new();
         let db = temp.db();
         db.open_workspace([172; 32]).unwrap();
-        let mount = db.create_kernel_mount(1).unwrap();
+        let mount = db.create_kernel_mount_named(1, false).unwrap();
         let source = db.acquire_base_source(1).unwrap();
         lookup_and_unlink(&db, mount, source, 72, 64);
         assert_eq!(db.deferred_orphan_counts(), (1, 1));
@@ -371,7 +371,7 @@ fn forgotten_before_the_reader(
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([seed; 32]).unwrap();
-    let mount = db.create_kernel_mount(1).unwrap();
+    let mount = db.create_kernel_mount_named(1, false).unwrap();
     let source = db.acquire_base_source(1).unwrap();
     let mut file = File::new(&db, source, 7, Vec::new());
     // Several pages of maintenance: a part of it lost is a loss too.
@@ -456,16 +456,6 @@ fn a_sealed_file_forgotten_before_its_reader_stays_until_the_failed_capture() {
     for (seed, held) in [(176, false), (177, true)] {
         forgotten_before_the_reader("failed capture", seed, held, |db, capture| {
             db.resolve_failed_capture(capture).unwrap()
-        });
-    }
-}
-
-#[test]
-fn a_sealed_file_forgotten_before_its_reader_stays_until_the_closed_capture() {
-    for (seed, held) in [(178, false), (179, true)] {
-        forgotten_before_the_reader("closed capture", seed, held, |db, capture| {
-            db.close().unwrap();
-            db.release_closed_capture(capture).unwrap()
         });
     }
 }

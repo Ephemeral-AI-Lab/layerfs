@@ -8,17 +8,7 @@ pub(crate) const fn kernel_request(request: u64) -> i64 {
     i64::from_ne_bytes(request.to_ne_bytes())
 }
 impl Overlay {
-    /// Validate all connection/route/serial/handle fields before file use.
-    pub fn kernel_file(
-        &self,
-        mount: KernelMount,
-        serial: u64,
-        handle: u64,
-    ) -> OverlayResult<OpenFile> {
-        self.check_kernel_attached(mount)?;
-        self.kernel_file_row(mount, serial, handle)
-    }
-    /// The same descriptor inside a job that already checked its mount.
+    /// The descriptor inside a job that already checked its mount.
     pub(crate) fn kernel_file_row(
         &self,
         mount: KernelMount,

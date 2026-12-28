@@ -123,7 +123,7 @@ fn reply(
 #[test]
 fn every_window_is_the_ordinary_read_and_takes_the_base_only_for_what_it_inherits() {
     let b = Bench::new("kernel-data-windows");
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     let base = b.workspace.base().unwrap();
     let root = base.identity().0.to_bytes();
     for (serial, kind) in [
@@ -333,7 +333,7 @@ fn a_changed_file_is_finished_from_its_resident_body() {
     let mut expect: Vec<u8> = (0..30_000_u32).map(|i| (i * 31 % 253) as u8).collect();
     let fixture = common::fixture_with(expect.clone());
     let b = Bench::over("kernel-data-changed", fixture, 4 * 1024 * 1024);
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     hold(&b, mount, 8, InodeKind::File);
     let window = READ_WINDOW as u32;
     b.applied(write(8, 5_003, b"changed"), T1);
@@ -452,7 +452,7 @@ fn a_planned_read_answers_one_body_with_the_emitted_bytes() {
 #[test]
 fn a_resident_window_keeps_the_cached_body_until_it_drops() {
     let b = Bench::new("kernel-data-shared-body");
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     hold(&b, mount, 2, InodeKind::File);
     let base = b.workspace.base().unwrap();
     base.stat(2).unwrap();
@@ -501,7 +501,7 @@ fn a_resident_window_keeps_the_cached_body_until_it_drops() {
 #[test]
 fn a_visit_is_fenced_by_the_kernel_reference() {
     let b = Bench::new("kernel-data-fence");
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     // The root is held by the mount itself; nothing else is yet.
     let window = visit(&b, empty(), mount, 1, 0, 4096);
     assert!(window.local.is_none() && window.base.is_none());

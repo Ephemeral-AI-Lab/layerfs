@@ -8,7 +8,7 @@ use layerfs_overlay::*;
 fn workspace(temp: &Temp, seed: u8) -> (Overlay, KernelMount, BaseSource) {
     let db = temp.db();
     db.open_workspace([seed; 32]).unwrap();
-    let mount = db.create_kernel_mount(1).unwrap();
+    let mount = db.create_kernel_mount_named(1, false).unwrap();
     let source = db.acquire_base_source(1).unwrap();
     (db, mount, source)
 }
@@ -300,7 +300,7 @@ fn a_batch_that_fails_leaves_every_file_waiting() {
     )
     .unwrap();
     db.open_workspace([195; 32]).unwrap();
-    let mount = db.create_kernel_mount(1).unwrap();
+    let mount = db.create_kernel_mount_named(1, false).unwrap();
     let source = db.acquire_base_source(1).unwrap();
     for serial in [FIRST, FIRST + 1] {
         let inode = plain(serial, 5, 1);

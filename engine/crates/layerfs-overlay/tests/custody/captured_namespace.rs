@@ -3,7 +3,7 @@
 //! No private source, fault hook, timing sample or cold-cache claim.
 use crate::support::fixture as payload_support;
 use layerfs_overlay::*;
-use payload_support::Temp;
+use payload_support::{kernel_close_open_file, kernel_open_file, Temp};
 use std::{collections::BTreeMap, ops::Bound};
 
 /// The one fact a consistent caller supplies for a name: whether the immutable
@@ -462,7 +462,6 @@ fn parent_cursor_and_name_point_answer_exactly_the_sealed_rows_of_each_parent() 
         db.diagnostics().statements[StatementKind::Capture as usize].attempts,
         captured.attempts
     );
-    assert_eq!(db.retained_captured_reader(1).unwrap(), Some(reader));
     db.release_captured_reader(reader).unwrap();
 }
 
@@ -636,7 +635,7 @@ fn inode_page_and_point_agree_and_a_folded_failed_capture_is_read_by_the_next_re
     for serial in 300..=303_u64 {
         world.name(201, format!("l{serial}").as_bytes(), Some(serial));
     }
-    let open = db.open_file(source, 7, &world.inodes[&40], true).unwrap();
+    let open = kernel_open_file(&db, 7, &world.inodes[&40], true);
     db.release_base_source(source).unwrap();
     let failed = db.capture().unwrap();
     let reader = db.acquire_captured_reader(failed, 1).unwrap();
@@ -757,7 +756,7 @@ fn inode_page_and_point_agree_and_a_folded_failed_capture_is_read_by_the_next_re
         ));
     }
     db.release_captured_reader(reader).unwrap();
-    db.close_file(open).unwrap();
+    kernel_close_open_file(&db, open).unwrap();
 }
 
 #[test]
@@ -843,7 +842,6 @@ fn symlink_target_is_the_exact_local_bytes_of_a_live_symlink_or_missing() {
         Err(OverlayError::Invalid(_))
     ));
     // A refusal disposes nothing: the reader and its answers remain.
-    assert_eq!(db.retained_captured_reader(1).unwrap(), Some(reader));
     assert_eq!(db.reader_symlink(reader, 52).unwrap(), targets[2].1);
     db.release_captured_reader(reader).unwrap();
 }

@@ -1,5 +1,5 @@
 //! Kernel connection identity and one atomic semantic observation's custody.
-use crate::{FileRead, Inode, KernelDirectory, OpenFile, OverlayResult, Publication};
+use crate::{Inode, KernelDirectory, OpenFile, OverlayResult, Publication};
 
 /// One engine-minted kernel connection. Copying the token acquires no owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -43,7 +43,7 @@ pub enum KernelDecision<T> {
 #[derive(Debug)]
 pub struct KernelObservation<T> {
     pub decision: Option<T>,
-    pub result: OverlayResult<Option<FileRead>>,
+    pub result: OverlayResult<()>,
     /// Open candidate minted inside the transaction, including failed/unknown
     /// completion. Only result Ok proves acquisition; never release/adopt this
     /// candidate on a guess when the original result failed or is uncertain.

@@ -539,7 +539,7 @@ fn observe(
         scans,
         "an owner visit listed a directory"
     );
-    assert!(matches!(outcome.result, Ok(None)), "{:?}", outcome.result);
+    assert!(matches!(outcome.result, Ok(())), "{:?}", outcome.result);
     outcome.decision
 }
 const NOT_REMEMBERED: ContentError = ContentError::ProviderFailure {
@@ -549,7 +549,7 @@ const NOT_REMEMBERED: ContentError = ContentError::ProviderFailure {
 #[test]
 fn a_visit_that_misses_the_count_is_undecided_writes_nothing_and_decides_once_supplied() {
     let b = Bench::over("links-visit", tree(), CACHE);
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     let base = b.workspace.base().unwrap();
     // Every canonical object the lookup of `mixed` reads is made resident
     // through the base's ordinary reads, which derive no count.
@@ -698,7 +698,7 @@ fn remembered_counts_are_bounded_and_an_evicted_one_is_derived_again() {
     // Two more non-empty directories than the capacity, and the root.
     let directories = capacity + 2;
     let b = Bench::over("links-bound", many(directories), CACHE);
-    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
     let base = b.workspace.base().unwrap();
     let expected = |index: u64| if index % 1024 == 0 { 2 } else { 0 };
     let derive = |index: u64| {
