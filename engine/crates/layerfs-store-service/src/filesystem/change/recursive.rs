@@ -1,8 +1,9 @@
 //! Recursive mutations use bounded directory pages and SQLite-backed hardlink maps.
 use super::mutation::{failure, read_failure, Mutation, Result};
+use crate::filesystem::path;
 use crate::lookup as args;
 use layerfs_content::{
-    filesystem::{PathName, SymlinkTarget},
+    filesystem::{limits::MAXIMUM_PATH_BYTES, PathName, SymlinkTarget},
     object::inode_leaf::InodeKind,
 };
 use layerfs_overlay::{
@@ -38,24 +39,54 @@ fn join(path: &str, name: &[u8]) -> Result<String> {
     ))
 }
 impl Mutation<'_> {
-    /// Fills `frame` with its directory's next listed page, each entry with
-    /// its kind from one demand for the page (#818 W5): a walk needs no
-    /// child's metadata or length to descend.
-    fn next_page(&self, frame: &mut Frame) -> Result<()> {
+    /// Lists one directory page with its entries' kinds in one demand
+    /// (#818 W5): a walk needs no child's metadata or length to descend.
+    fn list_kinds(&self, serial: u64, after: Option<&[u8]>) -> Result<(Vec<Row>, Option<Vec<u8>>)> {
         let page = (self.view)
-            .list(self.op.overlay(), frame.serial, frame.after.as_deref())
+            .list(self.op.overlay(), serial, after)
             .map_err(read_failure)?;
         let serials: Vec<u64> = page.entries.iter().map(|(_, serial)| *serial).collect();
         let kinds = (self.view)
             .kinds(self.op.overlay(), &serials)
             .map_err(read_failure)?;
-        frame.after = page.continuation;
-        frame.done = frame.after.is_none();
-        let rows = page.entries.into_iter().zip(kinds);
-        frame.rows = rows
+        let rows = page
+            .entries
+            .into_iter()
+            .zip(kinds)
             .map(|((name, serial), kind)| (name, serial, kind))
-            .collect::<Vec<Row>>()
-            .into_iter();
+            .collect();
+        Ok((rows, page.continuation))
+    }
+    /// Fills `frame` with its directory's next listed page.
+    fn next_page(&self, frame: &mut Frame) -> Result<()> {
+        let (rows, continuation) = self.list_kinds(frame.serial, frame.after.as_deref())?;
+        frame.after = continuation;
+        frame.done = frame.after.is_none();
+        frame.rows = rows.into_iter();
+        Ok(())
+    }
+    /// Refuses moving the folder `top` from `from` to `to` if any entry below
+    /// it would have a path longer than `MAXIMUM_PATH_BYTES`.
+    fn check_moved_paths(&self, top: u64, from: &str, to: &str) -> Result<()> {
+        if to.len() <= from.len() {
+            return Ok(());
+        }
+        let mut stack = vec![(to.len(), top, None::<Vec<u8>>)];
+        while let Some((dir_len, serial, after)) = stack.pop() {
+            let (rows, next) = self.list_kinds(serial, after.as_deref())?;
+            if let Some(continuation) = next {
+                stack.push((dir_len, serial, Some(continuation)));
+            }
+            for (name, child_serial, kind) in rows {
+                let len = dir_len + 1 + name.len();
+                if len > MAXIMUM_PATH_BYTES {
+                    return Err(path::too_long_below(to, len));
+                }
+                if kind == InodeKind::Directory {
+                    stack.push((len, child_serial, None));
+                }
+            }
+        }
         Ok(())
     }
     /// Removes the entry at `path`; a folder that is not empty only when
@@ -115,15 +146,22 @@ impl Mutation<'_> {
     }
     pub fn rename(&mut self, from: &str, to: &str) -> Result<()> {
         overlap(from, to, false)?;
-        self.resolve(from)?;
+        let top = self.resolve(from)?;
         if self.optional(to)?.is_some() {
             return Err(exists(to));
         }
         let (parent, name) = self.parent(from)?;
         let (new_parent, new_name) = if self.create_parents {
+            if top.kind == InodeKind::Directory {
+                self.check_moved_paths(top.serial, from, to)?;
+            }
             self.write_parent(to)?
         } else {
-            self.parent(to)?
+            let dest = self.parent(to)?;
+            if top.kind == InodeKind::Directory {
+                self.check_moved_paths(top.serial, from, to)?;
+            }
+            dest
         };
         let destination_path = Some(
             to.rsplit_once('/')
@@ -189,6 +227,9 @@ impl Mutation<'_> {
                 };
                 let source = join(&frame.path, &name)?;
                 let target = format!("{to}{}", &source[from.len()..]);
+                if target.len() > MAXIMUM_PATH_BYTES {
+                    return Err(path::too_long_below(to, target.len()));
+                }
                 if kind == InodeKind::RegularFile {
                     mutation.provide(serial, frame.rows.as_slice())?;
                 }
