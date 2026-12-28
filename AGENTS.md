@@ -390,8 +390,8 @@ The workflow's §5 keeps the cache-credit failure these rules came from.
   ([intake](docs/policy/code-review.md#issue-intake-and-planning)); it never
   runs contributed code. Verify the changed scope with the
   [product checks](engine/AGENTS.md#checks-and-completion) and report checks
-  and gaps. [tools/ci_tests.py](tools/ci_tests.py) remains a local
-  test-selection helper and
+  and gaps. [tools/run_tests.py](tools/run_tests.py) runs the
+  [three test tiers](docs/develop/test-speed.md#1-three-tiers) locally and
   [tools/ci/test_store_ext4.sh](tools/ci/test_store_ext4.sh) a local Store
   harness. The retired pre-push gate (removed 2026-12-28) stays retired;
   restore no equivalent wrapper. An empty guard scan proves no implementation.

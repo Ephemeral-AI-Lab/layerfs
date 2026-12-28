@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
-"""Test selection for local runs. The GitHub CI that used it was removed on
-2026-12-05; the lanes below still split quick runs from slow ones.
+"""Which tests run when. `tools/run_tests.py` builds and runs a tier; this file picks
+its tests (docs/develop/test-speed.md, owner, 2026-12-28).
 
-One place decides which tests run on every change and which once per new `main`
-(owner, 2026-12-26). Every lane runs from the one build of all tests.
+  quick    after each edit: the tests of the parts that changed, each under
+           `SLOW_SECONDS`, and the few of `BASIC` that look at the whole product
+  default  once before a merge: every test but the load tests. Of the slow ones
+           (tools/test_seconds.tsv) the modules in `TURNED`, and the steps, sizes
+           and seeds inside the sweeps, take turns (`LAYERFS_TEST_TURN`)
+  load     off by default, before a release: the tests marked
+           `#[ignore = "load: ..."]`, which need heavy load or a fast machine.
+           A test that would notice lost or wrong data is never one of them
 
-  fast     on every change: every default (non-ignored) test outside the two
-           lanes below
-  nightly  once per new `main`, and on a change to the code its tests cover:
-           each test of `FAST_SECONDS` or more (tools/test_seconds.tsv) but the
-           few in `FAST_KEPT`; a turn of the modules in `TURNED`, and a turn
-           of the steps, sizes and seeds inside the sweeps
-           (`LAYERFS_TEST_TURN`). The name is the removed nightly CI run's
-  mount    daemon targets and the control and doctor mount targets that are Linux-only (`#![cfg(target_os =
-           "linux")]`): they mount FUSE and need /dev/fuse, SYS_ADMIN and a
-           fresh container each
+The tests that mount FUSE belong to these tiers too. They need /dev/fuse and
+root, so they run apart, in a container (`run_tests.py <tier> --mount`): the
+daemon targets and the control and doctor targets that are Linux-only
+(`#![cfg(target_os = "linux")]`).
 
 Usage (from the repository root):
-  ci_tests.py filter fast|nightly    nextest filterset expression
+  ci_tests.py filter quick|default|load   nextest filterset expression; load also
+                                     needs `--run-ignored only`, quick reads the
+                                     changed paths on stdin
   ci_tests.py record JUNIT           write tools/test_seconds.tsv from the JUnit
                                      report of a nextest run of every test
   ci_tests.py mount-targets          `--test NAME` arguments for cargo
@@ -40,8 +42,10 @@ packages (for example `postgresql` in layerfs-persistence and
 layerfs-store-service) is built for both; the filter keeps each lane to its own.
 """
 
+import functools
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -63,24 +67,49 @@ API_MOUNT_TARGETS = {"kernel_mount_routes", "kernel_application", "observed_appl
 INSPECT_PACKAGE = "layerfs-inspect"
 INSPECT_MOUNT_TARGETS = {"doctor_747"}
 
-# A test that takes this many seconds or more runs once per new `main`, not on
-# every change (owner, 2026-12-26). Lower it for a shorter fast lane.
-FAST_SECONDS = 0.5
-# `<package>\t<binary>\t<test>\t<seconds>`, one line per test of `FAST_SECONDS`
+# A test that takes this many seconds or more is left out of the quick tier.
+# Lower it for a shorter one.
+SLOW_SECONDS = 0.5
+# `<package>\t<binary>\t<test>\t<seconds>`, one line per test of `SLOW_SECONDS`
 # or more; `record` writes it.
 SECONDS = ROOT / "tools" / "test_seconds.tsv"
-# Slower tests that every change runs all the same, so that the parts a fault can
-# lose data in keep a check there: a Commit and a slot release whose connection
-# is lost, a fused Commit, stored records that would leave a file unreadable, a
-# damaged version, a merge that must not list the tree.
-FAST_KEPT = {
-    ("layerfs-store-service", "commit_fault", "drop::a_connection_dropped_at_any_message_of_a_warm_commit"),
-    ("layerfs-store-service", "commit_abort_release", "release_faults::slot_release_held_while_another_service_reserves"),
-    ("layerfs-store-service", "commit_fused", "held::large_files_beside_small_ones_commit_fused"),
+# A load test carries this in its source, so no run takes it unless asked to.
+LOAD_MARK = '#[ignore = "load:'
+# What every quick run takes, whatever changed: save, read, merge, publish and
+# remove, a Workspace served over NFS, a backup, the command, and a Commit whose
+# connection or answer is lost. Those of `SLOW_SECONDS` or more are here because a
+# fault in them can lose data.
+BASIC = {
+    ("layerfs-content", "filesystem", "construction::a_tiny_tree_is_created_and_read_back_exactly"),
+    ("layerfs-content", "filesystem", "hardlinks::a_child_moved_out_of_a_removed_subtree_survives"),
+    ("layerfs-persistence", "sqlite", "publication::canonical_save_read_reuse_and_persisted_reservations_survive_reopen"),
+    ("layerfs-persistence", "sqlite_compact", "compact::retained_history_and_its_objects_survive_a_rebuild"),
     ("layerfs-persistence", "postgresql", "stale_lists::a_base_measured_elsewhere_is_refused"),
     ("layerfs-persistence", "postgresql", "stale_lists::damage::a_ring_of_two"),
+    ("layerfs-store-service", "commit", "live_merge::a_merge_with_no_overlap_publishes_and_installs"),
+    ("layerfs-store-service", "commit", "live_merge::touched_file_is_not_truncated_by_a_merge"),
+    ("layerfs-store-service", "commit", "publish_expected_base::a_stale_base_publish_is_refused_and_main_is_unchanged"),
+    ("layerfs-store-service", "commit", "publish_expected_base::publishing_a_merged_branch_is_a_fast_forward"),
+    ("layerfs-store-service", "commit", "refused_again::a_refused_commit_made_again_keeps_every_change"),
+    ("layerfs-store-service", "commit", "sealed_unlink::an_edited_file_saved_over_after_the_capture_is_committed_as_edited"),
+    ("layerfs-store-service", "commit_abort_release", "release_faults::slot_release_held_while_another_service_reserves"),
+    ("layerfs-store-service", "commit_fault", "drop::a_connection_dropped_at_any_message_of_a_warm_commit"),
+    ("layerfs-store-service", "commit_fused", "held::large_files_beside_small_ones_commit_fused"),
     ("layerfs-store-service", "history_round_trips", "versions::a_damaged_version_refuses_only_where_the_walk_reaches_it"),
     ("layerfs-store-service", "merge", "paths::a_merge_names_its_paths_without_listing_the_tree"),
+    ("layerfs-store-service", "merge", "root_oracle::merged_roots_of_every_rule_case"),
+    ("layerfs-daemon", "store", "commit::a_lost_acknowledgement_is_resolved_by_installing_the_commit"),
+    ("layerfs-daemon", "store", "commit::a_lost_request_is_resolved_by_folding_the_capture_back"),
+    ("layerfs-daemon", "store", "commit::later_mutation_survives_capture_publication_and_known_install"),
+    ("layerfs-daemon", "store", "concurrent_commits::stale_workspace_commits_of_different_files_all_publish"),
+    ("layerfs-daemon", "store", "concurrent_commits::stale_workspace_commits_of_one_file_give_one_conflict"),
+    ("layerfs-nfs", "export", "read_only::a_committed_branch_reads_completely_over_nfs"),
+    ("layerfs-api", "backup", "unchanged::an_unchanged_create_skips_only_a_clean_copy"),
+    ("layerfs-api", "project", "family::init_files_branches_move_and_remove"),
+    ("layerfs-cli", "command_line", "agent_reads::a_publication_shows_the_message_of_the_commit_it_published"),
+    ("layerfs-cli", "command_line", "file_tools::cp_from_main_takes_a_whole_file_that_one_read_would_cut"),
+    ("layerfs-cli", "command_line", "file_tools::two_writers_of_one_path_are_refused_by_the_path_guards"),
+    ("layerfs-cli", "command_line", "history_reads::a_fork_of_a_task_branch_lists_only_its_own_commits"),
 }
 
 
@@ -88,7 +117,7 @@ FAST_KEPT = {
 # (core/crates/layerfs-storage/tests/support/turn.rs, which says why).
 TURNS = 5
 # Modules whose slow tests are one check on many states or random orders: a
-# nightly run takes a turn of their tests, the next run the next.
+# default run takes a turn of their tests, the next run the next.
 TURNED = {
     ("layerfs-persistence", "postgresql", "stale_lists"),
     ("layerfs-persistence", "postgresql", "random_races"),
@@ -136,7 +165,7 @@ def recorded():
 # (package, test target): the cargo feature of that package the target needs. Without
 # it the target builds empty (`#![cfg(feature = ...)]`), or, for an area binary, the
 # tests that need it are ignored (`#[cfg_attr(not(feature = ...), ignore = ...)]`)
-# and both lanes run the rest; the nightly run builds and runs each group alone, with
+# and the tiers run the rest; build and run each group alone, with
 # only that package's feature on, so no other binary is ever built with it.
 # `worker-fault` is the worker's fault switches (layerfs-project#177): run seconds
 # on the macOS host, 2026-11-16, of the three binaries (4.87, 3.26 and 19.16) #828
@@ -179,7 +208,7 @@ def metadata():
 def test_targets(meta):
     """Yield (package, target, source path) for every integration test target."""
     for package in meta["packages"]:
-        # The owner leaves the JavaScript API out of both CI lanes.
+        # The owner leaves the JavaScript API out of every tier.
         if package["name"] == "layerfs-node":
             continue
         for target in package["targets"]:
@@ -219,19 +248,146 @@ def mount_targets(meta):
     return sorted(found)
 
 
-def nightly_tests(meta):
-    """The slow tests outside the mount lane, which runs all of its own. The
-    JavaScript API is in no lane (owner)."""
+def slow_tests(meta):
+    """The tests of `SLOW_SECONDS` or more, without the mount tests, which run apart,
+    and the JavaScript API, which is in no tier (owner)."""
     mount = set(mount_targets(meta))
     return sorted(
         key
         for key, took in recorded().items()
-        if took >= FAST_SECONDS
-        and key not in FAST_KEPT
-        and key[0] != "layerfs-node"
-        and key[:2] not in mount
-        and (key[0], key[1], key[2].split("::")[0]) not in mount
+        if took >= SLOW_SECONDS and key[0] != "layerfs-node" and not among(key, mount)
     )
+
+
+def among(key, keys):
+    """Whether test `key` belongs to one of the binaries or modules `keys`."""
+    return key[:2] in keys or (key[0], key[1], key[2].split("::")[0]) in keys
+
+
+MODULE = re.compile(r"((?:#\[[^\]]*\]\s*|//[^\n]*\n\s*)*)(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;")
+# A path in the text of a test: `"../sql/schema.sql"`, `"/tests/data/x.json"`, `"list.txt"`.
+NAMED = re.compile(r'"/?((?:[\w.@+-]+/)+[\w.@+-]+|[\w-]+\.\w+)"')
+
+
+@functools.lru_cache(maxsize=None)
+def text_of(file):
+    return file.read_text() if file.is_file() else None
+
+
+@functools.lru_cache(maxsize=None)
+def sources(root):
+    """`{file: module path}` of the Rust files the program at `root` is made of."""
+    found, todo = {}, [(root, "", root.parent)]
+    while todo:
+        file, path, folder = todo.pop()
+        text = text_of(file)
+        if file in found or text is None:
+            continue
+        found[file] = path
+        for attributes, name in MODULE.findall(text):
+            elsewhere = re.search(r'#\[path\s*=\s*"([^"]+)"', attributes)
+            if elsewhere:
+                child = Path(os.path.normpath(file.parent / elsewhere[1]))
+                todo.append((child, f"{path}{name}::", child.parent))
+            else:
+                todo.append((folder / f"{name}.rs", f"{path}{name}::", folder / name))
+                todo.append((folder / name / "mod.rs", f"{path}{name}::", folder / name))
+        for part in re.findall(r'\binclude!\("([^"]+)"\)', text):
+            todo.append((Path(os.path.normpath(file.parent / part)), path, folder))
+    return found
+
+
+@functools.lru_cache(maxsize=None)
+def named(file, crate):
+    """The files and folders of the repository that the text of `file` names: what a
+    test includes or reads."""
+    found = set()
+    for text in set(NAMED.findall(text_of(file))):
+        # a bare name (`README.md`) is a file beside the test or in its crate
+        for base in (file.parent, crate, ROOT) if "/" in text else (file.parent, crate):
+            path = Path(os.path.normpath(base / text))
+            if path != ROOT and path.is_relative_to(ROOT) and path.exists() and path not in crate.parents and path != crate:
+                found.add(path)
+    return found
+
+
+def reach(meta):
+    """`{(package, binary): files and folders}` that each test program is made of or names."""
+    crates = {package["name"]: Path(package["manifest_path"]).parent for package in meta["packages"]}
+    found = {}
+    for package, name, source in test_targets(meta):
+        files = sources(source)
+        found[(package, name)] = set(files).union(*(named(file, crates[package]) for file in files))
+    return found
+
+
+def load_tests(meta):
+    """The tests that carry `LOAD_MARK`."""
+    found = set()
+    for package, name, source in test_targets(meta):
+        for file, path in sources(source).items():
+            text = text_of(file)
+            for at in re.finditer(re.escape(LOAD_MARK), text):
+                found.add((package, name, path + re.search(r"\bfn (\w+)", text[at.end() :])[1]))
+    return sorted(found)
+
+
+# Nothing here is built. A test that reads one of these files still runs.
+DOCUMENTS = {".git", ".github", ".claude", ".agents", "docs", "perf", "plugins", "skills", "LICENSE"}
+
+
+class Change:
+    """What the quick tier takes for a set of changed paths, and why."""
+
+    def __init__(self, paths, meta):
+        self.packages, self.programs = {}, {}  # each with the paths that bring it in
+        self.everything, self.tools, self.nothing, self.bindings = [], [], [], []
+        crates = {Path(p["manifest_path"]).parent.relative_to(ROOT).as_posix(): p["name"] for p in meta["packages"]}
+        reached = reach(meta)
+        for path in sorted(set(paths)):
+            self.place(path, crates, reached)
+
+    def place(self, path, crates, reached):
+        file = ROOT / path
+        users = [key for key, files in reached.items() if file in files or any(up in files for up in file.parents)]
+        for key in users:
+            self.programs.setdefault(key, []).append(path)
+        parts = path.split("/")
+        package = crates.get("/".join(parts[:3]))
+        words = file.suffix == ".md"
+        if package == "layerfs-node" or parts[0] == "api" and parts[1] in {"cli", "mcp", "node", "scripts"}:
+            self.bindings.append(path)
+        elif package and not words:
+            # a test file brings in the programs that load it; one that is gone, or that
+            # no program names, and every other file of the part bring in the part
+            if parts[3] != "tests" or not users:
+                self.packages.setdefault(package, []).append(path)
+        elif parts[0] == "tools" or path in {"install.sh", "ruff.toml"}:
+            self.tools.append(path)
+        elif words or parts[:2] == ["core", "docs"] or parts[0] in DOCUMENTS:
+            if not users:
+                self.nothing.append(path)
+        elif not users or path in {"Cargo.toml", "Cargo.lock"}:
+            self.everything.append(path)
+
+    def takes(self, key):
+        return bool(self.everything) or key[0] in self.packages or key[:2] in self.programs
+
+
+def picked(tier, meta, change=None):
+    """`(binaries to build or None for all, whether a test is in the tier)`. Mount
+    tests are in it as well: whoever runs the tier runs them apart."""
+    load, slow = set(load_tests(meta)), set(slow_tests(meta))
+    if tier == "load":
+        return sorted({key[:2] for key in load}), lambda key: key in load
+    if tier == "default":
+        later = slow - set(due(slow, turn()))
+        return None, lambda key: key not in load and key not in later
+    if tier != "quick":
+        raise SystemExit(f"unknown tier {tier!r}: quick, default or load")
+    names = {key[:2] for key in BASIC}
+    names |= {(package, name) for package, name, _ in test_targets(meta) if change.takes((package, name, ""))}
+    return sorted(names), lambda key: key in BASIC or change.takes(key) and key not in load and key not in slow
 
 
 def missing_listed(meta):
@@ -239,7 +395,7 @@ def missing_listed(meta):
     is no error: its line selects nothing until the next `record`."""
     known = {(package, name) for package, name, _ in test_targets(meta)}
     known |= {(package["name"], "-") for package in meta["packages"]}
-    listed = set(recorded()) | FAST_KEPT | set(FEATURED)
+    listed = set(recorded()) | BASIC | set(FEATURED)
     return sorted({key[:2] for key in listed} - known)
 
 
@@ -275,19 +431,26 @@ def tests_filter(keys):
     return " | ".join(terms)
 
 
-def filter_for(lane, meta):
-    slow = tests_filter(nightly_tests(meta))
-    if lane == "nightly":
-        return tests_filter(due(nightly_tests(meta), turn()))
-    if lane == "fast":
-        return f"not ({ids(mount_targets(meta))} | {slow})"
-    raise SystemExit(f"unknown lane {lane!r}: use fast or nightly")
+def filter_for(tier, meta, paths=()):
+    mount = ids(mount_targets(meta))
+    slow = slow_tests(meta)
+    if tier == "load":
+        return f"({tests_filter(load_tests(meta))}) & not ({mount})"
+    if tier == "default":
+        later = sorted(set(slow) - set(due(slow, turn())))
+        return f"not ({mount}{' | ' + tests_filter(later) if later else ''})"
+    if tier != "quick":
+        raise SystemExit(f"unknown tier {tier!r}: quick, default or load")
+    change = Change(paths, meta)
+    parts = [f"package(={name})" for name in sorted(change.packages)] + [ident(key) for key in sorted(change.programs)]
+    parts = ["all()"] if change.everything else parts or ["none()"]
+    return f"(({' | '.join(parts)}) & not ({mount} | {tests_filter(slow)})) | {tests_filter(BASIC)}"
 
 
 def record(junit):
     """The lines of tools/test_seconds.tsv for a nextest JUnit report. The
-    JavaScript API is in no lane (owner), and a program's own unit tests
-    (`<package>::bin/<name>`) stay in the fast one."""
+    JavaScript API is in no tier (owner), and a program's own unit tests
+    (`<package>::bin/<name>`) stay out of it."""
     lines = []
     for suite in ElementTree.parse(junit).getroot().iter("testsuite"):
         package, _, binary = suite.get("name").partition("::")
@@ -295,7 +458,7 @@ def record(junit):
             continue
         for case in suite.iter("testcase"):
             took = float(case.get("time"))
-            if took >= FAST_SECONDS:
+            if took >= SLOW_SECONDS:
                 lines.append(f"{package}\t{binary or '-'}\t{case.get('name')}\t{took:.1f}")
     return sorted(lines)
 
@@ -361,7 +524,7 @@ def main(argv):
     if gone and argv[0] != "record":  # which writes the list anew
         raise SystemExit(f"tests are listed of targets that no longer exist: {gone}")
     if argv[0] == "filter" and len(argv) == 2:
-        print(filter_for(argv[1], meta))
+        print(filter_for(argv[1], meta, sys.stdin.read().splitlines() if argv[1] == "quick" else ()))
     elif argv[0] == "record" and len(argv) == 2:
         SECONDS.write_text("\n".join(record(argv[1])) + "\n")
     elif argv[0] == "mount-targets":

@@ -223,6 +223,7 @@ fn a_caller_waits_for_an_ordinary_slot_and_is_then_served_whole() {
 }
 
 #[test]
+#[ignore = "load: tools/run_tests.py load"]
 fn many_callers_at_once_are_all_served() {
     let daemon = Daemon::start("full-pool-many");
     let start = std::sync::Arc::new(std::sync::Barrier::new(12));
