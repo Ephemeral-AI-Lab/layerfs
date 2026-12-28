@@ -51,6 +51,7 @@
 //! (`layerfs-fuse` `request/inline.rs`).
 #![cfg(target_os = "linux")]
 use crate::mounted;
+use crate::reclaim::Reclaim;
 use crate::rig;
 use layerfs_daemon::{workspace::Failure, OwnerClient};
 use layerfs_overlay::{CleanupState, KernelMount, KernelMountState};
@@ -61,10 +62,8 @@ use mounted::{mount_entry, Harness};
 use rig::{root, stamp_tree, Rig};
 use std::{
     fmt::Debug,
-    fs::{self, OpenOptions},
-    io::Write,
+    fs,
     os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
     process::Command as Process,
     thread,
     time::{Duration, Instant},
@@ -133,52 +132,6 @@ impl Checks {
             self.0.len(),
             self.0
         );
-    }
-}
-/// Held by each test that asks for reclaim, in this process or in a child: the
-/// request reaches every mount of the cgroup, so another test's would send this
-/// one's FORGET before its baseline is read.
-static RECLAIMING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-/// Reclaim of the test container's own memory cgroup, and nothing wider.
-struct Reclaim(PathBuf);
-impl Reclaim {
-    /// Declared precondition, not a product effect: this container's cgroup
-    /// interface must be writable so reclaim can be requested for it. The
-    /// file is the `memory.reclaim` of the cgroup this process is a member
-    /// of, read from its own membership record.
-    fn own() -> Self {
-        let membership = fs::read_to_string("/proc/self/cgroup").unwrap();
-        let relative = membership
-            .lines()
-            .find_map(|line| line.strip_prefix("0::"))
-            .unwrap_or_else(|| panic!("precondition: a cgroup v2 membership: {membership}"));
-        let file = Path::new("/sys/fs/cgroup")
-            .join(relative.trim_start_matches('/'))
-            .join("memory.reclaim");
-        let remount = Process::new("mount")
-            .args(["-o", "remount,rw", "/sys/fs/cgroup"])
-            .output()
-            .unwrap();
-        assert!(
-            remount.status.success() && file.exists(),
-            "precondition: container-scoped {} is required: {remount:?}",
-            file.display()
-        );
-        println!(
-            "FP-31 reclaim scope: membership={:?} file={}",
-            membership.trim(),
-            file.display()
-        );
-        Self(file)
-    }
-    /// One reclaim request to the kernel, for more than the cgroup can give
-    /// back so that its dentry and inode lists are walked to the end. The
-    /// kernel's own answer to the request is not a product result.
-    fn request(&self) {
-        let _ = OpenOptions::new()
-            .write(true)
-            .open(&self.0)
-            .and_then(|mut file| file.write_all(b"1G"));
     }
 }
 
@@ -331,7 +284,6 @@ fn listed_stopped(harness: &Harness, token: WorkspaceToken) -> Option<bool> {
 /// The control-Service scope: custody of the refused unit by counts, and
 /// the later Unmount.
 fn refused_at_the_service(reduced: Reduced) {
-    let _alone = RECLAIMING.lock().unwrap_or_else(|held| held.into_inner());
     let name = format!("FP-31 {reduced:?}");
     let reclaim = Reclaim::own();
     let rig = Rig::built(
@@ -615,7 +567,6 @@ fn fp31_a_kernel_forget_of_a_row_the_owner_port_removed_is_retained_and_unmount_
     if std::env::var_os(CHILD).is_some() {
         return refused_at_the_service(Reduced::Absent);
     }
-    let _alone = RECLAIMING.lock().unwrap_or_else(|held| held.into_inner());
     let test = "forget_underflow::fp31_a_kernel_forget_of_a_row_the_owner_port_removed_is_retained_and_unmount_stops_at_requests";
     let child = Process::new(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
