@@ -65,24 +65,6 @@ impl OrphanMap {
         let row = self.deferred.rows.get(&key);
         row.map_or(Left::Unknown, |row| row.left)
     }
-    pub fn mark_queued(&mut self, key: i64) {
-        if let Some(row) = self
-            .deferred
-            .rows
-            .get(&key)
-            .filter(|row| row.left != Left::Unknown)
-        {
-            // Share the existing inode with undo. Each payload can lose
-            // fast-release eligibility once before it is removed.
-            self.deferred.put(
-                key,
-                DeferredOrphan {
-                    inode: row.inode.clone(),
-                    left: Left::Unknown,
-                },
-            );
-        }
-    }
     pub fn materialized(&mut self, key: i64) {
         self.deferred.remove(key);
     }
@@ -137,7 +119,6 @@ pub(crate) struct OpenState {
     /// The last file finished with no descriptor: serial, content sequence
     /// and followed state, so its next chunked append resumes. One slot.
     pub resumable: JournalMap<(), (i64, i64, crate::generation::captured::digest::Digesting)>,
-    pub waits: JournalMap<(i64, i64), ()>,
     /// One attached/revoked mount, restored by whole-job rollback.
     pub mount: Option<(KernelMount, bool)>,
     /// Directory handles by owner; requests are (kernel mount owner, request).
@@ -164,7 +145,6 @@ impl OpenState {
         self.forgotten.commit();
         self.digests.commit();
         self.resumable.commit();
-        self.waits.commit();
         self.directories.commit();
         self.operations.commit();
         self.captured.commit();
@@ -185,7 +165,6 @@ impl OpenState {
         self.forgotten.rollback();
         self.digests.rollback();
         self.resumable.rollback();
-        self.waits.rollback();
         self.directories.rollback();
         self.operations.rollback();
         self.captured.rollback();

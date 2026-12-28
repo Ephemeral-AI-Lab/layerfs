@@ -1,8 +1,7 @@
 //! Bounded live garbage and generation-selective retirement, metadata first.
 use crate::{
     db::unsigned,
-    layers::Layer,
-    reclaim::{Item, Page, CELLS, OPERATION_RECORD, PAGE, STALE, STALE_PIECES, STEPS},
+    reclaim::{Item, Page, CELLS, PAGE},
     Overlay, OverlayResult, StatementKind,
 };
 
@@ -32,18 +31,6 @@ const PREDECESSORS_DROP: &str =
     AND i.generation<>?1)";
 const INODES_DROP: &str = "DELETE FROM fs_inode INDEXED BY fs_inode_capture
     WHERE generation=?1 AND inode>=?2 AND inode<=?3";
-
-/// A layer's cells after ?3 and before ?5 with their stamps, the last first:
-/// one page if that has an older stamp than ?4, the layer's own, and else as
-/// many rows as a step may look at.
-const STALE_PAGE: &str = "SELECT cell_offset,epoch,length(data)+ifnull(length(validity),0)
-    FROM fs_data WHERE inode=?1 AND generation=?2 AND cell_offset>?3 AND cell_offset<?5
-    ORDER BY cell_offset DESC
-    LIMIT ifnull((SELECT CASE WHEN epoch<?4 THEN min(14,65536/length(data)+1) ELSE 64 END
-    FROM fs_data WHERE inode=?1 AND generation=?2 AND cell_offset>?3 AND cell_offset<?5
-    ORDER BY cell_offset DESC LIMIT 1),0)";
-const STALE_DROP: &str = "DELETE FROM fs_data
-    WHERE inode=?1 AND generation=?2 AND cell_offset>=?3 AND cell_offset<=?4";
 
 /// A row of a retired generation: its serial, then its offset or depth.
 type Key = (i64, i64);
@@ -269,130 +256,6 @@ impl Overlay {
             },
             ..Taken::default()
         })
-    }
-    pub(crate) fn clean_live_item(&self, item: &Item) -> OverlayResult<(u64, u64, bool)> {
-        if item.kind == OPERATION_RECORD {
-            return self.clean_operation_record(item);
-        }
-        let layer = self
-            .layers(item.resource, item.target, item.target - 1)?
-            .pop();
-        if item.kind == STALE {
-            return self.clean_stale(item, layer);
-        }
-        debug_assert_eq!(item.kind, STEPS);
-        let floor = layer.map_or(0, |layer| layer.height).max(item.cursor);
-        let count = self.drop_layer_steps((item.resource, item.target), floor, PAGE.rows)?;
-        let done = count < PAGE.rows as u64;
-        if done {
-            self.finish_item(item)?
-        }
-        Ok((count, 0, done))
-    }
-    /// One page of the cells beyond a shrink.
-    fn clean_stale(&self, item: &Item, layer: Option<Layer>) -> OverlayResult<(u64, u64, bool)> {
-        // No row of a layer that is gone lives.
-        let now = layer.map_or(i64::MAX, |layer| layer.epoch);
-        let (serial, gen, below) = (item.resource, item.target, item.below());
-        let within: [&dyn rusqlite::ToSql; 5] = [&serial, &gen, &item.cursor, &now, &below];
-        let rows = self.query(StatementKind::Reclaim, STALE_PAGE, &within, 40, |r| {
-            Ok((r.get(0)?, r.get(1)?, unsigned(r, 2)?))
-        })?;
-        let asked = match rows.first() {
-            Some((_, stamp, size)) if *stamp < now => Page::asked(*size),
-            _ => PAGE.rows,
-        };
-        self.drop_hidden(item, layer, (&rows, asked), STALE_DROP)
-    }
-    /// Goes through rows of a layer beyond a shrink, from the last one down:
-    /// `(offset, stamp, stored bytes)`, as many as were `asked` for or all
-    /// there are. Those it hid are deleted, neighbours with one run of `drop`,
-    /// and take the page's bytes. The others were written since: they are only
-    /// looked at, and the next step goes on below them (`Item::below`). A file
-    /// written again from its start takes over the rows it lost; so it meets
-    /// the cleanup once instead of running beside it.
-    pub(crate) fn drop_hidden(
-        &self,
-        item: &Item,
-        layer: Option<Layer>,
-        (rows, asked): (&[(i64, i64, u64)], usize),
-        drop: &str,
-    ) -> OverlayResult<(u64, u64, bool)> {
-        let (serial, gen) = (item.resource, item.target);
-        let drop_run = |run: Option<(i64, i64)>| match run {
-            Some((from, to)) => {
-                let kind = StatementKind::Reclaim;
-                self.execute(kind, drop, &[&serial, &gen, &from, &to], 32)
-            }
-            None => Ok(0),
-        };
-        let (mut page, mut below, mut bytes, mut run) = (PAGE, item.below(), 0, None);
-        let (mut seen, mut newest) = (0, None);
-        for (offset, stamp, size) in rows {
-            let hidden = match layer {
-                None => true,
-                Some(ref layer) if *stamp == layer.epoch || layer.height == 0 => false,
-                Some(ref layer) => {
-                    // The newest live step decides every row beyond its
-                    // boundary: it is read once.
-                    let (boundary, epoch) = match newest {
-                        Some(step) => step,
-                        None => *newest.insert(self.step(serial, gen, layer.height)?),
-                    };
-                    match *offset >= boundary {
-                        true => *stamp < epoch,
-                        false => self.stale(serial, layer, *offset, *stamp)?,
-                    }
-                }
-            };
-            if hidden {
-                if *size != 0 {
-                    let (fit, held) = page.fit([*size].into_iter());
-                    if fit == 0 {
-                        break;
-                    }
-                    page.bytes -= held;
-                }
-                run = Some((*offset, run.map_or(*offset, |(_, to)| to)));
-                bytes += size;
-            } else {
-                drop_run(run.take())?;
-                below = *offset;
-            }
-            seen += 1;
-        }
-        drop_run(run)?;
-        let done = seen == rows.len() && seen < asked;
-        if done {
-            self.finish_item(item)?;
-        } else if below != item.below() {
-            self.advance_item(item, item.phase, item.cursor, below, &[])?;
-        }
-        Ok((seen as u64, bytes, done))
-    }
-    /// Queues the cleanup of what one shrink hid: cells, for a layer that
-    /// holds pieces its pieces beyond the boundary, and the steps above depth
-    /// `steps` if the shrink superseded more than the one it replaced.
-    pub(crate) fn schedule_shrink(
-        &self,
-        serial: i64,
-        (gen, referenced): (i64, bool),
-        boundary: i64,
-        steps: Option<i64>,
-    ) -> OverlayResult<()> {
-        let pieces = referenced.then_some((STALE_PIECES, boundary - 1));
-        let steps = steps.map(|depth| (STEPS, depth));
-        for (kind, cursor) in [(STALE, boundary - 1)]
-            .into_iter()
-            .chain(steps)
-            .chain(pieces)
-        {
-            self.execute(StatementKind::Reclaim,"INSERT INTO cleanup_task(kind,resource,target,cursor) VALUES(?1,?2,?3,?4)
-                ON CONFLICT(kind,resource,target) DO UPDATE SET cursor=min(cursor,excluded.cursor),aux=-1,ready=1",
-                &[&kind,&serial,&gen,&cursor],40)?;
-        }
-        self.maintenance_ready.set(true);
-        Ok(())
     }
 }
 

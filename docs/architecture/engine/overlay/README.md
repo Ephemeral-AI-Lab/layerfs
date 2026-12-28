@@ -85,7 +85,7 @@ Workspaces share no connection, file, pager or lock.
 | `commit_record` | Indexed operation records, value at most 65 536 bytes | same |
 
 All tables are `STRICT`; the file carries `application_id` 1279676210 and
-`user_version` 40, read back at open. No Workspace row exists: the bound
+`user_version` 41, read back at open. No Workspace row exists: the bound
 Workspace's `WorkspaceState` lives in memory.
 
 | Profile setting | Value | Source |

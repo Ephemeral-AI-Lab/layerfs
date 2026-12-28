@@ -158,10 +158,6 @@ pub(crate) const PIECES_DROP: &str = "DELETE FROM fs_data_ref
     WHERE generation=?1 AND inode=?2 AND file_offset<=ifnull((SELECT file_offset
     FROM fs_data_ref WHERE generation=?1 AND inode=?2
     ORDER BY file_offset LIMIT 1 OFFSET ?3),9223372036854775807)";
-/// One page of the pieces of one layer after byte ?3, with their stamps.
-pub(crate) const PIECE_PAGE: &str = "SELECT file_offset,epoch FROM fs_data_ref
-    WHERE generation=?1 AND inode=?2 AND file_offset>?3 AND file_offset<?4
-    ORDER BY file_offset DESC LIMIT 64";
 pub(crate) const LAYER_REFERENCED: &str =
     "UPDATE fs_inode SET referenced=1 WHERE inode=?1 AND generation=?2";
 pub(crate) const STEP_GET: &str =

@@ -1,7 +1,7 @@
 //! Indexed kernel connection and kernel lookup ownership.
 use crate::{
     db::integer, open::KernelReference, KernelMount, KernelMountState, Overlay, OverlayError,
-    OverlayResult, ReferenceKind, WorkspaceState,
+    OverlayResult, WorkspaceState,
 };
 
 impl Overlay {
@@ -178,7 +178,7 @@ impl Overlay {
         if self.open.borrow().custody.rows.contains_key(&serial) {
             return Ok(());
         }
-        self.unreferenced(serial, ReferenceKind::Lookup)
+        self.unreferenced(serial, true)
     }
     /// Exact no-reply kernel decrement. Failure retains the original caller's
     /// record; it never compensates an unavailable send/delivery outcome.

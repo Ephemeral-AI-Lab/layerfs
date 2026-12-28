@@ -12,6 +12,7 @@ pub struct OpenStateCounts {
     pub lookup_owners: u64,
     pub file_custody: u64,
     pub orphan_files: u64,
+    /// Always 0: kept so that observations keep their fields and order.
     pub generation_waits: u64,
     pub mounts: u64,
     pub directory_handles: u64,
@@ -54,7 +55,7 @@ impl OpenState {
             lookup_owners: 0,
             file_custody: self.referenced_files(),
             orphan_files: self.orphans.owners.rows.len() as u64,
-            generation_waits: self.waits.rows.len() as u64,
+            generation_waits: 0,
             mounts: self.mount.is_some() as u64,
             directory_handles: self.directories.len() as u64,
             cookie_pages: self.cookies.values().map(|s| s.offsets.len() as u64).sum(),

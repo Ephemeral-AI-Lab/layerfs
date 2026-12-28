@@ -22,12 +22,14 @@ fn idle(db: &Overlay) -> bool {
     }
     false
 }
-/// The generation waits and ready items now.
+/// Parked and ready maintenance items now.
 fn waiting(db: &Overlay) -> (u64, u64) {
-    let resources = db.resources().unwrap();
+    let counts = db.resources().unwrap().counts;
     (
-        resources.open.generation_waits,
-        resources.counts.ready_targets,
+        counts
+            .maintenance_targets
+            .saturating_sub(counts.ready_targets),
+        counts.ready_targets,
     )
 }
 /// A file written in the generation a capture seals, and that capture. A
@@ -62,28 +64,34 @@ fn unlink(db: &Overlay, file: &File, open: bool) -> Option<OpenFile> {
     held
 }
 
-/// Settles the capture while its reader is held, then releases the reader and
-/// the descriptor. Everything is observed first and asserted last, so the
-/// custody is released also when the old code fails an assertion.
-fn settle_while_held(label: &str, settle: impl FnOnce(&Overlay, Capture), seed: u8) {
+/// Closes the descriptor while the capture and its reader hold the sealed
+/// generation, settles the capture, then releases the reader. Everything is
+/// observed first and asserted last, so the custody is released also when
+/// the old code fails an assertion.
+fn settle_while_held(
+    label: &str,
+    settle: impl FnOnce(&Overlay, Capture),
+    seed: u8,
+    settled_parked: u64,
+) {
     let temp = Temp::new();
     let db = temp.db();
     db.open_workspace([seed; 32]).unwrap();
     let (file, capture, reader) = sealed(&db, true);
     let (reader, open) = (reader.unwrap(), unlink(&db, &file, true).unwrap());
-    assert!(idle(&db), "the orphan parks behind the captured generation");
+    kernel_close_open_file(&db, open).unwrap();
+    assert!(idle(&db), "close parks the sealed layer cleanup");
     assert_eq!(waiting(&db), (1, 0));
 
     settle(&db, capture);
     let ends = idle(&db);
     let held = waiting(&db);
+    let kept = db.resources().unwrap().counts.payload_cells;
     let bytes = db.read_captured(reader, 7, 0, 32).unwrap().unwrap().data;
 
     db.release_captured_reader(reader).unwrap();
     let released = idle(&db);
     let after_release = waiting(&db);
-    kernel_close_open_file(&db, open).unwrap();
-    let closed = idle(&db);
     let end = db.resources().unwrap();
 
     assert!(
@@ -92,8 +100,12 @@ fn settle_while_held(label: &str, settle: impl FnOnce(&Overlay, Capture), seed: 
     );
     assert_eq!(
         held,
-        (1, 0),
-        "{label}: the orphan stays parked, nothing is ready"
+        (settled_parked, 0),
+        "{label}: the sealed layer cleanup stays parked"
+    );
+    assert_eq!(
+        kept, 1,
+        "{label}: the sealed payload stays while the reader holds it"
     );
     assert_eq!(
         bytes, b"sealed bytes",
@@ -106,9 +118,8 @@ fn settle_while_held(label: &str, settle: impl FnOnce(&Overlay, Capture), seed: 
     assert_eq!(
         after_release,
         (0, 0),
-        "{label}: the release woke the orphan and it migrated"
+        "{label}: the release woke the parked cleanup"
     );
-    assert!(closed, "{label}: the last close ends in an idle engine");
     assert_eq!(
         (
             end.open.orphan_files,
@@ -126,6 +137,7 @@ fn install_does_not_wake_an_orphan_while_a_captured_reader_holds_its_generation(
         "install",
         |db, capture| db.install(capture, [153; 32]).unwrap(),
         161,
+        2,
     );
 }
 
@@ -135,6 +147,7 @@ fn a_failed_capture_does_not_wake_an_orphan_while_a_captured_reader_holds_its_ge
         "failed capture",
         |db, capture| db.resolve_failed_capture(capture).unwrap(),
         162,
+        2,
     );
 }
 
@@ -145,24 +158,34 @@ fn a_released_reader_does_not_wake_an_orphan_while_the_capture_still_awaits_its_
     db.open_workspace([163; 32]).unwrap();
     let (file, capture, reader) = sealed(&db, true);
     let open = unlink(&db, &file, true).unwrap();
+    kernel_close_open_file(&db, open).unwrap();
     assert!(idle(&db));
 
     db.release_captured_reader(reader.unwrap()).unwrap();
     let ends = idle(&db);
     let before = waiting(&db);
+    let cells = db.resources().unwrap().counts.payload_cells;
     db.install(capture, [164; 32]).unwrap();
     let installed = idle(&db);
     let after = waiting(&db);
-    kernel_close_open_file(&db, open).unwrap();
-    let closed = idle(&db);
+    let end = db.resources().unwrap();
 
     assert!(ends, "a release before the install: the drain does not end");
-    assert_eq!(before, (1, 0), "the orphan stays parked until the install");
-    assert!(installed && closed);
+    assert_eq!(before, (1, 0), "the cleanup stays parked until the install");
+    assert_eq!(cells, 1, "the sealed payload waits for the install");
+    assert!(installed);
     assert_eq!(
         after,
         (0, 0),
         "the install woke it, nothing else held the generation"
+    );
+    assert_eq!(
+        (
+            end.open.orphan_files,
+            end.counts.payload_cells,
+            end.counts.maintenance_targets
+        ),
+        (0, 0, 0)
     );
 }
 
@@ -173,20 +196,30 @@ fn install_wakes_an_orphan_that_only_the_capture_held_back() {
     db.open_workspace([165; 32]).unwrap();
     let (file, capture, _) = sealed(&db, false);
     let open = unlink(&db, &file, true).unwrap();
+    kernel_close_open_file(&db, open).unwrap();
     let parked = idle(&db) && waiting(&db) == (1, 0);
+    let cells = db.resources().unwrap().counts.payload_cells;
 
     db.install(capture, [166; 32]).unwrap();
     let installed = idle(&db);
     let after = waiting(&db);
-    kernel_close_open_file(&db, open).unwrap();
-    let closed = idle(&db);
+    let end = db.resources().unwrap();
 
-    assert!(parked, "the orphan parks behind the capture");
-    assert!(installed && closed);
+    assert!(parked, "the close parks behind the capture");
+    assert_eq!(cells, 1);
+    assert!(installed);
     assert_eq!(
         after,
         (0, 0),
         "no reader holds the generation: the install woke it"
+    );
+    assert_eq!(
+        (
+            end.open.orphan_files,
+            end.counts.payload_cells,
+            end.counts.maintenance_targets
+        ),
+        (0, 0, 0)
     );
 }
 
@@ -197,16 +230,21 @@ fn a_file_nothing_holds_waits_for_no_generation() {
     db.open_workspace([167; 32]).unwrap();
     let (file, capture, reader) = sealed(&db, true);
     assert!(unlink(&db, &file, false).is_none());
+    let open_orphans = db.resources().unwrap().open.orphan_files;
 
     db.install(capture, [168; 32]).unwrap();
     let installed = idle(&db);
-    let held = waiting(&db);
+    let held = db.resources().unwrap().counts.payload_cells;
     db.release_captured_reader(reader.unwrap()).unwrap();
     let released = idle(&db);
     let end = db.resources().unwrap();
 
     assert!(installed && released);
-    assert_eq!(held, (0, 0), "no descriptor, so no orphan waits");
+    assert_eq!(open_orphans, 0, "an unheld unlink creates no orphan");
+    assert_eq!(
+        held, 1,
+        "the sealed payload stays while its reader holds it"
+    );
     assert_eq!(
         (end.counts.payload_cells, end.counts.maintenance_targets),
         (0, 0),
