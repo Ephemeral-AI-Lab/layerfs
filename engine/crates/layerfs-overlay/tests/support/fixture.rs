@@ -54,6 +54,39 @@ pub fn forget_rows(db: &Overlay) {
     // The source is gone, so the job fails before it writes.
     db.apply(source, &changes).unwrap_err();
 }
+/// Ensures a kernel mount exists on `db` and returns it.
+pub fn ensure_mount(db: &Overlay) -> KernelMount {
+    db.retained_kernel_mount()
+        .unwrap()
+        .unwrap_or_else(|| db.create_kernel_mount_named(1, false).unwrap())
+}
+/// Opens a regular file through the active kernel visit path and drops its
+/// temporary lookup so only the descriptor reference remains.
+pub fn kernel_open_file(db: &Overlay, request: u64, inode: &Inode, writable: bool) -> OpenFile {
+    let mount = ensure_mount(db);
+    let lookup = db.observe_kernel_visit(mount, 1, None, Some(b"f"), |_, _| {
+        Ok(KernelDecision::Finished {
+            inode: Some(inode.clone()),
+            value: (),
+        })
+    });
+    assert!(lookup.result.is_ok(), "{:?}", lookup.result);
+    let opened = db.open_kernel_visit(mount, request, inode.serial, writable, |_, _| {
+        Ok(KernelDecision::Finished {
+            inode: Some(inode.clone()),
+            value: (),
+        })
+    });
+    assert!(opened.result.is_ok(), "{:?}", opened.result);
+    let file = opened.open_candidate.unwrap();
+    db.kernel_forget(mount, inode.serial, 1).unwrap();
+    file
+}
+/// Closes an open descriptor through the overlay's active kernel mount.
+pub fn kernel_close_open_file(db: &Overlay, file: OpenFile) -> OverlayResult<()> {
+    let mount = db.retained_kernel_mount()?.ok_or(OverlayError::Stale)?;
+    db.kernel_close_file(mount, file.serial(), file.owner_id())
+}
 /// One regular file driven through the public compound job, with its expected
 /// complete view and the immutable base content beneath it.
 pub struct File<'a> {

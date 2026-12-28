@@ -55,7 +55,7 @@ fn fits<T>(result: OverlayResult<T>) -> Option<T> {
 impl<'a> Mixed<'a> {
     fn new(db: &'a Overlay, seed: u64, full: bool) -> Self {
         db.open_workspace([(seed % 255) as u8 + 1; 32]).unwrap();
-        let mount = db.create_kernel_mount(1).unwrap();
+        let mount = db.create_kernel_mount_named(1, false).unwrap();
         let source = db.acquire_base_source(1).unwrap();
         let mut mixed = Self {
             db,
@@ -189,28 +189,28 @@ impl<'a> Mixed<'a> {
     /// The file reads like its copy: by its inode, or through its descriptor
     /// once it has no name.
     fn check(&mut self, at: usize) {
-        let request = self.id();
         let subject = &self.subjects[at];
         let file = &subject.file;
         let Some(open) = subject.open.filter(|_| subject.unlinked) else {
             return file.check();
         };
-        let read = self
-            .db
-            .acquire_file_read(self.source, open, request)
-            .unwrap();
         let mut got = Vec::new();
         while got.len() < file.expect.len() {
-            let plan = self
+            let (_, plan) = self
                 .db
-                .read_file(read, got.len() as u64, READ_WINDOW as u32)
-                .unwrap()
+                .read_kernel_visit(
+                    self.mount,
+                    open.serial(),
+                    Some(open.owner_id()),
+                    got.len() as u64,
+                    READ_WINDOW as u32,
+                )
                 .unwrap();
+            let plan = plan.unwrap();
             assert_eq!(plan.size, file.expect.len() as u64);
             got.extend(file.compose(&plan, &file.base));
         }
         assert!(got == file.expect, "open file {} differs", file.serial);
-        self.db.release_file_read(read).unwrap();
     }
     fn change(&mut self, at: usize) {
         let size = self.subjects[at].file.expect.len() as u64;
@@ -374,11 +374,24 @@ impl<'a> Mixed<'a> {
         match (subject.open, subject.unlinked) {
             (None, _) if self.random.next(4) != 0 => {
                 let inode = subject.file.inode(size);
-                subject.open = fits(self.db.open_file(self.source, request, &inode, true));
+                let obs =
+                    self.db
+                        .open_kernel_visit(self.mount, request, inode.serial, true, |_, _| {
+                            Ok(KernelDecision::Finished {
+                                inode: Some(inode.clone()),
+                                value: (),
+                            })
+                        });
+                subject.open = fits(obs.result).and(obs.open_candidate);
             }
             (Some(open), false) if self.random.next(2) == 0 => {
                 println!("file {} closed", subject.file.serial);
-                if fits(self.db.close_file(open)).is_some() {
+                if fits(
+                    self.db
+                        .kernel_close_file(self.mount, open.serial(), open.owner_id()),
+                )
+                .is_some()
+                {
                     subject.open = None;
                 }
             }
@@ -414,7 +427,11 @@ impl<'a> Mixed<'a> {
         let serial = subject.file.serial;
         println!("file {serial} dropped");
         if let Some(open) = subject.open {
-            self.insist(|mixed| mixed.db.close_file(open));
+            self.insist(|mixed| {
+                mixed
+                    .db
+                    .kernel_close_file(mixed.mount, open.serial(), open.owner_id())
+            });
         }
         self.insist(|mixed| mixed.db.kernel_forget(mixed.mount, serial, 1));
     }
@@ -484,7 +501,9 @@ impl<'a> Mixed<'a> {
         for subject in &mut self.subjects {
             subject.file.check();
             if let Some(open) = subject.open.take() {
-                self.db.close_file(open).unwrap();
+                self.db
+                    .kernel_close_file(self.mount, open.serial(), open.owner_id())
+                    .unwrap();
             }
         }
         self.seal();
