@@ -199,7 +199,13 @@ worker's root:
   Sandbox takes turns on `serve.lock`, a different file. On the host
   machine the side that runs a daemon writes what reopens it to
   `daemon/<store>/record.json` and its keys to `daemon/<store>/control.json`.
-  `runtime_id`, `environment` and the daemon records are never
+  A Sandbox on `lima` whose daemons the caller reaches directly (#535 G4)
+  has each daemon's keys in the home's `daemon/<store>/control.json` too,
+  and its `daemons` entries carry a `forward` (`{ address, machine, pid?,
+  pid_start?, pid_boot? }`): the host loopback address the caller dials
+  and the `ssh -L` that carries it, named by id, start time and boot. Its
+  Workspace records are then in the home's `workspace/`, not the
+  machine's. `runtime_id`, `environment` and the daemon records are never
   shown. The Sandbox's `id` is its name. A Sandbox recorded by an earlier
   build (layout 3: one project, one daemon) is never migrated: a call that
   would run it is refused `Unsupported`, fix `layerfs sandbox remove
@@ -324,6 +330,7 @@ worker's root:
 | Sandbox on | Its record | Each daemon's record and keys (`daemon/<store>/`) | Workspace and command records | Run folder |
 | --- | --- | --- | --- | --- |
 | the host machine (`macos-host` or `linux-host`; the host environment too) | the home, with `environment` and `daemons` | the home | the home | the home's `machine/<host>/run/` |
+| `lima`, daemons reached directly (their ports forwarded to the host) | the home, with `daemons[].forward`; the machine, with `environment` | both | the home | the machine |
 | any other machine | the home (without `environment`), and the machine | the machine | the machine | the machine |
 
 Machine, project and bucket records are only in the home.

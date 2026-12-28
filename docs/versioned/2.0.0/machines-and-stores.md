@@ -382,6 +382,26 @@ its owner exits. Direct PostgreSQL calls other than a host mount continue while 
 - Every other machine is reached through its worker, `docker`
   on Linux included (its sqlite Stores live in a Docker volume). Checked in
   the terminal pass on a Linux VM.
+- Workspace calls skip the worker where the caller reaches the Sandbox's
+  daemons (#535 G4). On `lima`, the mount that starts a Store's daemon
+  (through the worker) answers that daemon's port and keys, and the caller
+  forwards the port to its own loopback (`ssh -L`). The keys go to the
+  home's `sandbox/<name>/daemon/<store>/control.json` (0600), the forward
+  to that daemon's entry of the record (records layout 4). `workspace.mount`, `commit`, `unmount`, `status` and
+  `sandbox.get`'s Workspace list then go from the caller straight to the
+  daemon; the Workspace records are in the home's `sandbox/<name>/`. A
+  Branch lookup (mount) or head read (status) on a sqlite Store still goes
+  to the worker as a Store call. `workspace.exec` still goes through the
+  worker: the command runs through the Sandbox's runtime in the machine,
+  and the caller sends the directory its record names. `sandbox.create`
+  and `sandbox.remove` go through the worker; a remove ends the forward.
+  `docker` (its worker container's ports are published only when it
+  starts) and `apple-container` forward nothing:
+  every call goes through the worker. A forward that failed at create
+  leaves the Sandbox on the worker route (`forward_failed` in the answer).
+  On a stopped machine these calls are `Unavailable`, naming `machine
+  start`; a forward that has ended is `Unavailable` too, naming `machine
+  start` and `sandbox remove`.
 
 ## Stores
 
