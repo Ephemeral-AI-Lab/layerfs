@@ -22,8 +22,10 @@ mod identity;
 mod inherit;
 #[cfg(target_os = "linux")]
 mod linux;
+mod namespace;
 mod retained;
 mod trim;
+mod wait;
 #[cfg(target_os = "macos")]
 pub use super::mount_table::mount_table;
 #[cfg(target_os = "macos")]
@@ -35,5 +37,7 @@ pub use identity::{pid, LocalProcess, Stat};
 pub use inherit::close_inherited;
 #[cfg(target_os = "linux")]
 pub use linux::{boot, boots_comparable, processes, stat};
+pub use namespace::pid_namespace;
 pub use retained::Retained;
 pub use trim::{trim, TRIMS};
+pub use wait::{wait, wait_while};

@@ -15,7 +15,8 @@ use crate::{
     store::{Store, StorePorts},
 };
 use layerfs_content::{
-    compare::{tree::join, Memo},
+    compare::Memo,
+    filesystem::tree::entries::join,
     filesystem::{
         name::path::PathName,
         tree::{

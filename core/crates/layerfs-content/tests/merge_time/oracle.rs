@@ -7,12 +7,11 @@ use std::collections::{HashMap, HashSet};
 
 use layerfs_content::compare::bytes::same_content;
 use layerfs_content::compare::changes::ChangeWalk;
-use layerfs_content::compare::{
-    binding_changes, inode_differences, same_value, DifferenceWork, EntryFacts, TreeTable,
-};
+use layerfs_content::compare::{binding_changes, inode_differences, same_value, DifferenceWork};
 use layerfs_content::filesystem::tree::attribute::{
     read_portable, AttributeReadWork, PortableMetadata,
 };
+use layerfs_content::filesystem::tree::entries::{EntryFacts, TreeTable};
 use layerfs_content::filesystem::FilesystemRootId;
 use layerfs_content::inode_leaf::{InodeKind, InodeMetadata, InodeValue};
 use layerfs_content::merge::Rules;

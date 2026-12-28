@@ -6,10 +6,9 @@
 use crate::support;
 
 use layerfs_content::{
-    compare::{memo::Memo, EntryFacts},
-    filesystem::tree::directory::decode_directory_page,
-    object::inode_leaf::InodeKind,
-    AuthenticatedObjects, ContentResult, ObjectId,
+    compare::memo::Memo, filesystem::tree::directory::decode_directory_page,
+    filesystem::tree::entries::EntryFacts, object::inode_leaf::InodeKind, AuthenticatedObjects,
+    ContentResult, ObjectId,
 };
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_store_service::{

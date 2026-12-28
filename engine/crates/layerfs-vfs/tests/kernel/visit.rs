@@ -1234,3 +1234,61 @@ fn a_refused_lookup_answers_the_directory_its_job_read() {
     }
     panic!("the missing lookup was not decided in four visits");
 }
+
+/// A kernel chmod of an unlinked file names the inode, without the open handle.
+#[test]
+fn seeded_open_unlinked_attributes() {
+    let b = Bench::new("kernel-unlinked-attributes");
+    let mount = b.overlay.create_kernel_mount_named(1, false).unwrap();
+    reference(&b, mount, "file");
+    let facts = VisitFacts::default();
+    let serial = b.workspace.next_serial(&b.allocator).unwrap();
+    let created = mutate(
+        &b,
+        resident(&b),
+        KernelVisitRequest {
+            open: Some(true),
+            ..named(mount, 31, create(1, "held"), Some(serial), T1, &facts)
+        },
+    );
+    let Ok(JobOutcome::Applied { publication, .. }) = created.result else {
+        panic!("create: {created:?}");
+    };
+    b.overlay.reply_attempted(publication).unwrap();
+    let file = created.file.unwrap();
+    b.applied(harness::unlink(1, "held"), T1);
+    let mut seed = 1509u32;
+    for request in 32..36 {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        let mode = 0o600 | (seed & 0o077);
+        let change = Operation::SetAttributes {
+            serial,
+            mode: Some(mode),
+            mtime: Some(T2),
+            size: None,
+        };
+        let reply = mutate(
+            &b,
+            resident(&b),
+            KernelVisitRequest {
+                serial,
+                ..named(mount, request, change, None, T2, &facts)
+            },
+        );
+        let Ok(JobOutcome::Applied {
+            publication,
+            inode: Some(inode),
+        }) = reply.result
+        else {
+            panic!("seed 1509 request {request}: {reply:?}");
+        };
+        b.overlay.reply_attempted(publication).unwrap();
+        assert_eq!(u32::from(inode.mode), mode);
+        assert_eq!(inode.mtime_seconds, T2.seconds);
+        assert!(b.lookup(1, "held").is_none());
+    }
+    b.overlay
+        .kernel_close_file(mount, serial, file.owner_id())
+        .unwrap();
+    b.overlay.revoke_kernel_mount(mount).unwrap();
+}

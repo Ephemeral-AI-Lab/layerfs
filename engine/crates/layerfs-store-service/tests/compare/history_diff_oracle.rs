@@ -15,10 +15,9 @@
 use crate::support;
 
 use layerfs_content::compare::tree::{same_inode, same_metadata};
-use layerfs_content::compare::{
-    inode_changes, list_directory, locate, name_from_hints, DifferenceWork, EntryFacts, TreeTable,
-};
+use layerfs_content::compare::{inode_changes, name_from_hints, DifferenceWork};
 use layerfs_content::filesystem::tree::attribute::read_portable;
+use layerfs_content::filesystem::tree::entries::{list_directory, locate, EntryFacts, TreeTable};
 use layerfs_content::filesystem::FilesystemRootId;
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_content::{AuthenticatedObjects, ObjectId};
@@ -154,7 +153,10 @@ fn entries(reader: &dyn AuthenticatedObjects, root: ObjectId) -> Vec<(String, En
     while let Some((path, listing)) = stack.pop() {
         let mut children = Vec::new();
         list_directory(reader, listing, |name, serial| {
-            children.push((layerfs_content::compare::tree::join(&path, name), serial));
+            children.push((
+                layerfs_content::filesystem::tree::entries::join(&path, name),
+                serial,
+            ));
             Ok(true)
         })
         .unwrap();

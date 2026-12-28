@@ -4,7 +4,8 @@
 //! Every read reaches the counting store: no decoded-page cache, so the
 //! counts are cold-equivalent.
 
-use layerfs_content::compare::{inode_differences, DifferenceWork, TreeTable};
+use layerfs_content::compare::{inode_differences, DifferenceWork};
+use layerfs_content::filesystem::tree::entries::TreeTable;
 use layerfs_content::filesystem::FilesystemRootId;
 use layerfs_content::merge::Rules;
 

@@ -10,7 +10,8 @@
 use super::{super::root, walk};
 use crate::lookup;
 use crate::store::{PortError, Store};
-use layerfs_content::compare::{memo::Memo, EntryFacts};
+use layerfs_content::compare::memo::Memo;
+use layerfs_content::filesystem::tree::entries::EntryFacts;
 use layerfs_content::filesystem::{
     name::path::PathName, tree::directory::read as directory, tree::pages::DirectoryRoot,
 };

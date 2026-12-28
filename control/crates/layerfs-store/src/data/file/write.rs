@@ -17,14 +17,7 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
 
 /// `text` as one shell word.
-pub(super) fn word(text: &str) -> String {
-    let plain = !text.is_empty()
-        && (text.bytes()).all(|c| c.is_ascii_alphanumeric() || b"/._-:@%+=,".contains(&c));
-    match plain {
-        true => text.to_owned(),
-        false => format!("'{}'", text.replace('\'', "'\\''")),
-    }
-}
+pub(super) use layerfs_home::reply::outcome::shell_word as word;
 
 /// Permission bits given as octal text, `0644`: four digits, `0000` to
 /// `7777`, as `file stat` answers them.

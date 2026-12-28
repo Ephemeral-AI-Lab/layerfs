@@ -4,6 +4,7 @@
 
 pub mod batch;
 pub mod codec;
+pub mod hex;
 pub mod inode_leaf;
 
 mod access;

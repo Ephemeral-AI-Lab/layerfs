@@ -17,11 +17,12 @@ use std::collections::HashMap;
 
 use super::settle::Place;
 use super::walk::{is_directory, listing, same, Ctx};
-use crate::compare::tree::{binding_changes, join, list_directory, EntryFacts};
+use crate::compare::tree::binding_changes;
 use crate::compare::DifferenceWork;
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::name::path::PathName;
 use crate::filesystem::tree::directory::read::lookup;
+use crate::filesystem::tree::entries::{join, list_directory, EntryFacts};
 use crate::filesystem::tree::pages::DirectoryRoot;
 use crate::merge::decide::entries::BASE;
 use crate::merge::plan::rows::ChangeWriter;

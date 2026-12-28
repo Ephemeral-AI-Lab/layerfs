@@ -366,12 +366,8 @@ impl Sandbox {
             }
         }
         let deadline = Instant::now() + wait;
-        loop {
-            if self.gone(process) || Instant::now() >= deadline {
-                return Ok(());
-            }
-            std::thread::sleep(PAUSE);
-        }
+        layerfs_os::process::wait_while(deadline, PAUSE, || !self.gone(process));
+        Ok(())
     }
     pub(super) fn invalid(&self, message: &'static str) -> Box<WireFailure> {
         self.failure(RuntimeError::Protocol(message))

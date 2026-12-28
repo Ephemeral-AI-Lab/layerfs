@@ -774,3 +774,42 @@ fn remembered_counts_are_bounded_and_an_evicted_one_is_derived_again() {
     b.overlay.kernel_forget(mount, 100, 1).unwrap();
     b.overlay.revoke_kernel_mount(mount).unwrap();
 }
+
+/// Shared page, different inode scopes. Mutate a linked file of one project
+/// through both names, and check the folder counts of both after each step.
+#[test]
+fn seeded_project_counts_and_link_edits() {
+    for seed in [31u8, 79] {
+        let a = Bench::over("seed-dirs", numbered_alike(seed, true), CACHE);
+        let b = Bench::sharing(
+            "seed-links",
+            numbered_alike(seed + 1, false),
+            a.cache.clone(),
+        );
+        let file = made(&a, create(1, "data")).serial;
+        a.applied(link(file, 1, "alias"), T1);
+        let mut expected = vec![seed; 128];
+        a.applied(harness::write(file, 0, &expected), T1);
+        let mut state = u64::from(seed);
+        for step in 0..8 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let size = (state >> 56) as usize;
+            let mode = 0o600 | ((state >> 32) as u32 & 0o077);
+            let alias = a.lookup(1, "alias").unwrap().serial;
+            a.applied(
+                Operation::SetAttributes {
+                    serial: alias,
+                    mode: Some(mode),
+                    mtime: None,
+                    size: Some(size as u64),
+                },
+                T2,
+            );
+            expected.resize(size, 0);
+            assert_eq!(a.content(file), expected, "seed {seed} step {step}");
+            assert_eq!(a.stat(file).unwrap().metadata.mode, mode);
+            counts(&a, &[(2, 2)]);
+            counts(&b, &[(2, 0)]);
+        }
+    }
+}

@@ -7,8 +7,6 @@ use crate::setup::spec::Tools;
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
 use std::ffi::OsStr;
-use std::fmt::Write as _;
-use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::unix::process::CommandExt;
@@ -359,17 +357,7 @@ fn wait_for(child: &mut Child, deadline: Instant, group: bool) -> io::Result<Opt
 }
 
 /// One argument for a remote POSIX shell: never left to its word splitting.
-pub(crate) fn shell_escape(arg: &str) -> String {
-    let plain = !arg.is_empty()
-        && arg
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "_-./=:@%+,".contains(c));
-    if plain {
-        arg.to_owned()
-    } else {
-        format!("'{}'", arg.replace('\'', "'\\''"))
-    }
-}
+pub(crate) use layerfs_home::reply::outcome::shell_word as shell_escape;
 
 /// Starts `program args` detached: in its own process group, its stdin and
 /// stdout closed, its stderr appended to `log`, and reparented to init once
@@ -475,13 +463,9 @@ pub(crate) fn free_port() -> Result<u16, MachineError> {
 /// A new 256-bit secret, as 64 hex digits.
 pub(crate) fn secret() -> Result<String, MachineError> {
     let mut bytes = [0u8; 32];
-    File::open("/dev/urandom")
-        .and_then(|mut random| random.read_exact(&mut bytes))
+    layerfs_os::random::fill(&mut bytes)
         .map_err(|e| MachineError::new(Code::Failed, format!("no random bytes: {e}")))?;
-    Ok(bytes.iter().fold(String::with_capacity(64), |mut hex, b| {
-        let _ = write!(hex, "{b:02x}");
-        hex
-    }))
+    Ok(layerfs_protocol::sdk::hex(&bytes))
 }
 
 /// `program args...` as a command, run with the tools' search path as its

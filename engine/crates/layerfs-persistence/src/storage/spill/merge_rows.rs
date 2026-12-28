@@ -9,7 +9,7 @@
 //! unlink leaves the name. Only a daemon's `overlay/` outlives its process,
 //! so only the daemon sweeps ([`sweep`], through `MergeScratch::sweep`), once
 //! as it assembles, before any merge of it: every such name goes, as the
-//! GC's sort files are swept (`gc/spill/sort.rs`, whose names have another
+//! GC's sort files are swept (`storage/spill/sort.rs`, whose names have another
 //! prefix). A host worker's or SDK's folder is new at every Store open and
 //! goes whole with the service, or, after a kill, with the home's `tmp/`
 //! sweep (`layerfs-store`'s `private_in`). Linux and macOS.
@@ -29,7 +29,7 @@
 //! files (one to three KiB) took three to four and a half times their bytes;
 //! with a rowid a row up to 4 KiB stays on its page (about 1.0 to 1.7 times
 //! the bytes of the records, measured with values of 100 bytes to 60 KiB).
-use crate::storage::merge_records::WINDOW;
+use crate::storage::spill::merge_records::WINDOW;
 use layerfs_content::EditRecordKey;
 use layerfs_storage::port::PersistenceError;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -57,7 +57,7 @@ pub(crate) struct Spill {
     connection: Connection,
     directory: Arc<Path>,
     /// What its refusals name: `merge spill`, or `pack spill` for a Save's
-    /// spilled packs (`pack_spill.rs`).
+    /// spilled packs (`packs.rs`).
     what: &'static str,
     /// Full-scan steps, sorts and automatic indexes of its statements since
     /// the last [`Spill::take_plan`]: each stays 0 while every statement
@@ -76,7 +76,7 @@ fn noted(plan: &mut [u64; 3], statement: &rusqlite::Statement<'_>) {
 
 /// Removes the names of spill files a killed process left in `directory`.
 pub(crate) fn sweep(directory: &Path) {
-    crate::gc::spill::sort::sweep(directory, NAME);
+    crate::storage::spill::sort::sweep(directory, NAME);
 }
 
 impl Spill {
@@ -90,7 +90,7 @@ impl Spill {
         directory: &Arc<Path>,
         what: &'static str,
     ) -> Result<Self, PersistenceError> {
-        let path = directory.join(crate::gc::spill::sort::fresh_name(NAME));
+        let path = directory.join(crate::storage::spill::sort::fresh_name(NAME));
         create(&path).map_err(|error| io(what, directory, error))?;
         let opened = Connection::open_with_flags(
             &path,
@@ -179,7 +179,7 @@ impl Spill {
 
     /// The stored value of `(kind, key)` for key bytes of any length, by
     /// the same index and statement: records that are not a merge's (a
-    /// Save's spilled packs, `pack_spill.rs`).
+    /// Save's spilled packs, `packs.rs`).
     pub(crate) fn get_raw(
         &mut self,
         kind: u32,

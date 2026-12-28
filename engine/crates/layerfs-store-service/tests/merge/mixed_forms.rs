@@ -25,7 +25,7 @@ use crate::installed;
 use crate::support;
 use crate::view;
 
-use layerfs_content::compare::tree::{join, list_directory, TreeTable};
+use layerfs_content::filesystem::tree::entries::{join, list_directory, TreeTable};
 use layerfs_content::filesystem::FilesystemRootId;
 use layerfs_content::inode_leaf::{InodeKind, InodeMetadata};
 use layerfs_content::object::ObjectId;
@@ -310,6 +310,32 @@ fn inline_changes_merge_against_a_root_form_tree() {
             merged_view["/h/two"].ends_with(" link=/h/one"),
             "{name}: {merged_view:?}"
         );
+    }
+    // The sealed source still carries root-form attributes. A historical
+    // copy must decode those even when the destination uses inline rows.
+    fixture.call(
+        "file.cp",
+        vec![
+            ("branch", text("l")),
+            ("at", text("r")),
+            ("from", text("/f")),
+            ("to", text("/from-root")),
+        ],
+    );
+    for name in ["same.txt", "mode.txt", "other.txt"] {
+        let old = format!("/f/{name}");
+        let new = format!("/from-root/{name}");
+        assert_eq!(read(&fixture, "l", &new), read(&fixture, "r", &old));
+        let mode = |branch: &str, path: &str| {
+            fixture
+                .call(
+                    "file.stat",
+                    vec![("branch", text(branch)), ("path", text(path))],
+                )
+                .get_int("mode")
+                .expect("mode")
+        };
+        assert_eq!(mode("l", &new), mode("r", &old));
     }
     fixture.cleanup();
 }
