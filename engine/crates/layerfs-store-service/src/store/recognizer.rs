@@ -10,6 +10,7 @@
 //! a missed claim.
 use layerfs_vfs::Route;
 use layerfs_vfs::{RecognizeWork, WriteRun};
+use std::num::NonZeroU64;
 use std::sync::{Mutex, MutexGuard};
 
 /// Files whose writes are remembered at once.
@@ -24,6 +25,7 @@ struct Slot {
 struct Table {
     slots: Vec<Slot>,
     clock: u64,
+    next_token: u64,
     evictions: u64,
     work: RecognizeWork,
 }
@@ -41,6 +43,7 @@ impl Recognizer {
         Self(Mutex::new(Table {
             slots: Vec::with_capacity(RECOGNIZER_SLOTS),
             clock: 0,
+            next_token: 0,
             evictions: 0,
             work: RecognizeWork::default(),
         }))
@@ -51,17 +54,24 @@ impl Recognizer {
         self.0.lock().unwrap_or_else(|poison| poison.into_inner())
     }
     /// Takes one file's run out of the table for the length of a pass, so no
-    /// lock is held while bytes are hashed. A file with no slot, or whose
-    /// run another request holds, starts with one that knows nothing.
-    pub fn take(&self, route: Route, serial: u64) -> WriteRun {
+    /// lock is held while bytes are hashed. A file without a slot starts fresh.
+    /// Tokens increase strictly from 1 through u64::MAX. The counter then
+    /// saturates and every later pass gets None, so it can claim whole chunks
+    /// but cannot leave a carried chunk under a reused token.
+    pub fn take(&self, route: Route, serial: u64) -> (WriteRun, Option<NonZeroU64>) {
         let mut table = self.table();
+        let token = table.next_token.checked_add(1).and_then(|next| {
+            table.next_token = next;
+            NonZeroU64::new(next)
+        });
         let found = table
             .slots
             .iter()
             .position(|slot| slot.serial == serial && slot.route == route);
-        found.map_or_else(WriteRun::default, |index| {
+        let run = found.map_or_else(WriteRun::default, |index| {
             table.slots.swap_remove(index).run
-        })
+        });
+        (run, token)
     }
     /// Returns a run with the work of its pass. The least recently used
     /// file makes room in a full table.
@@ -95,14 +105,21 @@ impl Recognizer {
             None => table.slots.push(slot),
         }
     }
-    /// Records that the write of `[offset, end)` of one file was published
-    /// as `revision`. A file whose run a request holds, or that has no slot,
-    /// records nothing: its carried chunk is then not completed.
-    pub fn published(&self, route: Route, serial: u64, (offset, end): (u64, u64), revision: i64) {
+    /// Records that the write of `[offset, end)` recognized under `token` was
+    /// published as `revision`. A file whose run a request holds, or that has
+    /// no matching carried chunk for `token`, records nothing.
+    pub fn published(
+        &self,
+        route: Route,
+        serial: u64,
+        (offset, end): (u64, u64),
+        token: NonZeroU64,
+        revision: i64,
+    ) {
         let mut table = self.table();
         let mut slots = table.slots.iter_mut();
         if let Some(slot) = slots.find(|slot| slot.serial == serial && slot.route == route) {
-            slot.run.published(offset, end, revision);
+            slot.run.published(offset, end, token, revision);
         }
     }
     pub fn work(&self) -> RecognizerWork {

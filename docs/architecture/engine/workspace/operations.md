@@ -132,8 +132,16 @@ that request's own claim (#1637), under that request's revision. A request
 written from the end backward keeps the end of the chunk it begins in; the
 request that ends where it began completes that chunk, and its claim
 reaches past its own end no further than the keeping request's own bytes,
-under that request's revision. The overlay honours either part only while
-nothing else was published to the file.
+under that request's revision. Each recognition pass that keeps a carried or
+backward chunk tags both that chunk and the write's `WriteData` with the
+same nonzero `u64` token. `Recognizer` issues strictly increasing tokens
+from `1` through `u64::MAX`. The counter then saturates. Every later pass
+gets `None` and can still claim whole chunks within the write, but keeps
+no new chunk for another write. Tokens are never reused. Recording the
+publication revision requires both the range and the token to match, so
+concurrent writes to the same `[offset, end)` cannot stamp each other's
+chunks. The overlay honours either part only while nothing else was
+published to the file.
 
 | Recognition constant | Value |
 | --- | --- |
