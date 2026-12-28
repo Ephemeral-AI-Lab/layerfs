@@ -132,13 +132,19 @@ use rt::{branch_arg as branch, path_arg as path, t, Backend, Counts, Measured, P
 ///   statements `apply.10_writes.warm` 53 → 41, `apply.10_dirs.warm` 66 → 52,
 ///   `write.overwrite.warm` 36 → 29, `mv.file.warm` 50 → 41,
 ///   `edit.2000_lines.warm` 35 → 29, `cp.file.warm` 46 → 39 and 7 cases more.
+/// - #469 Step 5: directory stat no longer derives `subdirs` by scanning child
+///   inodes, so cold workspace readers drop `write.new_file.cold` 63 -> 61,
+///   `apply.10_writes.cold` 76 -> 71, `rm.dir_100_recursive.cold` 69 -> 64 and
+///   `apply.10_dirs.cold` 112 -> 92, while single-path `write.overwrite.cold`
+///   (72 -> 74) and `cp.file.cold` (85 -> 87) no longer inherit warmed child
+///   inodes from the parent's `subdirs` scan (the same +2 noted under W6).
 const SQLITE: &[Pin] = &[
     // probe write.new_file: 77 statements
     pin(
         "write.new_file.cold",
         [0, 0, 67, 12],
         [0, 0, 0, 0],
-        [0, 0, 63, 4],
+        [0, 0, 61, 4],
     ),
     pin(
         "write.new_file.warm",
@@ -151,7 +157,7 @@ const SQLITE: &[Pin] = &[
         "write.overwrite.cold",
         [0, 0, 52, 7],
         [0, 0, 0, 0],
-        [0, 0, 72, 4],
+        [0, 0, 74, 4],
     ),
     pin(
         "write.overwrite.warm",
@@ -176,7 +182,7 @@ const SQLITE: &[Pin] = &[
     pin("mkdir.cold", [0, 0, 70, 11], [0, 0, 0, 0], [0, 0, 64, 4]),
     pin("mkdir.warm", [0, 0, 32, 7], [0, 0, 0, 0], [0, 0, 10, 2]),
     // probe cp.file: 64
-    pin("cp.file.cold", [0, 0, 66, 11], [0, 0, 0, 0], [0, 0, 85, 4]),
+    pin("cp.file.cold", [0, 0, 66, 11], [0, 0, 0, 0], [0, 0, 87, 4]),
     pin("cp.file.warm", [0, 0, 31, 7], [0, 0, 0, 0], [0, 0, 8, 2]),
     // probe mv.file: 60
     pin("mv.file.cold", [0, 0, 68, 10], [0, 0, 0, 0], [0, 0, 80, 4]),
@@ -189,7 +195,7 @@ const SQLITE: &[Pin] = &[
         "apply.10_writes.cold",
         [0, 0, 80, 12],
         [0, 0, 0, 0],
-        [0, 0, 76, 4],
+        [0, 0, 71, 4],
     ),
     pin(
         "apply.10_writes.warm",
@@ -202,7 +208,7 @@ const SQLITE: &[Pin] = &[
         "rm.dir_100_recursive.cold",
         [0, 0, 61, 9],
         [0, 0, 0, 0],
-        [0, 0, 69, 4],
+        [0, 0, 64, 4],
     ),
     pin(
         "rm.dir_100_recursive.warm",
@@ -214,7 +220,7 @@ const SQLITE: &[Pin] = &[
         "apply.10_dirs.cold",
         [0, 0, 77, 12],
         [0, 0, 0, 0],
-        [0, 0, 112, 4],
+        [0, 0, 92, 4],
     ),
     pin(
         "apply.10_dirs.warm",

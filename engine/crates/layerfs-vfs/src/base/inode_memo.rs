@@ -21,12 +21,11 @@ const MAXIMUM_SLOTS: usize = 4096;
 const ALLOWANCE_SHARE: usize = 64;
 
 /// What a stat derives from an inode value's content root: the length of a
-/// regular file or of a symlink's target, or a directory's entries and how
-/// many of them are directories.
+/// regular file or of a symlink's target, or a directory's entry count.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Extent {
     Length(u64),
-    Entries { all: u64, directories: u64 },
+    Entries(u64),
 }
 /// One inode value and, once a stat derived it, its extent.
 pub(crate) type Remembered = (InodeValue, Option<Extent>);
