@@ -1,6 +1,7 @@
 //! Fresh operation custody over shared Workspace identity, base and serial
 //! ranges, and the logical history sizes reused by incremental canonical
 //! accounting.
+use crate::history::gc_admission::{release_or_mark, Release};
 use crate::store::{ports::ReaderTarget, PortError, Recognizer, Store, StorePorts};
 use crate::OwnerClient;
 use layerfs_content::ObjectId;
@@ -85,15 +86,26 @@ impl BoundWorkspace {
     /// is released (or marked uncertain) even when pool close fails (#776 G5,
     /// #768 review). Nothing with an unknown outcome is sent again.
     pub fn close(&self) -> Result<(), crate::store::CloseError> {
-        layerfs_persistence::one_call(|| self.close_once())
+        layerfs_persistence::one_call(|| self.close_once(false, release_or_mark))
     }
-    fn close_once(&self) -> Result<(), crate::store::CloseError> {
-        if let Err(error) = self.owner.close(self.route()) {
-            // The Workspace stays bound; its idle producer handle stays too,
+    /// [`Self::close`] of a call's private Workspace once the call is over: no
+    /// mount and no other call can use it, so it gives everything back even
+    /// when its overlay fails to close, and then reports that failure. The
+    /// caller retires the overlay, and says how the intent is released.
+    pub(crate) fn close_private(&self, release: Release) -> Result<(), crate::store::CloseError> {
+        layerfs_persistence::one_call(|| self.close_once(true, release))
+    }
+    fn close_once(&self, private: bool, release: Release) -> Result<(), crate::store::CloseError> {
+        let overlay = self.owner.close(self.route());
+        let overlay = overlay.map_err(crate::store::CloseError::Owner);
+        if overlay.is_err() {
+            // A Workspace that stays bound keeps its idle producer handle,
             // but returns its kept ordinals first, as it would at a close
             // that finds the Store's idle slot taken (#768).
             self.producer.release_ordinals();
-            return Err(crate::store::CloseError::Owner(error));
+            if !private {
+                return overlay;
+            }
         }
         if let Some(admitted) = &self.admitted {
             admitted.store(false, Ordering::Release);
@@ -101,11 +113,12 @@ impl BoundWorkspace {
         self.producer.hand_to(&self.store.idle_producer);
         let reader = self.store.close_reader(self.identity);
         let intent = match self.gc_op {
-            Some(op) => crate::history::gc_admission::release_or_mark(self.store.history(), &op),
+            Some(op) => release(self.store.history(), &op),
             None => Ok(()),
         };
         reader.map_err(crate::store::CloseError::Reader)?;
-        intent.map_err(crate::store::CloseError::Intent)
+        intent.map_err(crate::store::CloseError::Intent)?;
+        overlay
     }
     pub fn operation(&self) -> WorkspaceResult<StoreOperation> {
         let ports = self.store.ports_for(self.scope()?, self.identity);

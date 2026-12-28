@@ -42,14 +42,23 @@ pub fn mounted(workspace: &MountedWorkspace, branch: &str) -> SdkValue {
 }
 
 /// `sandbox.status`: base, the Branch head now, whether it moved, the
-/// uncaptured change counts and whether the kernel profile its Ready
-/// receipt names has the writeback cache. Status itself reads no Store;
+/// uncaptured change counts, whether the kernel profile its Ready
+/// receipt names has the writeback cache, and whether a failed kernel
+/// request stopped a FUSE mount. Status itself reads no Store;
 /// `current_head` is the head the caller read separately (`None` when that
 /// read failed).
 pub fn status(status: &WorkspaceStatus, current_head: Option<Option<CommitId>>) -> SdkValue {
     let binding = &status.binding;
-    let ready = (status.kernel.as_ref()).and_then(|kernel| kernel.ready.as_ref());
+    let kernel = status.kernel.as_ref();
+    let ready = kernel.and_then(|kernel| kernel.ready.as_ref());
     let writeback = ready.is_some_and(|ready| ready.receipt.writeback());
+    // Only a FUSE mount negotiates a non-zero protocol ABI (`abi_major != 0`);
+    // NFS exports leave `abi_major == 0` and keep serving when `work.retained > 0`.
+    let fuse_mount = ready.is_some_and(|ready| ready.receipt.abi_major != 0);
+    let mount_stopped = fuse_mount
+        && kernel
+            .and_then(|kernel| kernel.work.as_ref())
+            .is_some_and(|work| work.retained > 0);
     SdkValue::map([
         ("kind", SdkValue::text("ok")),
         ("base", head(binding.branch.head_commit)),
@@ -65,6 +74,7 @@ pub fn status(status: &WorkspaceStatus, current_head: Option<Option<CommitId>>) 
             }),
         ),
         ("activity", SdkValue::text(format!("{:?}", status.activity))),
+        ("mountStopped", SdkValue::Bool(mount_stopped)),
         ("writeback", SdkValue::Bool(writeback)),
         (
             "overlay",

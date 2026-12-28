@@ -1,3 +1,4 @@
+mod commit_displaced;
 mod contract;
 mod disabled_platforms;
 mod gc;

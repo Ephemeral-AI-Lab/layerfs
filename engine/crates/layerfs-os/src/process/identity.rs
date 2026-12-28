@@ -16,7 +16,7 @@ pub struct LocalProcess {
     /// The process id.
     pub pid: u32,
     /// The start time: clock ticks since boot on Linux, microseconds since
-    /// the epoch on macOS.
+    /// the epoch on macOS; 0 when its writer could not read it.
     pub start: u64,
     /// The boot id as a number. `None` only for a record written before boot
     /// ids were kept: it is matched by id and start time alone, as it was
@@ -59,7 +59,9 @@ impl LocalProcess {
     /// what deletes a process's state on its absence asks this, never
     /// `!alive()`. A read that answers no such process is checked once
     /// more by signal 0 ([`absent`]): macOS's read also answers it when the
-    /// call failed without an error number, which proves nothing.
+    /// call failed without an error number, which proves nothing. A start of
+    /// 0 is unknown: a process running under the id then proves nothing
+    /// either way, while an absent or ended one still proves it gone.
     pub fn gone(self) -> bool {
         if self
             .boot
@@ -69,7 +71,7 @@ impl LocalProcess {
         }
         match stat(self.pid) {
             Err(error) => error.kind() == io::ErrorKind::NotFound && absent(self.pid),
-            Ok(stat) => stat.start != self.start || stat.ended(),
+            Ok(stat) => (self.start != 0 && stat.start != self.start) || stat.ended(),
         }
     }
     /// Sends `signal` once, only after this exact process was observed alive.

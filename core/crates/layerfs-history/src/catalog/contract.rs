@@ -567,6 +567,21 @@ pub trait HistoryCatalog: Send + Sync {
         Ok(())
     }
 
+    /// [`Self::gc_release`] of a call that is over, after the provider lost a
+    /// reply (the publication's, or this intent's own registration or
+    /// release): `Ok` only once nothing it lost can still commit and the row
+    /// is gone; it does not say whether one did. It takes no lane and asks the server once, within
+    /// the connect limit; before that it may wait for the statement another
+    /// thread runs on the same session. The default, a SQLite Store's too,
+    /// refuses: nothing is proven.
+    ///
+    /// # Errors
+    ///
+    /// Any error: the intent stays, or its release is unknown.
+    fn gc_release_lost(&self, _op_id: &[u8; 16]) -> HistoryResult<()> {
+        Err(crate::error::HistoryError::Unsupported("lost replies"))
+    }
+
     /// Publishes one saved candidate as a Commit against the expected Branch
     /// head in one write transaction. A moved head is `HeadMoved` unless the
     /// request forces an overwrite. UpToDate compares the current root.

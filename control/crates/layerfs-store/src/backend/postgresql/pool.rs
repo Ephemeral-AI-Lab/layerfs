@@ -456,8 +456,10 @@ fn run_kind(
         None => Err(refused("Failed", "a held session was not lent")),
     };
     layerfs_home::log::trace::step("call");
-    lent.keep =
-        !matches!(&outcome, Err(error) if matches!(error.code.as_str(), "Unknown" | "StaleStore"));
+    lent.keep = match &outcome {
+        Ok(_) => true,
+        Err(error) => !matches!(error.code.as_str(), "Unknown" | "StaleStore"),
+    };
     drop(lent);
     outcome
 }

@@ -264,11 +264,11 @@ AC-51 does not depend on the projection alone.
   (WAL/OFF), `CARGO_TARGET_DIR=/tmp/target-t123c`.
 - Verified here: `sqlite_compact` `matrix` (1 test); the persistence suites
   `sqlite_compact` (42), `sqlite_compact_crash` (24),
-  `sqlite_compact_fixtures` (1), `admission` (27), `path_removal` (4),
+  `sqlite_compact_fixtures` (1), `admission` (31), `path_removal` (4),
   `branch_removal` (4), `project_delete` (4), `epoch_fence` (7),
   `gc_backfill` (5), `kept_objects` (11); the Store-service path suites
   `sdk_path_merge_removal` (7), `sdk_mount_bind_failure` (1),
-  `sdk_path_whiteouts` (8), `sdk_path_hidden_semantics` (4),
+  `sdk_path_whiteouts` (9), `sdk_path_hidden_semantics` (4),
   `sdk_path_removal` (5); and the `layerfs-control
   project_delete_worker` (13), the `layerfs-store
   project_delete` (21), `compact_report_status` (6) and the

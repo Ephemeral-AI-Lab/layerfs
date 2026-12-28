@@ -35,6 +35,8 @@ pub enum Change<'a> {
     Mkdir(&'a str),
     /// Hard-link the existing path (first) at the new path (second).
     Link(&'a str, &'a str),
+    /// Rename the path (first) to a new path (second) that is free.
+    Rename(&'a str, &'a str),
     /// Remove a file's name.
     Unlink(&'a str),
     /// Remove an empty directory.
@@ -301,6 +303,17 @@ impl Fixture {
                         serial: lookup(existing),
                         parent,
                         name,
+                    });
+                }
+                Change::Rename(from, to) => {
+                    let ((parent, name), (new_parent, new_name)) = (split(from), split(to));
+                    apply(Operation::Rename {
+                        parent,
+                        name,
+                        new_parent,
+                        new_name,
+                        replace: false,
+                        destination_path: None,
                     });
                 }
                 Change::Unlink(path) => {

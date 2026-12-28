@@ -12,7 +12,7 @@ repeat them:
 
 | Rule | Owner |
 | --- | --- |
-| Measurement: one sample, declared cache state, speed and storage, 5 ms floor | [measurement workflow](agent-measurement-policy.md), [benchmark rules](benchmark_rules.md) |
+| Measurement: one sample (three pairs in `perf/`), declared cache state, speed and storage, 5 ms floor | [measurement workflow](agent-measurement-policy.md), [benchmark rules](benchmark_rules.md) |
 | One attempted operation, no retries; SQLite Stores Normal only, Durable `NOT_RUN` | root [`AGENTS.md`](../../AGENTS.md) §Active persistence profile and §4; [engine guide](../../engine/AGENTS.md#failure-persistence-and-dependencies) |
 | Tests built with `--no-run` first, then each run under a 120-second wall timeout | root `AGENTS.md` §4 |
 | Production LOC in every commit | root `AGENTS.md` §Production LOC comparison |
@@ -44,9 +44,9 @@ whatever layer it sits in. When in doubt, use the higher tier.
 | Tier | Paths | What review protects |
 | --- | --- | --- |
 | **P0** | `core/crates/**` except `layerfs-telemetry`; the `risk:format` set in core and engine | canonical identity, content correctness, encoding and packing, history, the cost of the algorithms, the Store bytes a later release must read |
-| **P1** | `engine/crates/**`, `core/crates/layerfs-telemetry/**` (its call-log encoding is in `risk:format`); the `risk:format` set in control and tools (records, migration); the `risk:store`, `risk:wire`, `risk:kernel`, `risk:delete`, `risk:security` and `risk:deps` sets; the guard tools | Store integrity and custody, Commit capture, overlay custody, FUSE/NFS ownership and caches, record and wire compatibility, deletion, secrets and isolation |
+| **P1** | `engine/crates/**`, `core/crates/layerfs-telemetry/**` (its call-log encoding is in `risk:format`); the `risk:format` set in control and tools (records, migration); the `risk:store`, `risk:wire`, `risk:kernel`, `risk:delete`, `risk:security` and `risk:deps` sets; what breaks or adds something in the `risk:public` set; the guard tools | Store integrity and custody, Commit capture, overlay custody, FUSE/NFS ownership and caches, record and wire compatibility, deletion, secrets and isolation |
 | **P2** | `control/crates/**`, `control/SUPPORT.json`, `.github/**`, `.config/**`, release tools (`tools/linux_bundle.py`, `tools/machine_image*`); owner-only documents; the contract docs set | machines and workers, Sandbox launch, CI, the rules agents follow and documents they treat as instructions |
-| **P3** | `api/**`, `plugins/**`, `.agents/**` (except skills), other `docs/**` and `tools/**`, `README.md` | the call table, argument checks, front ends, packaging, text |
+| **P3** | `api/**`, `plugins/**`, `.agents/**` (except skills), `perf/**`, other `docs/**` and `tools/**`, `README.md` | the call table, argument checks, front ends, packaging, text |
 
 Manifests (`Cargo.toml`, `package.json`, `pyproject.toml`) take the tier of
 their crate. A manifest change to dependencies, features or build flags also
@@ -64,6 +64,8 @@ The owner approves a PR, at any tier, in the following cases.
   among them), `.config/nextest.toml`, or a guard
   tool (`tools/{check_product_boundary,production_loc,ci_tests}.py`);
 - adds a dependency;
+- changes the concurrency model: which threads, readers, writers or locks
+  exist, or who waits for whom;
 - changes the fuser source: its `git` or `rev` in
   `engine/crates/layerfs-fuse/Cargo.toml` or its `Cargo.lock` entry. The new
   revision's fork diff is read in full and a native FUSE mount test runs on
@@ -71,12 +73,38 @@ The owner approves a PR, at any tier, in the following cases.
 - adds a loop around a fallible call, a busy handler, a resend or an
   error-driven fallback (normally refused as a retry);
 - weakens a guard, an allowlist, a pin or a test lane;
-- removes or renames a released call, argument, result, refusal kind, CLI
-  flag or MCP profile.
+- breaks or adds something in the `risk:public` set
+  ([Public surface](#public-surface)), or is a `change`, also one that only
+  **differs**; the author asks for this approval on the issue, before code.
 
 Path sets find most gate risks. A gate risk that the paths miss, such as a
 control change that alters who holds a Store, is added by hand by the author
 or the reviewer on the `Tier:` line (`gate: yes: <risk>`).
+
+### Public surface
+
+`risk:public` is what a user, a script or an agent can see and call: a CLI
+command or option and its default, a call or argument of the SDK, the Node
+package or MCP, an MCP profile, a field of an answer, a refusal kind (the
+error code), an exit code, or a setting a user can set. **What changes puts a PR in the set, not
+its path.** Take the first class that fits:
+
+| Class | What changes | Tier and approval |
+| --- | --- | --- |
+| **breaks** | something released is removed or renamed; its default or its meaning changes; input that worked as the docs say is refused | at least P1; the owner, before code |
+| **adds** | a new command, call, tool, option, answer field, refusal kind or setting | at least P1; the owner, before code |
+| **differs** | the same names, but another output, exit code or moment of refusal | the tier of its paths; the approver of that tier, with the old and the new output in the PR; for a `change`, the owner, before code |
+
+Refusing input that lost data or gave a wrong answer is **differs**, not
+**breaks**: it did not work. What no release has yet may be renamed or removed
+within what was approved, and a change to the words of a help line or a
+message alone is not in the set.
+The `Tier:` line names the class: `risks: risk:public (adds)`.
+
+A PR in the set also takes `risk:security` when it lets someone do one of
+these that they could not do before: delete or overwrite something, skip a
+check, pass in a secret or a URL, reach a path outside the project, run a
+command, open a port, or give a Sandbox more access.
 
 ### De-escalation
 
@@ -112,13 +140,17 @@ applies.
 | --- | --- | --- | --- | --- |
 | Approver | the owner | any maintainer other than the author; the owner for a gate risk | any maintainer other than the author; the owner for a gate risk | one maintainer |
 | Reading depth | every changed production line; every changed assertion, fixture and golden; callers of every changed public port | every changed line in gate-risk and lock code, read end to end; the rest by diff; tests read for weakened or deleted assertions | every line of custody, secret, worker-protocol, isolation and deletion code; the rest by diff | the diff; call-table entries and refusal text in full |
-| The reviewer runs again | the boundary guard; the covering tests on Linux | the boundary guard; one covering test of the reviewer's choice | the boundary guard | nothing |
+| The reviewer runs again | the boundary guard; the covering tests on Linux | the boundary guard; one covering test of the reviewer's choice | the boundary guard | nothing more |
 
+- **A `fix` or `perf` change is run again at every tier.** The
+  maintainer sees the failure on `main` and not on the change, or runs a copy
+  of the `perf/` script once and sees the gain with every answer still right.
 - **The review record** is a PR comment or review, by any account, that starts
   `Review record` and gives the reviewed head commit, the tier, what was read,
   what was run again with the result, and what was not checked. Merge when the
   record names the current head; a later push needs a new record, at least for
-  what changed. The record is LayerFS's evidence of approval and covers the
+  what changed. For a security finding, or a PR that closes a security hole,
+  it names neither the hole nor the command and its result. The record is LayerFS's evidence of approval and covers the
   self-review cases in this policy.
 - **The owner's own PRs.** Agents push from the owner's account, so most
   owner PRs have no second person. Their reviewer is an
@@ -131,7 +163,9 @@ applies.
 - **Measurements are checked, never sampled again.** The measurement workflow
   allows one sample per arm. The reviewer checks the receipt (identities, cache
   state, timer scope, speed, RSS, storage and arithmetic) and diagnoses a doubtful
-  number with a labelled count, not a second run.
+  number with a labelled count, not a second run. The exception is `perf/`
+  ([root `AGENTS.md`](../../AGENTS.md#measurements)): its scripts run three
+  pairs, and each reviewer may run a copy once to check the author's numbers.
 - CODEOWNERS, once added, requests reviewers for gate-risk paths only and
   requires nobody.
 
@@ -149,7 +183,8 @@ After a push, refresh the report for the new head and cover at least the new
 changes. A maintainer's fix commits are the exception: the maintainer's review
 record covers them ([Merging](#merging)). A maintainer returns a PR with a
 missing, incomplete or stale report to the contributor for revision before
-starting code review. A current report is required to merge, alongside the
+starting code review; a PR opened on 2026-12-27 or earlier is reviewed first,
+and gets one answer with everything it needs. A current report is required to merge, alongside the
 review record and approvals for the tier.
 
 ## Evidence the author reports
@@ -170,6 +205,7 @@ again.
 | `python3 -B tools/check_product_boundary.py` and the tool tests | R | R | R | C: Rust or tools changed |
 | Linux mount proof: the affected `ci_tests.py` mount targets in a fresh container with `/dev/fuse` | C: reachable from a mount | R for fuse, nfs, daemon, vfs, overlay | C: Sandbox backend, daemon channel | — |
 | [Performance measurement and explanation](#performance-review) | C: any condition below fails or is uncertain | C: same | C: same | C: same |
+| [Public change block](#public-surface-evidence) | C: `risk:public` | C: same | C: same | C: same |
 | Compatibility (below) | C: `risk:format` | C: `risk:format`, `risk:wire` | C: same | — |
 | `Docs:` topics updated, or `Docs: no architecture impact (<reason>)` | R | R | R | R |
 | `Durable: NOT_RUN — disabled by owner until explicit reauthorization`; every Store selects Normal explicitly | C: `risk:store` | C: `risk:store` | C: `risk:store` | — |
@@ -192,7 +228,8 @@ the diff. The author does not write "no retry" or "no unsafe" lines.
 
 ### Performance review
 
-A PR can skip additional performance measurement when the diff or applicable
+A `perf` PR always measures: its gain is what it is for. Any other PR can skip
+additional performance measurement when the diff or applicable
 existing evidence establishes all three of the following conditions.
 
 1. No speed regression in the affected workload.
@@ -248,6 +285,24 @@ A change in the `risk:format` or `risk:wire` set:
 - for a change that refuses old Stores without a migration, links the owner's
   decision.
 
+### Public surface evidence
+
+A change in the `risk:public` set shows these, in the block the
+[contribution skill](../../skills/contribute-to-layerfs/guides/public-changes.md#what-it-brings)
+gives:
+
+- why nothing of today can do it, and the owner's approval (breaks, adds);
+- each name with its form, default, answer and refusals, before and after
+  (every class);
+- the CLI, SDK, Node and MCP: changed, or left out on purpose (breaks, adds);
+- what an older `layerfs` does with a newer daemon or worker, and the reverse
+  (breaks, adds);
+- that nothing changes without the new option (adds), and that the old form
+  is refused with the new one named, if there is one (breaks);
+- the differences between `layerfs help --json` of the base and of the
+  change (every class). The reviewer makes this comparison again: a public change that the
+  PR does not name is a finding that holds it.
+
 ### Reviewable size
 
 Each commit does one kind of thing: a move or rename is its own commit,
@@ -263,14 +318,29 @@ PRs are squash-merged. The author writes the squash commit's message,
 including its `Production LOC:` line computed against the base branch's head
 at merge time.
 
-A maintainer fixes what review finds on the PR itself, before it merges: pull
+Every PR gets one of four answers
+([how to decide](../../skills/maintain-layerfs/decide.md)):
+
+| Answer | When |
+| --- | --- |
+| merge | nothing holds it |
+| fix and merge | the problems are small enough for the maintainer to fix |
+| reply | the idea is right, and the problems are larger, or the PR is too large to review |
+| reject | the author would have to start again, or the change is not wanted; closed with the reason and what would be accepted |
+
+A maintainer fixes small problems on the PR itself, before it merges: pull
 its head into a LayerFS Branch, make the fix there and run the checks on the
-contributor's change and the fix together, say so in a PR comment, then push
-the fix commit to the PR's branch. The review record names the new head and
+contributor's change and the fix together. A fresh agent reviews the fix,
+since the maintainer wrote it. Then push the fix commit to the PR's branch and
+say so in a PR comment. A small conflict with `main` is solved the same way:
+`main` moves fast, and an author is not sent back for it when the maintainer can
+push to the branch. The review record names the new head and
 the fix's evidence. The squash commit stays credited to the PR's author and
-the PR shows Merged. A fix that changes the design, that the author disputes,
-or that cannot be pushed to the PR's branch (a fork without maintainer edits)
-lands after the merge in its own PR instead. Never fold a contributor's PR
+the PR shows Merged. A fix that
+changes the design goes back to the author. A small one that the author
+disputes, or that cannot be pushed to the PR's branch (a fork without
+maintainer edits), lands after the merge in its own PR, but only when it does
+not hold the merge. Never fold a contributor's PR
 into a new commit and close it.
 
 GitHub deletes a merged PR's head branch automatically ("Automatically
@@ -331,8 +401,8 @@ commit that did it), so one can be restored from its tip:
 ## Issue intake and planning
 
 [LayerFS Issues](https://github.com/Ephemeral-AI-Lab/layerfs/issues) accepts
-public product bugs and feature requests, filed as
-[contribute-to-layerfs](../../skills/contribute-to-layerfs/references/issue.md)
+public product bugs, feature requests and change requests, filed as
+[contribute-to-layerfs](../../skills/contribute-to-layerfs/contribute/issue.md)
 says (owner, 2026-12-12; blank issues are off).
 
 **Triage check.** The `triage` workflow
@@ -352,15 +422,19 @@ never runs contributed code; it gates nothing.
 | --- | --- |
 | `needs-evidence` | `evidence.py check` fails: no evidence (or a damaged one, or another issue's), a malformed `Cannot run LayerFS` report, or a wrong `Proposed labels:` line. One comment lists the failures and is edited in place |
 | `cannot-run` | the issue is a `Cannot run LayerFS` report |
-| `awaiting-approval` | a feature request has no `Implementation approval` comment from a maintainer, or from an owner (`LAYERFS_P0_OWNERS`, counted by login since a private member reads as `CONTRIBUTOR` to the workflow) |
+| `awaiting-approval` | a feature request has no `Implementation approval` comment from a maintainer, or from an owner (`LAYERFS_P0_OWNERS`, counted by login since a private member reads as `CONTRIBUTOR` to the workflow); a `change` waits for an owner's. The label does not know about `risk:public`: for any other type the reviewer looks for the owner's approval on the issue |
 
 It applies the proposed labels that exist: the priority, the type and the
 topics, each only while the item has none of that kind, so a maintainer's
 correction is never replaced (owner, 2026-12-13: no separate triage step).
+The check reads the type from the `Proposed labels:` line, not from the
+label: a maintainer who corrects a type to or from `feat` or `change` edits
+that line too.
 A proposed `P0` is never applied to an issue. An issue still labelled `needs-evidence`
 7 days after the comment is closed as not planned by a triager; a pull
-request labelled `needs-evidence` is not reviewed. A maintainer can run it
-by hand (`python3 tools/triage.py --repo <repo> --number <n> --dry-run`, or
+request labelled `needs-evidence` is not reviewed, unless it was opened on
+2026-12-27 or earlier. A maintainer can run it
+by hand (`LAYERFS_P0_OWNERS=<owners> python3 tools/triage.py --repo <repo> --number <n> --dry-run`, or
 the workflow's manual run, which defaults to a dry run). Maintainers file internal
 implementation, verification and planning work in
 [layerfs-project](https://github.com/Ephemeral-AI-Lab/layerfs-project/issues).
@@ -472,18 +546,20 @@ commit that adds it to the topic table.
 
 | Label | Colour | Description |
 | --- | --- | --- |
-| `bug` | `#D73A4A` | Something LayerFS does wrong, or its fix |
-| `new feature` | `#1F883D` | A new user-facing capability |
-| `optimization` | `#8250DF` | Faster or smaller, same behaviour |
+| `fix` | `#D73A4A` | Something LayerFS does wrong, or its fix |
+| `feat` | `#1F883D` | A new user-facing capability |
+| `change` | `#BF8700` | Works as intended, and should work differently |
+| `perf` | `#8250DF` | Faster or smaller, same behaviour |
 | `refactor` | `#C2E0C6` | Structure changes, same behaviour and speed |
 | `docs` | `#0075CA` | Documentation only |
 | `setting` | `#6E7781` | Build, CI, tooling, dependencies or repository configuration |
 
-`bug` and `new feature` already exist. `docs` replaces `documentation` (a
-rename keeps its history); `enhancement` and `document` duplicate
-`new feature` and `docs` and are retired. Version labels (`v2.0.0` and the
-rest), `hold` (do not merge), `release`, `plugin` and the existing
-cross-cutting labels such as `postgresql` and `garbage collection` stay.
+`fix`, `feat` and `perf` replace `bug` (for a time `correctness`),
+`new feature` and `optimization`, and `docs` replaces `documentation`
+(a rename keeps its history); `enhancement` and `document` duplicate `feat` and `docs`
+and are retired. Version labels (`v2.0.0` and the rest), `hold` (do not
+merge), `release`, `plugin` and the existing cross-cutting labels such as
+`postgresql` and `garbage collection` stay.
 Severity and urgency stay in the issue form and the triage comment.
 
 ## Path sets
@@ -499,6 +575,7 @@ and their new path.
 | `risk:kernel` | `engine/crates/layerfs-{fuse,nfs}/**`, `engine/crates/layerfs-vfs/src/ports/**`; the fuser source pin in `Cargo.lock` |
 | `risk:delete` | `tools/cleanup*`, `control/crates/layerfs-store/src/data/project/delete/run.rs`, `control/crates/layerfs-machine/src/lifecycle/remove.rs`, `control/crates/layerfs-store/src/backup/bucket/**`, `engine/crates/layerfs-overlay/src/reclaim/{garbage,orphan}.rs`, `engine/crates/layerfs-daemon/src/workspace/status/cleanup.rs`, `core/crates/layerfs-telemetry/src/output/retention.rs` |
 | `risk:security` | `control/crates/layerfs-home/src/secret/keys.rs`, `control/crates/layerfs-store/src/backup/{bucket/auth.rs,s3_api/sign.rs}`, `control/crates/layerfs-machine/src/table/postgresql_url.rs`, `control/crates/layerfs-sandbox/src/backend/namespaces/**`, `control/crates/layerfs-inspect/src/{worker_server.rs,worker_server/**}`, `control/crates/layerfs-machine/src/route/{hello,client}.rs`, `engine/crates/layerfs-protocol/src/duplex/handshake.rs`, `engine/crates/layerfs-os/src/process/**`, `engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/file_control.rs`, `core/crates/layerfs-storage/src/encoding/codec.rs`; new `unsafe` or FFI anywhere (found by the boundary guard and the risky-lines scan, not by path) |
+| `risk:public` | no globs: [what changes](#public-surface) decides. Look first in `api/crates/layerfs-api/src/{dispatch,families}/**`, `api/crates/layerfs-cli/src/{parse,help,run,output}.rs`, `api/{node,mcp}/src/**` |
 | `risk:deps` | `Cargo.lock`, `**/package-lock.json`, `.cargo/**`; and dependency, feature or build-flag hunks in any `Cargo.toml`, `package.json` or `pyproject.toml` |
 | `perf` | `core/crates/layerfs-content/src/file/construction/**`, `core/crates/layerfs-storage/src/{encoding,save,pack}/**`, `engine/crates/layerfs-store-service/src/store/commit*.rs`, `engine/crates/layerfs-persistence/src/backend/*/lane/**`, `engine/crates/layerfs-vfs/src/construction/**`, `engine/crates/layerfs-fuse/src/dispatch/**`, `engine/crates/layerfs-overlay/src/payload/**` |
 | contract docs | `docs/architecture/**/README.md`, `docs/develop/{cluster_one_handbook,cas_cdc_deltaencoding_handbook}.md`, `skills/**` and its mirrors `.agents/skills/**`, `.claude/skills/**` |
@@ -510,9 +587,10 @@ belongs in a set updates this table in the same commit.
 
 - **Author:** fill in the `Tier:` line and the evidence; run the tests and
   guards yourself; say what you did not run and why.
-- **Reviewer:** confirm the tier; read at the tier's depth; run the boundary
-  guard again; check measurements, never sample them again; write the review
-  record against the head commit.
+- **Maintainer:** answer every PR: merge, fix and merge, reply or reject;
+  confirm the tier; read at the tier's depth; run the boundary
+  guard again; check measurements, never sample them again, except one run of
+  a `perf/` script; run a `fix` or `perf` change again; write the review record against the head commit.
 - **Owner:** approve P0 and gate risks; grant waivers in the PR or the
   release record.
 

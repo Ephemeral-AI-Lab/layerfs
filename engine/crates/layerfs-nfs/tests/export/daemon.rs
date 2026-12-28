@@ -8,7 +8,7 @@
 //! tests plays the kernel. The kernel-client run is in the A3 VM scripts.
 use crate::client;
 use crate::rig;
-use client::{Client, NOENT};
+use client::{Client, MOUNT, NOENT};
 use layerfs_daemon::workspace::{
     ExportServing, ExportServingConfig, Failure, Helper, Mounter, Service,
 };
@@ -31,8 +31,8 @@ const GID: u32 = 20;
 fn temp(label: &str) -> PathBuf {
     std::env::temp_dir().join(format!("layerfs-nfs-d{}-{label}", std::process::id()))
 }
-/// A helper that appends `<what> <port> <dir>` to `log`; it answers "busy"
-/// (exit 32) while `busy` exists.
+/// A helper that appends `<what> <port> <dir> <export>` to `log`; it answers
+/// "busy" (exit 32) while `busy` exists.
 fn recording(what: &str, log: &Path, busy: Option<&Path>) -> Helper {
     let refuse = busy
         .map(|flag| {
@@ -45,8 +45,18 @@ fn recording(what: &str, log: &Path, busy: Option<&Path>) -> Helper {
     Helper(vec![
         "sh".into(),
         "-c".into(),
-        format!("{refuse}echo {what} {{port}} {{dir}} >> {}", log.display()),
+        format!(
+            "{refuse}echo {what} {{port}} {{dir}} {{export}} >> {}",
+            log.display()
+        ),
     ])
+}
+/// The export path `log`'s mount helper was given for `ready`.
+fn mounted_path(log: &Path, ready: &ReadyMount) -> String {
+    let line = format!("mount {} {} ", ready.receipt.mount_id, ready.directory);
+    let logged = fs::read_to_string(log).unwrap();
+    let path = logged.lines().find_map(|logged| logged.strip_prefix(&line));
+    path.expect("the mount helper's line").to_owned()
 }
 fn bind(service: &Service, tag: u8, branch: layerfs_history::BranchId) -> WorkspaceToken {
     let workspace = WorkspaceId::from_authority([tag; 32]).unwrap();
@@ -156,13 +166,14 @@ fn workspace_control_over_the_nfs_route() {
     assert_eq!(phase(&service, token), MountPhase::Ready);
     let port = ready.receipt.mount_id;
     let logged = fs::read_to_string(&log).unwrap();
-    assert_eq!(logged, format!("mount {port} {}\n", ready.directory));
+    let path = mounted_path(&log, &ready);
+    assert_eq!(logged, format!("mount {port} {} {path}\n", ready.directory));
     // A second Attach of the same Workspace is refused before effects.
     assert!(service.execute_control(&Request::Attach(token)).is_err());
 
     // Writes through the export.
     let mut nfs = connect(&ready);
-    let root = nfs.mnt("/");
+    let root = nfs.mnt(&path);
     let made = nfs.touch(&root, b"made.txt", 0o644).unwrap();
     nfs.write_all(&made.handle, 0, b"made over nfs\n", 8);
     let dir = nfs.mkdir(&root, b"newdir", 0o755).unwrap();
@@ -262,7 +273,7 @@ fn workspace_control_over_the_nfs_route() {
     let second = bind(&service, 32, rig.branch);
     let ready2 = attach(&service, second);
     let mut nfs = connect(&ready2);
-    let root = nfs.mnt("/");
+    let root = nfs.mnt(&mounted_path(&log, &ready2));
     nfs.touch(&root, b"lost.txt", 0o644).unwrap();
     match service
         .execute_control(&Request::ForceUnmount {
@@ -299,6 +310,143 @@ fn workspace_control_over_the_nfs_route() {
         fs::remove_dir_all(path).unwrap();
     }
     fs::remove_file(&log).unwrap();
+}
+
+/// Each Attach serves its Workspace under a path of its own, 128 random bits
+/// that only the mount helper is given: MNT of `/`, of a shorter path or of
+/// another export's path is refused, EXPORT lists nothing, and neither Ready
+/// nor Status shows the path.
+#[test]
+fn an_export_is_mounted_by_its_own_path_alone() {
+    let source = temp("path-src");
+    let work = temp("path-work");
+    let mounts = temp("path-mounts");
+    let log = temp("path-helpers.log");
+    for path in [&source, &work, &mounts] {
+        drop(fs::remove_dir_all(path));
+    }
+    drop(fs::remove_file(&log));
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("README.md"), b"base readme\n").unwrap();
+    fs::create_dir_all(&mounts).unwrap();
+    let rig = rig::Rig::new(&source, &work, Duration::from_secs(60));
+    let mounter = Mounter {
+        mount: recording("mount", &log, None),
+        unmount: recording("unmount", &log, None),
+        force: recording("force", &log, None),
+        flush: None,
+    };
+    let config = ExportServingConfig::new(mounts.clone(), UID, GID, mounter);
+    let service = rig.service(Arc::new(ExportServing::start(config)));
+    let tokens = [
+        bind(&service, 91, rig.branch),
+        bind(&service, 92, rig.branch),
+    ];
+    let mounted = tokens.map(|token| attach(&service, token));
+    let paths = [
+        mounted_path(&log, &mounted[0]),
+        mounted_path(&log, &mounted[1]),
+    ];
+    assert_ne!(paths[0], paths[1]);
+    for (at, ready) in mounted.iter().enumerate() {
+        let path = &paths[at];
+        let drawn = path.strip_prefix('/').expect("an absolute path");
+        assert_eq!(drawn.len(), 32);
+        assert!(drawn.bytes().all(|digit| digit.is_ascii_hexdigit()));
+
+        let mut nfs = connect(ready);
+        for other in ["/", "", &path[..32], &paths[1 - at]] {
+            assert_eq!(nfs.try_mnt(other), Err(NOENT), "{other:?}");
+        }
+        let (accepted, exports) = nfs.call(MOUNT, 5, &[]);
+        assert_eq!((accepted, exports), (0, vec![0; 4]), "an empty list");
+        let root = nfs.mnt(path);
+        let (file, _) = nfs.lookup(&root, b"README.md").unwrap();
+        assert_eq!(nfs.read_all(&file, 4096), b"base readme\n");
+
+        let status = service
+            .execute_control(&Request::Status(tokens[at]))
+            .unwrap()
+            .reply;
+        assert!(!format!("{ready:?} {status:?}").contains(drawn));
+    }
+    for token in tokens {
+        assert_eq!(
+            unmount(&service, token, true).unwrap(),
+            Reply::Unmounted(token)
+        );
+    }
+    drop(service);
+    drop(rig);
+    for path in [&source, &work, &mounts] {
+        drop(fs::remove_dir_all(path));
+    }
+    drop(fs::remove_file(&log));
+}
+
+/// The host's own client mounts the export's path, not `/`.
+#[test]
+fn the_host_client_mounts_the_exports_path() {
+    let words = Mounter::host().mount.0;
+    let from: Vec<_> = (words.iter())
+        .filter(|word| word.starts_with("127.0.0.1:"))
+        .collect();
+    assert_eq!(from, ["127.0.0.1:{export}"]);
+}
+
+/// A mount helper that fails names what it could not mount. The refusal
+/// keeps its words without the path, also where the bound on a helper's
+/// output (2,048 bytes) cuts the path short.
+#[test]
+fn a_refused_mount_does_not_tell_the_path() {
+    let source = temp("told-src");
+    let work = temp("told-work");
+    let mounts = temp("told-mounts");
+    let told = temp("told-path");
+    for path in [&source, &work, &mounts] {
+        drop(fs::remove_dir_all(path));
+    }
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(&mounts).unwrap();
+    let rig = rig::Rig::new(&source, &work, Duration::from_secs(60));
+    for (tag, says, shown) in [
+        (
+            93,
+            "echo 'mount_nfs: {export} from 127.0.0.1:{export} refused' >&2",
+            "mount_nfs: /<hidden> from 127.0.0.1:/<hidden> refused",
+        ),
+        (94, "printf '%02040d{export}' 0 >&2", "000/"),
+    ] {
+        let mounter = Mounter {
+            mount: Helper(vec![
+                "sh".into(),
+                "-c".into(),
+                format!("echo {{export}} > {}; {says}; exit 1", told.display()),
+            ]),
+            unmount: Helper::words("true").unwrap(),
+            force: Helper::words("true").unwrap(),
+            flush: None,
+        };
+        let config = ExportServingConfig::new(mounts.clone(), UID, GID, mounter);
+        let service = rig.service(Arc::new(ExportServing::start(config)));
+        let token = bind(&service, tag, rig.branch);
+        let refused = match service.execute_control(&Request::Attach(token)) {
+            Err(failure) => format!("{failure:?}"),
+            Ok(done) => panic!("{:?}", done.reply),
+        };
+        let path = fs::read_to_string(&told).unwrap();
+        let drawn = path.trim().trim_start_matches('/');
+        assert_eq!(drawn.len(), 32);
+        assert!(refused.contains("attach:mount"), "{refused}");
+        assert!(refused.contains(shown), "{refused}");
+        assert!(!refused.contains(&drawn[..7]), "{refused}");
+        drop(service);
+    }
+    drop(rig);
+    for path in [&source, &work, &mounts] {
+        drop(fs::remove_dir_all(path));
+    }
+    drop(fs::remove_file(&told));
 }
 
 /// A daemon that ended without unmounting leaves the companions' scratch

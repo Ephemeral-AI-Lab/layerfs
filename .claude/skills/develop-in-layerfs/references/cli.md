@@ -89,7 +89,9 @@ oversized file, is refused `Conflict`.
 changed (no Commit; `commit` is the head); `merged: true` when the Branch
 gained Commits during the call (for `workspace commit`, since the mount) and
 the change was merged with them; `overwritten`, the paths a `/.lww` rule
-gave the newer write in that merge (first 20, then `overwritten_count`).
+gave the newer write in that merge (first 20, then `overwritten_count`);
+`displaced`, the head a `workspace commit --force` replaced: work no
+longer in this Branch, so report it.
 An empty `overwritten` does not mean nothing was replaced: a `file write`
 over another agent's file shows nothing there (rule 9).
 

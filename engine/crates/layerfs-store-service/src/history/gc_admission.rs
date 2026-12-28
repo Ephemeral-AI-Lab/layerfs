@@ -286,6 +286,9 @@ pub fn mount_intent(
     .authorized(authority)
 }
 
+/// How a Workspace's close releases its intent.
+pub(crate) type Release = fn(&dyn HistoryCatalog, &[u8; 16]) -> HistoryResult<()>;
+
 /// Releases one intent. When the Store refuses the delete, the owner has gone
 /// (a failed unmount or a lost bind): the row is marked uncertain instead of
 /// staying `live`, so a later call reports `Unresolved` and the owning call
@@ -305,7 +308,25 @@ pub fn release_or_mark(
     }
 }
 
-/// [`release_or_mark`] for a call whose change is already published: a
+/// Deletes the row of a call that is over. When PostgreSQL did not answer,
+/// one more try deletes it once the lost backend is proven gone; the error is
+/// returned all the same. If that fails too, or the delete is refused, the
+/// row is marked uncertain, so a later call reports `Unresolved` instead of a
+/// permanent `Busy`. It stays live where the mark cannot be sent either.
+pub(crate) fn release_or_give_up(
+    catalog: &dyn HistoryCatalog,
+    op_id: &[u8; 16],
+) -> HistoryResult<()> {
+    let released = catalog.gc_release(op_id);
+    if let Err(error) = &released {
+        if !error.unknown() || catalog.gc_release_lost(op_id).is_err() {
+            let _ = catalog.gc_mark_uncertain(op_id);
+        }
+    }
+    released
+}
+
+/// [`release_or_give_up`] for a call whose change is already published: a
 /// definite refusal leaves only this call's own row behind, so it is not the
 /// call's answer. On SQLite a row refused `Busy` is deleted by the next write
 /// of the same handle. Any other row stays, marked uncertain if the mark is
@@ -315,7 +336,7 @@ pub fn release_landed(
     catalog: &dyn HistoryCatalog,
     op_id: &[u8; 16],
 ) -> Result<(), layerfs_history::HistoryError> {
-    match release_or_mark(catalog, op_id) {
+    match release_or_give_up(catalog, op_id) {
         Err(error) if error.unknown() => Err(error),
         _ => Ok(()),
     }
@@ -375,13 +396,18 @@ impl<'a> SharedIntent<'a> {
             // real provider's `Unsupported` (a pooled connection) refuses.
             Err(error) if error.no_admission() => false,
             Err(error) => {
+                // A lost reply may have left the row; the refusal stays the
+                // answer.
+                if error.unknown() {
+                    let _ = catalog.gc_release_lost(&op);
+                }
                 return Err(lookup::history_in(
                     error,
                     scope_kind,
                     &entity,
                     Some(&phase),
                     Some(&op),
-                ))
+                ));
             }
         };
         Ok(Self {
@@ -417,9 +443,7 @@ impl<'a> SharedIntent<'a> {
 impl Drop for SharedIntent<'_> {
     fn drop(&mut self) {
         if !self.released && self.admitted {
-            // A release that is refused leaves the row uncertain, so a later
-            // call reports `Unresolved` instead of a permanent `Busy`.
-            let _ = release_or_mark(self.catalog, &self.op_id);
+            let _ = release_or_give_up(self.catalog, &self.op_id);
         }
     }
 }

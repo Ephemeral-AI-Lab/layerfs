@@ -96,6 +96,9 @@ struct State {
     released: bool,
     /// While set, every new connection is closed at once ([`FaultProxy::refuse`]).
     refusing: bool,
+    /// Set for good: the new connections still answered before one logs in
+    /// and then hears nothing ([`FaultProxy::silent`]).
+    silent: Option<u32>,
     /// Counts a reply's consecutive rows as one message ([`FaultProxy::rows_as_one`]).
     rows_as_one: bool,
     /// Optional per-round-trip latency injected on `ReadyForQuery` (`Z`) and
@@ -255,6 +258,14 @@ impl FaultProxy {
         self.shared.lock().unwrap().refusing = down;
     }
 
+    /// From now on every new connection, after the first `spared`, logs in and
+    /// then hears nothing of what the server answers; connections already made
+    /// are untouched.
+    #[allow(dead_code)]
+    pub fn silent(&self, spared: u32) {
+        self.shared.lock().unwrap().silent = Some(spared);
+    }
+
     /// Sets an optional per-round-trip delay injected on server replies
     /// (`ReadyForQuery` / `Authentication`) to measure remote-latency scaling
     /// (e.g. +2 ms or +10 ms RTT, #274). Zero disables the delay.
@@ -297,6 +308,15 @@ fn back(
     let mut buffer = vec![0u8; 1 << 16];
     let mut pending: Vec<u8> = Vec::new();
     let mut passthrough = false;
+    let silent = match &mut shared.lock().unwrap().silent {
+        Some(0) => true,
+        Some(spared) => {
+            *spared -= 1;
+            false
+        }
+        None => false,
+    };
+    let mut logged_in = false;
     // Bytes delivered from the fault on, not yet a whole message.
     let mut tail: Vec<u8> = Vec::new();
     loop {
@@ -304,9 +324,10 @@ fn back(
             Ok(0) | Err(_) => break,
             Ok(read) => read,
         };
-        if shared.lock().unwrap().cut[connection] {
+        if shared.lock().unwrap().cut[connection] || (silent && logged_in) {
             continue;
         }
+        logged_in |= buffer[..read].ends_with(b"Z\0\0\0\x05I");
         if passthrough {
             delivered(&shared, &mut tail, &buffer[..read]);
             if client.write_all(&buffer[..read]).is_err() {

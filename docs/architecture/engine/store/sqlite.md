@@ -508,6 +508,7 @@ set in memory peaked at 1.73 GB.
 | --- | --- | --- |
 | `read_heads(path)` | Sorted lines `stack <name> <head_layer_id>` and `branch <project> <name> <base_layer_id> <head_commit_id or ->`, and for a project with a `path_removed` marker `visibility <name> <digest>`; live rows only, lowercase hex | [`heads.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/heads.rs) |
 | `heads_digest(path)` | sha256 of those lines, each ending in `\n` | same |
+| `lost(store, file)` | What the copy `file` lacks of what `store` holds: live projects, Branches and Commits, removals, hidden paths; the first 5 found (`Losses::NAMED`) and the count of all | [`lost.rs`](../../../../engine/crates/layerfs-persistence/src/backend/sqlite/lifecycle/lost.rs) |
 
 `read_heads` opens its own read-write but `query_only` connection, because
 SQLite cannot open a WAL file read-only without a `-shm`. Its close may be
@@ -697,7 +698,7 @@ step drops them, with this sweep, the doctor's check and compaction's checks.
 - [PostgreSQL](postgresql.md): the same rows on the other engine.
 - [Diagnostics](diagnostics.md): auditing a SQLite Store.
 - [Project Init](../project-init/README.md): who creates and seals a Store.
-- [Control: Backups](../../control/backups/README.md): who uses `snapshot` and `heads_digest`.
+- [Control: Backups](../../control/backups/README.md): who uses `snapshot`, `heads_digest` and `lost`.
 
 ## Format upgrade
 
@@ -718,7 +719,7 @@ It opens one raw connection (DEFENSIVE off, `busy_timeout=0`), sets
 | Phase | What runs | Refusal |
 | --- | --- | --- |
 | (before) | the first read takes the exclusive file lock: every open WAL connection holds a SHARED lock, so any other opener refuses it; then `Writer::try_acquire`; then the cancel watcher thread is admitted, before the transaction it guards | `InUse`; `Busy`; a watcher thread the OS refused: `Failed` naming it, the Store not changed |
-| `check` | `BEGIN IMMEDIATE`; `application_id` and `user_version` classified (2 to 4 upgrade, 5 answers `current` with no write, anything else `Unsupported` by name, a newer one said as newer); every provably dead `gc_intent` row settled with the GC admission's judgment (another boot of this machine, or a vanished or reused pid in this namespace; an uncertain row, or one this build cannot decode, is never settled and refuses `Busy` by its op), rolled back with a refusal (#300); the before values: compaction's Commit tuple, the live-heads digest, the Commit count, `page_count`, `freelist_count` | `Unsupported`, `Busy` |
+| `check` | `BEGIN IMMEDIATE`; `application_id` and `user_version` classified (2 to 4 upgrade, 5 answers `current` with no write, anything else `Unsupported` by name, a newer one said as newer); every provably dead `gc_intent` row settled with the GC admission's judgment (another boot of this machine, or a vanished, ended or reused pid in this PID namespace, or this kernel on macOS; a pid this process may not read proves nothing; an uncertain row, or one this build cannot decode, is never settled and refuses `Busy` by its op), rolled back with a refusal (#300); the before values: compaction's Commit tuple, the live-heads digest, the Commit count, `page_count`, `freelist_count` | `Unsupported`, `Busy` |
 | `convert` | the chain: step 2 → 3 recognizes source (d) exactly (the recorded source equals the frozen one for its `user_version`, the recorded definition equals the live one, each live row is the frozen (d) row, variant `d`, or its position-migrated form, variant `d-appended`) and runs `ADD COLUMN attempt`, `CREATE UNIQUE INDEX commit_attempt`, `ignore_check_constraints=ON`, the two `writable_schema` CHECK rewrites, `writable_schema=RESET`, `user_version`, `store_policy`, `history_meta` (version, frozen schema-3 source, live definition), `ignore_check_constraints=OFF` | `Unsupported`, `Failed` |
 | `verify` | §7 on the same transaction: before values unchanged; the live rows equal the frozen target (the exact rows before with the attempt text after `history_serial`, the new CHECK versions and the index); the open-time checks (`schema::check`, the `history_meta` and `store_policy` comparison against this build's source); `quick_check` of `sqlite_schema`, `history_meta` and `store_policy`; no page freed | `Failed` naming the check |
 | `commit` | the cancel watcher stops (the commit path sets its stop flag under the lock the watcher holds around each `interrupt()`, and SQLite clears an earlier interrupt when the next statement starts, so `COMMIT` cannot be interrupted); `COMMIT` (refused with the transaction still open: rolled back, `Failed`; otherwise uncertain: `Unknown`); `wal_checkpoint(TRUNCATE)`; close; release the lane; a `-wal` left, or a `-shm` that was not there before the run (the exclusive connection keeps its WAL index in heap memory and never opens one, so a `-shm` a read-only session left is not the run's); `open_read_only` and `open_diagnostic` with this build | after COMMIT only warnings |

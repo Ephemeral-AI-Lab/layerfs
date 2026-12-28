@@ -46,7 +46,7 @@ The call table and the one dispatcher every front end goes through: what a call 
 | Forms | every entry declares its answer ([forms](#forms)); the dispatcher shapes the one full map its run function returns into the short or the long form | [`form.rs`](../../../../api/crates/layerfs-api/src/dispatch/answer/form.rs), [`shape.rs`](../../../../api/crates/layerfs-api/src/dispatch/answer/shape.rs) |
 | Global options | `log_tag`, `detail` (Bool), `with` (a list of sections or comma-separated text) and `caller` are taken out before checking the call's arguments. Every call needs `caller` or `LAYERFS_CALLER`. A `with` name the entry does not list is `InvalidInput`, naming the ones it takes | [`run/call.rs`](../../../../api/crates/layerfs-api/src/dispatch/run/call.rs) `take_tag`, `take_asked`, `take_caller` |
 | Refusals | a refusal leaves the dispatcher with one of fourteen public codes; the raised code stays in `detail.code` and in the call log ([errors](errors-and-events.md#refusals)) | [`refusal.rs`](../../../../api/crates/layerfs-api/src/dispatch/answer/refusal.rs), [`outcome.rs`](../../../../control/crates/layerfs-home/src/reply/outcome.rs) `CODES`, `FOLDS` |
-| Shared options | `MESSAGE` (`message`, redacted) and `PROGRESS` (`on_progress`) are the two entries use; each list spells its own `limit` and redacted `cursor`. `CURSOR`, `WINDOW` and `FILES` are still defined but no entry uses them, and neither does `PAGE`, the 1.x paging (was `page_size`, `page_pos`; removed with no alias) | `table.rs` |
+| Shared options | `MESSAGE` (`message`, redacted) and `PROGRESS` (`on_progress`) are the only shared options `table.rs` defines; each cursor-paged call spells its own `limit` and redacted `cursor`. `PAGE`, the 1.x paging (was `page_size`, `page_pos`), was removed with no alias | `table.rs` |
 | Kinds | below | `table.rs` `Kind` |
 | Checks | every argument against the entry, before any effect and before any route is chosen; sizes become bytes; an argument that names a Commit (`Arg.commit_id`: `expected`, `unchanged_since`, `at`, `commit.get`'s `commit`, and the references `commit.diff` `ref` and `from`, `branch.fork` `from`, `file.cp` `from`) given empty is refused as any text that is no Commit id, never read as left out; result in table order | [`arguments.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/arguments.rs) |
 | Scope | an optional folder scope guards and rewrites arguments before the home is opened; an entry says how a scope treats it (`Call.scope`, a `Rule`: `Outside` by default, `History`, `File(paths)`, `FileChanges`, `Branch*`, `Workspace*`) | [`scope.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/scope.rs) |
@@ -56,7 +56,7 @@ The call table and the one dispatcher every front end goes through: what a call 
 | Context | the running call's home, what the caller asked of the answer (`context.detail()`, `context.with("tree")`), its event stream and the per-call [stop request](errors-and-events.md#stop-requests) shared with `Events` | [`context.rs`](../../../../api/crates/layerfs-api/src/dispatch/context.rs), [`events.rs`](../../../../control/crates/layerfs-home/src/reply/events.rs) |
 | Keys | result keys become snake_case before they leave the library; only identifier-like keys starting lowercase change, so a path or name key never does (`exitCode` → `exit_code`, `/src/main.rs` stays) | [`keys.rs`](../../../../api/crates/layerfs-api/src/dispatch/answer/keys.rs) |
 | Text form | `call_json` takes and answers JSON text, bytes as `{ "base64": … }`; the answer is `{ value }` or `{ refused: { error, message, fix?, …fields, detail? } }` (the refusal in the form the call asked); arguments or a scope that do not parse are refused and logged as the dispatcher would | [`call_json.rs`](../../../../api/crates/layerfs-api/src/dispatch/run/call_json.rs) |
-| Scoped `branch.get` | the answer's `name` is made relative to the namespace again (the entry's `Rule::BranchGet`) | `scope.rs` `answer` |
+| Scoped `branch.get` | the answer's `branch` (a key of the long form; the short form holds only `commit`) is made relative to the namespace again (the entry's `Rule::BranchGet`) | `scope.rs` `answer` |
 | Step trace | with `LAYERFS_TRACE` and `LAYERFS_TRACE_STEP` set, the call's steps are timed | [`trace.rs`](../../../../control/crates/layerfs-home/src/log/trace.rs) `stepped` |
 
 | Kind | Accepts | Shell form |
@@ -90,20 +90,27 @@ inputs, an optional Commit last. A shell option is the name with `-` for `_`.
                 branch list             --> project must match; namespace
                 branch get/publish/fork/merge --> names composed <ns>.<name>
                                             (fork's from defaults to <ns>.main)
-                workspace.mount         --> only "main", as <ns>.main
+                workspace.mount         --> only "main", as <ns>.main; never
+                                            with force
                 workspace.exec          --> cd '.<folder>' && <command>
-                workspace commit/unmount/status/cancel --> unchanged
-                anything else (branch.remove, workspace.list, every
-                home, project, sandbox, machine, store and backup
-                call)                   --> out of scope: <family.call>
- Scope::apply   workspace exec/commit/unmount/status/cancel also carry
-                the hidden argument in_project (the scope's project)
+                workspace commit/unmount/status/changes/cancel
+                                        --> unchanged
+                anything else (branch.remove, workspace.list,
+                workspace.doctor, every home, project, sandbox,
+                machine, store and backup call)
+                                        --> out of scope: <family.call>
+ Scope::apply   workspace exec/commit/unmount/status/changes/cancel also
+                carry the hidden arguments in_project (the scope's
+                project) and, with a branch, namespace; a caller that
+                gives one is refused: unknown argument
  Scope::owns    workspace.*: the Workspace's record names the scope's
-                project, else out of scope: workspace (an unknown
-                Sandbox: out of scope: sandbox). With no record here, in
-                a Sandbox on a machine other than the host that runs a
-                daemon of the scope's Store, it is admitted; the worker
-                that keeps the record checks in_project before any effect
+                project and, with a branch, a Branch <ns>.<name>, else
+                out of scope: workspace (an unknown Sandbox: out of
+                scope: sandbox). With no record here, in a Sandbox on a
+                machine other than the host that runs a daemon of the
+                scope's Store, it is admitted; the worker that keeps the
+                record makes the same check (WorkspaceScope::holds)
+                before any effect
 ```
 
 A reference that is a 66-character lowercase hex id stays as given (a Commit
@@ -179,7 +186,7 @@ pub(crate) const CALL: Call = call("home", "log", &[],
 | --- | --- | --- |
 | `Form { always, sometimes, long, parts, usual }` | the keys of one map: a call's top level, an item, a section, a tree node. `long` is complete and ordered; every short key is one. `parts` are the keys whose value has its own form (`Part::Rows(&Form)`, `Part::Scalars(word)`); `usual` names a `sometimes` value that is not news (a Store's `engine: sqlite`) | `form.rs` |
 | `.with(&[Section::own(name, keys), …])` | the sections `--with` takes: `own` answers under its name, `item` puts its keys into each item, `top` puts them at the top level; `.shaped(&Form)` gives an `own` section its form | `form.rs` |
-| `.paged(Paging::Cursor)` | a list: `limit` and `cursor` in, `items` and `next_cursor` out (15 calls) | `form.rs` |
+| `.paged(Paging::Cursor)` | a list: `limit` and `cursor` in, `items` and `next_cursor` out (17 calls; a null `next_cursor` is left out of the short form; `machine.list`, `store.list` and `backup.list` are unpaged) | `form.rs`, `shape.rs` |
 | `.paged(Paging::Line)` | a line window: `line` and `limit` in (`file.read`, `file.blame`) | `form.rs` |
 | `.reads()` | the read class: the call is made to read, not to change state (a read may still refresh a recorded state or reason, or export to a host folder), so `writes` is false (the table JSON's `form.writes`, each calls.json row's `writes`, and what `home.log --writes` leaves out); every other call is of the write class, refused or not | `table.rs` |
 | `.agent()` | the `agent` profile (the MCP `work` bucket); `full` (`admin`) is the default | `form.rs`, [MCP](../front-ends/mcp.md) |
@@ -238,19 +245,19 @@ is empty (`calls`, `old_names`, `not_built` and `spec_sync`); the test's
 | Missing or null required positional | `InvalidInput` "`x` is required" | `check.rs` |
 | Wrong kind; bad size text or negative size | `InvalidInput` "`x` must be …"; "a size such as 512M or 8G" | `check.rs` |
 | An empty Commit id (`--expected ""`, `--unchanged-since ""`, `--at ""`, `--from ""`) | `InvalidInput` "`` is not a Commit id: give its 66 characters, or a prefix of 8 or more", on every route; nothing is sent to a worker | [`arguments.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/arguments.rs), [`resolve.rs`](../../../../engine/crates/layerfs-store-service/src/history/resolve.rs) `not_an_id` |
-| Outside the folder scope | `InvalidInput` `out of scope: history \| path \| branch \| project \| sandbox \| <family.call>` | [`scope.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/scope.rs) |
+| Outside the folder scope | `InvalidInput` `out of scope: history \| path \| branch \| force \| project \| sandbox \| workspace \| <family.call>` | [`scope.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/scope.rs) |
 | Relative root, or neither `LAYERFS_ROOT` nor `HOME` | `InvalidInput` | [`disk/root.rs`](../../../../control/crates/layerfs-home/src/disk/root.rs) `root` |
 | New work on a removed platform | `Unsupported` with the removal reason | [`platform_policy.rs`](../../../../api/crates/layerfs-api/src/dispatch/guard/platform_policy.rs) |
 | `machine.*` in a build without the `machine` feature | `Unsupported` before any effect | e.g. [`lifecycle/create.rs`](../../../../api/crates/layerfs-api/src/families/machine/lifecycle/create.rs) |
-| A scope that covers no Branch namespace | every `file` and `branch` call is `out of scope: branch`; only `workspace` calls other than `mount` pass | `scope.rs` |
-| Ids under a scope | a 66-hex Commit or Layer id is taken as given, so a scoped client can read or fork from any id of its project it knows; a Workspace's Branch is not checked, only its Sandbox's project | `scope.rs` `reference`, `owns` |
+| A scope that covers no Branch namespace | a `file` call naming a Branch, `branch` list, get, fork, merge and publish, and `workspace.mount` are `out of scope: branch` (a `file` call whose `branch` is a 66-hex id passes, as given); the other `workspace` calls pass, on a Workspace of the project whatever its Branch, except `list` and `doctor`. As under every scope, `file.history` and `commit.*` are `out of scope: history`, and `branch.remove`, `workspace.list` and `workspace.doctor` are `out of scope: <family.call>` | `scope.rs` `reference`, `apply` |
+| Ids under a scope | a 66-hex Commit or Layer id is taken as given, so a scoped client can read or fork from any id of its project it knows; a Workspace's Branch is checked by its recorded name, which must be `<ns>.<name>`; a record with no Branch is refused | `scope.rs` `reference`, `owns`; [`record/workspace.rs`](../../../../control/crates/layerfs-sandbox/src/record/workspace.rs) `WorkspaceScope` |
 
 ## Demonstration
 
 | Test or example | Command | Platform | Shows |
 | --- | --- | --- | --- |
 | [`table.rs`](../../../../api/crates/layerfs-api/tests/calls/table.rs) | `cargo +1.85.1 test --locked -p layerfs-api --test calls table` | any Unix host, temporary folders | nonempty families and unique call names; unknown calls and arguments refused before any effect; each family reached; JSON round trips; sizes and keys; a relative home refused; one source file per call |
-| [`allowed.rs`](../../../../api/crates/layerfs-api/tests/scope/allowed.rs) | `cargo +1.85.1 test --locked -p layerfs-api --test scope allowed` | any Unix host | a scope names its project, refuses every call it does not cover, needs a Sandbox of its project, and a scoped `branch.list` reads every page |
+| [`allowed.rs`](../../../../api/crates/layerfs-api/tests/scope/allowed.rs) | `cargo +1.85.1 test --locked -p layerfs-api --test scope allowed` | any Unix host | a scope names its project, refuses every call it does not cover, needs a Workspace of its project on a Branch of its namespace, and a scoped `branch.list` reads every page |
 | [`references.rs`](../../../../api/crates/layerfs-api/tests/scope/references.rs) | `cargo +1.85.1 test --locked -p layerfs-api --test scope references` | any Unix host | fork and publish references outside the namespace refused before any effect; the JSON form refuses the same |
 | [`log.rs`](../../../../api/crates/layerfs-api/tests/calls/log.rs) | `cargo +1.85.1 test --locked -p layerfs-api --test calls log` | any Unix host | one line per call, rendering and redaction, `home.log` and `home.clear_log` |
 | [`contract.rs`](../../../../api/crates/layerfs-api/tests/calls/contract.rs) | `cargo +1.85.1 test --locked -p layerfs-api --test calls contract` | any Unix host; reads `core/docs/issues/call-surface-2-0/calls.json` | every specified call built as its row, nothing pending; every row's long example shapes to its long and short keys; codes, fold, states and the progress event; calls against a real home |

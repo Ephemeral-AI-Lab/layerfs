@@ -8,7 +8,7 @@ use super::{
     backing::Backing,
 };
 use crate::OwnerWork;
-use layerfs_overlay::{Overlay, ProfileConfig};
+use layerfs_overlay::{Overlay, OverlayError, ProfileConfig};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -97,12 +97,31 @@ pub(crate) fn start(path: &Path, profile: ProfileConfig, config: OwnerConfig) ->
             profile: actual,
         })
     })();
+    if let (true, Err(cause)) = (reported, &result) {
+        // A later start makes the file again.
+        remove_unopened(path, cause);
+    }
     crate::OwnerStart {
         result,
         startup,
         creation_reported: reported,
         elapsed_ns: started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
     }
+}
+
+/// Deletes the file of an open that failed with `cause`: nothing uses it.
+/// False when a file stays: `path` was taken before, or the deletion failed.
+fn remove_unopened(path: &Path, cause: &OwnerError) -> bool {
+    use std::io::ErrorKind;
+    let taken = matches!(cause, OwnerError::Overlay(OverlayError::Io(error))
+        if error.kind() == ErrorKind::AlreadyExists);
+    !taken
+        && std::fs::remove_file(path)
+            .or_else(|error| match error.kind() {
+                ErrorKind::NotFound => Ok(()),
+                _ => Err(error),
+            })
+            .is_ok()
 }
 
 impl Workspaces {
@@ -144,6 +163,17 @@ impl Workspaces {
             );
         }
         OwnerError::Retained(cause)
+    }
+    /// The failure of an open whose namespace nobody has seen: its file is
+    /// deleted and its slot free again. A file that stays keeps the slot.
+    fn unopened(&self, namespace: i64, path: &Path, cause: OwnerError) -> OwnerError {
+        if !remove_unopened(path, &cause) {
+            return self.fail(namespace, cause);
+        }
+        if let Ok(mut state) = self.state.lock() {
+            state.slots.remove(&namespace);
+        }
+        OwnerError::Retained(Arc::new(cause))
     }
     pub(super) fn open(self: &Arc<Self>, incarnation: [u8; 32]) -> Result<OwnerClient, OwnerError> {
         if incarnation == [0; 32] {
@@ -205,11 +235,15 @@ impl Workspaces {
         let owner =
             match Owner::start_copy(&path, &self.template, self.profile, shared.clone()).result {
                 Ok(owner) => owner,
-                Err(cause) => return Err(self.fail(namespace, cause)),
+                Err(cause) => return Err(self.unopened(namespace, &path, cause)),
             };
-        let backing = match Backing::new(path, namespace, incarnation, Arc::downgrade(self)) {
+        let backing = match Backing::new(path.clone(), namespace, incarnation, Arc::downgrade(self))
+        {
             Ok(backing) => Arc::new(backing),
-            Err(cause) => return Err(self.fail(namespace, OwnerError::Io(cause))),
+            Err(cause) => {
+                drop(owner);
+                return Err(self.unopened(namespace, &path, OwnerError::Io(cause)));
+            }
         };
         shared
             .state
