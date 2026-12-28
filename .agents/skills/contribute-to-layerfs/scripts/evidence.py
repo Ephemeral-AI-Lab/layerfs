@@ -571,7 +571,7 @@ def make(args):
 
 
 def shape_problems(evidence):
-    """What keeps render and check from reading evidence.json; empty when they can (#1639)."""
+    """What keeps render and check from reading evidence.json; empty when they can (#1639, #1654)."""
     if not isinstance(evidence, dict) or not isinstance(evidence.get("kind"), str) or evidence["kind"] not in FIELDS:
         return ["evidence.json is not the evidence of an issue or a pull request"]
     wrong = [name for name, kind in FIELDS[evidence["kind"]].items() if not isinstance(evidence.get(name), kind)]
@@ -583,8 +583,17 @@ def shape_problems(evidence):
     if wrong:
         return [f"evidence.json lacks, or holds the wrong kind of value in: {', '.join(wrong)}"]
     try:
-        render(evidence)
-    except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
+        render(evidence).encode()
+    except (
+        AttributeError,
+        IndexError,
+        KeyError,
+        OverflowError,
+        RecursionError,
+        TypeError,
+        UnicodeEncodeError,
+        ValueError,
+    ) as error:
         return [f"evidence.json cannot be rendered: {type(error).__name__} {error}"]
     return []
 
@@ -604,14 +613,22 @@ def read_block(body):
         return None, ["the block holds no evidence.json"]
     try:
         evidence = json.loads(fence.group(1))
-    except json.JSONDecodeError as error:
+    except (ValueError, RecursionError) as error:
         return None, [f"evidence.json does not parse: {error}"]
     problems = []
     if not isinstance(evidence, dict):
         return None, ["evidence.json is not the evidence of an issue or a pull request"]
-    if int(found.group(1)) != FORMAT or evidence.get("format") != FORMAT:
-        problems.append(f"format {found.group(1)} is not {FORMAT}")
-    if digest(evidence) != found.group(2):
+    version = found.group(1)
+    if version != str(FORMAT):
+        shown_version = version if len(version) <= 20 else f"{version[:16]}... ({len(version)} digits)"
+        problems.append(f"format {shown_version} is not {FORMAT}")
+    elif type(evidence.get("format")) is not int or evidence.get("format") != FORMAT:
+        problems.append(f"evidence.json format is not {FORMAT}")
+    try:
+        actual = digest(evidence)
+    except (UnicodeEncodeError, RecursionError) as error:
+        return None, problems + [f"evidence.json cannot be hashed: {type(error).__name__} {error}"]
+    if actual != found.group(2):
         problems.append("evidence.json was edited: its sha256 is not the one in the marker")
     shape = shape_problems(evidence)
     if shape:
