@@ -260,7 +260,7 @@ exit $fail'
   `exit 0`, and the test total equal to the last full run's (2031/2031). Far
   fewer tests means stale output: run the freshness step and gate again.
 - **On a failure, publish nothing.** Fix it on `<task>` with `file` calls
-  and gate again, or report it if it also fails on `main`.
+  and gate again. Does it also fail on `main`? Then report it and go on.
 
 ## Run on this computer
 
