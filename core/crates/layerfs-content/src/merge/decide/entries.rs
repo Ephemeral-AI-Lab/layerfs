@@ -97,8 +97,11 @@ impl<'r> Resolver<'r> {
         if path == "/" {
             return self.bound(side, None, path);
         }
+        // A rooted path's leading separator is not a component, so a path at
+        // the component bound has one separator fewer than the count below
+        // (#1683).
         let within = path.len() <= MAXIMUM_PATH_BYTES
-            && path.matches('/').count() <= MAXIMUM_PATH_COMPONENTS;
+            && path.matches('/').count().saturating_sub(1) <= MAXIMUM_PATH_COMPONENTS;
         let mut known = if within { split(path).0 } else { "/" };
         while known != "/" && !self.cache[side].contains_key(known) {
             known = split(known).0;

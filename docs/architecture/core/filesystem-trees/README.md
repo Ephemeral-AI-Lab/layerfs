@@ -156,7 +156,7 @@ same page partition is not established from source.
 | Limit or failure | Value or error | Source |
 | --- | --- | --- |
 | Name component | 1–255 bytes, UTF-8, no NUL, `/` or `\`, not `.` or `..`; `InvalidPath`, `InvalidUtf8`, `PathLimitExceeded`; at most 22 bytes are held in place, without an allocation | [`path.rs`](../../../../core/crates/layerfs-content/src/filesystem/name/path.rs), [`bytes.rs`](../../../../core/crates/layerfs-content/src/filesystem/name/bytes.rs) |
-| Path | 4,096 bytes, 256 components | [`limits.rs`](../../../../core/crates/layerfs-content/src/filesystem/limits.rs) |
+| Path | 4,096 bytes, 255 components | [`limits.rs`](../../../../core/crates/layerfs-content/src/filesystem/limits.rs) |
 | Tree page, level | 8,192 bytes, 31 | same |
 | Entries per directory, inodes per tree | no cap: they grow as pages | [Validation](validation.md) |
 | Foreign profile or scope | `UnsupportedProfile`, `ScopeMismatch` | [`root.rs`](../../../../core/crates/layerfs-content/src/filesystem/root.rs), [`checked.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/validate/checked.rs) |

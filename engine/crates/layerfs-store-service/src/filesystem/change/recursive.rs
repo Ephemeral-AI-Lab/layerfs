@@ -2,7 +2,7 @@
 use super::mutation::{failure, read_failure, Mutation, Result};
 use crate::lookup as args;
 use layerfs_content::{
-    filesystem::{PathName, SymlinkTarget},
+    filesystem::{limits::MAXIMUM_PATH_BYTES, PathName, SymlinkTarget},
     object::inode_leaf::InodeKind,
 };
 use layerfs_overlay::{
@@ -36,6 +36,43 @@ fn join(path: &str, name: &[u8]) -> Result<String> {
         path.trim_end_matches('/'),
         std::str::from_utf8(name).map_err(args::failed)?
     ))
+}
+
+/// Refuses a move or copy of the folder `from` to `to` when a path below
+/// `from` would then be longer than [`MAXIMUM_PATH_BYTES`] (#1683). A move
+/// renames the folder, so every entry below it gains the new prefix; the
+/// call checks only the two paths it is given, so without this a file under
+/// a moved folder can end up too long to read, remove or export. The walk
+/// is the same bounded page walk the recursive remove and copy already run,
+/// so it costs no new I/O class.
+fn check_moved_paths(mutation: &Mutation<'_>, from: &str, to: &str, top: &ViewStat) -> Result<()> {
+    if top.kind != InodeKind::Directory {
+        return Ok(());
+    }
+    let mut stack = vec![Frame::new(from.to_owned(), top.serial)];
+    while let Some(frame) = stack.last_mut() {
+        let next = match frame.rows.next() {
+            Some(row) => Some(row),
+            None if frame.done => None,
+            None => {
+                mutation.next_page(frame)?;
+                continue;
+            }
+        };
+        let Some((name, serial, kind)) = next else {
+            stack.pop();
+            continue;
+        };
+        let child = join(&frame.path, &name)?;
+        let moved = format!("{to}{}", &child[from.len()..]);
+        if moved.len() > MAXIMUM_PATH_BYTES {
+            return Err(crate::filesystem::path::path_too_long(&moved));
+        }
+        if kind == InodeKind::Directory {
+            stack.push(Frame::new(child, serial));
+        }
+    }
+    Ok(())
 }
 impl Mutation<'_> {
     /// Fills `frame` with its directory's next listed page, each entry with
@@ -115,7 +152,8 @@ impl Mutation<'_> {
     }
     pub fn rename(&mut self, from: &str, to: &str) -> Result<()> {
         overlap(from, to, false)?;
-        self.resolve(from)?;
+        let top = self.resolve(from)?;
+        check_moved_paths(self, from, to, &top)?;
         if self.optional(to)?.is_some() {
             return Err(exists(to));
         }
@@ -156,22 +194,24 @@ impl Mutation<'_> {
             return Err(exists(to));
         }
         let top = self.resolve(from)?;
-        if let Some(target) = self.displace(to, existing, top.kind)? {
-            let (serial, mode) = (top.serial, top.metadata.mode);
+        check_moved_paths(self, from, to, &top)?;
+        let (serial, kind, logical_len) = (top.serial, top.kind, top.logical_len);
+        if let Some(target) = self.displace(to, existing, kind)? {
+            let mode = top.metadata.mode;
             let read = |mutation: &Self, offset| {
                 mutation.read(serial, offset, layerfs_overlay::READ_WINDOW as u32)
             };
-            return self.refill(&target, mode, top.logical_len, read);
+            return self.refill(&target, mode, logical_len, read);
         }
         if self.create_parents {
             self.write_parent(to)?;
         }
         self.linking(index, |mutation, scope| {
-            mutation.copy_one(top.serial, to, scope)?;
-            if top.kind != InodeKind::Directory {
+            mutation.copy_one(serial, to, scope)?;
+            if kind != InodeKind::Directory {
                 return Ok(());
             }
-            let mut stack = vec![Frame::new(from.to_owned(), top.serial)];
+            let mut stack = vec![Frame::new(from.to_owned(), serial)];
             while let Some(frame) = stack.last_mut() {
                 let next = match frame.rows.next() {
                     Some(row) => Some(row),

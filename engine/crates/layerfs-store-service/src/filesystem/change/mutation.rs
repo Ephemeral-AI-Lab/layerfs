@@ -18,7 +18,13 @@ pub struct Mutation<'a> {
 /// A name of the caller's `path`; one the name grammar refuses (a `\` or
 /// more than 255 bytes) is invalid input, as on the read route.
 fn checked(path: &str, name: &str) -> Result<PathName> {
-    PathName::new(name).map_err(|_| args::invalid(format!("`{path}` is not valid")))
+    PathName::new(name).map_err(|_| {
+        if path.len() > layerfs_content::filesystem::limits::MAXIMUM_PATH_BYTES {
+            crate::filesystem::path::path_too_long(path)
+        } else {
+            args::invalid(format!("`{path}` is not valid"))
+        }
+    })
 }
 /// A caller's `mode` for the entry of `kind` at `path`: the permission bits
 /// LayerFS stores, as `project.init` accepts them. Set-user-ID, set-group-ID
