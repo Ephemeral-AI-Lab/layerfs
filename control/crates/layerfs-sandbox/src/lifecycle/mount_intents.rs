@@ -43,6 +43,22 @@ pub struct Bound {
     pub bound: Option<([u8; 32], Branch)>,
 }
 
+pub(super) fn recorded_path(file: &Path, record: &WorkspaceRecord) -> String {
+    record
+        .path()
+        .map(str::to_owned)
+        .unwrap_or_else(|| file.display().to_string())
+}
+
+impl Bound {
+    pub(super) fn from_record(file: &Path, record: &WorkspaceRecord) -> Self {
+        Self {
+            path: recorded_path(file, record),
+            bound: recorded_bound(record),
+        }
+    }
+}
+
 /// The Workspace id and Branch a Workspace record keeps, when both are
 /// readable.
 pub(crate) fn recorded_bound(record: &WorkspaceRecord) -> Option<([u8; 32], Branch)> {
@@ -184,17 +200,10 @@ pub fn discard_home(home: &Path, record: &SandboxRecord) -> Vec<SdkValue> {
     };
     let mut by_store = std::collections::BTreeMap::<String, Vec<Bound>>::new();
     for (file, workspace) in records {
-        let path = workspace
-            .path()
-            .map(str::to_owned)
-            .unwrap_or_else(|| file.display().to_string());
         by_store
             .entry(workspace.store().unwrap_or_default().to_owned())
             .or_default()
-            .push(Bound {
-                path,
-                bound: recorded_bound(&workspace),
-            });
+            .push(Bound::from_record(&file, &workspace));
     }
     let mut left = Vec::new();
     for (store, bound) in by_store {
@@ -377,8 +386,7 @@ pub fn end_reclaimed_handed(home: &Path, record: &SandboxRecord, answer: SdkValu
         return SdkValue::Map(fields);
     };
     let allowed = record.stores();
-    let mut by_store: std::collections::BTreeMap<String, Vec<Bound>> =
-        std::collections::BTreeMap::new();
+    let mut by_store = std::collections::BTreeMap::<String, Vec<Bound>>::new();
     for item in &items {
         let Some(store) = item
             .get_text("store")
@@ -386,21 +394,13 @@ pub fn end_reclaimed_handed(home: &Path, record: &SandboxRecord, answer: SdkValu
         else {
             continue;
         };
-        let Some(id) = item
-            .get_text("workspace")
-            .and_then(unhex)
-            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-        else {
-            continue;
-        };
-        let (Some(project), Some(branch)) = (item.get_text("project"), item.get_text("branch"))
-        else {
-            continue;
-        };
-        by_store.entry(store.to_owned()).or_default().push(Bound {
-            path: item.get_text("path").unwrap_or_default().to_owned(),
-            bound: Some((id, Branch::Named(project.to_owned(), branch.to_owned()))),
-        });
+        let workspace = taken(item);
+        if matches!(workspace.bound, Some((_, Branch::Named(..)))) {
+            by_store
+                .entry(store.to_owned())
+                .or_default()
+                .push(workspace);
+        }
     }
     for (store, bound) in by_store {
         if let Ok(open) = store_of(home, &store) {

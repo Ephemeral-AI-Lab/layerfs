@@ -460,7 +460,7 @@ pub fn close_held(
         return Err(SdkRefusal { detail, ..gone });
     }
     // its running commands (D-10): `Busy`, or with `force` cancelled first
-    crate::exec::settle::settle(directory, &id, None, force)?;
+    crate::exec::settle::settle(directory, &id, force)?;
     // Every recorded daemon is accounted for by its exact process. A proven-
     // gone process needs no control connection; a live one must disclose its
     // Workspace bindings for a non-force close. A forced close explicitly
@@ -786,13 +786,7 @@ fn recorded_bindings(
     Ok(crate::record::discovery::workspaces(directory)?
         .into_iter()
         .filter(|(_, record)| record.store() == Some(store))
-        .map(|(path, record)| crate::lifecycle::mount_intents::Bound {
-            path: record
-                .path()
-                .map(str::to_owned)
-                .unwrap_or_else(|| path.display().to_string()),
-            bound: crate::lifecycle::mount_intents::recorded_bound(&record),
-        })
+        .map(|(file, record)| crate::lifecycle::mount_intents::Bound::from_record(&file, &record))
         .collect())
 }
 
@@ -1063,15 +1057,8 @@ pub fn reclaim_daemon_handed(
         Vec::new()
     };
     let mut bound = (workspaces.iter())
-        .filter_map(|(path, workspace)| {
-            crate::lifecycle::mount_intents::recorded_bound(workspace).map(|bound| {
-                crate::lifecycle::mount_intents::Bound {
-                    path: (workspace.path().map(str::to_owned))
-                        .unwrap_or_else(|| path.display().to_string()),
-                    bound: Some(bound),
-                }
-            })
-        })
+        .map(|(file, record)| crate::lifecycle::mount_intents::Bound::from_record(file, record))
+        .filter(|workspace| workspace.bound.is_some())
         .collect::<Vec<_>>();
     // its mounts first (the engine no longer clears the shared mount home
     // when a daemon starts): a failure keeps every record that names them;
@@ -1123,7 +1110,7 @@ pub fn reclaim_daemon_handed(
     let runtime = crate::lifecycle::registry::environment(host).ok();
     for (path, workspace) in &workspaces {
         if let Some(wsid) = workspace.id() {
-            crate::exec::settle::settle(&directory, id, Some(wsid), true)?;
+            crate::exec::settle::cancel_all(&directory, id, Some(wsid))?;
             crate::record::discovery::cleanup_commands(runtime.as_deref(), wsid)?;
         }
         let _sandbox = crate::record::lock_in(&directory, id)?;

@@ -163,14 +163,19 @@ replays. A cancel at spawn may end the command under SIGTERM (143) or SIGKILL
 - [Control](../README.md): where each call runs.
 - [API: `workspace` calls](../../api/sdk/workspace.md) and [API: `sandbox` calls](../../api/sdk/sandbox.md): the calls and their answers.
 
-A forced unmount shares one five-second wait across discovery turns and
+For a single orphaned Workspace, unmount checks for an in-flight request,
+cancels that Workspace's commands and clears the mount unless another
+generation now uses the path. Whole-daemon reclamation has a separate
+order. It clears mounts before cancelling commands.
+
+Workspace unmount shares one five-second wait across discovery turns and
 recovery calls. If both the reply and the subsequent status probe are lost,
-the forced record remains. A later call inspects that exact incarnation
+the unmount record remains. A later call inspects that exact incarnation
 before sending another request. Only a confirmed departure permits terminal
 cleanup of its command records. Process termination and cleanup may outlast
 the admission wait.
 
-A still-present entry after a lost force reply does not prove the first
+A still-present entry after a lost unmount reply does not prove the first
 request stopped. Keep the witness and answer Unknown until the daemon
 confirms departure. Without that confirmation, a surviving mount may
 require Sandbox shutdown. Status lacks the original abort and detach facts.

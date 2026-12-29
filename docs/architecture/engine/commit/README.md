@@ -175,7 +175,7 @@ own failure (`Save::take_failure`) as its first cause when there is one.
 The original Commit alone owns its local result. No later Commit or writeback
 unmount reads an old request or installs its root. Unknown publication,
 uncertain local state and incomplete owner release close the bound overlay
-connection. The Workspace is Broken. Kernel pages and unpublished edits can
+connection. The Workspace is Broken. Kernel pages and uncommitted edits can
 be lost. Check the attempt ID in project history before discarding. A missing
 row does not establish nonpublication. PostgreSQL writer quarantine and
 backend settlement remain Store responsibilities.

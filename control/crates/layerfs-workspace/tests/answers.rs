@@ -229,6 +229,16 @@ fn expected_reads_the_head_branch_get_answers() {
     assert_eq!(listed_head(&none, id), None);
 }
 
+#[test]
+fn status_shows_only_the_first_twenty_but_counts_the_whole_read() {
+    let changes = SdkValue::List((0..90).map(SdkValue::Int).collect());
+    let answer = SdkValue::map([("changes", changes)]);
+    let status = answers::status(&answer, "box:agent");
+    let first = SdkValue::List((0..20).map(SdkValue::Int).collect());
+    assert_eq!(status.get("changes"), Some(&first));
+    assert_eq!(status.get_int("changes_count"), Some(90));
+}
+
 /// While a Commit runs the overlay read finds nothing and says `partial`: the
 /// status says so too, and gives no number, never "0".
 #[test]
@@ -439,7 +449,7 @@ fn unmount_preserves_an_unknown_commit_with_or_without_kernel_facts() {
         assert_eq!(answer.get_text("commit"), Some("unknown"));
         assert_eq!(
             answer.get_text("warning"),
-            Some("Unpublished changes and command output are discarded. Commit outcome unknown. It may have landed.")
+            Some("Uncommitted changes and command output are discarded. Commit outcome unknown. It may have landed.")
         );
     }
 }

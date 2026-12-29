@@ -149,7 +149,7 @@ differs. `Exported`, `ExportLeaving` and `ExportKept` mirror `Ready`,
 
 ## Unmount
 
-Public unmount permanently destroys the Workspace and discards unpublished edits.
+Public unmount permanently destroys the Workspace and discards uncommitted edits.
 
 1. `RevokeForUnmount(token)` closes admission and revokes publication
    authorization for this generation. Only after `Revoked(token, ticket)`

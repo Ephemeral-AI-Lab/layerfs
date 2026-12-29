@@ -3,8 +3,8 @@
 //! row's full long map, which the call boundary shapes into the short or
 //! long form. They read nothing.
 use super::route::send::Mounted;
-use layerfs_home::reply::outcome::shell_word;
-use layerfs_home::reply::state::{Reason, State};
+use layerfs_home::reply::state::State;
+use layerfs_home::reply::values::{shown, SHOWN};
 use layerfs_protocol::sdk::SdkValue;
 
 fn take(value: &SdkValue, name: &str) -> SdkValue {
@@ -110,7 +110,7 @@ pub fn unmounted(answer: &SdkValue) -> SdkValue {
         Some(word) if forced || name == "cleanup" => SdkValue::Text(snake(word)),
         _ => SdkValue::Null,
     };
-    let mut warning = "Unpublished changes and command output are discarded.".to_owned();
+    let mut warning = "Uncommitted changes and command output are discarded.".to_owned();
     if answer.get_text("commit") == Some("unknown") {
         warning.push_str(" Commit outcome unknown. It may have landed.");
     }
@@ -159,21 +159,10 @@ pub fn state(
     since_ms: Option<i64>,
     ws: &str,
 ) -> State {
-    let busy = |name: &str, first: &str| State::Busy {
-        name: name.to_owned(),
-        phase: phase.unwrap_or(first).to_owned(),
-        started_ms: since_ms,
-    };
-    let ws = shell_word(ws);
-    let fix = format!("layerfs workspace unmount {ws}");
-    match activity {
-        _ if broken => State::broken(Reason::Failed, Some(&fix)),
-        "uncertain" => State::broken(Reason::Unresolved, Some(&fix)),
-        "local_failure" => State::broken(Reason::Failed, Some(&fix)),
-        "attaching" => busy("mount", "attach"),
-        "committing" => busy("commit", "publish"),
-        "closing" => busy("unmount", "close"),
-        _ => State::Ready,
+    use layerfs_sandbox::status::state::workspace_state;
+    match workspace_state(activity, broken, phase, since_ms, ws) {
+        State::Unknown { .. } => State::Ready,
+        other => other,
     }
 }
 
@@ -188,11 +177,12 @@ pub fn state(
 /// hit its bound or a Commit holds changes it cannot list.
 pub fn status(answer: &SdkValue, ws: &str) -> SdkValue {
     let entries = match answer.get("changes") {
-        Some(SdkValue::List(entries)) => entries.clone(),
-        _ => Vec::new(),
+        Some(SdkValue::List(entries)) => entries.as_slice(),
+        _ => &[],
     };
     let partial = answer.get_bool("partial");
-    let (changes, changes_count) = match layerfs_home::reply::values::shown(entries, 0, partial) {
+    let first = entries.iter().take(SHOWN).cloned().collect();
+    let (changes, changes_count) = match shown(first, entries.len(), partial) {
         // a partial list with nothing in it has no number to give
         (changes, SdkValue::Int(0)) => (changes, SdkValue::Null),
         shown => shown,

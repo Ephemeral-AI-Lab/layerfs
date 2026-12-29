@@ -559,8 +559,8 @@ fn a_filtered_list_leaves_out_unrelated_lost_sandboxes() {
             &SdkValue::map([
                 ("name", SdkValue::text(name)),
                 ("machine", SdkValue::text(host)),
-                ("id", SdkValue::text("runtime")),
-                ("reason", SdkValue::text("lost")),
+                // An ended Sandbox keeps its record with a null runtime id.
+                ("id", SdkValue::Null),
             ]),
         )
         .unwrap();

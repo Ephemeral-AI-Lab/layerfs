@@ -409,9 +409,11 @@ that Sandbox settles it, under the guard every mount of the Sandbox holds
 | A remaining limit: two logins have no order, so a mount that read the login before a `store connect` saved the new one takes a daemon of the new login for another. While the earlier login still works, it ends that daemon when idle, and with `--force` one in use too, whose Workspaces' changes not committed are lost; without `--force` it is refused. The next mount settles it | |
 | A daemon that can make no session at all (the server is down, or the password was changed there only) refuses the mount `Unavailable` in plain words, with `layerfs store get <store> --with live` as its fix | [`open.rs`](../../../../control/crates/layerfs-store/src/backend/postgresql/open.rs) `daemon_session_refused` |
 
-Where the earlier address or login no longer works, the Workspaces the daemon
-holds cannot Commit, and their unmount fails too. Only `--force`, or removing
-the Sandbox with it, ends them, and changes not committed are lost.
+If the earlier address or login stops working, the daemon may be unable to
+Commit or release a mount intent. Restore access before trying to preserve
+edits. `layerfs workspace unmount <workspace>` destroys uncommitted changes
+and can leave cleanup pending. Check the reported Commit outcome and
+[cleanup instructions](../../api/sdk/workspace.md#workspaceunmount).
 
 #### Held sessions in the host worker (#819 P-B)
 

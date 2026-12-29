@@ -101,8 +101,20 @@ fn stale_or_duplicate_finish_changes_nothing() {
     let second = slots.admit(AdmissionClass::ControlPool).unwrap();
     assert_eq!(second.index, first.index);
     assert!(second.generation > first.generation);
-    // The old ticket cannot free the newer worker.
-    assert!(matches!(slots.finish(first, Ok(())), Finished::Stale));
+    // Neither an old generation nor a mismatched class can change the new worker.
+    let wrong_class = SlotTicket {
+        class: SlotClass::Reserved,
+        ..second
+    };
+    let now = Instant::now();
+    for stale in [first, wrong_class] {
+        assert!(!slots.holds(stale));
+        assert!(!slots.idle(stale, now));
+        assert!(!slots.inflight(stale, now, now));
+        assert!(matches!(slots.finish(stale, Ok(())), Finished::Stale));
+    }
+    assert!(slots.reap_idle(now, Duration::ZERO).is_empty());
+    assert!(slots.reap_expired(now).is_empty());
     assert_eq!(slots.counts().pool_running, 1);
     slots.finish(second, Ok(()));
     assert_eq!(slots.counts().pool_vacant, 8);
@@ -511,7 +523,10 @@ fn reclaim_frees_the_matching_generation_only() {
     // The reserved slot is reclaimable too.
     let reserved = slots.admit(AdmissionClass::Recovery).unwrap();
     assert!(slots.holds(reserved));
-    assert!(slots.reclaim(reserved.index, reserved.generation).is_some());
+    assert_eq!(
+        slots.reclaim(reserved.index, reserved.generation),
+        Some(reserved)
+    );
     assert!(!slots.holds(reserved));
     assert_eq!(slots.counts().reserved_vacant, 1);
 }

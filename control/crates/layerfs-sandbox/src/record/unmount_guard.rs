@@ -9,7 +9,7 @@
 //! - Version 0 (no `v`) has `state`, `startedMs`, `path`, `code`, `message`
 //!   and `detail`, and nothing else. It predates any forced attempt.
 //! - Version 1 ([`VERSION`]) adds `forced`, whether this attempt was started
-//!   with `force`, and — in a published result — `stage`, the daemon's own
+//!   as terminal cleanup (always true for new requests), and `stage`, the daemon's own
 //!   retained teardown stage (`Null` when the failure never got a daemon
 //!   answer). Both are extra fields: a version-0 reader reads the version-0
 //!   fields unchanged and ignores them, which is what
@@ -21,7 +21,7 @@
 //!
 //! A published `Retained` result keeps the daemon's refusal detail. Where
 //! that detail says a forced abort was written and its detach refused
-//! `Busy` at `Detach`, the record is [`retryable`]: a later unmount or force
+//! `Busy` at `Detach`, the record is [`retryable`]: a later unmount
 //! is sent again rather than answered from the record (#538).
 //!
 //! The machine unmount refreshes before its first `find` and, when the
@@ -366,7 +366,7 @@ pub fn recover_terminal(
         }
         let wait = deadline
             .checked_duration_since(std::time::Instant::now())
-            .ok_or_else(|| refused("Capacity", "force wait expired"))?;
+            .ok_or_else(|| refused("Capacity", "unmount wait expired"))?;
         receipts::resume(state, token, wait)?;
     }
     if value.get_text("state") != Some("Unmounted") {
@@ -420,14 +420,7 @@ pub fn cleanup(
     // before unlink. A crash after unlink must leave a collectable receipt.
     // A crash before unlink leaves the exact JSON for idempotent cleanup.
     receipts::complete(state, json, wsid)?;
-    match std::fs::remove_file(json) {
-        Ok(()) => {
-            layerfs_home::record::generation::moved_above(json);
-            Ok(())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(failed(error)),
-    }
+    discovery::unlink_workspace(json)
 }
 #[path = "receipts.rs"]
 mod receipts;
@@ -514,7 +507,7 @@ fn retained_detach(value: &SdkValue) -> bool {
         && value.get_text("code") == Some("Failed")
         && value.get_text("stage") == Some("Detach")
 }
-/// Whether a later unmount or force may send the record's Workspace to the
+/// Whether a later unmount may send the record's Workspace to the
 /// daemon again instead of answering the record: a forced teardown whose
 /// abort was written and whose one detach did not happen, either refused
 /// `EBUSY` while a process held the mount (#538) or failed otherwise, as an
@@ -624,17 +617,8 @@ pub fn cancel(attempt: &Attempt) -> Result<(), SdkRefusal> {
         None => std::fs::remove_file(&attempt.path).map_err(failed),
     }
 }
-/// The daemon's phases of a refusal before any teardown effect: a writeback
-/// mount's drain or its unreported write-out failure, an NFS client that
-/// could not be asked for its held writes, an operation not
-/// admitted (`admission`, which includes retained Commit custody its one
-/// resolution did not settle), a forced unmount refused for that custody or
-/// before its admission/capability, a logical Close the caller can still
-/// retry (`force:close`, only a pre-detach entry), and the registry lock
-/// itself (`registry`, a poison after the status probe). The Workspace
-/// stays as it was; the next call must reach the daemon. An unmount of a broken
-/// Workspace without `--discard`/`--force` is before any effect
-/// (`workspace:broken`); `force:detached` is post-detach and becomes the terminal.
+/// Refusals that left the Workspace unchanged, including phases reported
+/// by earlier daemons. A detached reply instead publishes a terminal record.
 const BEFORE_EFFECT: [&str; 10] = [
     "workspace:broken",
     "unmount:drain",
@@ -683,27 +667,21 @@ fn terminal(
 /// Publish while the Workspace lease prevents another terminal request.
 /// No Sandbox guard is needed to replace this attempt's own result file.
 ///
-/// `unanswered` marks an exchange the daemon never answered (`Send`,
-/// `Validate` or `Receive` after the request was attempted); `detached` says
-/// the attempt had already left the kernel's ownership (the daemon entry is
-/// gone). Only a pre-depart attempt without an answer restores the record it
-/// replaced; a post-depart one, or a daemon phase `force:detached`, writes
-/// the detached terminal and returns `true`, so the caller removes the
-/// `<id>.json` witness like a successful teardown.
+/// After a lost reply the caller must prove exact-token departure before
+/// publishing here. An inconclusive probe leaves the witness untouched.
 pub fn finish(
     attempt: &Attempt,
     path: &str,
     outcome: &Outcome,
-    unanswered: bool,
-    detached: bool,
+    confirmed_missing: bool,
 ) -> Result<bool, SdkRefusal> {
     if let Err(error) = outcome {
         let departed = error.detail.get_text("phase") == Some("force:detached");
-        if !departed && (unchanged(error) || (unanswered && !detached)) {
+        if !departed && unchanged(error) {
             cancel(attempt)?;
             return Ok(false);
         }
-        if departed || unanswered {
+        if departed || confirmed_missing {
             terminal(
                 &attempt.path,
                 path,

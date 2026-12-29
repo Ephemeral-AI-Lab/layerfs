@@ -494,7 +494,9 @@ impl Service {
         if !inherited && matches!(binding.kernel, Kernel::Leaving(_)) {
             binding.target = None;
         }
-        retired.detached = Some(Box::new(pending.reply.clone()));
+        retired
+            .detached
+            .get_or_insert_with(|| Box::new(pending.reply.clone()));
         if inline && !inherited && !binding.workspace.cleanup_may_block() {
             drop(entries);
             return finish(self)
