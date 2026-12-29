@@ -213,11 +213,52 @@ fn started_on(
     .map(|value| Started::read(&value));
     let _lock = layerfs_home::lock::home::take(&home)?;
     let sandbox = record::lock(&home, name)?;
-    // read again: on `native` the Sandbox's own side added to the record
-    let record = SandboxRecord::read(&home, name)?.unwrap_or(record);
+    // Read again: on `native` the Sandbox's own side added to the record.
+    // Once a new runtime started, a missing caller record or a failed final
+    // write is not permission to leave that runtime orphaned.
+    let current = match SandboxRecord::read(&home, name) {
+        Ok(current) => current,
+        Err(refusal) => {
+            if matches!(&started, Ok(started) if !started.existing) {
+                close_started(&home, events, &record, local, local_held, &turn)?;
+            }
+            return Err(refusal);
+        }
+    };
     match started {
-        Ok(started) => finish_started(&home, events, request, machine, record, prior, started),
+        Ok(started) => {
+            let existing = started.existing;
+            let Some(record) = current else {
+                if !existing {
+                    close_started(&home, events, &record, local, local_held, &turn)?;
+                }
+                return Err(refused(
+                    "NoSuchSandbox",
+                    match existing {
+                        true => format!("Sandbox {name}'s caller record was deleted after its existing runtime answered; that runtime was left running"),
+                        false => format!("Sandbox {name}'s caller record was deleted after it started; its new runtime was closed"),
+                    },
+                ));
+            };
+            match finish_started(&home, events, request, machine, record.clone(), prior, started) {
+                Ok(created) => Ok(created),
+                Err(refusal) if existing => Err(refusal),
+                Err(refusal) => match close_started(
+                    &home, events, &record, local, local_held, &turn,
+                ) {
+                    Ok(()) => Err(refusal),
+                    Err(close) => Err(SdkRefusal {
+                        message: format!(
+                            "{}; closing the runtime it started also failed: {}",
+                            refusal.message, close.message
+                        ),
+                        ..refusal
+                    }),
+                },
+            }
+        }
         Err(refusal) if refusal.code == "Stopped" => {
+            let record = current.unwrap_or(record);
             let phase = refusal.detail.get_text("phase").unwrap_or("start");
             record
                 .with_last_op(&op.at(phase), "stopped", disk::now_ms())
@@ -225,14 +266,17 @@ fn started_on(
             Err(refusal)
         }
         // its outcome is not known: the intent stays, unowned and uncertain,
-        // so it settles on rerun or another write
+        // so it settles on rerun or another write. No close is attempted: an
+        // uncertain start is not proof that a runtime exists or does not.
         Err(refusal) if refusal.code == "Unknown" => {
+            let record = current.unwrap_or(record);
             let op = op.as_uncertain().unowned();
             record.with_op(&op).write(&home)?;
             op.log_uncertain(&home, "sandbox", name, &refusal.message);
             Err(refusal)
         }
         Err(refusal) => {
+            let record = current.unwrap_or(record);
             if let Some(prior) = prior {
                 if refusal.code == "Exists" {
                     match &prior.op {
@@ -263,6 +307,32 @@ fn started_on(
             Err(doctor_fix(refusal, machine))
         }
     }
+}
+
+/// Closes a newly started runtime whose caller could not commit its record.
+/// This is one guarded, forced close, never a retry: an uncertain close keeps
+/// its refusal and the original finalization error names both failures.
+fn close_started(
+    home: &Path,
+    events: &mut Events<'_>,
+    record: &SandboxRecord,
+    local: crate::route::machine::send::Local,
+    local_held: crate::route::machine::send::LocalHeld,
+    turn: &layerfs_store::data::project::record::discovery::Guard,
+) -> Result<(), SdkRefusal> {
+    crate::route::machine::send::on_machine_guarded(
+        home,
+        events,
+        record,
+        Call::Close {
+            force: true,
+            held: None,
+        },
+        local,
+        Some(local_held),
+        turn,
+    )
+    .map(drop)
 }
 
 struct PriorCreate {

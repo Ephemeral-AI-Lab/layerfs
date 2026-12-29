@@ -450,34 +450,98 @@ pub fn close_held(
     }
     // its running commands (D-10): `Busy`, or with `force` cancelled first
     crate::exec::settle::settle(directory, &id, None, force)?;
-    // every live daemon's Workspaces; a daemon found gone (it crashed) lost
-    // its Workspaces with it and is only deleted below
+    // Every recorded daemon is accounted for by its exact process. A proven-
+    // gone process needs no control connection; a live one must disclose its
+    // Workspace bindings for a non-force close. A forced close explicitly
+    // stops a live process even when its operation connection fails.
     let stores = crate::record::discovery::daemon_stores(directory)?;
     let deadline = std::time::Instant::now() + CLOSE_STATUS_WAIT;
     let mut mounted: Vec<(String, String)> = Vec::new();
     let mut bound = Vec::new();
+    let mut unconfirmed = Vec::new();
     for store in &stores {
-        let state = match crate::lifecycle::registry::daemon_live(host, store) {
-            Ok(state) => state,
-            // busy, never gone (one-root §3.4a): its Workspaces are kept, so
-            // only a forced close goes on without it
-            Err(refusal) if !force && refusal.detail.get_bool("unanswered") => return Err(refusal),
-            Err(_) => continue,
+        let Some(value) = crate::record::discovery::daemon_record(directory, store)? else {
+            continue;
         };
-        let (recoverable, dialable) = crate::record::unmount_guard::check_all(&state)?;
-        if !force {
-            // A daemon that refuses all control connections must refuse
-            // this close with its exact cause in bounded time, not hold the
-            // `op` intent while the SDK's ordinary 60 s admission wait runs
-            // out. One shared deadline bounds every daemon's probes (#540).
-            let wait = deadline.saturating_duration_since(std::time::Instant::now());
-            crate::record::discovery::refresh_except_within(&state, &recoverable, wait)?;
+        let gone = crate::record::discovery::process_gone(&value);
+        if force {
+            // Force may stop a daemon without a control answer, but it may
+            // not discard that Store's binding cleanup with the connection
+            // error. Records supply the intents for a dead or unreachable
+            // daemon; cached live bindings add their Branch ids and any
+            // daemon-only paths this process already knows.
+            let state = match gone {
+                true => None,
+                false => match crate::lifecycle::registry::daemon_live(host, store) {
+                    Ok(state) => {
+                        // Returning cached process state is not binding
+                        // disclosure. Force still stops after a refusal, but
+                        // the answer must retain the unknown daemon-only
+                        // custody just as it does when reopen itself fails.
+                        if let Err(refusal) = daemon_held(&state, deadline) {
+                            unconfirmed.push((store.clone(), refusal.message));
+                        }
+                        Some(state)
+                    }
+                    Err(refusal) => {
+                        unconfirmed.push((store.clone(), refusal.message));
+                        None
+                    }
+                },
+            };
+            if let Some(state) = &state {
+                crate::record::unmount_guard::check_all(state)?;
+            } else {
+                crate::record::unmount_guard::check_all_in(directory)?;
+            }
+            let mut bindings = recorded_bindings(directory, store)?;
+            if let Some(state) = &state {
+                for cached in cached_bindings(state)? {
+                    match bindings.iter_mut().find(|known| known.path == cached.path) {
+                        Some(known) => known.bound = cached.bound,
+                        None => bindings.push(cached),
+                    }
+                }
+            }
+            mounted.extend(bindings.iter().map(|binding| (store.clone(), binding.path.clone())));
+            bound.push((store.clone(), bindings));
+            continue;
         }
-        let paths = lock(&state.mounts)?
+        if gone {
+            continue;
+        }
+        let state = crate::lifecycle::registry::daemon_live(host, store)?;
+        let (recoverable, dialable) = crate::record::unmount_guard::check_all(&state)?;
+        // Even with no Workspace records, a cached live daemon must complete
+        // a real control operation. Its registry count also closes the other
+        // custody gap: a binding known only to the daemon still blocks close.
+        let held = daemon_held(&state, deadline)?;
+        // A daemon that refuses all control connections must refuse this
+        // close with its exact cause in bounded time, not hold the `op`
+        // intent while the SDK's ordinary 60 s admission wait runs out. One
+        // shared deadline bounds every daemon's probes (#540).
+        let wait = deadline.saturating_duration_since(std::time::Instant::now());
+        let presence = crate::record::discovery::refresh_except_within(&state, &recoverable, wait)?;
+        let mut paths = lock(&state.mounts)?
             .keys()
             .filter(|path| !recoverable.contains(path))
             .cloned()
             .collect::<Vec<_>>();
+        let present = presence
+            .iter()
+            .filter(|(_, state)| **state == crate::record::discovery::EntryPresence::Present)
+            .count();
+        for (path, state) in presence {
+            if state == crate::record::discovery::EntryPresence::Present
+                && !recoverable.contains(&path)
+                && !paths.contains(&path)
+            {
+                paths.push(path);
+            }
+        }
+        // These bindings have no record path to name. Their exact labels are
+        // less important than retaining their custody and refusing the close.
+        paths.extend((0..held.saturating_sub(present)).map(|n| format!("daemon-held-{n}")));
         bound.push((store.clone(), bound_mounts(&state, &paths)?));
         mounted.extend(paths.into_iter().map(|path| (store.clone(), path)));
         // A record a later call may still dial keeps its custody, even when
@@ -540,7 +604,16 @@ pub fn close_held(
     // tombstone is only "no proof of death", so the close goes on, still
     // ends the mount intents and reports the failure in `left`.
     let unretired = retired(host, &id);
-    let mut left = Vec::new();
+    let mut left = unconfirmed
+        .into_iter()
+        .map(|(store, why)| {
+            SdkValue::text(format!(
+                "Sandbox {id}'s daemon of Store {store} did not answer before the forced close \
+                 ({why}); its recorded Workspace bindings were cleaned up, but a binding known \
+                 only to that daemon could not be enumerated and its mount intent may remain"
+            ))
+        })
+        .collect::<Vec<_>>();
     let mut handed = None;
     for (store, bound) in bound {
         let selected = host.select(store.as_str(), "");
@@ -674,6 +747,70 @@ fn bound_mounts(
                 let branch = crate::lifecycle::mount_intents::Branch::Id(bound.binding.branch.id);
                 (workspace, branch)
             }),
+        })
+        .collect())
+}
+
+/// The bindings a live daemon reports, even when this Sandbox has no
+/// Workspace records. The fenced registry operation is mandatory: a cached
+/// but stopped daemon cannot be pronounced empty merely because no record
+/// needed a status request.
+fn daemon_held(
+    state: &crate::lifecycle::registry::SandboxState,
+    deadline: std::time::Instant,
+) -> Result<usize, SdkRefusal> {
+    use crate::route::daemon::channel::operator::{call, HELD};
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let mut control = state.controls.lend_within(remaining)?;
+    let handle = control.close_handle().map_err(failed)?;
+    let fence = crate::route::daemon::channel::fence::Fence::channel(handle, deadline)
+        .map_err(failed)?;
+    let answer = call(&mut control, HELD, SdkValue::Null);
+    drop(fence);
+    let answer = answer.map_err(crate::route::daemon::refusal::sdk_error)?;
+    let total = answer
+        .get_int("total")
+        .and_then(|total| usize::try_from(total).ok())
+        .ok_or_else(|| refused("Failed", "the daemon's Workspace registry answer has no total"))?;
+    Ok(total)
+}
+
+/// Every Workspace binding a Store's records carry, including an Unattached
+/// one and one whose process is already gone. This is the forced close's
+/// mount-intent cleanup when no control answer is available.
+fn recorded_bindings(
+    directory: &Path,
+    store: &str,
+) -> Result<Vec<crate::lifecycle::mount_intents::Bound>, SdkRefusal> {
+    Ok(crate::record::discovery::workspaces(directory)?
+        .into_iter()
+        .filter(|(_, record)| record.store() == Some(store))
+        .map(|(path, record)| crate::lifecycle::mount_intents::Bound {
+            path: record
+                .path()
+                .map(str::to_owned)
+                .unwrap_or_else(|| path.display().to_string()),
+            bound: crate::lifecycle::mount_intents::recorded_bound(&record),
+        })
+        .collect())
+}
+
+/// The live bindings this process already holds, with their Branch ids.
+fn cached_bindings(
+    state: &crate::lifecycle::registry::SandboxState,
+) -> Result<Vec<crate::lifecycle::mount_intents::Bound>, SdkRefusal> {
+    let mounts = lock(&state.mounts)?;
+    Ok(mounts
+        .iter()
+        .map(|(path, mount)| {
+            let bound = &mount.workspace.bound;
+            crate::lifecycle::mount_intents::Bound {
+                path: path.clone(),
+                bound: Some((
+                    bound.token.workspace.to_bytes(),
+                    crate::lifecycle::mount_intents::Branch::Id(bound.binding.branch.id),
+                )),
+            }
         })
         .collect())
 }

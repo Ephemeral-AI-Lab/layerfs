@@ -87,14 +87,10 @@ pub fn daemon_record(directory: &Path, store: &str) -> Result<Option<DaemonRecor
     let value = read_record(&daemon_dir(directory, store).join("record.json"))?;
     Ok(value.as_ref().and_then(DaemonRecord::decode))
 }
-/// A daemon record this build cannot read names no daemon to dial: [`answer`]
-/// reads it as gone, and a mount's folder turn treats it as no recorded
-/// daemon.
-pub const UNREADABLE_RECORD: &str = "its record is not one this build reads";
 /// Whether a daemon of Store `store` is recorded in Sandbox folder
 /// `directory` by a record this build reads: `false` when none is recorded or
-/// its record is not one this build reads ([`answer`] reads that as gone;
-/// [`daemon_record`]'s error is taken the same way here).
+/// its record is not one this build reads. An unreadable record is not process
+/// evidence and never authorizes reclamation.
 pub fn daemon_recorded(directory: &Path, store: &str) -> bool {
     matches!(daemon_record(directory, store), Ok(Some(_)))
 }
@@ -134,88 +130,15 @@ pub fn recorded_instance(directory: &Path, store: &str) -> Option<[u8; 32]> {
     layerfs_home::secret::keys::key(&keys.ok()??, "instance").ok()
 }
 
-/// What the daemon of Store `store` recorded in Sandbox folder `directory`
-/// answers on its recorded endpoint (one-root §3.4a: gone only on a
-/// definitive answer): one Hello with its recorded keys and incarnation,
-/// inside `within`, nothing retried. `None` when no daemon of that Store is
-/// recorded there. A record without keys or an endpoint, or one whose keys
-/// cannot be read, names nothing to dial: [`Heard::Gone`]. An answer that
-/// is not definitive ([`Heard::Busy`]) is gone only when the recorded
-/// process is proven gone ([`busy_or_gone`]).
-///
-/// [`Heard::Gone`]: crate::route::daemon::channel::pool::Heard::Gone
-/// [`Heard::Busy`]: crate::route::daemon::channel::pool::Heard::Busy
-pub fn answer(
-    directory: &Path,
-    store: &str,
-    within: std::time::Duration,
-) -> Result<Option<crate::route::daemon::channel::pool::Heard>> {
-    use crate::route::daemon::channel::pool::{Dial, Heard};
-    let gone = |why: &str| Ok(Some(Heard::Gone(why.to_owned())));
-    // a record this build cannot read names no endpoint to dial
-    let value = match daemon_record(directory, store) {
-        Ok(Some(value)) => value,
-        Ok(None) => return Ok(None),
-        Err(_) => return gone(UNREADABLE_RECORD),
-    };
-    let folder = daemon_dir(directory, store);
-    let keys = match layerfs_home::secret::keys::daemon_keys(&folder) {
-        Ok(Some(keys)) => keys,
-        Ok(None) => return gone("its keys are not recorded"),
-        Err(refusal) => return gone(&refusal.message),
-    };
-    let recorded = keys.get_text("endpoint").and_then(|e| e.parse().ok());
-    let port = value.port().and_then(|port| u16::try_from(port).ok());
-    let endpoint = match (recorded, port) {
-        (Some(endpoint), _) => endpoint,
-        (None, Some(port)) if port != 0 => {
-            std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port))
-        }
-        _ => return gone("its endpoint is not recorded"),
-    };
-    let key = |name| layerfs_home::secret::keys::key(&keys, name);
-    let (Ok(secret), Ok(peer), Ok(instance)) = (key("secret"), key("peer"), key("instance")) else {
-        return gone("its keys are malformed");
-    };
-    let dial = Dial {
-        endpoint,
-        secret,
-        peer,
-        instance,
-    };
-    Ok(Some(busy_or_gone(&value, dial.hello_once(within))))
-}
-
-/// `heard`, except that no definitive answer ([`Heard::Busy`]) from a
-/// daemon whose own process `value` records (a `process` daemon: the host
-/// environment's, and every macOS Sandbox's) is [`Heard::Gone`] once that
-/// process is proven gone: no process has its id, or the one that has is
-/// another (its start time or boot differs). A process that runs, or one
-/// that cannot be read, proves nothing, and the answer stays busy.
-///
-/// [`Heard::Busy`]: crate::route::daemon::channel::pool::Heard::Busy
-/// [`Heard::Gone`]: crate::route::daemon::channel::pool::Heard::Gone
-pub fn busy_or_gone(
-    value: &DaemonRecord,
-    heard: crate::route::daemon::channel::pool::Heard,
-) -> crate::route::daemon::channel::pool::Heard {
-    use crate::route::daemon::channel::pool::Heard;
-    match heard {
-        Heard::Busy(why) if process_gone(value) => {
-            Heard::Gone(format!("{why}, and its recorded process is gone"))
-        }
-        other => other,
-    }
-}
-
-/// Whether the daemon `value` records runs as its own recorded process
-/// (`runtime` `process`) and that process is proven gone
-/// ([`LocalProcess::gone`]).
-fn process_gone(value: &DaemonRecord) -> bool {
+/// Whether the exact local process a daemon record names is proven gone:
+/// no process has its id, or the one that has is another incarnation (its
+/// start time or boot differs). Both native and namespaces daemons record a
+/// host-visible local process, so both use the same identity check. A live,
+/// stopped, missing or unreadable process record is not proof of death.
+pub fn process_gone(value: &DaemonRecord) -> bool {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        value.runtime() == Some(NATIVE)
-            && value.pid().is_some()
+        value.pid().is_some()
             && crate::record::reopen::recorded_process(value).is_ok_and(|process| process.gone())
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -420,10 +343,10 @@ pub fn reopen_environment(host: &Host) -> Result<Sandbox> {
 }
 
 /// Reopens the daemon of Store `store` in the Sandbox a call names from its
-/// folder: its record and keys, one answer on its endpoint (one-root
-/// §3.4a: a definitive answer that it is not there is gone, `reopen::gone`;
-/// no answer in time is `Busy`, `place::no_answer`), then a control
-/// connection and its Workspace records. A Sandbox with no daemon
+/// folder: its exact recorded process, its record and keys, then an ordinary
+/// control connection and its Workspace records. Only exact-process evidence
+/// classifies it as gone; a live daemon that refuses the operation's
+/// connection returns that refusal and is never reclaimed. A Sandbox with no daemon
 /// of that Store is `NoSuchDaemon`'s `NotMounted`: nothing of that Store is
 /// mounted there. Its first connection waits at most `wait` to be
 /// admitted, and so do the status probes of its Workspace records together:
@@ -445,6 +368,10 @@ pub fn reopen(host: &Host, store: &str, wait: std::time::Duration) -> Result<Arc
             format!("Sandbox {id} runs no daemon of Store {store}"),
         ));
     };
+    let container = layerfs_home::reply::values::required(value.container(), "container")?;
+    if process_gone(&value) {
+        return Err(gone(id, container, true));
+    }
     let folder = daemon_dir(&directory, store);
     let keys = layerfs_home::secret::keys::daemon_keys(&folder)?.ok_or_else(|| {
         refused(
@@ -453,7 +380,6 @@ pub fn reopen(host: &Host, store: &str, wait: std::time::Duration) -> Result<Arc
         )
     })?;
     let runtime = crate::lifecycle::registry::environment(host)?;
-    let container = layerfs_home::reply::values::required(value.container(), "container")?;
     let daemon = crate::record::reopen::recorded_daemon(host, id, &value)?
         .reopen()
         .map_err(|failure| {
@@ -472,23 +398,7 @@ pub fn reopen(host: &Host, store: &str, wait: std::time::Duration) -> Result<Arc
         peer: layerfs_home::secret::keys::key(&keys, "peer")?,
         instance: layerfs_home::secret::keys::key(&keys, "instance")?,
     };
-    // one look at its endpoint first (one-root §3.4a): gone only on a
-    // definitive answer; a daemon that answers but admits no connection yet
-    // is waited for below
-    use crate::route::daemon::channel::pool::{Heard, ANSWER_WAIT};
-    // its connection, when it answered ready, is the pool's first: a
-    // reopen takes one control slot
-    let control = match dial.hello_kept(ANSWER_WAIT.min(wait)) {
-        (Heard::Answered(_), Some(control)) => control,
-        (Heard::Answered(_), None) => dial.open_waiting(wait)?,
-        (Heard::Unreadable, _) => return Err(crate::route::daemon::refusal::unreadable_hello()),
-        (heard, _) => match busy_or_gone(&value, heard) {
-            Heard::Busy(why) => {
-                return Err(crate::route::place::no_answer(&directory, store, &why))
-            }
-            _ => return Err(gone(id, container, true)),
-        },
-    };
+    let control = dial.open_waiting(wait)?;
     let state = Arc::new(SandboxState {
         id: id.to_owned(),
         store: store.to_owned(),
@@ -638,8 +548,8 @@ pub fn workspace_token(
 }
 /// Forgets Workspace `path` (its path or its name) of Store `host.store`
 /// in the Sandbox `host` names, when that Sandbox runs no daemon of the
-/// Store: none is recorded (it ended), or the recorded one is gone by one
-/// look at its endpoint (one-root §3.4a; a busy one runs), and
+/// Store: none is recorded (it ended), or its exact recorded process is
+/// proven gone, and
 /// every mount it served ended with it. No daemon can unmount such a
 /// Workspace, and its records and overlay are all that is left: it is
 /// closed (Workspaces are ephemeral: a leftover is never resumed), as an
@@ -765,16 +675,11 @@ fn remove_overlay(overlay: &Path) -> Result<()> {
     Ok(())
 }
 /// Whether the daemon of Store `store` recorded in Sandbox folder
-/// `directory` runs ([`answer`], one look; one-root §3.4a): it does unless
-/// it is gone. None recorded does not; one that gave no definitive answer
-/// (busy) runs, and so does one that answers in a form this build cannot
-/// read (a daemon of another build).
+/// `directory` may still run. No record means none; otherwise only its exact
+/// process decides. An unreadable record or process remains custody and
+/// blocks orphan cleanup rather than being guessed gone.
 fn daemon_runs(directory: &Path, store: &str) -> Result<bool> {
-    use crate::route::daemon::channel::pool::{Heard, ANSWER_WAIT};
-    Ok(match answer(directory, store, ANSWER_WAIT)? {
-        None | Some(Heard::Gone(_)) => false,
-        Some(Heard::Answered(_) | Heard::Unreadable | Heard::Busy(_)) => true,
-    })
+    Ok(daemon_record(directory, store)?.is_some_and(|value| !process_gone(&value)))
 }
 /// What must hold before Workspace record `json` (`record`) of a daemon
 /// that no longer runs is forgotten in Sandbox `sandbox`'s folder
