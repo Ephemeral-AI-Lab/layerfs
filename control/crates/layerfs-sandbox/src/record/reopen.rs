@@ -398,13 +398,6 @@ fn namespaces(
 }
 
 impl Recorded {
-    /// Stop an exact recorded runtime without endpoint admission or daemon RPC.
-    pub fn stop_now(self) -> Result<()> {
-        match self.for_stop()? {
-            Some(mut owner) => owner.stop(0).map_err(crate::route::daemon::refusal::wire),
-            None => Ok(()),
-        }
-    }
     /// The exact recorded runtime, reopened for a stop that has not started:
     /// nothing is signalled here, so a refusal leaves the runtime as it was.
     /// `None`: the runtime is already stopped.
@@ -539,7 +532,7 @@ impl RecordedDaemon {
     /// The daemon reopened for a stop that has not started: nothing is
     /// signalled here, and a recorded pid that now names another process
     /// is refused. `None` when it is already gone.
-    pub fn for_stop(self) -> Result<Option<crate::Daemon>> {
+    pub fn for_stop(&self) -> Result<Option<crate::Daemon>> {
         let (directory, id, record) = (self.directory.clone(), self.id, self.record.clone());
         match crate::Daemon::reopen_for_stop(directory, id, &record, self.process) {
             Ok(daemon) => Ok(Some(daemon)),
@@ -556,7 +549,7 @@ impl RecordedDaemon {
     /// process could not be read (a permission refusal, a boot id that
     /// cannot be read, a record with no boot), or the reopen refused, so it
     /// may still run and nothing may be deleted under it.
-    pub fn for_close(self) -> Result<Option<crate::Daemon>> {
+    pub fn for_close(&self) -> Result<Option<crate::Daemon>> {
         let process = LocalProcess {
             pid: self.record.pid,
             start: self.record.start_time,

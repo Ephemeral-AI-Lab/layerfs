@@ -189,8 +189,8 @@ pub(crate) fn ended(home: &Path, name: &str) -> Result<Vec<String>> {
 
 /// Sandbox `name` on a machine whose calls run in this process: its
 /// runtime stopped here, forced (`force_remove::close`), which removes its
-/// record; one that never started (or whose runtime the close stopped
-/// before it failed) goes by its record ([`ended`]).
+/// record. Only an absent runtime can fall back to records-only cleanup.
+/// A failed deletion must keep the evidence needed to retry.
 fn native(home: &Path, name: &str) -> Result<Vec<String>> {
     let host = crate::lifecycle::force_remove::local_host(home, name)?;
     match crate::lifecycle::force_remove::close(&host, &[]) {
@@ -203,14 +203,7 @@ fn native(home: &Path, name: &str) -> Result<Vec<String>> {
                 .collect(),
             _ => Vec::new(),
         }),
-        Err(why)
-            if why.code == "NoSuchSandbox"
-                || why
-                    .detail
-                    .get_bool(crate::lifecycle::force_remove::RUNTIME_STOPPED) =>
-        {
-            ended(home, name)
-        }
+        Err(why) if why.code == "NoSuchSandbox" => ended(home, name),
         Err(why) => Err(why),
     }
 }

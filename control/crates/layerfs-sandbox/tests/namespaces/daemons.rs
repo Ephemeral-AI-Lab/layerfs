@@ -117,6 +117,12 @@ fn two_stores_daemons_share_one_sandbox_and_end_alone_or_together() {
     let outside = [PathBuf::from("/var/tmp")];
     assert!(env.clear_mounts(&outside).is_err());
 
+    // A folder left before a process was spawned is also reclaimed: the
+    // next start does not fail AlreadyExists.
+    fs::create_dir_all(fixture.directory("two").join("daemon/empty")).unwrap();
+    let empty = start(&runtime, &env, request(&fixture, "empty", "empty"));
+    assert!(empty.process().unwrap().alive());
+
     // a start whose caller crashed before saving its record left the
     // folder and a running daemon: the next start stops that daemon by
     // what the folder holds, removes the folder and starts again

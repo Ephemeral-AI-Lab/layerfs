@@ -3,7 +3,7 @@
 //! discovery and live unmount admission: only its runtime stops; the
 //! machine, its Stores and saved history stay. A forced `machine.stop` of
 //! a machine no provider holds stops each Sandbox's runtime the same way
-//! ([`local_host`], `Recorded::stop_now`).
+//! ([`local_host`]).
 use crate::route::machine::{Deploy, Host, Message};
 use layerfs_home::disk;
 use layerfs_home::disk::paths;
