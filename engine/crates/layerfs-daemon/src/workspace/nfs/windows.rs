@@ -352,6 +352,21 @@ impl crate::workspace::registry::Binding {
             .is_some_and(|active| active.stale.load(Ordering::Acquire))
     }
 
+    /// Identify a writable offer owned by this controller. Do not hold
+    /// an export reference across an observation or block a concurrent close.
+    pub(in crate::workspace) fn windows_unc_writer(&self) -> Option<u64> {
+        let active = self.windows.pending.as_ref()?;
+        (self.activity() == Activity::Attaching
+            && self.attaching()
+            && self.windows.served
+            && self.windows.retained().is_none()
+            && active.target == Target::Unc
+            && !active.server.read_only()
+            && !active.stale.load(Ordering::Acquire)
+            && active.server.fenced().is_none())
+        .then(|| active.mount.owner_id())
+    }
+
     fn windows_writer(&self, request: &WindowsCommit) -> Result<&Arc<Direct>, Failure> {
         self.windows
             .pending

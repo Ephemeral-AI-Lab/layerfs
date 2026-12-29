@@ -6,8 +6,9 @@ use super::pass::Pass;
 use crate::store::BoundWorkspace;
 
 impl Service {
-    /// Called only after client closure. Read outside the registry lock.
-    /// The caller verifies admission again before revoking this binding.
+    /// Read outside the registry lock. While UNC is live this can only
+    /// explain a refusal. Release requires closure and a fresh check of
+    /// both the overlay and admission.
     pub(in crate::workspace) fn windows_dirty(
         &self,
         workspace: &BoundWorkspace,
@@ -40,12 +41,16 @@ impl Service {
             if changes.partial || changes.held || !changes.entries.is_empty() {
                 return Ok(true);
             }
+            // A live writer can extend the scan. A moving frontier
+            // already rules out a clean observation.
+            let end = self.job(route, |client, route| client.observe_state(route))?;
+            if end.active != state.active || end.revision != state.revision {
+                return Ok(true);
+            }
             page.from = changes.next;
             if page.from.is_none() {
-                break;
+                return Ok(false);
             }
         }
-        let end = self.job(route, |client, route| client.observe_state(route))?;
-        Ok(end.active != state.active || end.revision != state.revision)
     }
 }

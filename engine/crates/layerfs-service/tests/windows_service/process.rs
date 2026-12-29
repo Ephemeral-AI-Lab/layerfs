@@ -668,8 +668,22 @@ fn interrupted_export(
     let endpoint = active.endpoint.unwrap();
     let mut client = Client::connect((host, endpoint.port).into(), 501, 20);
     let root = client.mnt(&endpoint.path);
+    if letter.is_none() {
+        assert!(matches!(
+            app.call(Request::ReleaseUnattached(token)),
+            Reply::Refused(r) if r.code == ControlCode::Busy
+                && r.phase == "force:admission" && r.published.is_none()
+        ));
+    }
     let file = client.touch(&root, b"unconfirmed", 0o644).unwrap().handle;
     client.write_all(&file, 0, b"held", 4);
+    if letter.is_none() {
+        assert!(matches!(
+            app.call(Request::ReleaseUnattached(token)),
+            Reply::Refused(r) if r.code == ControlCode::Busy
+                && r.phase == "windows:dirty" && r.published.is_none()
+        ));
+    }
     assert_eq!(client.read_all(&file, 16), b"held");
     client.interrupt_record();
     let close = match letter {

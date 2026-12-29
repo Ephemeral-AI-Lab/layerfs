@@ -47,6 +47,15 @@ fn fresh_commit(value: &Binding) -> Result<CommitKnowledge, Failure> {
     Ok(value.closing_commit())
 }
 
+#[cfg(windows)]
+fn windows_dirty_refusal() -> Failure {
+    Failure::kernel(
+        ControlCode::Busy,
+        "windows:dirty",
+        "uncommitted changes remain in this Windows Workspace",
+    )
+}
+
 impl Service {
     /// A refused Attach has no discovery record to own pending cleanup.
     /// Claim only an idle logical binding and wait for Close before replying.
@@ -84,6 +93,26 @@ impl Service {
             || value.work != Work::Idle
             || value.retirement.is_some()
         {
+            // A live UNC export can explain the refusal, never grant release.
+            // Recheck its owner after the unlocked scan in case it closed
+            // or a Commit started. Even a clean observation stays Busy.
+            #[cfg(windows)]
+            if let Some(mount) = value.windows_unc_writer() {
+                let epoch = value.epoch;
+                let workspace = value.workspace.clone();
+                drop(entries);
+                let dirty = self.windows_dirty(&workspace);
+                let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+                let current = super::super::registry::bound(&entries, token)?;
+                if epoch != u64::MAX
+                    && current.epoch == epoch
+                    && std::sync::Arc::ptr_eq(&workspace, &current.workspace)
+                    && current.windows_unc_writer() == Some(mount)
+                    && dirty?
+                {
+                    return Err(windows_dirty_refusal());
+                }
+            }
             return Err(Failure::kernel(
                 ControlCode::Busy,
                 ADMISSION,
@@ -96,11 +125,7 @@ impl Service {
             let workspace = value.workspace.clone();
             drop(entries);
             if self.windows_dirty(&workspace)? {
-                return Err(Failure::kernel(
-                    ControlCode::Busy,
-                    "windows:dirty",
-                    "uncommitted changes remain in this Windows Workspace",
-                ));
+                return Err(windows_dirty_refusal());
             }
             entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
             let current = bound_mut(&mut entries, token)?;

@@ -121,6 +121,12 @@ An unsupported writeback or `allow_other` Attach can release only a
 binding that has never served a client. The registry checks admission
 and revokes that binding under the same lock.
 
+While a writable UNC export is active, `ReleaseUnattached` can only
+refuse. It reports `windows:dirty` for observed edits if the same export,
+Workspace and admission epoch still hold after the unlocked check.
+A clean observation leaves the binding busy. Neither result closes the
+client, drains Windows buffers or authorizes a later release.
+
 After a verified close, `ReleaseUnattached` on a served Windows binding
 checks [uncommitted changes](../../../../engine/crates/layerfs-daemon/src/workspace/status/windows.rs)
 outside the registry lock. It checks capture, consolidation, merge state

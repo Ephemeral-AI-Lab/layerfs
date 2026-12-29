@@ -225,6 +225,11 @@ The controller must capture the first answer with `--detail` privately.
    A dead endpoint or a different instance reports `Unavailable`. Local
    overlays retained after a crash are evidence. They are never replayed.
 
+An ordinary `unmount` while the writable UNC export is still active
+reports `Dirty` for edits visible to the service. A clean live export
+reports `Busy`. Both leave the export open. Neither establishes whether
+Windows has buffered more writes. Follow the closure steps above.
+
 ## Commit on a live writable export
 
 Use this experimental procedure only when one trusted controller owns the
