@@ -7,6 +7,14 @@ On native Windows, the experimental CLI uses the
 `--controller-stdin`, has no inline or file form. The detailed mount
 answer contains a private UNC path. Keep that output in the controller.
 
+The [CLI parser](../../../../api/crates/layerfs-cli/src/parse.rs) counts a
+text option and its file form as the same argument. For `workspace commit`,
+choose one of `-m`, `--message` and `--message-from`. A duplicate is
+refused before reading the controller pipe. An optional positional text
+argument supplied from a file cannot also be supplied positionally.
+Repeatable options keep their declared behavior. Options with dedicated
+stdin flags have no file form.
+
 The `layerfs` command, the Node binding and the MCP server: each turns its own input into one call of the table, makes it once, and shows the answer, refusal and events in its own form.
 
 | | |

@@ -68,3 +68,26 @@ fn message_file_remains_available_alongside_controller_stdin() {
     );
     assert_eq!(parsed.args.get_text("controller"), Some("credential"));
 }
+
+#[test]
+fn commit_accepts_only_one_message_before_reading_the_controller() {
+    let call = find("workspace.commit").unwrap();
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let file = fixture.to_str().unwrap();
+    for flags in [
+        &["--message", "one", "--message-from", file][..],
+        &["--message-from", file, "-m", "two"],
+        &["--message_from", file, "--message=two"],
+        &["--message-from", file, "--message_from", file],
+        &["-m", "one", "--message-from", "file-that-must-not-open"],
+    ] {
+        let mut args = words(&["--controller-stdin"]);
+        args.extend(flags.iter().map(|s| s.to_string()));
+        let mut input = Cursor::new(b"unread");
+        let failure = parse(call, &args, &mut input)
+            .err()
+            .expect("reject conflicting message sources");
+        assert!(failure.0.contains("--message is given more than once"));
+        assert_eq!(input.position(), 0);
+    }
+}
