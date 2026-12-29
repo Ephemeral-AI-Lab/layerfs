@@ -406,6 +406,12 @@ fn recovery_request_admits_only_the_recovery_set() {
         namespace: 0,
     };
     assert!(recovery_request(&Request::Status(token)));
+    assert!(recovery_request(&Request::RevokeForUnmount(token)));
+    assert!(recovery_request(&Request::DetachRevoked(token, 1)));
+    assert!(!recovery_request(&Request::ForceUnmount {
+        token,
+        relinquish_unknown: true,
+    }));
     assert!(recovery_request(&Request::Unmount(UnmountControl {
         token,
         discard: false,

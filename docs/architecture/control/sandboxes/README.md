@@ -109,7 +109,7 @@ home's call log (`trace/calls.jsonl`).
 | No namespaces command can create a user namespace. | Seccomp filter ([`namespaces/seccomp.rs`](../../../../control/crates/layerfs-sandbox/src/backend/namespaces/seccomp.rs)); host check ([`linux/host_checks.rs`](../../../../control/crates/layerfs-sandbox/src/backend/namespaces/linux/host_checks.rs)) |
 | Debug output never shows the daemon setup or command arguments. | `LaunchRequest` and `ExecRequest` `Debug` ([`src/runtime/options.rs`](../../../../control/crates/layerfs-sandbox/src/runtime/options.rs), [`src/runtime/request.rs`](../../../../control/crates/layerfs-sandbox/src/runtime/request.rs)) |
 | Stored names do not follow Rust names: the `NativeBackend` adapter is `"process"`. | `NativeBackend::stored_name` ([`process/adapter.rs`](../../../../control/crates/layerfs-sandbox/src/backend/process/adapter.rs)) |
-| Deleting a Sandbox never touches the shared Store. | `delete` removes only the Sandbox's directory, cgroup and private root ([`instance/handle.rs`](../../../../control/crates/layerfs-sandbox/src/backend/namespaces/instance/handle.rs), [`instance/handle.rs`](../../../../control/crates/layerfs-sandbox/src/backend/process/instance/handle.rs)) |
+| Deleting a Sandbox never deletes or rewrites committed Store contents. | `delete` removes only the Sandbox's directory, cgroup and private root ([`instance/handle.rs`](../../../../control/crates/layerfs-sandbox/src/backend/namespaces/instance/handle.rs), [`instance/handle.rs`](../../../../control/crates/layerfs-sandbox/src/backend/process/instance/handle.rs)); after proven runtime death, `lifecycle/destroy.rs` ends exactly its recorded Workspace mount rows, never the Store folder or other bindings |
 | A cancel that arrives before its command runs never answers `ended` for a command that then runs. | `Running::spawned` refuses as interrupted ([`record/exec.rs`](../../../../control/crates/layerfs-sandbox/src/record/exec.rs)) |
 
 ## Limits and failures
@@ -129,6 +129,8 @@ home's call log (`trace/calls.jsonl`).
 | Exec duration | No timeout; a command runs until it ends or is cancelled. | [`instance/exec.rs`](../../../../control/crates/layerfs-sandbox/src/backend/process/instance/exec.rs), [`instance/exec.rs`](../../../../control/crates/layerfs-sandbox/src/backend/namespaces/instance/exec.rs) |
 | Stop and delete | A second `stop`, and `delete` before a known stop, are refused. | [Backends](backends.md#stop-and-delete) |
 | Unmount or remove with live commands | `Busy` (`detail.execs`); with `force` each is cancelled first; one not confirmed is `Unknown`. | `settle` ([`exec/settle.rs`](../../../../control/crates/layerfs-sandbox/src/exec/settle.rs)) |
+
+A close, forced close and environment reclaim share `lifecycle/destroy.rs`: validate every environment, daemon and Workspace record; stop and prove the runtime gone; delete its run folder and private root; batch-discard exactly the persisted `(Branch, Workspace)` mount rows per Store; write the retired tombstone and remove the record folder last. Every retry re-reads those Workspace records. The caller independently repeats this discard from its home records before deleting that folder, including a proven-gone `NoSuchSandbox`; PostgreSQL rows a worker cannot dial are handed back per Store. Records-only removal remains explicit and sends no signal, removes no run folder and discards no Store row.
 
 ## Demonstration
 

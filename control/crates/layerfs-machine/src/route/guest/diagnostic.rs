@@ -4,6 +4,7 @@ use super::{
     client::{refusal_of, request},
 };
 use layerfs_home::reply::outcome::{refused, Outcome};
+use layerfs_home::reply::values::take_field;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -209,7 +210,7 @@ impl DiagnosticWorker {
         events: &mut dyn FnMut(SdkValue) -> Result<(), SdkRefusal>,
     ) -> Outcome {
         loop {
-            let frame = read_frame_within(&mut self.stream, maximum)
+            let mut frame = read_frame_within(&mut self.stream, maximum)
                 .map_err(|_| {
                     refused(
                         "Unknown",
@@ -217,12 +218,12 @@ impl DiagnosticWorker {
                     )
                 })?
                 .ok_or_else(|| refused("Unknown", "worker closed without diagnostic answer"))?;
-            if let Some(value) = frame.get("event") {
-                events(value.clone())?;
+            if let Some(value) = take_field(&mut frame, "event") {
+                events(value)?;
                 continue;
             }
-            if let Some(value) = frame.get("value") {
-                return Ok(value.clone());
+            if let Some(value) = take_field(&mut frame, "value") {
+                return Ok(value);
             }
             if let Some(value) = frame.get("refused") {
                 return Err(refusal_of(value));
@@ -247,10 +248,10 @@ impl DiagnosticWorker {
             ("args", SdkValue::map([("capacity", SdkValue::Bool(true))])),
         ]))?;
         self.stream.write_all(&request).map_err(io_refusal)?;
-        let frame = read_frame_within(&mut self.stream, MAX_HELLO)?
+        let mut frame = read_frame_within(&mut self.stream, MAX_HELLO)?
             .ok_or_else(|| refused("Unavailable", "worker closed without answering ping"))?;
-        if let Some(value) = frame.get("value") {
-            return Ok(value.clone());
+        if let Some(value) = take_field(&mut frame, "value") {
+            return Ok(value);
         }
         if let Some(value) = frame.get("refused") {
             return Err(refusal_of(value));

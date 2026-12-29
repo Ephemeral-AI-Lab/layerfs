@@ -156,23 +156,6 @@ pub fn lock_stoppable(
     take_lock(home, name, entity::WAIT, stop)
 }
 
-/// [`lock`] for a record write that follows a run which goes on whatever
-/// the record says (N9): a free lock is taken at once, even with `stop`
-/// raised, so it is always written (S2, B5); a held one is waited for as
-/// [`lock_stoppable`] waits, `Stopped` at once when `stop` is raised.
-pub fn lock_following(
-    home: &Path,
-    name: &str,
-    stop: &std::sync::atomic::AtomicBool,
-) -> Result<EntityLock> {
-    match take_lock(home, name, std::time::Duration::ZERO, None) {
-        Err(error) if error.code == "Unavailable" => {
-            take_lock(home, name, entity::WAIT, Some(stop))
-        }
-        taken => taken,
-    }
-}
-
 /// The machine Store `name` lives on when its record exists and names a sqlite Store.
 pub fn sqlite_machine(home: &Path, name: &str) -> Option<String> {
     if layerfs_home::names::StoreName::parse(name).is_err() {
@@ -538,6 +521,10 @@ impl StoreRecord {
             Some(SdkValue::Map(links)) => links,
             _ => &[],
         }
+    }
+
+    pub(crate) fn has_links(&self) -> bool {
+        !self.raw_links().is_empty()
     }
 
     /// The Store's link to each bucket, `(bucket, link)` in record order.

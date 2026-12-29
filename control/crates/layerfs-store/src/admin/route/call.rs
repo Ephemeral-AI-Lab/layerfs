@@ -25,9 +25,26 @@ pub fn store_call(
     target: &Target,
     op: &StoreOp<'_>,
 ) -> Outcome {
-    let (method, mut args) = (op.method(), op.engine_args());
-    let home = home.to_path_buf();
+    classified_call(home, events, target, op, op.write_access())
+}
+
+pub(super) fn classified_call(
+    home: &Path,
+    events: &mut Events<'_>,
+    target: &Target,
+    op: &StoreOp<'_>,
+    access: Option<bool>,
+) -> Outcome {
     target.record.unblocked()?;
+    let method = op.method();
+    if access.is_none() {
+        return Err(refused(
+            "UnknownMethod",
+            format!("no Store method {method}"),
+        ));
+    }
+    let mut args = op.engine_args();
+    let home = home.to_path_buf();
     if let Some(outcome) = crate::admin::host_worker::read::routed(&home, target, method, &args) {
         return outcome;
     }
@@ -123,11 +140,25 @@ impl CallFrame {
 
     /// Reads `frame`: no method or no Store is `InvalidInput`.
     pub fn decode(frame: &SdkValue) -> Result<Self, SdkRefusal> {
-        let method = frame
+        Self::from_fields(Self::method(frame)?, frame.get("args").cloned())
+    }
+
+    /// Consume the worker frame so the engine receives the original argument buffers.
+    pub fn decode_owned(mut frame: SdkValue) -> Result<Self, SdkRefusal> {
+        let method = Self::method(&frame)?;
+        let fields = layerfs_home::reply::values::take_field(&mut frame, "args");
+        Self::from_fields(method, fields)
+    }
+
+    fn method(frame: &SdkValue) -> Result<String, SdkRefusal> {
+        frame
             .get_text("op")
-            .ok_or_else(|| refused("InvalidInput", "Store operation name"))?
-            .to_owned();
-        let fields = frame.get("args").cloned().unwrap_or_default();
+            .map(str::to_owned)
+            .ok_or_else(|| refused("InvalidInput", "Store operation name"))
+    }
+
+    fn from_fields(method: String, fields: Option<SdkValue>) -> Result<Self, SdkRefusal> {
+        let fields = fields.unwrap_or_default();
         let store = fields
             .get_text("store")
             .ok_or_else(|| refused("InvalidInput", "a Store call names its Store"))?

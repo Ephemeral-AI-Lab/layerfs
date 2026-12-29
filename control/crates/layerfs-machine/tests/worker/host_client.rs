@@ -249,6 +249,45 @@ fn buffered_frame_survives_peer_close() {
 }
 
 #[test]
+fn host_fit_matches_printed_envelope_at_both_limits() {
+    let fixture = Fixture::new();
+    let paths = fixture.paths();
+    let op = "store.close";
+    let zeros = "0".repeat(32);
+    let args = |n| {
+        SdkValue::map([
+            ("generation", SdkValue::text(&zeros)),
+            ("min", SdkValue::Int(i64::MIN)),
+            ("zero", SdkValue::Int(0)),
+            ("max", SdkValue::Int(i64::MAX)),
+            ("escape", SdkValue::text("\n\"\t\\\u{0001}")),
+            ("binary", SdkValue::Bytes(vec![0xff, 0, 1, 2])),
+            ("padding", SdkValue::text("x".repeat(n))),
+        ])
+    };
+    let envelope = SdkValue::map([
+        ("op", SdkValue::text(op)),
+        ("args", args(0)),
+        ("generation", SdkValue::text(&zeros)),
+        ("request_id", SdkValue::text(&zeros)),
+        ("trace_step", SdkValue::Bool(false)),
+    ]);
+    let base = layerfs_home::json::print(&envelope).len();
+    for limit in [MAX_HELLO, HOST_MAX_REQUEST] {
+        for size in [limit - 1, limit, limit + 1] {
+            let value = args(size - base);
+            assert_eq!(paths.request_fits(op, &value), size <= HOST_MAX_REQUEST);
+            let result = paths.call_existing(limit == MAX_HELLO, op, value);
+            if size <= limit {
+                assert!(result.unwrap().is_none());
+            } else {
+                assert_eq!(result.unwrap_err().code, "TooLarge");
+            }
+        }
+    }
+}
+
+#[test]
 fn management_rejects_oversize_before_dialing() {
     let fixture = Fixture::new();
     let paths = fixture.paths();

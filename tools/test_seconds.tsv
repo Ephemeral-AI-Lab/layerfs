@@ -405,6 +405,7 @@ layerfs-persistence	postgresql_gc	compact_fixtures::a_save_after_the_swap_surviv
 layerfs-persistence	postgresql_gc	compact_fixtures::a_signature_slot_rewritten_after_the_mark_survives_cleanup	1.7
 layerfs-persistence	postgresql_gc	compact_fixtures::ancestor_lists_stay_exact_across_two_compactions	1.8
 layerfs-persistence	postgresql_gc	compact_fixtures::dead_digest_rows_beyond_one_batch_are_all_collected	0.8
+layerfs-persistence	postgresql_gc	compact_fixtures::dead_digest_rows_leave_in_key_order_beside_a_writer	1.0
 layerfs-persistence	postgresql_gc	compact_fixtures::every_postgresql_failpoint_leaves_a_resumable_leftover	5.2
 layerfs-persistence	postgresql_gc	compact_fixtures::the_live_heads_digest_vector_is_the_sqlite_literal	1.1
 layerfs-persistence	postgresql_gc	compact_fixtures::the_rebuild_report_and_markers_hold_on_postgresql	3.1
@@ -768,8 +769,8 @@ layerfs-store-service	commit_race	gc_races::commits_race_compaction	2.4
 layerfs-store-service	commit_race	gc_races::commits_race_path_removals	2.1
 layerfs-store-service	commit_race	lane_kill::a_branch_removal_while_the_commit_is_paused_inside_the_lane	9.2
 layerfs-store-service	commit_race	lane_kill::the_lane_backend_killed_while_the_commit_works_inside_the_lane	6.7
-layerfs-store-service	commit_race	lane_kill::the_lane_connection_killed_while_the_writer_waits_for_the_lane	1.8
-layerfs-store-service	commit_race	lane_kill::the_writer_killed_while_it_waits_for_the_lane	1.8
+layerfs-store-service	commit_race	lane_kill::the_lane_connection_killed_while_it_waits_for_the_lane	1.5
+layerfs-store-service	commit_race	lane_kill::the_writer_killed_while_the_lane_connection_waits	1.5
 layerfs-store-service	commit_race	lost_before_lane::a_reply_lost_before_the_lane_resolves_exactly	0.9
 layerfs-store-service	commit_race	races::concurrent_commits_of_distinct_files_on_one_head	2.6
 layerfs-store-service	commit_race	races::concurrent_commits_of_one_path_land_once	1.1

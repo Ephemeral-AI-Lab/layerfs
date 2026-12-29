@@ -38,12 +38,12 @@ pub(crate) enum Mode {
     /// A second statement is refused before it is sent.
     Statement,
     /// A write that never waits for the lane row: a mount's GC registration
-    /// (#768), a reservation and a plain publication (#389). `READ
-    /// COMMITTED` with `synchronous_commit` and `lock_timeout`, fenced in its
-    /// `BEGIN` batch like every transaction. Its rows are its own (reserved
-    /// pack ids, `gc_intent`) or kept one per id by schema 7's unique
-    /// `object_id` key, and a registration's conflicts are excluded by the
-    /// advisory keys taken before it.
+    /// (#768, whose conflicts the advisory keys taken before it exclude), a
+    /// reservation, a plain publication (#389), binding hints and file digests.
+    /// `READ COMMITTED` with `synchronous_commit` and `lock_timeout`, fenced in
+    /// `BEGIN` like every transaction. Its rows are its own (reserved pack ids,
+    /// `gc_intent`), one per id by schema 7's unique `object_id` key, or shared
+    /// `file_digest` rows, taken by every statement in `(digest, length)` order.
     Admit,
     /// Exactly one statement on its own (autocommit) that may write, sent as
     /// written: no generation column is joined around it, because its text
@@ -497,20 +497,44 @@ impl Session {
         body: impl FnOnce(&Transaction<'_>) -> Result<T, E>,
     ) -> Result<T, E> {
         let mode = if writable { Mode::Write } else { Mode::Read };
-        self.run_mode(mode, true, body)
+        self.run_as(mode, body)
     }
 
     /// [`Self::run`] without the generation fence: the Store diagnostic is an
     /// observation of a Store whose authority may have changed, and reports the
     /// change itself instead of refusing with `Stale` (spec 5.2). It is
     /// read-only on a read-only session exactly like [`Self::run`].
-    pub(crate) fn run_observed<T, E: From<BackendError> + OutcomeError>(
+    pub(crate) fn run_observed<T>(
         &self,
-        writable: bool,
-        body: impl FnOnce(&Transaction<'_>) -> Result<T, E>,
-    ) -> Result<T, E> {
-        let mode = if writable { Mode::Write } else { Mode::Read };
-        self.run_mode(mode, false, body)
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
+        released: &mut Option<bool>,
+        body: impl FnOnce(&Transaction<'_>) -> Result<T, BackendError>,
+    ) -> Result<T, layerfs_storage::port::PersistenceError> {
+        // Capture the cleanup outcome before admitting another check on this
+        // handle. No waiting caller may signal the operation ahead of it.
+        let start = Instant::now();
+        let wait = if self.writable {
+            Wait::Writer
+        } else {
+            Wait::Reader
+        };
+        let turn = self.admission.enter(wait)?;
+        let mut state = self.state.lock().map_err(|_| BackendError::Unknown)?;
+        let target = state.client.cancellation();
+        let result = crate::diagnostic::with_cancellation(cancelled, target, || {
+            // Keep admission and quarantine precedence. An already stopped
+            // caller must not race its relay to the first poll of BEGIN.
+            if !state.quarantined && cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(BackendError::Cancelled);
+            }
+            let unfenced = (Mode::Read, false, None);
+            self.turn(&mut state, turn.nested, unfenced, start, body)
+        })?;
+        *released = state.client.released();
+        if !state.client.finish_observation() {
+            state.quarantine();
+        }
+        result.map_err(Into::into)
     }
 
     /// One writable repeatable-read snapshot without the publication lane.
@@ -583,16 +607,7 @@ impl Session {
         mode: Mode,
         body: impl FnOnce(&Transaction<'_>) -> Result<T, E>,
     ) -> Result<T, E> {
-        self.run_mode(mode, true, body)
-    }
-
-    fn run_mode<T, E: From<BackendError> + OutcomeError>(
-        &self,
-        mode: Mode,
-        fenced: bool,
-        body: impl FnOnce(&Transaction<'_>) -> Result<T, E>,
-    ) -> Result<T, E> {
-        self.run_turn_fenced(mode, fenced, None, body, |_, _| {})
+        self.run_turn(mode, None, body, |_, _| {})
     }
 
     /// One fenced turn of `mode`, pinned to the connection of epoch `pin`
@@ -602,17 +617,6 @@ impl Session {
     pub(crate) fn run_turn<T, E: From<BackendError> + OutcomeError>(
         &self,
         mode: Mode,
-        pin: Option<u64>,
-        body: impl FnOnce(&Transaction<'_>) -> Result<T, E>,
-        after: impl FnOnce(&mut State, &Result<T, E>),
-    ) -> Result<T, E> {
-        self.run_turn_fenced(mode, true, pin, body, after)
-    }
-
-    fn run_turn_fenced<T, E: From<BackendError> + OutcomeError>(
-        &self,
-        mode: Mode,
-        fenced: bool,
         pin: Option<u64>,
         body: impl FnOnce(&Transaction<'_>) -> Result<T, E>,
         after: impl FnOnce(&mut State, &Result<T, E>),
@@ -632,7 +636,7 @@ impl Session {
             .lock()
             .map_err(|_| E::from(BackendError::Unknown))?;
         let state: &mut State = &mut guard;
-        let result = self.turn(state, turn.nested, (mode, fenced, pin), start, body);
+        let result = self.turn(state, turn.nested, (mode, true, pin), start, body);
         after(state, &result);
         result
     }
@@ -992,6 +996,15 @@ fn lost_lane<T, E: From<BackendError>>(state: &mut State, leftover: &str) -> Res
 }
 
 fn rollback(state: &mut State, leftover: &str) -> Result<(), super::driver::Error> {
+    // The diagnostic driver may already have drained ROLLBACK during
+    // cancellation. Never send it twice or quarantine a confirmed release.
+    if state.client.released() == Some(true) {
+        return Ok(());
+    }
     state.work.round_trips += 1;
-    state.client.batch_execute(&format!("ROLLBACK{leftover}"))
+    let result = state.client.batch_execute(&format!("ROLLBACK{leftover}"));
+    if result.is_err() && state.client.released() == Some(true) {
+        return Ok(());
+    }
+    result
 }

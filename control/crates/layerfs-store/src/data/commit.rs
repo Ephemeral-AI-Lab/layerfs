@@ -24,13 +24,15 @@ pub struct CommitList {
     pub cursor: Option<String>,
 }
 
-/// `commit.get(project, commit, { branch })`.
+/// `commit.get(project, commit?, { branch, attempt })`.
 #[derive(Clone, Debug, Default)]
 pub struct CommitGet {
     /// The project.
     pub project: String,
     /// The Commit's id, or a prefix of 8 or more of its characters.
-    pub commit: String,
+    pub commit: Option<String>,
+    /// A full attempt key in place of the Commit id.
+    pub attempt: Option<String>,
     /// A Branch whose history must hold it.
     pub branch: Option<String>,
 }
@@ -177,7 +179,7 @@ pub fn list(home: &Path, events: &mut Events<'_>, request: &CommitList) -> Outco
     ]))
 }
 
-/// `commit.get`: one Commit of the project, by its id or a prefix, resolved
+/// `commit.get`: one Commit of the project, by id, prefix or attempt, resolved
 /// by the Store in one call.
 pub fn get(home: &Path, events: &mut Events<'_>, request: &CommitGet) -> Outcome {
     let value = on_project(home, events, &request.project, StoreOp::GetCommit(request))

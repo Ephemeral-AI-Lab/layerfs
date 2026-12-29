@@ -95,6 +95,8 @@ impl fmt::Debug for OriginalInput {
 }
 #[derive(Clone, Copy)]
 pub enum Readiness {
+    /// A live kernel operation, distinct from teardown and release jobs.
+    Serving,
     Capture,
     Install(layerfs_overlay::Capture),
 }
@@ -399,6 +401,11 @@ impl OwnerClient {
         let mut state = shared.state.lock().map_err(|_| OwnerError::Stopped)?;
         let wait = elapsed(requested);
         let start = Instant::now();
+        // Owner::drop also calls close_connection after an explicit stop.
+        // Never turn a failed checked close into a successful second close.
+        if state.stopping {
+            return Ok(());
+        }
         state.stopping = true;
         let result = match state.db.take().map(|db| db.close_database()) {
             Some(Err(cause)) => Err(OwnerError::Retained(
@@ -406,12 +413,51 @@ impl OwnerClient {
             )),
             Some(Ok(())) | None => Ok(()),
         };
-        if let Some(backing) = &state.backing {
-            backing.closed();
+        if result.is_ok() {
+            if let Some(backing) = &state.backing {
+                backing.closed();
+            }
         }
         state.work.job(ServiceClass::General, wait, elapsed(start));
         shared.leave(state);
         result
+    }
+    /// Terminal suppression never waits for a job or an in-progress step.
+    /// A capture waiting for that step must be allowed to give up instead.
+    pub(crate) fn retire_maintenance(&self) {
+        if let Ok(shared) = self.connection() {
+            shared.retired.store(true, Ordering::SeqCst);
+            shared.changed.notify_all();
+        }
+    }
+    pub(super) fn serving<T, F>(&self, route: Route, action: F) -> Result<T, OwnerError>
+    where
+        F: FnOnce(&Overlay) -> layerfs_overlay::OverlayResult<T> + Send + 'static,
+    {
+        self.call(
+            route,
+            ServiceClass::General,
+            Some(Readiness::Serving),
+            action,
+        )
+    }
+    pub(crate) fn retired(&self) -> bool {
+        self.connection()
+            .map_or(true, |shared| shared.retired.load(Ordering::SeqCst))
+    }
+    pub(crate) fn cleanup_may_block(&self) -> bool {
+        let Ok(shared) = self.connection() else {
+            return true;
+        };
+        if shared.waiting.load(Ordering::Acquire) != 0 {
+            return true;
+        }
+        // Release the connection lock before looking at the drainer.
+        let busy = shared
+            .state
+            .try_lock()
+            .map_or(true, |state| state.asleep != 0 || state.mutation_holds != 0);
+        busy || shared.reclaimer.running(shared.namespace)
     }
     pub fn bound_route(&self) -> Result<Route, OwnerError> {
         self.connection()?
@@ -500,6 +546,31 @@ impl OwnerClient {
             None => Ok(state.no_space_maintenance.clone()),
         }
     }
+    /// A mount whose Commit cannot settle has no safe read-only view of
+    /// dirty kernel pages. Stop this connection alone and wake its waiters.
+    pub(crate) fn break_commit(
+        &self,
+        route: Route,
+        attempt: Option<layerfs_history::CommitAttempt>,
+    ) {
+        let Ok(shared) = self.connection() else {
+            return;
+        };
+        if shared.route.get() != Some(&route) {
+            return;
+        }
+        let _back = HandBack(shared);
+        let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let id = attempt
+            .map(|id| format!(" {}", layerfs_protocol::sdk::hex(id.as_slice())))
+            .unwrap_or_default();
+        let message = format!(
+            "Commit{id} did not settle locally. Unpublished edits may be lost. Check history before discarding this Workspace."
+        );
+        shared.break_with(&mut state, OwnerError::Io(io::Error::other(message)));
+        shared.leave(state);
+    }
+
     /// Why this Workspace of `route` is broken, if it is: the innermost cause
     /// of its first unrecoverable failure. Takes no Workspace lock.
     pub fn broken(&self, route: Route) -> Option<String> {
@@ -584,6 +655,10 @@ impl<'a> Admitted<'a> {
                 shared.leave(state);
                 return Err(cause);
             }
+            if class != ServiceClass::General && shared.retired.load(Ordering::SeqCst) {
+                shared.leave(state);
+                return Err(OwnerError::Stopped);
+            }
             if state.behind_frontier(class) {
                 shared.hand_back(false);
                 let waiting = Instant::now();
@@ -608,8 +683,15 @@ impl<'a> Admitted<'a> {
                     db.install_ready(capture)
                         .map(|ready| if ready { Ok(()) } else { Err(true) })
                 }
-                None => Ok(Ok(())),
+                Some(Readiness::Serving) | None => Ok(Ok(())),
             };
+            // This is the admission point for the exact local install. Check
+            // after readiness, including the fast path that never slept.
+            if ready.is_some() && shared.retired.load(Ordering::SeqCst) {
+                state.front(ready, &mut fronted, false);
+                shared.leave(state);
+                return Err(OwnerError::Stopped);
+            }
             if matches!(observed_ready, Ok(Ok(()))) {
                 state.front(ready, &mut fronted, false);
                 return Ok(Self {
@@ -660,7 +742,14 @@ impl<'a> Admitted<'a> {
                 shared.hand_over();
             }
             let waiting = Instant::now();
-            state = shared.sleep(state);
+            // Revocation cannot lock this connection. Bound a missed wake
+            // between the retired check and sleep for readiness waiters.
+            state.asleep += 1;
+            (state, _) = shared
+                .changed
+                .wait_timeout(state, std::time::Duration::from_millis(100))
+                .unwrap_or_else(|e| e.into_inner());
+            state.asleep -= 1;
             wait = elapsed(waiting);
         }
     }

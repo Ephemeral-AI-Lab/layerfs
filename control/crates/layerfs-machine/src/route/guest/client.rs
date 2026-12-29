@@ -3,6 +3,7 @@ use super::frame::{frame_bytes, receive, write_frame, MAX_FRAME, MAX_HELLO};
 use super::hello::Hello;
 use super::observation::{ReadCause, ReadFailure};
 use layerfs_home::reply::outcome::{refused, Outcome};
+use layerfs_home::reply::values::take_field;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -348,7 +349,7 @@ fn answer(
             stream: &stream,
             end,
         };
-        let frame = match receive(&mut answered, MAX_FRAME) {
+        let mut frame = match receive(&mut answered, MAX_FRAME) {
             Ok(Some(frame)) => frame,
             Ok(None) => {
                 return Err(ReadCause::Lost.failure(lost(op, "the worker closed the connection")))
@@ -359,8 +360,8 @@ fn answer(
                 )
             }
         };
-        if let Some(event) = frame.get("event") {
-            if let Err(refusal) = events(event.clone()) {
+        if let Some(event) = take_field(&mut frame, "event") {
+            if let Err(refusal) = events(event) {
                 let _ = stream.shutdown(std::net::Shutdown::Both);
                 return Err(ReadCause::Refused.failure(refusal));
             }
@@ -371,8 +372,8 @@ fn answer(
         if let Some(steps) = frame.get("steps") {
             layerfs_home::log::trace::steps_from(steps);
         }
-        if let Some(value) = frame.get("value") {
-            return Ok(value.clone());
+        if let Some(value) = take_field(&mut frame, "value") {
+            return Ok(value);
         } else if let Some(refusal) = frame.get("refused") {
             return Err(ReadCause::Refused.failure(refusal_of(refusal)));
         } else {

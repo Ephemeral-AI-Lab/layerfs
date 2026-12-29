@@ -466,6 +466,15 @@ fn names_of_several_directories_descend_together_and_share_pages() {
     let reader = once(&session.store);
     lookup_directories(&reader, &first, &mut DirectoryReadWork::default()).expect("lookup");
     assert_eq!((reader.demands.get(), reader.pages.get()), (2, 3));
+    // The wave cap counts distinct pages, not names. Both edges into the
+    // shared leaf still count as visits, even with more than a wave of names.
+    let repeated: Vec<_> = first.iter().cycle().take(4097).cloned().collect();
+    let shared = once(&session.store);
+    let mut work = DirectoryReadWork::default();
+    let found = lookup_directories(&shared, &repeated, &mut work).expect("shared leaf");
+    assert_eq!(found, vec![Some(serials[1]); repeated.len()]);
+    assert_eq!((shared.demands.get(), shared.pages.get()), (2, 3));
+    assert_eq!((work.pages_read, work.names_resolved), (4, 4097));
     assert_eq!(
         lookup_directories(&reader, &[], &mut DirectoryReadWork::default()).expect("none"),
         []

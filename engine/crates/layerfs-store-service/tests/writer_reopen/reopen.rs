@@ -29,7 +29,7 @@ use adversary::{
     commit, verdict, wait_until, write, Gate, Node, Service, TestStore, Verdict, CURSOR,
 };
 use fault_proxy::{Fault, FaultProxy};
-use layerfs_history::{BranchId, CommitOutcome, HistoryError};
+use layerfs_history::{BranchId, HistoryError};
 use layerfs_persistence::{CompactRequest, Handles};
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_store_service::store::BoundWorkspace;
@@ -245,12 +245,12 @@ fn warm_flight(rig: &Rig, name: &str) -> u64 {
     rig.service.unmount(workspace);
     // The flight ends with the fused message's `COMMIT` reply.
     let kinds: String = window.log.iter().map(|(_, kind)| *kind).collect();
-    assert!(kinds.ends_with("CZ"), "the flight: {kinds}");
+    crate::testerwr::assert_commit_tail(&rig.store, &kinds);
     window.seen
 }
 
 #[test]
-fn a_commit_lost_after_its_commit_is_installed_once_across_the_reopen() {
+fn a_commit_lost_after_its_commit_lands_once_across_the_reopen() {
     let Some(rig) = rig("reopen_lost_after") else {
         return;
     };
@@ -270,18 +270,15 @@ fn a_commit_lost_after_its_commit_is_installed_once_across_the_reopen() {
         matches!(first, Verdict::Unknown(_)),
         "lost reply: {first:?}"
     );
-    assert!(workspace.has_retained(), "the unknown Commit is retained");
-    // The next Commit request first resolves it, as the daemon does
-    // (`resolve_custody`): committed, found by its attempt, installed.
-    let resolution = workspace
-        .resolve_retained()
-        .unwrap_or_else(|unresolved| panic!("{unresolved:?}"))
-        .expect("a retained Commit");
-    let Some(CommitOutcome::Committed { record, .. }) = resolution.outcome else {
-        panic!("resolved committed: {:?}", resolution.outcome);
-    };
-    let follow = verdict(&commit(&workspace));
-    assert_eq!(follow, Verdict::UpToDate, "published once, not again");
+    assert!(workspace.broken().is_some());
+    assert!(matches!(
+        commit(&workspace).unwrap_err().error,
+        layerfs_store_service::store::CommitError::InFlight
+    ));
+    let record = rig.store.chain(branch)[0].clone();
+    rig.service.unmount(workspace);
+    let workspace = rig.service.bind(branch);
+    assert_eq!(verdict(&commit(&workspace)), Verdict::UpToDate);
     let chain = rig.store.chain(branch);
     assert_eq!(chain[0].id, record.id, "the lost Commit is the head");
     assert_eq!(
@@ -301,7 +298,7 @@ fn a_commit_lost_after_its_commit_is_installed_once_across_the_reopen() {
 }
 
 #[test]
-fn a_commit_cut_before_the_server_commits_folds_back_across_the_reopen() {
+fn a_commit_cut_before_the_server_commits_stays_unpublished_across_the_reopen() {
     let Some(rig) = rig("reopen_lost_before") else {
         return;
     };
@@ -344,22 +341,21 @@ fn a_commit_cut_before_the_server_commits_folds_back_across_the_reopen() {
         "lost reply: {first:?}"
     );
     assert!(alive(&rig.store, rig.writer), "the old backend still waits");
-    assert!(workspace.has_retained(), "the unknown Commit is retained");
-    // The next Commit ends the old backend before it concludes "not
-    // committed", folds the change back and carries it itself; the hold
-    // goes once the old backend is gone.
+    assert!(workspace.broken().is_some());
+    assert!(matches!(
+        commit(&workspace).unwrap_err().error,
+        layerfs_store_service::store::CommitError::InFlight
+    ));
+    // An independent writer reopens and ends the old backend.
+    let fresh = rig.service.bind(branch);
+    write(&fresh, "/fault", &payload);
     let follow = std::thread::scope(|scope| {
         let releaser = scope.spawn(|| {
             let gone = wait_until(Duration::from_secs(20), || !alive(&rig.store, rig.writer));
             holder.batch_execute("ROLLBACK").unwrap();
             gone
         });
-        let resolution = workspace
-            .resolve_retained()
-            .unwrap_or_else(|unresolved| panic!("{unresolved:?}"))
-            .expect("a retained Commit");
-        assert!(resolution.outcome.is_none(), "not committed: folded back");
-        let follow = verdict(&commit(&workspace));
+        let follow = verdict(&commit(&fresh));
         assert!(releaser.join().unwrap(), "the old backend was ended");
         follow
     });
@@ -371,6 +367,7 @@ fn a_commit_cut_before_the_server_commits_folds_back_across_the_reopen() {
     assert_eq!(chain[0].id, id);
     assert_eq!(chain[0].parent, Some(warm), "the change landed once");
     assert!(landed(&rig.store, branch, "/fault", &payload));
+    rig.service.unmount(fresh);
     rig.service.unmount(workspace);
     rig.service.stop();
     assert!(rig.store.no_open_transaction());

@@ -247,8 +247,12 @@ impl core::Entity for Store<'_> {
                 self.done.set(matches!(decided, Decision::After(_)));
                 Ok(decided)
             }
-            // a create and any other operation leave nothing
-            _ => Ok(Decision::Before(Settled::kept(record))),
+            intent::CREATE => Ok(Decision::Before(Settled::kept(record))),
+            _ => Ok(Decision::CannotTell(busy(
+                self.name,
+                op,
+                "this version does not recognize the operation",
+            ))),
         }
     }
 
@@ -316,7 +320,7 @@ fn removed(record: &StoreRecord, op: &Op) -> Settled {
     }
 }
 
-/// Settles a dead Store `op` on the lease and mount paths: records (and
+/// Explicit recovery of a dead Store `op` from records (and
 /// cheap file identity) only; what needs a worker waits for the next write
 /// call, since a dead `op` blocks nothing (D2). So does a dead restore
 /// whose project entries wait for a live project operation: nothing is

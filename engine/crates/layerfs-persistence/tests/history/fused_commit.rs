@@ -731,6 +731,165 @@ fn postgresql_generation_change_is_stale() {
     );
 }
 
+/// The fused transaction must exclude a compaction swap even before it
+/// has acquired its publication lane. Stop it on its first pack insert,
+/// check the exact conflicting table lock used by swap, and kill the
+/// backend. The same lock must then be available again.
+#[test]
+fn postgresql_fused_upload_excludes_swap_until_backend_exit() {
+    refused(
+        "upload_swap",
+        30_000,
+        |pg, admin, _| {
+            let schema = &pg.schema;
+            admin
+                .batch_execute(&format!("BEGIN; LOCK TABLE {schema}.pack IN SHARE MODE"))
+                .unwrap();
+            let blocker = pid(admin);
+            let mut observer = pg.admin();
+            let mut holder = std::mem::replace(admin, pg.admin());
+            let probe = format!(
+                "BEGIN; LOCK TABLE {schema}.history_meta IN ACCESS EXCLUSIVE MODE NOWAIT; ROLLBACK"
+            );
+            Some(std::thread::spawn(move || {
+                let writer = waiting_on(&mut observer, blocker);
+                let error = observer.batch_execute(&probe).unwrap_err();
+                assert_eq!(
+                    error.code(),
+                    Some(&postgres::error::SqlState::LOCK_NOT_AVAILABLE)
+                );
+                observer.batch_execute("ROLLBACK").unwrap();
+                let stopped: bool = observer
+                    .query_one("SELECT pg_terminate_backend($1, 5000)", &[&writer])
+                    .unwrap()
+                    .get(0);
+                assert!(stopped);
+                observer.batch_execute(&probe).unwrap();
+                holder.batch_execute("ROLLBACK").unwrap();
+            }))
+        },
+        |attempt| {
+            assert!(
+                matches!(attempt, Err(Fused::History(HistoryError::UnknownOutcome))),
+                "{attempt:?}"
+            )
+        },
+    );
+}
+
+/// Kill the client side of an upload peer, leaving its complete message
+/// queued at PostgreSQL. Before and after the lane, a missing attempt is
+/// still inconclusive and the generation table must still exclude swap.
+#[test]
+fn postgresql_late_peer_retains_swap_exclusion() {
+    use layerfs_history::CommitAttempt;
+    use layerfs_persistence::internals::postgresql_unit;
+    use std::sync::atomic::Ordering;
+
+    for tag in ["before_lane", "after_lane"] {
+        let Some(pg) = Pg::new(tag) else { return };
+        let proxy = BarrierPause::with_retained_server(&pg.url, true);
+        let mut selection = PostgresSelection::new(&proxy.url, &pg.schema);
+        selection.lock_timeout_ms = 15_000;
+        let handles = PostgresHandles::open_writable(&selection, BINDING, CURSOR).unwrap();
+        let fixture = Fixture::new(
+            handles.storage.clone(),
+            &handles.history,
+            Box::new(|| handles.diagnostics().unwrap()),
+        );
+        let over = fixture.snapshot();
+        let (tail, candidate) = held(&fixture.storage, 84);
+        let ids = ids(&tail);
+        assert!(!ids.is_empty());
+        let attempt = CommitAttempt::from_bytes([84; 16]);
+        let mut request = fixture.request(&over, candidate);
+        request.meta.attempt = Some(attempt);
+        let fresh = pg.open(30_000);
+        let mut observer = pg.admin();
+        let mut holder = pg.admin();
+        let blocker = pid(&mut holder);
+        holder.batch_execute("BEGIN").unwrap();
+        if tag == "before_lane" {
+            // The Store key in profile::store_lane_key. A table lock on
+            // pack can also stall Parse, before the peer sends BEGIN.
+            let key = pg.schema.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+                (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+            }) as i32;
+            holder
+                .query_one(
+                    "SELECT pg_advisory_xact_lock($1, $2)",
+                    &[&0x4c46_534c, &key],
+                )
+                .unwrap();
+        } else {
+            holder
+                .batch_execute(&format!(
+                    "SELECT 1 FROM {}.project_epoch FOR UPDATE",
+                    pg.schema
+                ))
+                .unwrap();
+        }
+        let probe = format!(
+            "BEGIN; LOCK TABLE {}.history_meta IN ACCESS EXCLUSIVE MODE NOWAIT; ROLLBACK",
+            pg.schema
+        );
+        proxy.sent.store(false, Ordering::SeqCst);
+        // Occupy the writer turn so the other thread must use a peer.
+        let publication = tail.publication();
+        let committer = &fixture.committer;
+        let stack = fixture.stack;
+        std::thread::scope(|scope| {
+            let (worker, peer) = postgresql_unit(&handles, |_| {
+                let worker = scope.spawn(|| committer.commit(publication, stack, &request, &[]));
+                let peer = waiting_on(&mut observer, blocker);
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !proxy.sent.load(Ordering::SeqCst) {
+                    assert!(Instant::now() < deadline, "COMMIT not forwarded");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok((worker, peer))
+            })
+            .unwrap();
+            // A lost peer records its backend identity under the writer's
+            // lock. End the busy turn before waiting for that handoff.
+            proxy.cut();
+            let result = worker.join().unwrap();
+            assert!(
+                matches!(result, Err(Fused::History(HistoryError::UnknownOutcome))),
+                "{tag}: {result:?}"
+            );
+            assert_eq!(waiting_on(&mut observer, blocker), peer);
+            assert_eq!(fresh.history.commit_by_attempt(attempt).unwrap(), None);
+            let error = observer.batch_execute(&probe).unwrap_err();
+            assert_eq!(
+                error.code(),
+                Some(&postgres::error::SqlState::LOCK_NOT_AVAILABLE)
+            );
+            observer.batch_execute("ROLLBACK").unwrap();
+        });
+        holder.batch_execute("ROLLBACK").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let record = loop {
+            if let Some(record) = fresh.history.commit_by_attempt(attempt).unwrap() {
+                break record;
+            }
+            assert!(Instant::now() < deadline, "{tag}: late Commit never landed");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        observer.batch_execute(&probe).unwrap();
+        let now = fresh
+            .history
+            .branch_snapshot(fixture.branch)
+            .unwrap()
+            .unwrap();
+        assert_eq!(now.branch.head_commit, Some(record.id));
+        assert_eq!(now.effective_root, candidate);
+        let mut locations = Vec::new();
+        fresh.storage.locate(&ids, &mut locations).unwrap();
+        assert_eq!(locations.len(), ids.len());
+    }
+}
+
 #[test]
 fn postgresql_lane_wait_is_busy() {
     refused(
@@ -877,6 +1036,8 @@ fn postgresql_lost_reply_is_unknown() {
 /// end, as with a server that cannot be reached), and one that hangs holds no
 /// other dial; the proxy keeps accepting.
 struct BarrierPause {
+    sent: Arc<std::sync::atomic::AtomicBool>,
+    _servers: Arc<std::sync::Mutex<Vec<std::net::TcpStream>>>,
     url: String,
     armed: Arc<std::sync::atomic::AtomicBool>,
     /// Every accepted client, in accept order; one whose upstream connect
@@ -886,6 +1047,10 @@ struct BarrierPause {
 
 impl BarrierPause {
     fn start(url: &str) -> Self {
+        Self::with_retained_server(url, false)
+    }
+
+    fn with_retained_server(url: &str, retain: bool) -> Self {
         use std::net::{TcpListener, TcpStream, ToSocketAddrs};
         let config: layerfs_persistence::PostgresConfig = url.parse().unwrap();
         let layerfs_persistence::PostgresHost::Tcp(host) = &config.get_hosts()[0] else {
@@ -911,6 +1076,10 @@ impl BarrierPause {
             ));
         }
         let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let servers = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let retained = Arc::downgrade(&servers);
+        let forwarded = sent.clone();
         let flag = armed.clone();
         let clients: Arc<std::sync::Mutex<Vec<TcpStream>>> = Arc::default();
         let kept = clients.clone();
@@ -918,6 +1087,8 @@ impl BarrierPause {
             for client in listener.incoming() {
                 let Ok(client) = client else { return };
                 kept.lock().unwrap().push(client.try_clone().unwrap());
+                let retained = retained.clone();
+                let sent = forwarded.clone();
                 let flag = flag.clone();
                 std::thread::spawn(move || {
                     // No bound of the proxy's own: the client's dial limit
@@ -929,17 +1100,27 @@ impl BarrierPause {
                     // Small writes go at once: held back, each trip took 40 ms.
                     client.set_nodelay(true).unwrap();
                     server.set_nodelay(true).unwrap();
+                    // Once the client is gone the first failed reply ends
+                    // the copy thread. Keep the server socket open so the
+                    // rest of the queued transaction can still execute.
+                    if retain {
+                        if let Some(servers) = retained.upgrade() {
+                            servers.lock().unwrap().push(server.try_clone().unwrap());
+                        }
+                    }
                     let (mut back_from, mut back_to) =
                         (server.try_clone().unwrap(), client.try_clone().unwrap());
                     std::thread::spawn(move || {
                         let _ = std::io::copy(&mut back_from, &mut back_to);
                         let _ = back_to.shutdown(std::net::Shutdown::Write);
                     });
-                    let _ = rewrite(client, server, &flag);
+                    let _ = rewrite(client, server, &flag, &sent);
                 });
             }
         });
         Self {
+            sent,
+            _servers: servers,
             url: proxied,
             armed,
             clients,
@@ -963,6 +1144,7 @@ fn rewrite(
     mut client: std::net::TcpStream,
     mut server: std::net::TcpStream,
     armed: &std::sync::atomic::AtomicBool,
+    sent: &std::sync::atomic::AtomicBool,
 ) -> std::io::Result<()> {
     use std::io::{Read, Write};
     use std::sync::atomic::Ordering;
@@ -1002,6 +1184,9 @@ fn rewrite(
         server.write_all(&kind)?;
         server.write_all(&(body.len() as u32 + 4).to_be_bytes())?;
         server.write_all(&body)?;
+        if kind[0] == b'Q' && body == b"COMMIT\0" {
+            sent.store(true, Ordering::SeqCst);
+        }
     }
 }
 

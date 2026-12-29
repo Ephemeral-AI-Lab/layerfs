@@ -191,8 +191,6 @@ fn a_killed_daemon_s_workspace_unmount_closes_it() {
         fixture.host.clone(),
         Call::Unmount {
             path: Some(fixture.point.to_str().unwrap().to_owned()),
-            discard: Some(false),
-            force: Some(false),
         },
     )
     .unwrap();

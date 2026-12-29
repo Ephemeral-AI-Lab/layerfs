@@ -182,3 +182,28 @@ fn anchored_glob_resumes_inside_a_nested_folder_before_its_sibling() {
     );
     fixture.cleanup();
 }
+
+#[test]
+fn resume_crosses_a_full_directory_window_and_returns_to_the_parent() {
+    let fixture = Fixture::new("glob-window-resume", |source| {
+        std::fs::create_dir(source.join("a")).unwrap();
+        for i in 0..=256 {
+            std::fs::write(source.join(format!("a/{i:03}.md")), b"x").unwrap();
+        }
+        std::fs::write(source.join("b.md"), b"x").unwrap();
+        259
+    });
+    fixture.fork("work");
+    let page = glob(
+        &fixture,
+        vec![
+            ("pattern", t("*.md")),
+            ("afterPath", t("/a/191.md")),
+            ("pageSize", SdkValue::Int(100)),
+        ],
+    );
+    let mut expected: Vec<_> = (192..=256).map(|i| format!("/a/{i:03}.md")).collect();
+    expected.push("/b.md".to_owned());
+    assert_eq!(paths(&page), expected);
+    fixture.cleanup();
+}

@@ -203,7 +203,7 @@ fn sandbox_get_projects_a_broken_workspace_as_broken_with_the_discarding_force_f
     assert_eq!(rows[0].get_text("reason"), Some("failed"), "{rows:?}");
     assert_eq!(
         rows[0].get_text("fix"),
-        Some("layerfs workspace unmount s1:w1 --discard --force"),
+        Some("layerfs workspace unmount s1:w1"),
         "{rows:?}"
     );
 

@@ -56,6 +56,12 @@ impl Reclaimer {
         drop(queue);
         self.work.notify_one();
     }
+    /// An active turn may still own disposals after releasing the job lock.
+    pub fn running(&self, namespace: i64) -> bool {
+        self.queue
+            .try_lock()
+            .map_or(true, |queue| queue.running == Some(namespace))
+    }
     /// Takes a closing Workspace out for good: on return the thread holds no
     /// reference to it. Waits at most for the step in progress. The caller
     /// holds no Workspace lock.

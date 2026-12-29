@@ -8,7 +8,6 @@ use layerfs_history::records::{GcIntent, GcIntentKind, GcScopeKind};
 use layerfs_history::{HistoryName, LayerStackId, NamedSnapshot};
 use layerfs_home::disk::{layout, paths};
 use layerfs_home::names::{ProjectRef, StoreName};
-use layerfs_home::reply::events::Events;
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_store::admin::open::args::OpenArgs;
 use layerfs_store::admin::open::service::with_service;
@@ -104,10 +103,9 @@ fn unused(_: &std::path::Path, _: &str) -> Result<(), layerfs_protocol::sdk::Sdk
 /// `project.delete shop/app` through the control-layer home path; the
 /// Sandbox check is a no-op here (that check has its own inventory test).
 fn remove(home: &std::path::Path) -> Result<SdkValue, layerfs_protocol::sdk::SdkRefusal> {
-    let mut sink = |_| {};
     delete(
         home,
-        &mut Events::new(&mut sink),
+        None,
         &ProjectRef::parse("shop/app").unwrap(),
         Related {
             store_idle: unused,

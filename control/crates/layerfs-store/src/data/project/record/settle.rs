@@ -6,7 +6,7 @@
 use crate::admin::open::args::OpenArgs;
 use crate::admin::open::lease;
 use crate::admin::open::service::with_service;
-use crate::admin::record::identity::{identity_in, Kind as StoreIdentityKind};
+use crate::admin::record::identity::identity_in;
 use crate::admin::record::settle::{discard_init_staged_copy, record_init_staged};
 use crate::admin::record::store::{StoreKind, StoreRecord, StoreRef};
 use crate::admin::route::executor::{self, Executor};
@@ -19,7 +19,7 @@ use crate::data::project::record::{
     restored::{complete, projects_in_diagnostic, sqlite_rebuilt_from_found, Restored},
 };
 use layerfs_history::{
-    BranchId, BranchSnapshot, ForkRequest, ForkSource, HistoryError, HistoryName, LayerStackRecord,
+    BranchId, BranchSnapshot, ForkRequest, ForkSource, HistoryError, HistoryName, LayerStackId,
     NamedSnapshot,
 };
 use layerfs_home::disk::{self, paths};
@@ -34,7 +34,6 @@ use layerfs_store_service::store::Store;
 use std::cell::Cell;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
@@ -94,7 +93,7 @@ fn needs_settle(store: &StoreRecord, rec: &ProjectRecord) -> Result<bool> {
         return Ok(true);
     }
     match store.kind()? {
-        StoreKind::Sqlite => Ok(rec.stack().is_some() && !complete(rec)),
+        StoreKind::Sqlite => Ok(rec.stack_id().is_some() && !complete(rec)),
         StoreKind::Postgresql => Ok(false),
     }
 }
@@ -193,14 +192,7 @@ impl core::Entity for Project<'_> {
         let staged = (op.args().get_text("machine"))
             .zip(op.args().get_text("copy"))
             .map(|(machine, copy)| (machine.to_owned(), copy.to_owned()));
-        let truth = resolve_truth(
-            self.home,
-            store,
-            self.name,
-            self.store,
-            Some(record),
-            Some(op),
-        )?;
+        let truth = resolve_truth(self.home, store, self.name, self.store, record, false)?;
         Ok(match truth {
             Truth::Held => Decision::Live(core::busy(
                 "project",
@@ -208,6 +200,12 @@ impl core::Entity for Project<'_> {
                 op,
                 "its Init still reads its copy on the machine",
             )),
+            Truth::Absent { .. } if record.stack_id().is_some() => {
+                return Err(refused(
+                    "Conflict",
+                    "recorded Init Stack is no longer ready",
+                ));
+            }
             Truth::Absent { staged_discarded } => Decision::Before(Change::Remove {
                 staged: staged.filter(|_| !staged_discarded),
             }),
@@ -277,49 +275,51 @@ fn completed(
     updated
 }
 
-/// Finds active stack `name` and forks `"main"` from `stack.head_layer` if `"main"` does not exist yet.
-fn ensure_main_branch(store: &Arc<Store>, name: &str) -> Result<Option<(LayerStackRecord, bool)>> {
-    let stacks = store
-        .published(layerfs_project::store::projects)
-        .map_err(lookup::published)?;
-    let Some(stack) = stacks.into_iter().find(|s| s.name.as_str() == name) else {
+/// Only a torn legacy Init can predate the atomic publication of main.
+/// Pin the fork and its result to the same Stack even if the name changes.
+fn main_snapshot(
+    store: &Store,
+    name: &str,
+    expected: Option<LayerStackId>,
+) -> Result<Option<(BranchSnapshot, bool)>> {
+    let project = HistoryName::new(name).map_err(lookup::history)?;
+    let main =
+        HistoryName::new(layerfs_store_service::history::branch::MAIN).map_err(lookup::history)?;
+    let snapshot = || {
+        store
+            .published(|h| h.branch_snapshot_named(&project, &main))
+            .map_err(lookup::published)
+    };
+    match snapshot()? {
+        NamedSnapshot::Found(snap) => {
+            if expected.is_some_and(|id| id != snap.branch.stack) {
+                return Ok(None);
+            }
+            return Ok(Some((*snap, false)));
+        }
+        NamedSnapshot::NoStack => return Ok(None),
+        NamedSnapshot::NoBranch if expected.is_some() => return Ok(None),
+        NamedSnapshot::NoBranch => {}
+    }
+    let Some(stack) = store
+        .published(|h| h.layer_stack_named(&project))
+        .map_err(lookup::published)?
+    else {
         return Ok(None);
     };
-    let main_name =
-        HistoryName::new(layerfs_store_service::history::branch::MAIN).map_err(lookup::history)?;
-    let snap = store
-        .published(|h| h.branch_snapshot_named(&stack.name, &main_name))
-        .map_err(lookup::published)?;
-    if matches!(snap, NamedSnapshot::Found(_)) {
-        return Ok(Some((stack, false)));
-    }
-    let mut forked = false;
-    match store.history().fork(&ForkRequest {
+    let forked = match store.history().fork(&ForkRequest {
         stack: stack.id,
-        branch: BranchId::named(stack.id, &main_name),
-        name: main_name,
+        branch: BranchId::named(stack.id, &main),
+        name: main.clone(),
         source: ForkSource::Layer(stack.head_layer),
     }) {
-        Ok(_) => forked = true,
-        Err(HistoryError::NameTaken(_)) => {}
+        Ok(_) => true,
+        Err(HistoryError::NameTaken(_)) => false,
         Err(err) => return Err(lookup::history(err)),
-    }
-    Ok(Some((stack, forked)))
-}
-
-fn snapshot_for_name(store: &Arc<Store>, name: &str) -> Result<BranchSnapshot> {
-    let project_name = HistoryName::new(name).map_err(lookup::history)?;
-    let main_name =
-        HistoryName::new(layerfs_store_service::history::branch::MAIN).map_err(lookup::history)?;
-    match store
-        .published(|h| h.branch_snapshot_named(&project_name, &main_name))
-        .map_err(lookup::published)?
-    {
-        NamedSnapshot::Found(snap) => Ok(*snap),
-        NamedSnapshot::NoBranch | NamedSnapshot::NoStack => Err(refused(
-            "Failed",
-            format!("project {name} has no `main` Branch after settling"),
-        )),
+    };
+    match snapshot()? {
+        NamedSnapshot::Found(snap) if snap.branch.stack == stack.id => Ok(Some((*snap, forked))),
+        _ => Err(refused("Conflict", "project changed during Init repair")),
     }
 }
 
@@ -343,100 +343,60 @@ fn commit_and_root(snap: &BranchSnapshot) -> (SdkValue, SdkValue) {
     (SdkValue::Text(commit), SdkValue::Text(root))
 }
 
-fn local_sqlite_truth(
-    home: &Path,
-    store: &str,
+/// All routes read one named snapshot. Only SQLite recovery needs the
+/// installed manifests. Never pair a snapshot with a different Stack.
+fn store_truth(
+    open: &OpenArgs,
     name: &str,
-    record: &StoreRecord,
-    existing: Option<&ProjectRecord>,
+    expected: Option<LayerStackId>,
+    rebuild: Option<(&Path, &StoreRecord)>,
 ) -> Result<Truth> {
-    let open = OpenArgs::of_record(home, store, record)?;
-    let store_file = paths::store_file(home, store);
-    let id = identity_in(record)?;
-    if id.kind != StoreIdentityKind::Sqlite {
-        return Err(refused(
-            "InvalidInput",
-            format!("Store {store} is not sqlite"),
-        ));
-    }
-    if !store_file.is_file() {
-        return Err(refused(
-            "NoStore",
-            format!("no installed Store at {}", store_file.display()),
-        ));
-    }
-    let (mut found, mut sqlite_version) = projects_in_diagnostic(&store_file, &id)?;
-    let Some(item) = found.iter().find(|f| f.name == name) else {
-        return Ok(Truth::Absent {
-            staged_discarded: false,
-        });
-    };
-    let mut mutated = false;
-    if item.main.is_none() {
-        let Some((stack, forked)) =
-            with_service(&open, |service| ensure_main_branch(&service.store, name))?
-        else {
-            return Ok(Truth::Absent {
-                staged_discarded: false,
-            });
-        };
-        let _ = stack;
-        mutated = forked;
-        (found, sqlite_version) = projects_in_diagnostic(&store_file, &id)?;
-    }
-    let Some(item) = found.into_iter().find(|f| f.name == name) else {
-        return Ok(Truth::Absent {
-            staged_discarded: false,
-        });
-    };
-    let restored = Restored {
-        identity: id,
-        file: store_file,
-        sqlite: sqlite_version,
-    };
-    let Some(rebuilt) = sqlite_rebuilt_from_found(store, &restored, &item, existing.cloned())?
+    let Some((snap, mutated)) = with_service(open, |service| {
+        main_snapshot(&service.store, name, expected)
+    })?
     else {
         return Ok(Truth::Absent {
             staged_discarded: false,
         });
     };
-    let (commit, root) = with_service(&open, |service| {
-        let snap = snapshot_for_name(&service.store, name)?;
-        Ok(commit_and_root(&snap))
-    })?;
-    Ok(Truth::Ready(ProjectTruth {
-        stack: item.stack,
+    let stack = SdkValue::text(hex(snap.branch.stack.as_slice()));
+    let (commit, root) = commit_and_root(&snap);
+    let mut truth = ProjectTruth {
+        stack,
         commit,
         root,
-        created: rebuilt.created().and_then(sdk_int),
+        created: None,
         mutated,
-        manifest: rebuilt.field("manifest").cloned(),
-        installed: rebuilt.field("installed").cloned(),
+        manifest: None,
+        installed: None,
         staged_discarded: false,
-    }))
-}
-
-fn postgres_truth(home: &Path, store: &str, name: &str, record: &StoreRecord) -> Result<Truth> {
-    let open = OpenArgs::of_record(home, store, record)?;
-    with_service(&open, |service| {
-        let Some((stack, mutated)) = ensure_main_branch(&service.store, name)? else {
-            return Ok(Truth::Absent {
-                staged_discarded: false,
-            });
+    };
+    if let Some((home, record)) = rebuild {
+        let store = record.name();
+        let identity = identity_in(record)?;
+        let file = paths::store_file(home, store);
+        let (found, sqlite) = projects_in_diagnostic(&file, &identity)?;
+        let item = found
+            .iter()
+            .find(|f| f.name == name && f.stack == truth.stack)
+            .filter(|f| {
+                f.main
+                    .as_ref()
+                    .is_some_and(|m| m.stack == snap.branch.stack)
+            })
+            .ok_or_else(|| refused("Conflict", "project changed during Init repair"))?;
+        let restored = Restored {
+            identity,
+            file,
+            sqlite,
         };
-        let snap = snapshot_for_name(&service.store, stack.name.as_str())?;
-        let (commit, root) = commit_and_root(&snap);
-        Ok(Truth::Ready(ProjectTruth {
-            stack: SdkValue::text(hex(stack.id.as_slice())),
-            commit,
-            root,
-            created: None,
-            mutated,
-            manifest: None,
-            installed: None,
-            staged_discarded: false,
-        }))
-    })
+        let rebuilt = sqlite_rebuilt_from_found(store, &restored, item, None)?
+            .ok_or_else(|| refused("Conflict", "missing main during Init repair"))?;
+        truth.created = rebuilt.created().and_then(sdk_int);
+        truth.manifest = rebuilt.field("manifest").cloned();
+        truth.installed = rebuilt.field("installed").cloned();
+    }
+    Ok(Truth::Ready(truth))
 }
 
 fn worker_truth(
@@ -445,6 +405,8 @@ fn worker_truth(
     name: &str,
     record: &StoreRecord,
     staged_copy: Option<&str>,
+    expected: Option<LayerStackId>,
+    inspect: bool,
 ) -> Result<Truth> {
     worker.ready()?;
     let frame = SettleFrame {
@@ -452,12 +414,21 @@ fn worker_truth(
         name: name.to_owned(),
         store_record: Some(record.to_record().clone()),
         staged: staged_copy.map(str::to_owned),
+        expected,
+        inspect,
     };
     let reply = worker.call("project.settle", frame.encode(), &mut |_| {})?;
     let staged_discarded = sdk_bool(reply.get("staged_discarded"));
     match reply.get_text("state") {
         Some("held") => Ok(Truth::Held),
         Some("absent") => Ok(Truth::Absent { staged_discarded }),
+        Some("ready")
+            if expected.is_some_and(|stack| {
+                reply.get_text("stack") != Some(hex(stack.as_slice()).as_str())
+            }) =>
+        {
+            Err(refused("Conflict", "worker returned a different Stack"))
+        }
         Some("ready") => Ok(Truth::Ready(ProjectTruth {
             stack: reply.get("stack").cloned().unwrap_or_default(),
             commit: reply.get("commit").cloned().unwrap_or_default(),
@@ -486,28 +457,38 @@ fn resolve_truth(
     store: &str,
     name: &str,
     record: &StoreRecord,
-    existing: Option<&ProjectRecord>,
-    prior_op: Option<&Op>,
+    existing: &ProjectRecord,
+    inspect: bool,
 ) -> Result<Truth> {
-    let _lease = lease::claim(home, store)?;
-    match record.store_ref()? {
-        StoreRef::Postgres { .. } => postgres_truth(home, store, name, record),
-        reference @ StoreRef::Sqlite { machine, .. } => match executor::plan(home, reference)? {
-            Executor::Local => local_sqlite_truth(home, store, name, record, existing),
-            Executor::Worker(worker) => {
-                let staged = prior_op.and_then(|op| {
-                    (op.args().get_text("machine") == Some(machine.as_str()))
-                        .then(|| op.args().get_text("copy"))
-                        .flatten()
-                });
-                worker_truth(worker, store, name, record, staged)
-            }
-        },
+    let expected = existing.stack_id();
+    if expected.is_none() && (inspect || existing.op().is_none()) {
+        return Ok(Truth::Absent {
+            staged_discarded: false,
+        });
     }
+    let _lease = lease::claim(home, store)?;
+    let reference = record.store_ref()?;
+    if let StoreRef::Sqlite { machine, .. } = reference {
+        if let Executor::Worker(worker) = executor::plan(home, reference)? {
+            let prior = existing.op();
+            let staged = prior.as_ref().and_then(|op| {
+                (op.args().get_text("machine") == Some(machine.as_str()))
+                    .then(|| op.args().get_text("copy"))
+                    .flatten()
+            });
+            return worker_truth(worker, store, name, record, staged, expected, inspect);
+        }
+    }
+    let open = OpenArgs::of_record(home, store, record)?;
+    let sqlite = matches!(reference, StoreRef::Sqlite { .. });
+    if sqlite && !paths::store_file(home, store).is_file() {
+        return Err(refused("NoStore", format!("no installed Store {store}")));
+    }
+    let rebuild = !inspect && sqlite;
+    store_truth(&open, name, expected, rebuild.then_some((home, record)))
 }
 
-/// Queries (and forward-forks `main` if needed) Store truth for `project.init`'s
-/// same-folder convergence check, updating the local record if Store has it.
+/// Same-folder Init only observes a matching Stack with a published main.
 pub(crate) fn ensure_ready_for_init(
     home: &Path,
     store: &str,
@@ -515,7 +496,7 @@ pub(crate) fn ensure_ready_for_init(
     record: &StoreRecord,
     existing: &ProjectRecord,
 ) -> Result<Option<ProjectTruth>> {
-    match resolve_truth(home, store, name, record, Some(existing), None)? {
+    match resolve_truth(home, store, name, record, existing, true)? {
         Truth::Absent { .. } | Truth::Held => Ok(None),
         Truth::Ready(truth) => Ok(Some(truth)),
     }
@@ -566,7 +547,7 @@ fn complete_unowned(
     name: &str,
     existing: &ProjectRecord,
 ) -> Result<SettleOutcome> {
-    let Truth::Ready(truth) = resolve_truth(home, store.name(), name, store, Some(existing), None)?
+    let Truth::Ready(truth) = resolve_truth(home, store.name(), name, store, existing, false)?
     else {
         return Ok(SettleOutcome::Unchanged);
     };
@@ -618,95 +599,51 @@ pub fn settle_in_worker(root: &Path, args: &SdkValue) -> Outcome {
             format!("no installed Store at {}", store_file.display()),
         ));
     }
+    let _lease = crate::admin::open::lease::hold_worker(root, store)?;
     let open = OpenArgs::in_root(root, store, frame.store_record.clone());
-    let id = match &frame.store_record {
-        Some(raw) => identity_in(&StoreRecord::from_record(store, raw.clone()))?,
-        None => {
-            return Err(refused(
-                "InvalidInput",
-                "project.settle requires `store_record`",
-            ))
-        }
-    };
-    let (mut found, mut sqlite_version) = projects_in_diagnostic(&store_file, &id)?;
-    let Some(item) = found.iter().find(|f| f.name == frame.name) else {
-        return Ok(SdkValue::map([
-            ("state", SdkValue::text("absent")),
-            ("staged_discarded", SdkValue::Bool(staged_discarded)),
-        ]));
-    };
-    let mut mutated = false;
-    let mut commit_root: Option<(SdkValue, SdkValue)> = None;
-    if item.main.is_none() {
-        let Some((stack, forked)) = with_service(&open, |service| {
-            ensure_main_branch(&service.store, &frame.name)
-        })?
-        else {
-            return Ok(SdkValue::map([
-                ("state", SdkValue::text("absent")),
-                ("staged_discarded", SdkValue::Bool(staged_discarded)),
-            ]));
-        };
-        mutated = forked;
-        let snap = with_service(&open, |service| {
-            snapshot_for_name(&service.store, stack.name.as_str())
-        })?;
-        commit_root = Some(commit_and_root(&snap));
-        (found, sqlite_version) = projects_in_diagnostic(&store_file, &id)?;
+    let raw = frame
+        .store_record
+        .ok_or_else(|| refused("InvalidInput", "project.settle requires `store_record`"))?;
+    let record = StoreRecord::from_record(store, raw);
+    if frame.inspect && frame.expected.is_none() {
+        return Err(refused("InvalidInput", "inspection requires a Stack"));
     }
-    let Some(item) = found.into_iter().find(|f| f.name == frame.name) else {
+    let rebuild = (!frame.inspect).then_some((root, &record));
+    let Truth::Ready(truth) = store_truth(&open, &frame.name, frame.expected, rebuild)? else {
         return Ok(SdkValue::map([
             ("state", SdkValue::text("absent")),
             ("staged_discarded", SdkValue::Bool(staged_discarded)),
         ]));
     };
-    let (commit, root_val) = match commit_root {
-        Some(pair) => pair,
-        None => with_service(&open, |service| {
-            let stacks = service
-                .store
-                .published(layerfs_project::store::projects)
-                .map_err(lookup::published)?;
-            let Some(stack) = stacks.into_iter().find(|s| s.name.as_str() == frame.name) else {
-                return Err(refused(
-                    "NoSuchProject",
-                    format!("no project {store}/{}", frame.name),
-                ));
-            };
-            let snap = snapshot_for_name(&service.store, stack.name.as_str())?;
-            Ok(commit_and_root(&snap))
-        })?,
-    };
-    let restored = Restored {
-        identity: id,
-        file: store_file,
-        sqlite: sqlite_version,
-    };
-    let rebuilt = sqlite_rebuilt_from_found(store, &restored, &item, None)?;
-    if let Some(rec) = &rebuilt {
+    if !frame.inspect {
         let entry = paths::project_dir(root, store, &frame.name);
         disk::private_dir(&entry)?;
         let _guard = discovery::guard(&entry)?;
-        rec.write(root)?;
+        let existing = ProjectRecord::read(root, store, &frame.name)?;
+        if let Some(stack) = existing.as_ref().and_then(ProjectRecord::stack_id) {
+            if truth.stack != SdkValue::text(hex(stack.as_slice())) {
+                return Err(refused("Conflict", "worker project changed during repair"));
+            }
+        }
+        let found = ProjectRecord::found(store, &frame.name, truth.stack.clone());
+        completed(found, &frame.name, truth.clone(), None).write(root)?;
     }
     let mut fields = vec![
         ("state".to_owned(), SdkValue::text("ready")),
-        ("mutated".to_owned(), SdkValue::Bool(mutated)),
+        ("mutated".to_owned(), SdkValue::Bool(truth.mutated)),
         (
             "staged_discarded".to_owned(),
             SdkValue::Bool(staged_discarded),
         ),
-        ("stack".to_owned(), item.stack),
-        ("commit".to_owned(), commit),
-        ("root".to_owned(), root_val),
+        ("stack".to_owned(), truth.stack),
+        ("commit".to_owned(), truth.commit),
+        ("root".to_owned(), truth.root),
     ];
-    if let Some(rec) = rebuilt {
-        if let Some(manifest) = rec.field("manifest").cloned() {
-            fields.push(("manifest".to_owned(), manifest));
-        }
-        if let Some(installed) = rec.field("installed").cloned() {
-            fields.push(("installed".to_owned(), installed));
-        }
+    if let Some(manifest) = truth.manifest {
+        fields.push(("manifest".to_owned(), manifest));
+    }
+    if let Some(installed) = truth.installed {
+        fields.push(("installed".to_owned(), installed));
     }
     Ok(SdkValue::Map(fields))
 }

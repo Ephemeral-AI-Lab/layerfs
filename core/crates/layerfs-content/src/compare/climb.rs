@@ -12,7 +12,7 @@ use super::changes::BindingHints;
 use crate::error::ContentResult;
 use crate::filesystem::limits::MAXIMUM_PAGE_BYTES;
 use crate::filesystem::name::path::PathName;
-use crate::filesystem::tree::directory::read::{lookup_directories, DirectoryReadWork};
+use crate::filesystem::tree::directory::read::{lookup_names, DirectoryReadWork};
 use crate::filesystem::tree::entries::TreeTable;
 use crate::filesystem::tree::inode::read::{lookup_tables, InodeReadWork};
 use crate::filesystem::tree::pages::DirectoryRoot;
@@ -145,12 +145,12 @@ fn check(
             .filter_map(|at| {
                 let value = values[folders.binary_search(&folder(at)).ok()?]?;
                 let root = DirectoryRoot(value.content_root);
-                (value.kind == InodeKind::Directory).then(|| (*at, (root, names[*at].name.clone())))
+                (value.kind == InodeKind::Directory).then_some((*at, (root, &names[*at].name)))
             })
             .unzip();
         drop(values);
         drop(folders);
-        let found = lookup_directories(reader, &demands, &mut DirectoryReadWork::default())?;
+        let found = lookup_names(reader, &demands, &mut DirectoryReadWork::default())?;
         for (at, serial) in places.into_iter().zip(found) {
             matches[at] = serial == Some(names[at].child);
         }

@@ -1,45 +1,33 @@
-//! The host environment's daemon of a Store (one-root §3.4, §3.4a). It is
-//! gone only on a definitive answer from its recorded endpoint (one look):
-//! nothing listens there, its keys or endpoint are not recorded, or another
-//! incarnation answers; or no answer came and its recorded process is
-//! proven gone. A gone daemon's Workspaces are closed (records removed,
-//! overlays discarded, whatever they hold) by the Store's next placement or
-//! by a Store call that finds the Store free, and nothing refuses because
-//! an overlay holds changes. No answer in time, or a connection closed
-//! before a Hello answered, is busy, never gone: the mount is refused
-//! `Busy`, naming the daemon and its Workspaces, which are kept, unless
-//! `force`, which ends it with them. One that answers is used when it runs
-//! this call's build (the executable `deploy.daemon` names); one of another
-//! build serving Workspaces refuses the mount `Busy`, naming them, unless
-//! `force`; one serving none is ended. Legacy leftovers in the run root and
-//! the host folder are skipped, never refused and never deleted.
+//! The host environment's daemon of a Store is gone only when its exact
+//! recorded process is proven gone. A live process, including a SIGSTOPped
+//! one, keeps its Workspaces and overlays no matter what its endpoint does.
+//! A gone daemon's Workspaces are closed (records removed, overlays
+//! discarded, whatever they hold) by the Store's next placement or by a Store
+//! call that finds the Store free, without dialling its endpoint.
 //!
 //! Nothing runs a real daemon: an ended `sleep` stands for a gone one's
-//! process (a running `sleep` for a busy one's), and a stand-in on a
-//! loopback port answers Hello as a daemon of a chosen build, or as another
-//! incarnation, or never, or closes. The home records no Store `docs`, so
-//! a placement that goes on to start a daemon stops at the Store
+//! process (a running `sleep` for a live one's). The home records no Store
+//! `docs`, so a placement that goes on to start a daemon stops at the Store
 //! (`NoSuchStore`), after anything it closed.
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 use layerfs_home::disk::{self, paths, write_record};
 use layerfs_home::names::{HOST_ENVIRONMENT, HOST_MACHINE};
 use layerfs_os::process::LocalProcess;
 use layerfs_protocol::daemon::{
-    Answer, Call, ControlCode, ControlRefusal, DaemonBuild, DaemonPhase, DaemonStatus, Reply,
-    Request, StoreSession,
+    Answer, Call, DaemonBuild, DaemonPhase, DaemonStatus, Reply, Request, StoreSession,
 };
 use layerfs_protocol::duplex;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::record::{built_ins, discovery, DaemonRecord, Local, WorkspaceRecord};
-use layerfs_sandbox::route::daemon::channel::pool::Heard;
+use layerfs_sandbox::route::daemon::channel::pool::{Controls, Dial};
 use layerfs_sandbox::route::machine::Host;
+use layerfs_sandbox::route::place::ProcessState;
 use layerfs_sandbox::status::inventory;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
 
 const CLIENT_PRIVATE: [u8; 32] = [2; 32];
-const DAEMON_PRIVATE: [u8; 32] = [1; 32];
 const DAEMON_INSTANCE: [u8; 32] = [3; 32];
 
 fn t(s: &str) -> SdkValue {
@@ -84,8 +72,6 @@ struct Fixture {
     folder: PathBuf,
     /// The daemon's run folder `run/<env>/daemon/docs/`.
     run: PathBuf,
-    /// The daemon file this call's host would start (`deploy.daemon`).
-    daemon: PathBuf,
 }
 
 impl Drop for Fixture {
@@ -149,10 +135,7 @@ fn fixture(tag: &str, endpoint: Option<SocketAddr>) -> Fixture {
             &SdkValue::map([
                 ("endpoint", t(&endpoint.to_string())),
                 ("secret", SdkValue::Bytes(CLIENT_PRIVATE.to_vec())),
-                (
-                    "peer",
-                    SdkValue::Bytes(duplex::public_key(&DAEMON_PRIVATE).unwrap().to_vec()),
-                ),
+                ("peer", SdkValue::Bytes(vec![4; 32])),
                 ("instance", SdkValue::Bytes(DAEMON_INSTANCE.to_vec())),
             ]),
         )
@@ -175,23 +158,15 @@ fn fixture(tag: &str, endpoint: Option<SocketAddr>) -> Fixture {
     let overlay = run.join("overlay").join("1.sqlite");
     std::fs::create_dir_all(overlay.parent().unwrap()).unwrap();
     std::fs::write(&overlay, b"a change no Commit took").unwrap();
-    // the daemon file beside "this CLI"
-    let daemon = home.join("bin").join("layerfs-daemon");
-    std::fs::create_dir_all(daemon.parent().unwrap()).unwrap();
-    std::fs::write(&daemon, b"#!/bin/sh\nexit 1\n").unwrap();
-    let mut host = Host {
+    let host = Host {
         store: "docs".to_owned(),
         ..host
     };
-    if let Some(deploy) = host.deploy.as_mut() {
-        deploy.daemon = Some(daemon.display().to_string());
-    }
     Fixture {
         home,
         host,
         folder,
         run,
-        daemon,
     }
 }
 
@@ -200,109 +175,6 @@ fn left(folder: &Path) -> Vec<String> {
     (discovery::workspaces(folder).unwrap().into_iter())
         .filter_map(|(_, record)| record.name().map(str::to_owned))
         .collect()
-}
-
-/// What the stand-in daemon answers Hello with.
-#[derive(Clone)]
-enum Says {
-    /// A daemon of this build answers its status.
-    Build(DaemonBuild),
-    /// A daemon of the build before one-root answers its status, which
-    /// names no build.
-    Earlier,
-    /// Bytes no build reads.
-    Garbage,
-    /// Another incarnation than recorded answers Hello with its status.
-    Instance([u8; 32]),
-    /// The daemon refuses the recorded incarnation, as a daemon does
-    /// (`Invalid`, "stale daemon incarnation").
-    Stale,
-}
-
-/// One connection of the stand-in: Hello answered as `says`, anything
-/// else refused.
-fn serve(stream: TcpStream, says: &Says) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let Ok(mut channel) = duplex::accept(
-        stream,
-        &DAEMON_PRIVATE,
-        duplex::public_key(&CLIENT_PRIVATE).unwrap(),
-    ) else {
-        return;
-    };
-    while let Ok(bytes) = channel.receive.receive() {
-        let Ok(call) = Call::decode(bytes) else { break };
-        let status = |instance, build: &DaemonBuild| DaemonStatus {
-            instance,
-            phase: DaemonPhase::ControlReady,
-            overlay_sqlite: Some("3.51.0".into()),
-            store_sqlite: Some("3.51.0".into()),
-            store_session: StoreSession::Open,
-            build: build.clone(),
-        };
-        let reply = match (&call.request, says) {
-            (_, Says::Garbage) => {
-                if channel.send.send(&[0xff; 5]).is_err() {
-                    break;
-                }
-                continue;
-            }
-            (Request::Hello(_), Says::Build(build)) => Reply::Hello(status(DAEMON_INSTANCE, build)),
-            (Request::Hello(_), Says::Earlier) => {
-                // this build's answer less its trailing build blob
-                let built = build('e', None);
-                let reply = Reply::Hello(status(DAEMON_INSTANCE, &built));
-                let mut bytes = Answer { id: call.id, reply }.encode().unwrap();
-                bytes.truncate(bytes.len() - 2 - built.to_text().len());
-                if channel.send.send(&bytes).is_err() {
-                    break;
-                }
-                continue;
-            }
-            (Request::Hello(_), Says::Instance(other)) => {
-                Reply::Hello(status(*other, &build('7', None)))
-            }
-            (Request::Hello(_), Says::Stale) => Reply::Refused(ControlRefusal {
-                code: ControlCode::Invalid,
-                phase: "hello".into(),
-                moved: None,
-                published: None,
-                detail: "stale daemon incarnation".into(),
-            }),
-            _ => break,
-        };
-        let answer = Answer { id: call.id, reply }.encode().unwrap();
-        if channel.send.send(&answer).is_err() {
-            break;
-        }
-    }
-}
-
-/// A stand-in daemon on a loopback port answering as `says`.
-fn stand_in(says: Says) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = listener.local_addr().unwrap();
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { return };
-            let says = says.clone();
-            std::thread::spawn(move || serve(stream, &says));
-        }
-    });
-    endpoint
-}
-
-/// A build stamped `commit` (a hex digit; clean): the sha256 of file
-/// `file` when given, else one no file has.
-fn build(commit: char, file: Option<&Path>) -> DaemonBuild {
-    use sha2::Digest;
-    DaemonBuild {
-        stamp: format!("{}:clean", commit.to_string().repeat(40)),
-        sha256: match file {
-            Some(file) => sha2::Sha256::digest(std::fs::read(file).unwrap()).into(),
-            None => [commit as u8; 32],
-        },
-    }
 }
 
 fn place(fixture: &Fixture, force: bool) -> Result<bool, SdkRefusal> {
@@ -320,34 +192,26 @@ fn closed(fixture: &Fixture) -> bool {
 }
 
 #[test]
-fn a_daemon_where_nothing_listens_is_gone_and_its_workspaces_are_closed_by_a_placement() {
-    // its keys name nothing that listens
+fn a_live_daemon_where_nothing_listens_is_not_gone_or_reclaimed() {
     let nothing = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap();
-    let fixture = fixture("silent", Some(nothing));
-    // a daemon whose process still runs: nothing listening is gone anyway
+    let fixture = fixture("silent-live", Some(nothing));
     let mut alive = running();
     record_process(
         &fixture,
         LocalProcess::observe(alive.id()).unwrap(),
         nothing,
     );
-    let heard = discovery::answer(&fixture.folder, "docs", Duration::from_secs(2)).unwrap();
-    assert!(matches!(heard, Some(Heard::Gone(_))), "{heard:?}");
-    assert!(built_ins::gone(&fixture.folder, "docs"));
-    // a change no Commit took refuses nothing: no Busy, no InUse
+    let (process, _) = layerfs_sandbox::route::place::look(&fixture.folder, "docs").unwrap();
+    assert_eq!(process, Some(ProcessState::Live));
+    assert!(!built_ins::gone(&fixture.folder, "docs"));
     let refusal = place(&fixture, false).unwrap_err();
-    assert!(
-        !matches!(refusal.code.as_str(), "Busy" | "InUse" | "Dirty"),
-        "{refusal:?}"
-    );
-    assert!(closed(&fixture), "{:?}", left(&fixture.folder));
-    assert!(
-        !fixture.run.exists(),
-        "its run folder goes, every overlay in it"
-    );
+    assert_ne!(refusal.code, "NoSuchStore", "the live daemon was reclaimed");
+    assert_eq!(left(&fixture.folder), ["w"]);
+    assert!(fixture.run.join("overlay").join("1.sqlite").is_file());
+    assert!(alive.try_wait().unwrap().is_none(), "it was signalled");
     let _ = alive.kill();
     let _ = alive.wait();
 }
@@ -370,147 +234,6 @@ fn a_daemon_with_no_keys_is_gone_and_closed_by_a_free_store_s_call() {
     assert!(!recorded.contains("\"docs\""), "{recorded}");
     assert!(!fixture.run.exists());
     assert!(!discovery::daemon_dir(&fixture.folder, "docs").exists());
-}
-
-#[test]
-fn a_daemon_of_another_build_serving_workspaces_refuses_the_mount_busy() {
-    let endpoint = stand_in(Says::Build(build('a', None)));
-    let fixture = fixture("busy", Some(endpoint));
-    let refusal = place(&fixture, false).unwrap_err();
-    assert_eq!(refusal.code, "Busy", "{refusal:?}");
-    assert!(refusal.message.contains("host:w"), "{refusal:?}");
-    assert!(
-        refusal.message.contains("build aaaaaaaaaaaa"),
-        "{refusal:?}"
-    );
-    assert!(refusal.message.contains("--force"), "{refusal:?}");
-    let next = refusal.detail.get("next").unwrap();
-    assert_eq!(
-        next.get("workspaces"),
-        Some(&SdkValue::List(vec![t("host:w")]))
-    );
-    // nothing was closed
-    assert_eq!(left(&fixture.folder), ["w"]);
-    assert!(fixture.run.join("overlay").join("1.sqlite").is_file());
-}
-
-#[test]
-fn force_ends_a_daemon_of_another_build_with_its_workspaces() {
-    let endpoint = stand_in(Says::Build(build('a', None)));
-    let fixture = fixture("force", Some(endpoint));
-    let refusal = place(&fixture, true).unwrap_err();
-    assert_ne!(refusal.code, "Busy", "{refusal:?}");
-    assert!(closed(&fixture));
-}
-
-#[test]
-fn a_daemon_of_another_build_serving_none_is_ended() {
-    let endpoint = stand_in(Says::Build(build('a', None)));
-    let fixture = fixture("none", Some(endpoint));
-    std::fs::remove_dir_all(fixture.folder.join("workspace")).unwrap();
-    let refusal = place(&fixture, false).unwrap_err();
-    assert_ne!(refusal.code, "Busy", "{refusal:?}");
-    assert!(discovery::daemon_record(&fixture.folder, "docs")
-        .unwrap()
-        .is_none());
-    assert!(!fixture.run.exists());
-}
-
-/// A daemon of an earlier build (its Hello names no build) or one answering
-/// in bytes no build reads is another build, alive, never gone: serving a
-/// Workspace, it refuses the mount `Busy` and nothing is closed.
-#[test]
-fn a_daemon_that_names_no_build_or_answers_unreadably_is_another_build() {
-    for (tag, says) in [("earlier", Says::Earlier), ("unreadable", Says::Garbage)] {
-        let endpoint = stand_in(says);
-        let fixture = fixture(tag, Some(endpoint));
-        let refusal = place(&fixture, false).unwrap_err();
-        assert_eq!(refusal.code, "Busy", "{tag}: {refusal:?}");
-        assert!(
-            refusal.message.contains("cannot read"),
-            "{tag}: {refusal:?}"
-        );
-        assert_eq!(left(&fixture.folder), ["w"]);
-    }
-}
-
-#[test]
-fn a_daemon_of_this_build_is_used() {
-    // a stand-in answering as a daemon of the file `deploy.daemon` names
-    let fixture = fixture_with_own_build("same");
-    match place(&fixture, false) {
-        Ok(started) => assert!(!started, "it is used, not started again"),
-        // reopening it may refuse in this stand-in's home, but never ends it
-        Err(refusal) => assert_ne!(refusal.code, "Busy", "{refusal:?}"),
-    }
-    assert_eq!(left(&fixture.folder), ["w"]);
-    assert!(fixture.run.join("overlay").join("1.sqlite").is_file());
-    assert!(discovery::daemon_record(&fixture.folder, "docs")
-        .unwrap()
-        .is_some());
-}
-
-/// A stand-in that answers as a daemon started from a byte-identical copy
-/// of the daemon file `deploy.daemon` names, in another folder (another
-/// path, inode and time): the same build, used; one started from a file
-/// with one byte changed is another build, and serving a Workspace it
-/// refuses the mount `Busy`.
-#[test]
-fn a_daemon_started_from_a_copy_is_this_build_and_one_byte_changed_is_another() {
-    for (tag, change) in [("copy", false), ("changed", true)] {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let endpoint = listener.local_addr().unwrap();
-        let fixture = fixture(tag, Some(endpoint));
-        let elsewhere = fixture.home.join("elsewhere").join("bin");
-        std::fs::create_dir_all(&elsewhere).unwrap();
-        let copy = elsewhere.join("layerfs-daemon");
-        let mut bytes = std::fs::read(&fixture.daemon).unwrap();
-        if change {
-            bytes[0] ^= 1;
-        }
-        std::fs::write(&copy, &bytes).unwrap();
-        let says = Says::Build(build('d', Some(&copy)));
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(stream) = stream else { return };
-                let says = says.clone();
-                std::thread::spawn(move || serve(stream, &says));
-            }
-        });
-        match (change, place(&fixture, false)) {
-            (false, Ok(started)) => assert!(!started, "it is used, not started again"),
-            (false, Err(refusal)) => assert_ne!(refusal.code, "Busy", "{refusal:?}"),
-            (true, Ok(_)) => panic!("another build was used"),
-            (true, Err(refusal)) => {
-                assert_eq!(refusal.code, "Busy", "{refusal:?}");
-                assert!(refusal.message.contains("daemon sha256"), "{refusal:?}");
-            }
-        }
-        assert_eq!(left(&fixture.folder), ["w"], "{tag}");
-        assert!(
-            fixture.run.join("overlay").join("1.sqlite").is_file(),
-            "{tag}"
-        );
-    }
-}
-
-/// A fixture whose stand-in answers as a daemon of this host's build: the
-/// file its `deploy.daemon` names.
-fn fixture_with_own_build(tag: &str) -> Fixture {
-    // the daemon file's identity is known once the fixture wrote it, and
-    // the stand-in's port before: bind first, answer once the file exists
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = listener.local_addr().unwrap();
-    let fixture = fixture(tag, Some(endpoint));
-    let says = Says::Build(build('c', Some(&fixture.daemon)));
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { return };
-            let says = says.clone();
-            std::thread::spawn(move || serve(stream, &says));
-        }
-    });
-    fixture
 }
 
 /// Legacy leftovers (unknown run-root folders, a retired Sandbox folder,
@@ -636,40 +359,8 @@ fn record_process_on(fixture: &Fixture, process: LocalProcess, port: u16) {
     .unwrap();
 }
 
-/// A stand-in on a loopback port that admits connections and then never
-/// answers (`hold`), or closes each one at once, before any handshake.
-fn mute(hold: bool) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = listener.local_addr().unwrap();
-    std::thread::spawn(move || {
-        let mut held = Vec::new();
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { return };
-            if hold {
-                held.push(stream);
-            }
-        }
-    });
-    endpoint
-}
-
-/// What a busy daemon's refusal and its kept state must show.
-fn assert_busy_kept(fixture: &Fixture, refusal: &SdkRefusal) {
-    assert_eq!(refusal.code, "Busy", "{refusal:?}");
-    assert!(
-        refusal.message.contains("this host's daemon of Store docs"),
-        "{refusal:?}"
-    );
-    assert!(refusal.message.contains("host:w"), "{refusal:?}");
-    assert!(refusal.message.contains("retry"), "{refusal:?}");
-    assert!(refusal.message.contains("--force"), "{refusal:?}");
-    assert!(refusal.detail.get_bool("unanswered"), "{refusal:?}");
-    let next = refusal.detail.get("next").unwrap();
-    assert_eq!(
-        next.get("workspaces"),
-        Some(&SdkValue::List(vec![t("host:w")]))
-    );
-    // its Workspaces, overlays and records are untouched
+/// What an operation failure of a live daemon must keep.
+fn assert_kept(fixture: &Fixture) {
     assert_eq!(left(&fixture.folder), ["w"]);
     assert!(fixture.run.join("overlay").join("1.sqlite").is_file());
     assert!(discovery::daemon_record(&fixture.folder, "docs")
@@ -679,108 +370,388 @@ fn assert_busy_kept(fixture: &Fixture, refusal: &SdkRefusal) {
 }
 
 #[test]
-fn a_daemon_that_does_not_answer_in_time_is_busy_and_its_workspaces_are_kept() {
-    let endpoint = mute(true);
-    let fixture = fixture("timeout", Some(endpoint));
-    let mut alive = running();
-    record_process(
-        &fixture,
-        LocalProcess::observe(alive.id()).unwrap(),
-        endpoint,
-    );
-    let heard = discovery::answer(&fixture.folder, "docs", Duration::from_millis(500)).unwrap();
-    assert!(matches!(heard, Some(Heard::Busy(_))), "{heard:?}");
-    // the placement's own look waits its full time, then refuses
-    let refusal = place(&fixture, false).unwrap_err();
-    assert_busy_kept(&fixture, &refusal);
-    // a busy host daemon holds its Store
-    assert_eq!(
-        inventory::sandboxes_of_store(&fixture.home, "docs").unwrap(),
-        [HOST_ENVIRONMENT]
-    );
-    let _ = alive.kill();
-    let _ = alive.wait();
-}
-
-#[test]
-fn a_daemon_that_closes_before_a_hello_is_busy_and_force_closes_it() {
-    let endpoint = mute(false);
-    let fixture = fixture("closes", Some(endpoint));
+fn force_closes_a_live_daemon_that_cannot_serve_an_operation() {
+    let nothing = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let fixture = fixture("force-live", Some(nothing));
     let mut alive = running();
     let process = LocalProcess::observe(alive.id()).unwrap();
-    record_process(&fixture, process, endpoint);
-    let heard = discovery::answer(&fixture.folder, "docs", Duration::from_secs(2)).unwrap();
-    assert!(matches!(heard, Some(Heard::Busy(_))), "{heard:?}");
-    let refusal = place(&fixture, false).unwrap_err();
-    assert_busy_kept(&fixture, &refusal);
-    // --force ends it (its exact process) and closes its Workspaces
-    let refusal = place(&fixture, true).unwrap_err();
-    assert_ne!(refusal.code, "Busy", "{refusal:?}");
+    record_process(&fixture, process, nothing);
+    place(&fixture, false).unwrap_err();
+    assert_kept(&fixture);
+    place(&fixture, true).unwrap_err();
     assert!(closed(&fixture));
-    let _ = alive.kill();
     let _ = alive.wait();
     assert!(process.gone());
 }
 
 #[test]
-fn no_answer_from_a_daemon_whose_process_is_gone_is_gone() {
-    // the fixture's recorded process has ended
-    let endpoint = mute(false);
-    let fixture = fixture("closed-dead", Some(endpoint));
-    let heard = discovery::answer(&fixture.folder, "docs", Duration::from_secs(2)).unwrap();
-    assert!(matches!(heard, Some(Heard::Gone(_))), "{heard:?}");
-    let refusal = place(&fixture, false).unwrap_err();
-    assert_ne!(refusal.code, "Busy", "{refusal:?}");
-    assert!(closed(&fixture));
+fn a_namespaces_daemon_uses_the_same_exact_process_evidence() {
+    let fixture = fixture("namespaces-gone", None);
+    let path = discovery::daemon_dir(&fixture.folder, "docs").join("record.json");
+    let mut value = discovery::daemon_record(&fixture.folder, "docs")
+        .unwrap()
+        .unwrap()
+        .to_record();
+    let SdkValue::Map(fields) = &mut value else {
+        panic!("daemon record is a map")
+    };
+    let runtime = fields
+        .iter_mut()
+        .find(|(name, _)| name == "runtime")
+        .expect("daemon runtime");
+    runtime.1 = t("namespaces");
+    write_record(&path, &value).unwrap();
+    let (process, _) = layerfs_sandbox::route::place::look(&fixture.folder, "docs").unwrap();
+    assert_eq!(process, Some(ProcessState::Gone));
 }
 
 #[test]
-fn another_identity_on_the_endpoint_is_gone_and_replaced() {
-    for (tag, says) in [
-        ("instance", Says::Instance([7; 32])),
-        ("stale", Says::Stale),
-    ] {
-        let endpoint = stand_in(says);
-        let fixture = fixture(tag, Some(endpoint));
-        let mut alive = running();
-        record_process(
-            &fixture,
-            LocalProcess::observe(alive.id()).unwrap(),
-            endpoint,
-        );
-        let heard = discovery::answer(&fixture.folder, "docs", Duration::from_secs(2)).unwrap();
-        assert!(matches!(heard, Some(Heard::Gone(_))), "{tag}: {heard:?}");
-        let refusal = place(&fixture, false).unwrap_err();
-        assert_ne!(refusal.code, "Busy", "{tag}: {refusal:?}");
-        assert!(closed(&fixture), "{tag}");
-        let _ = alive.kill();
-        let _ = alive.wait();
+fn a_gone_process_is_reclaimed_by_placement_without_dialling() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let made = connections.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            if stream.is_ok() {
+                made.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+    let fixture = fixture("gone-no-dial", Some(endpoint));
+    place(&fixture, false).unwrap_err();
+    assert!(closed(&fixture));
+    assert_eq!(connections.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_stopped_live_process_is_kept_by_look_placement_and_orphan_cleanup() {
+    use nix::sys::signal::{kill, Signal};
+    use nix::unistd::Pid;
+    let nothing = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let fixture = fixture("stopped", Some(nothing));
+    let mut alive = running();
+    let process = LocalProcess::observe(alive.id()).unwrap();
+    record_process(&fixture, process, nothing);
+    kill(Pid::from_raw(alive.id() as i32), Signal::SIGSTOP).unwrap();
+    assert!(process.alive());
+    let (state, _) = layerfs_sandbox::route::place::look(&fixture.folder, "docs").unwrap();
+    assert_eq!(state, Some(ProcessState::Live));
+    place(&fixture, false).unwrap_err();
+    assert_kept(&fixture);
+    assert!(!discovery::forget_orphan(&fixture.host, "w", false).unwrap());
+    assert_kept(&fixture);
+    kill(Pid::from_raw(alive.id() as i32), Signal::SIGKILL).unwrap();
+    alive.wait().unwrap();
+}
+
+#[test]
+fn orphan_cleanup_reclaims_a_gone_process_without_dialling() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let made = connections.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            if stream.is_ok() {
+                made.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+    let fixture = fixture("orphan-no-dial", Some(endpoint));
+    assert!(discovery::forget_orphan(&fixture.host, "w", false).unwrap());
+    assert!(left(&fixture.folder).is_empty());
+    assert!(!fixture.run.join("overlay").join("1.sqlite").exists());
+    assert_eq!(connections.load(Ordering::SeqCst), 0);
+}
+
+/// A cached control connection whose daemon answers Hello, then either
+/// answers its registry count or refuses that operation.
+fn cached_controls(held: Option<i64>) -> Controls {
+    use std::net::TcpStream;
+    fn serve(stream: TcpStream, held: Option<i64>) {
+        let client = duplex::public_key(&CLIENT_PRIVATE).unwrap();
+        let private = [1; 32];
+        let Ok(mut channel) = duplex::accept(stream, &private, client) else {
+            return;
+        };
+        while let Ok(bytes) = channel.receive.receive() {
+            let Ok(call) = Call::decode(bytes) else { break };
+            let reply = match call.request {
+                Request::Hello(_) => Reply::Hello(DaemonStatus {
+                    instance: DAEMON_INSTANCE,
+                    phase: DaemonPhase::ControlReady,
+                    overlay_sqlite: Some("3.51.0".to_owned()),
+                    store_sqlite: Some("3.51.0".to_owned()),
+                    store_session: StoreSession::Open,
+                    build: DaemonBuild {
+                        stamp: "unknown".to_owned(),
+                        sha256: [0; 32],
+                    },
+                }),
+                Request::Sdk(sdk) if sdk.method == "sandbox.doctor_workspaces" => match held {
+                    Some(total) => Reply::Sdk(SdkValue::map([
+                        ("total", SdkValue::Int(total)),
+                        (
+                            "workspaces",
+                            SdkValue::List(
+                                (0..total)
+                                    .map(|n| {
+                                        SdkValue::map([("workspace", t(&format!("{n:064x}")))])
+                                    })
+                                    .collect(),
+                            ),
+                        ),
+                    ])),
+                    None => Reply::SdkRefused(SdkRefusal {
+                        code: "Busy".to_owned(),
+                        message: "control registry admission busy".to_owned(),
+                        detail: SdkValue::Null,
+                    }),
+                },
+                _ => break,
+            };
+            if channel
+                .send
+                .send(&Answer { id: call.id, reply }.encode().unwrap())
+                .is_err()
+            {
+                break;
+            }
+        }
     }
-    // a process that is no daemon at all, writing what no handshake reads
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = listener.local_addr().unwrap();
     std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { return };
-            use std::io::{Read, Write};
-            // it reads what it is sent, answers, and keeps the connection
-            let _ = stream.read(&mut [0; 512]);
-            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_secs(5));
-                drop(stream);
-            });
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || serve(stream, held));
         }
     });
-    let fixture = fixture("http", Some(endpoint));
-    let mut alive = running();
-    record_process(
-        &fixture,
-        LocalProcess::observe(alive.id()).unwrap(),
+    let dial = Dial {
         endpoint,
-    );
-    let heard = discovery::answer(&fixture.folder, "docs", Duration::from_secs(2)).unwrap();
-    assert!(matches!(heard, Some(Heard::Gone(_))), "{heard:?}");
-    let _ = alive.kill();
-    let _ = alive.wait();
+        secret: CLIENT_PRIVATE,
+        peer: duplex::public_key(&[1; 32]).unwrap(),
+        instance: DAEMON_INSTANCE,
+    };
+    Controls::new(dial.open().unwrap(), dial)
+}
+
+fn cache_daemon(fixture: &Fixture, controls: Controls) {
+    let value = discovery::daemon_record(&fixture.folder, "docs")
+        .unwrap()
+        .unwrap();
+    let daemon =
+        layerfs_sandbox::record::reopen::recorded_daemon(&fixture.host, HOST_ENVIRONMENT, &value)
+            .unwrap()
+            .stopped();
+    let state = Arc::new(layerfs_sandbox::lifecycle::registry::SandboxState {
+        id: HOST_ENVIRONMENT.to_owned(),
+        store: "docs".to_owned(),
+        name: value.name().unwrap().to_owned(),
+        directory: fixture.folder.clone(),
+        runtime: None,
+        daemon: Some(Box::new(daemon)),
+        workspaces: 4,
+        identity: layerfs_sandbox::CommandIdentity {
+            uid: layerfs_home::lock::flock::euid(),
+            gid: layerfs_home::lock::flock::egid(),
+        },
+        controls,
+        mounts: Default::default(),
+    });
+    layerfs_sandbox::lifecycle::registry::SANDBOXES
+        .lock()
+        .unwrap()
+        .insert((fixture.folder.clone(), "docs".to_owned()), state);
+}
+
+#[test]
+fn cached_stopped_daemon_without_records_refuses_nonforce_close() {
+    use nix::sys::signal::{kill, Signal};
+    use nix::unistd::Pid;
+    let nothing = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let fixture = fixture("cached-stopped-empty", Some(nothing));
+    std::fs::remove_dir_all(fixture.folder.join("workspace")).unwrap();
+    let mut alive = running();
+    let process = LocalProcess::observe(alive.id()).unwrap();
+    record_process(&fixture, process, nothing);
+    cache_daemon(&fixture, cached_controls(None));
+    kill(Pid::from_raw(alive.id() as i32), Signal::SIGSTOP).unwrap();
+    let refusal =
+        layerfs_sandbox::lifecycle::serve::close(&fixture.host, false, &[], &NoDrain).unwrap_err();
+    assert_eq!(refusal.code, "Busy", "{refusal:?}");
+    assert!(process.alive());
+    assert!(fixture.folder.exists());
+    layerfs_sandbox::lifecycle::registry::forget(&fixture.folder).unwrap();
+    kill(Pid::from_raw(alive.id() as i32), Signal::SIGKILL).unwrap();
+    alive.wait().unwrap();
+}
+
+#[test]
+fn a_binding_known_only_to_the_daemon_blocks_nonforce_close() {
+    let nothing = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let fixture = fixture("daemon-only-binding", Some(nothing));
+    std::fs::remove_dir_all(fixture.folder.join("workspace")).unwrap();
+    let mut alive = running();
+    let process = LocalProcess::observe(alive.id()).unwrap();
+    record_process(&fixture, process, nothing);
+    cache_daemon(&fixture, cached_controls(Some(1)));
+    let refusal =
+        layerfs_sandbox::lifecycle::serve::close(&fixture.host, false, &[], &NoDrain).unwrap_err();
+    assert_eq!(refusal.code, "MountsActive", "{refusal:?}");
+    assert!(process.alive());
+    assert!(fixture.folder.exists());
+    layerfs_sandbox::lifecycle::registry::forget(&fixture.folder).unwrap();
+    alive.kill().unwrap();
+    alive.wait().unwrap();
+}
+
+struct NoDrain;
+impl layerfs_sandbox::lifecycle::serve::WorkspaceDrain for NoDrain {
+    fn drain(&self, _: &Host, _: &str, _: &layerfs_store::data::project::record::discovery::Guard) {
+    }
+}
+
+#[test]
+fn close_never_reclaims_a_stopped_live_process() {
+    use nix::sys::signal::{kill, Signal};
+    use nix::unistd::Pid;
+    let nothing = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let fixture = fixture("close-stopped", Some(nothing));
+    let mut alive = running();
+    let process = LocalProcess::observe(alive.id()).unwrap();
+    record_process(&fixture, process, nothing);
+    kill(Pid::from_raw(alive.id() as i32), Signal::SIGSTOP).unwrap();
+    layerfs_sandbox::lifecycle::serve::close(&fixture.host, false, &[], &NoDrain).unwrap_err();
+    assert_kept(&fixture);
+    assert!(process.alive());
+    kill(Pid::from_raw(alive.id() as i32), Signal::SIGKILL).unwrap();
+    alive.wait().unwrap();
+}
+
+#[test]
+fn cached_stopped_daemon_force_close_reports_undisclosed_bindings() {
+    use nix::sys::signal::{kill, Signal};
+    use nix::unistd::Pid;
+    let nothing = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let fixture = fixture("cached-stopped-force", Some(nothing));
+    std::fs::remove_dir_all(fixture.folder.join("workspace")).unwrap();
+    let mut alive = running();
+    let process = LocalProcess::observe(alive.id()).unwrap();
+    record_process(&fixture, process, nothing);
+    cache_daemon(&fixture, cached_controls(None));
+    kill(Pid::from_raw(alive.id() as i32), Signal::SIGSTOP).unwrap();
+    let answer =
+        layerfs_sandbox::lifecycle::serve::close(&fixture.host, true, &[], &NoDrain).unwrap();
+    let left = match answer.get("left") {
+        Some(SdkValue::List(items)) => items,
+        _ => panic!("close has no left list: {answer:?}"),
+    };
+    assert!(left.iter().any(|item| {
+        matches!(item, SdkValue::Text(text) if text.contains("binding known") && text.contains("docs"))
+    }), "{answer:?}");
+    alive.wait().unwrap();
+    assert!(process.gone());
+}
+
+#[test]
+fn forced_close_reports_bindings_an_unreachable_live_daemon_could_not_disclose() {
+    let nothing = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let fixture = fixture("force-close-unconfirmed", Some(nothing));
+    std::fs::remove_dir_all(fixture.folder.join("workspace")).unwrap();
+    let mut alive = running();
+    let process = LocalProcess::observe(alive.id()).unwrap();
+    record_process(&fixture, process, nothing);
+    let answer =
+        layerfs_sandbox::lifecycle::serve::close(&fixture.host, true, &[], &NoDrain).unwrap();
+    let left = answer
+        .get("left")
+        .and_then(|left| match left {
+            SdkValue::List(items) => Some(items),
+            _ => None,
+        })
+        .unwrap();
+    assert!(left.iter().any(|item| {
+        matches!(item, SdkValue::Text(text) if text.contains("binding known") && text.contains("docs"))
+    }), "{answer:?}");
+    alive.wait().unwrap();
+    assert!(process.gone());
+}
+
+#[test]
+fn close_reclaims_a_gone_process_without_dialling() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let made = connections.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            if stream.is_ok() {
+                made.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+    let fixture = fixture("close-gone-no-dial", Some(endpoint));
+    layerfs_sandbox::lifecycle::serve::close(&fixture.host, false, &[], &NoDrain).unwrap();
+    assert!(!fixture.folder.exists());
+    assert!(!fixture.run.exists());
+    assert_eq!(connections.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn force_close_reports_a_binding_disclosed_only_by_the_daemon() {
+    let nothing = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let fixture = fixture("disclosed-force", Some(nothing));
+    std::fs::remove_dir_all(fixture.folder.join("workspace")).unwrap();
+    let mut alive = running();
+    let process = LocalProcess::observe(alive.id()).unwrap();
+    record_process(&fixture, process, nothing);
+    cache_daemon(&fixture, cached_controls(Some(1)));
+    let answer =
+        layerfs_sandbox::lifecycle::serve::close(&fixture.host, true, &[], &NoDrain).unwrap();
+    let left = match answer.get("left") {
+        Some(SdkValue::List(items)) => items,
+        _ => panic!("close has no left list: {answer:?}"),
+    };
+    assert!(left.iter().any(|item| {
+        matches!(item, SdkValue::Text(text) if text.contains("binding known") && text.contains("docs"))
+    }), "{answer:?}");
+    alive.wait().unwrap();
+    assert!(process.gone());
 }

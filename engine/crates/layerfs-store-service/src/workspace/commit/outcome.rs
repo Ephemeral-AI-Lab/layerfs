@@ -226,18 +226,13 @@ pub struct CommitFailure {
     pub storage: Option<Diagnostics>,
     /// Some means publication is known even if local install failed.
     pub published: Option<CommitOutcome>,
+    /// Original merge diagnostics for a confirmed publication folded locally.
+    pub folded_merge: Option<Box<MergeReport>>,
     pub local_error: Option<OwnerError>,
     /// False means capture/unknown custody remains; another Commit is refused.
     pub locally_settled: bool,
     /// The product constructor's receipt, when its closure ran.
     pub namespace: Option<CapturedConstruction>,
-    /// For a merge: the Workspace's own constructed root and the serials
-    /// the merge changed against it (`live.rs`), which an install of the
-    /// merged root checks again.
-    pub merged_over: Option<(FilesystemRootId, Arc<[u64]>)>,
-    /// The Commit ran for a writeback Workspace: that install checks the
-    /// kernel's references too (`live.rs`).
-    pub writeback: bool,
 }
 impl CommitFailure {
     pub(super) fn new(error: CommitError, workspace: WorkspaceId, route: Route) -> Self {
@@ -253,11 +248,10 @@ impl CommitFailure {
             saved: None,
             storage: None,
             published: None,
+            folded_merge: None,
             local_error: None,
             locally_settled: false,
             namespace: None,
-            merged_over: None,
-            writeback: false,
         }
     }
 }

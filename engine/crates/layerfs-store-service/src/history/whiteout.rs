@@ -302,19 +302,6 @@ fn hidden_in(
     Ok(paths)
 }
 
-/// The entry at a checked path of one immutable tree.
-fn entry(
-    reader: &dyn AuthenticatedObjects,
-    tree: &TreeTable,
-    path: &str,
-) -> Result<Option<EntryFacts>, ContentError> {
-    let names: Vec<PathName> = match components(path) {
-        Some(names) => names,
-        None => return Ok(None),
-    };
-    entry_names(reader, tree, &names)
-}
-
 /// The entry at already checked components of one immutable tree.
 fn entry_names(
     reader: &dyn AuthenticatedObjects,
@@ -337,15 +324,11 @@ fn entry_names(
 fn updates(
     reader: &dyn AuthenticatedObjects,
     tree: &TreeTable,
-    paths: &[RemovedPath],
+    paths: impl Iterator<Item = String>,
 ) -> Result<Vec<DirectoryUpdate>, ContentError> {
     let mut parents: BTreeMap<u64, Vec<(PathName, Option<u64>)>> = BTreeMap::new();
     for path in paths {
-        let mut names = path
-            .path
-            .split('/')
-            .filter(|name| !name.is_empty())
-            .peekable();
+        let mut names = path.split('/').filter(|name| !name.is_empty()).peekable();
         let mut serial = tree.root_serial();
         while let Some(name) = names.next() {
             let name =
@@ -382,9 +365,9 @@ fn derived(
     reader: &dyn AuthenticatedObjects,
     save: &Save<'_>,
     root: FilesystemRootId,
-    paths: &[RemovedPath],
+    paths: impl ExactSizeIterator<Item = String>,
 ) -> Result<FilesystemRootId, RemovalError> {
-    if paths.is_empty() {
+    if paths.len() == 0 {
         return Ok(root);
     }
     let tree = TreeTable::open(reader, root)?;
@@ -428,11 +411,7 @@ pub fn derive_root(
     root: FilesystemRootId,
 ) -> Result<FilesystemRootId, RemovalError> {
     let paths = hidden_paths(store, stack, reader, root, node)?;
-    if paths.is_empty() {
-        return Ok(root);
-    }
-    let derived_root = derived(store, reader, save, root, &paths)?;
-    Ok(derived_root)
+    derived(store, reader, save, root, paths.into_iter().map(|p| p.path))
 }
 
 /// A Commit's candidate root with every entry it inherited unchanged from
@@ -456,14 +435,10 @@ pub(crate) fn materialize_commit(
     let base_tree = TreeTable::open(save, base)?;
     let next = TreeTable::open(save, candidate)?;
     let mut remove = Vec::new();
-    for path in &paths {
-        inherited(save, &base_tree, &next, &path.path, &mut remove)?;
+    for path in paths {
+        inherited(save, &base_tree, &next, path.path, &mut remove)?;
     }
-    let selected: Vec<RemovedPath> = remove
-        .into_iter()
-        .map(|path| RemovedPath::new(path, 0))
-        .collect();
-    derived(store, save, save, candidate, &selected)
+    derived(store, save, save, candidate, remove.into_iter())
 }
 
 /// The names left to compare in one folder, each with the serial it binds.
@@ -482,13 +457,18 @@ fn inherited(
     reader: &dyn AuthenticatedObjects,
     base: &TreeTable,
     next: &TreeTable,
-    path: &str,
+    path: String,
     remove: &mut Vec<String>,
 ) -> Result<(), ContentError> {
+    // Validate the entire path before either lookup. Only names are shared:
+    // each snapshot resolves its own serials, base first even on a miss.
+    let Some(names) = components(&path) else {
+        return Ok(());
+    };
+    let entries = entry_names(reader, base, &names)?.zip(entry_names(reader, next, &names)?);
+    drop(names);
     let mut open: Vec<(String, u64, Names)> = Vec::new();
-    let mut at = (entry(reader, base, path)?)
-        .zip(entry(reader, next, path)?)
-        .map(|(base, next)| (path.to_owned(), base, next));
+    let mut at = entries.map(|(base, next)| (path, base, next));
     loop {
         if let Some((path, before, after)) = at.take() {
             if before.serial == after.serial && same_value(&before.value, &after.value) {

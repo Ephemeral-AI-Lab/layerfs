@@ -1,7 +1,7 @@
 //! Short control admission over bounded daemon-owned Workspace routes.
 use super::{
     kernel::{Kernel, KernelServing},
-    Failure,
+    Failure, Success,
 };
 use layerfs_history::{BranchSnapshot, CommitOutcome, WorkspaceId};
 use layerfs_protocol::daemon::{Activity, ControlCode, MountPhase, TeardownStage, WorkspaceToken};
@@ -17,7 +17,26 @@ use std::{
     },
     time::Duration,
 };
+type ReleasedExport = Option<(WorkspaceToken, layerfs_nfs::Released)>;
+type Finish = Box<dyn FnOnce(&Service) -> Result<Success, Failure> + Send>;
+
+/// A revoked binding retains its existing capacity slot until final close.
+/// Only the admitted Commit can inherit teardown, never a later caller.
+#[derive(Default)]
+pub(crate) struct Retirement {
+    waiting: bool,
+    /// Public revocation promises prompt detach even when closing a large
+    /// SQLite file takes time. Internal closes can still finish inline.
+    pub(crate) deferred: bool,
+    pub(crate) ticket: u64,
+    pub(crate) staged: Option<layerfs_protocol::daemon::CommitKnowledge>,
+    finish: Option<Finish>,
+    pub(crate) detached: Option<Box<layerfs_protocol::daemon::Reply>>,
+    pub(crate) failure: Option<String>,
+}
+
 pub(crate) struct Binding {
+    pub retirement: Option<Retirement>,
     pub kernel: Kernel,
     pub workspace: Arc<BoundWorkspace>,
     pub snapshot: BranchSnapshot,
@@ -53,10 +72,60 @@ pub(super) fn broken(cause: String) -> Failure {
     }))
 }
 impl Binding {
+    /// Checked with the registry lock held through the movement of the
+    /// kernel owner and revoke(), which consumes the staged ticket.
+    pub(crate) fn check_detach(&self, ticket: Option<u64>) -> Result<(), Failure> {
+        let staged = self.retirement.as_ref().filter(|r| r.staged.is_some());
+        if staged.map(|r| r.ticket) != ticket {
+            return Err(Failure::Rejected(
+                ControlCode::Invalid,
+                "stale detach ticket",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn revoke(&mut self) {
+        self.workspace.revoke_publication();
+        let retired = self.retirement.get_or_insert(Retirement {
+            waiting: self.activity == Activity::Committing,
+            ..Retirement::default()
+        });
+        retired.staged = None;
+        self.enter(Activity::Closing);
+        self.epoch = self.epoch.saturating_add(1);
+    }
+
     /// Why this Workspace is broken, if it is: a failed kernel request
     /// stopped its FUSE mount, or its overlay failed for good. Only a
     /// discarding or forced unmount ends it.
     pub(crate) fn broken(&self) -> Option<String> {
+        if let Some(retired) = &self.retirement {
+            if retired.failure.is_some()
+                && retired.detached.is_some()
+                && self.workspace.release_pending()
+            {
+                return Some(layerfs_protocol::daemon::RELEASE_PENDING.into());
+            }
+            let retryable = match &self.kernel {
+                #[cfg(target_os = "linux")]
+                Kernel::Retained(kept) => kept.retryable(),
+                Kernel::ExportKept(kept) => kept.restartable(),
+                _ => false,
+            };
+            if retryable {
+                return Some(layerfs_protocol::daemon::DETACH_RETRYABLE.into());
+            }
+            if retired.staged.is_some() {
+                return Some(layerfs_protocol::daemon::REVOKED_BEFORE_DETACH.into());
+            }
+            return Some(
+                retired
+                    .failure
+                    .clone()
+                    .unwrap_or_else(|| "Workspace revoked".into()),
+            );
+        }
         self.kernel.stopped_by().or_else(|| self.workspace.broken())
     }
     /// Enters `activity` at its first phase; its start time moves only when
@@ -81,22 +150,23 @@ pub(super) enum Entry {
     Bound(Box<Binding>),
 }
 /// One daemon's kernel control owner. Whole operations run outside its registry mutex.
+#[derive(Clone)]
 pub struct Service {
     pub(crate) store: Arc<Store>,
     pub(super) owner: OwnerClient,
     pub(super) capacity: usize,
-    pub(super) entries: Mutex<BTreeMap<WorkspaceId, Entry>>,
+    pub(super) entries: Arc<Mutex<BTreeMap<WorkspaceId, Entry>>>,
     /// Absent for a control-only Service: Attach is then refused before effects.
     pub(super) kernel: Option<Arc<KernelServing>>,
     /// NFS serving (native route); when present, Attach serves NFS.
     pub(super) export: Option<Arc<super::nfs::export::ExportServing>>,
     /// What the last stopped export gave back, for diagnostics.
-    pub(super) released: Mutex<Option<(WorkspaceToken, layerfs_nfs::Released)>>,
+    pub(super) released: Arc<Mutex<ReleasedExport>>,
     /// Each registry admission and departure, for the opt-in idle ending.
-    pub(super) changes: Changes,
+    pub(super) changes: Arc<Changes>,
     /// Set once, under the registry lock, by [`Service::close_if_idle`]:
     /// every later bind is refused before any Store effect.
-    pub(super) ending: AtomicBool,
+    pub(super) ending: Arc<AtomicBool>,
     /// Explicit mount points held by this daemon's Workspaces.
     pub(super) targets: super::kernel::Targets,
 }
@@ -156,12 +226,12 @@ impl Service {
             store,
             owner: owner.client(),
             capacity: owner.configuration().namespaces,
-            entries: Mutex::new(BTreeMap::new()),
+            entries: Arc::default(),
             kernel: None,
             export: None,
-            released: Mutex::new(None),
-            changes: Changes::default(),
-            ending: AtomicBool::new(false),
+            released: Arc::default(),
+            changes: Arc::default(),
+            ending: Arc::default(),
             targets: super::kernel::Targets::default(),
         }
     }
@@ -197,7 +267,7 @@ impl Service {
         let workspace = {
             let entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
             let value = bound(&entries, token)?;
-            if value.activity == Activity::Closing {
+            if value.retirement.is_some() || value.activity == Activity::Closing {
                 return Err(Failure::Rejected(ControlCode::Busy, "Workspace is closing"));
             }
             value.workspace.clone()
@@ -300,16 +370,32 @@ impl Service {
     /// waits for a silent Store connection holds no other's
     /// ([`Store::close_workspaces`]).
     pub(crate) fn close_bound(&self) {
-        let workspaces: Vec<Arc<BoundWorkspace>> = match self.entries.lock() {
-            Ok(mut entries) => std::mem::take(&mut *entries)
-                .into_iter()
-                .filter_map(|(_, entry)| match entry {
-                    Entry::Bound(binding) => Some(binding.workspace),
-                    Entry::Binding => None,
-                })
-                .collect(),
-            Err(_) => Vec::new(),
+        // A live Commit owns its capture even across application shutdown,
+        // and an admitted teardown owns the only close. Drop kernel receipts
+        // and targets outside the registry mutex.
+        let closing = {
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let mut closing = std::mem::take(&mut *entries);
+            closing.retain(|id, entry| {
+                let keep = matches!(entry, Entry::Bound(binding)
+                if binding.activity == Activity::Committing
+                    || binding.retirement.as_ref().is_some_and(|r| {
+                        r.waiting || r.detached.is_some()
+                    }));
+                if keep {
+                    entries.insert(*id, std::mem::replace(entry, Entry::Binding));
+                }
+                !keep
+            });
+            closing
         };
+        let workspaces = closing
+            .into_values()
+            .filter_map(|entry| match entry {
+                Entry::Bound(binding) => Some(binding.workspace),
+                Entry::Binding => None,
+            })
+            .collect();
         self.changes.bump();
         // Their last producer handle returns its kept ordinals (#768).
         self.store.close_workspaces(workspaces);
@@ -340,6 +426,116 @@ impl Service {
         };
         binding.enter(activity);
         binding.epoch = binding.epoch.saturating_add(1);
+    }
+
+    /// After confirmed detach, give the terminal operation to the Commit
+    /// if it is still using this generation. Otherwise finish here.
+    pub(crate) fn after_detach(
+        &self,
+        token: WorkspaceToken,
+        pending: Success,
+        finish: impl FnOnce(&Service) -> Result<Success, Failure> + Send + 'static,
+    ) -> Result<Success, Failure> {
+        let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+        let binding = bound_mut(&mut entries, token)?;
+        let Some(retired) = binding.retirement.as_mut() else {
+            drop(entries);
+            return finish(self);
+        };
+        // The FUSE session already released the directory. Retain a path
+        // reservation while a Commit might still perform path-based I/O.
+        // NFS releases it itself after its export has shut down.
+        #[cfg(target_os = "linux")]
+        if !retired.waiting && matches!(binding.kernel, Kernel::Leaving(_)) {
+            binding.target = None;
+        }
+        if !retired.deferred && !retired.waiting && !binding.workspace.cleanup_may_block() {
+            drop(entries);
+            return finish(self);
+        }
+        retired.detached = Some(Box::new(pending.reply.clone()));
+        retired.finish = Some(Box::new(finish));
+        let inherited = retired.waiting;
+        drop(entries);
+        if !inherited {
+            // A running maintenance step can own the overlay mutex. At most
+            // one closer per charged namespace, never a waiter for Commit.
+            let service = self.clone();
+            if std::thread::Builder::new()
+                .name("layerfs-retire".into())
+                .spawn(move || service.finish_retirement(token))
+                .is_err()
+            {
+                // Thread exhaustion must not lose the owner or its cleanup.
+                self.finish_retirement(token);
+            }
+        }
+        Ok(pending)
+    }
+
+    /// Only a new explicit request may resume the refused intent release.
+    /// Keep the original receipt and never repeat detach or reader close.
+    pub(crate) fn resume_release(&self, token: WorkspaceToken) -> Result<Success, Failure> {
+        let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+        let binding = bound_mut(&mut entries, token)?;
+        let pending = binding
+            .retirement
+            .as_mut()
+            .filter(|r| r.failure.is_some() && binding.workspace.release_pending())
+            .and_then(|r| {
+                let reply = r.detached.as_deref()?.clone();
+                r.failure = None;
+                Some(reply)
+            })
+            .ok_or(Failure::Rejected(
+                ControlCode::Busy,
+                "no refused Store release",
+            ))?;
+        let workspace = binding.workspace.clone();
+        drop(entries);
+        self.after_detach(token, Success::reply(pending.clone()), move |service| {
+            workspace.close().map_err(|error| match error {
+                crate::store::CloseError::Intent(error) => Failure::History(error),
+                _ => Failure::Rejected(ControlCode::Failed, "release ownership changed"),
+            })?;
+            service.depart(token, Success::reply(pending), true)
+        })
+    }
+
+    fn finish_retirement(&self, token: WorkspaceToken) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(binding) = bound_mut(&mut entries, token) else {
+            return;
+        };
+        let Some(retired) = &mut binding.retirement else {
+            return;
+        };
+        retired.waiting = false;
+        let finish = retired.finish.take();
+        #[cfg(target_os = "linux")]
+        if finish.is_some() && matches!(binding.kernel, Kernel::Leaving(_)) {
+            binding.target = None;
+        }
+        drop(entries);
+        if let Some(finish) = finish {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.guard_custody(token, || finish(self))
+            }));
+            let detail = match result {
+                Ok(Ok(_)) => return,
+                Ok(Err(error)) => error.wire().detail,
+                Err(_) => "deferred cleanup panicked".into(),
+            };
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok(binding) = bound_mut(&mut entries, token) {
+                if let Some(retired) = &mut binding.retirement {
+                    if !binding.workspace.release_pending() {
+                        retired.detached = None;
+                    }
+                    retired.failure = Some(detail);
+                }
+            }
+        }
     }
 
     pub(super) fn guard_custody<T>(&self, token: WorkspaceToken, run: impl FnOnce() -> T) -> T {
@@ -413,6 +609,41 @@ impl Service {
             binding.enter(activity);
             binding.epoch = binding.epoch.saturating_add(1);
         }
+    }
+}
+
+/// An unsettled Commit may hand back only its own activity. After
+/// revocation it must leave the terminal operation's custody untouched.
+pub(super) struct CommitGuard<'a> {
+    pub service: &'a Service,
+    pub token: WorkspaceToken,
+    pub armed: bool,
+}
+
+impl Drop for CommitGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut entries = self
+            .service
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Ok(binding) = bound_mut(&mut entries, self.token) else {
+            return;
+        };
+        if binding.retirement.is_none() {
+            binding.enter(if binding.published.is_some() {
+                Activity::LocalFailure
+            } else {
+                Activity::Uncertain
+            });
+            binding.epoch = binding.epoch.saturating_add(1);
+            return;
+        }
+        drop(entries);
+        self.service.finish_retirement(self.token);
     }
 }
 

@@ -1604,6 +1604,8 @@ fn shared_store_lease_and_concurrent_remove_admission() {
         ],
     );
     assert_same_tree(&source, &busy_dest);
+    assert_eq!(read_record(&store_rec_path).unwrap().unwrap(), dead_rec);
+    layerfs_store::admin::record::settle::settle_dead(&home, "shop").unwrap();
     let settled = read_record(&store_rec_path).unwrap().unwrap();
     assert!(settled.get("op").is_none(), "{settled:?}");
     let last_op = settled.get("last_op").expect("last_op written on settle");

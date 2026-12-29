@@ -118,7 +118,8 @@ fn history_pages_are_forwarded_without_resolving_heads() {
     );
     let detail = CommitGet {
         project: t("s/p"),
-        commit: t("saved"),
+        commit: Some(t("saved")),
+        attempt: None,
         branch: None,
     };
     assert_eq!(StoreOp::GetCommit(&detail).method(), "commit.get");

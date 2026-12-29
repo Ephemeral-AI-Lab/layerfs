@@ -26,13 +26,16 @@ it only feeds `/.lww`.
 ## First install, on the `setup` Branch
 
 Import from a clean clone **without** `node_modules` (an install made on
-macOS holds macOS binaries), then install in the Sandbox and commit:
+macOS holds macOS binaries), then install in the Sandbox and commit.
+Keep each install Workspace private and stop all writers before committing.
+Unmount stops running commands and drops all uncommitted changes, including
+writes made after the Commit.
 
 ```bash
 layerfs workspace mount --caller <caller> <project> setup --sandbox <sandbox> --name setup-install || exit
 layerfs workspace exec --caller <caller> <sandbox>:setup-install 'npm ci > $HOME/setup-install.log 2>&1; rc=$?; tail -20 $HOME/setup-install.log; exit $rc' || {
   rc=$?
-  layerfs workspace unmount --caller <caller> <sandbox>:setup-install --discard || exit
+  layerfs workspace unmount --caller <caller> <sandbox>:setup-install || exit
   exit "$rc"
 }
 layerfs workspace commit --caller <caller> <sandbox>:setup-install -m 'setup: npm ci (linux)' || exit
@@ -42,11 +45,12 @@ layerfs workspace unmount --caller <caller> <sandbox>:setup-install
 Repeat the install on the task Branch after any merge that changed
 `package-lock.json`. Keep the lockfile and `node_modules` together.
 
-If `workspace commit` fails in either install example, the block stops
-before unmounting. Check `workspace status <ws>` and
-`commit list <project> <branch>` first. A Commit can land even when its
-reply is lost. After a successful Commit, a plain unmount refuses `Dirty`
-if new changes are already present.
+If `workspace commit` fails in either install example, the block exits
+with its status and leaves the Workspace mounted. Check
+`workspace status <ws>` and `commit list <project> <branch>`. A Commit can
+land even if its reply is lost. If the error reports an attempt key, use
+`commit get <project> --attempt <attempt>`. A `NotFound` reply can mean
+the Commit is still running. Do not repeat the write on that basis.
 
 ## Each task
 
@@ -60,12 +64,12 @@ layerfs file edit --caller <caller> <project> <task> /src/app.ts --old-string '<
 layerfs workspace mount --caller <caller> <project> <task> --sandbox <sandbox> --name <task> || exit
 rc=0
 layerfs workspace exec --caller <caller> <sandbox>:<task> '{ npm run build && npm test; } > $HOME/<task>.log 2>&1; rc=$?; tail -40 $HOME/<task>.log; exit $rc' || rc=$?
-layerfs workspace unmount --caller <caller> <sandbox>:<task> --discard || exit
+layerfs workspace unmount --caller <caller> <sandbox>:<task> || exit
 exit "$rc"
 ```
 
-`--discard` drops only the build and test output; the edits are already
-Commits on the Branch.
+Unmount drops the build and test output. The edits are already Commits
+on the Branch.
 
 ```bash
 # add a package: read package.json first, someone may have added it already
@@ -73,7 +77,7 @@ layerfs file grep --caller <caller> <project> <task> --fixed '"<package>"' /pack
 layerfs workspace mount --caller <caller> <project> <task> --sandbox <sandbox> --name <task>-install || exit
 layerfs workspace exec --caller <caller> <sandbox>:<task>-install 'npm install <package> > $HOME/<task>-install.log 2>&1; rc=$?; tail -20 $HOME/<task>-install.log; exit $rc' || {
   rc=$?
-  layerfs workspace unmount --caller <caller> <sandbox>:<task>-install --discard || exit
+  layerfs workspace unmount --caller <caller> <sandbox>:<task>-install || exit
   exit "$rc"
 }
 layerfs workspace commit --caller <caller> <sandbox>:<task>-install -m 'deps: add <package>' || exit
@@ -82,9 +86,10 @@ layerfs workspace unmount --caller <caller> <sandbox>:<task>-install
 
 If another install conflicts with yours on `/package.json` or
 `/package-lock.json`, `workspace commit` answers `Conflict` and commits
-nothing. Once you have checked that only the install needs redoing,
-unmount `<sandbox>:<task>-install` with `--discard` and run the block
-again at the new head ([work](../references/work.md#resolve-a-conflict)).
+nothing. The Workspace holds the unfinished merge. Once you have checked
+that only the install needs redoing, unmount `<sandbox>:<task>-install`
+and run the block again at the new head
+([work](../references/work.md#resolve-a-conflict)).
 
 ## Check
 

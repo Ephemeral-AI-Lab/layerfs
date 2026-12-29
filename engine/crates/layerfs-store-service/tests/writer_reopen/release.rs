@@ -25,9 +25,6 @@ use std::time::Duration;
 use testerwr::{all_rows, compact, Watchdog, LOCK_TIMEOUT_MS, SEED};
 use testerwr2::*;
 
-/// The first prepare reply of the release's flight (see the test).
-const PREPARE_REPLY: u64 = 3;
-
 /// [`rig2`] without `prepare_mounts`: the first registration opens the
 /// admission session.
 fn cold(label: &str) -> Option<Rig2> {
@@ -67,11 +64,14 @@ fn a_release_whose_prepare_reply_is_lost_leaves_an_orphan_the_reopen_deletes() {
     rename("away", "path_removed");
     assert_eq!(op_rows(&rig.store, &intent.op_id).len(), 1, "registered");
     let reopens_before = reopens(&rig);
-    // The release's flight, unfaulted: its prepares in one read transaction
-    // (`BEGIN` and `SET LOCAL`: C C Z; per statement 1 t T Z; `COMMIT`: C Z),
-    // then the delete and the unlock (2 D C Z each). Message 3 is the
-    // delete's ParseComplete.
-    rig.proxy.arm(Some((PREPARE_REPLY, Fault::Drop)));
+    // BEGIN and SET LOCAL answer CCZ, or CCSZ on PostgreSQL 18. The
+    // next reply must be the delete's ParseComplete on either server.
+    let prepare = if testerwr::reports_transaction_status(&rig.store) {
+        4
+    } else {
+        3
+    };
+    rig.proxy.arm(Some((prepare, Fault::Drop)));
     let released = rig.history().gc_release(&intent.op_id);
     let window = rig.proxy.disarm();
     let fired = window.fired.clone().expect("the prepare's reply dropped");

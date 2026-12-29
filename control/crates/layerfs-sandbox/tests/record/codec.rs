@@ -318,15 +318,13 @@ fn unmount_guard_forceable_rejects_crashed_and_already_forced_records() {
             .unwrap();
         assert!(!layerfs_sandbox::record::unmount_guard::forceable(&r6));
 
-        // 7. A record from a newer version: answered, never forceable.
+        // 7. A record from a newer version must survive untouched.
         write_rec(
             "07.unmount",
             r#"{"v":2,"state":"Retained","startedMs":1,"path":"/w/7","forced":false,"stage":"Detach","code":"Failed","message":"m","detail":null}"#,
         );
-        let r7 = layerfs_sandbox::record::unmount_guard::find_in(&dir, "/w/7")
-            .unwrap()
-            .unwrap();
-        assert!(!layerfs_sandbox::record::unmount_guard::forceable(&r7));
+        let error = layerfs_sandbox::record::unmount_guard::find_in(&dir, "/w/7").unwrap_err();
+        assert_eq!(error.code, "Unknown");
 
         std::fs::remove_dir_all(dir).unwrap();
         let _ = send.send(());

@@ -103,26 +103,39 @@ impl Binding {
     ) -> ContentResult<BindingStep> {
         let wire = checked_binding(decoded, self.expected.as_ref(), self.minimum.as_ref())?;
         if wire.level == 0 {
-            let found = wire.entries.binary_search_by(|entry| entry.key.cmp(name));
-            return Ok(BindingStep::Leaf(
-                found
-                    .ok()
-                    .map(|at| wire.entries[at].value.expect("directory leaf value")),
-            ));
+            return Ok(BindingStep::Leaf(leaf_value(wire, name)));
         }
         let at = wire.entries.partition_point(|entry| entry.key < *name);
-        let Some(entry) = wire.entries.get(at) else {
+        if at == wire.entries.len() {
             return Ok(BindingStep::PastEnd);
-        };
-        if at > 0 {
-            self.minimum = Some(wire.entries[at - 1].key.clone());
         }
-        self.id = entry
-            .child
-            .ok_or(ContentError::InvalidRecord("directory child"))?;
-        self.expected = Some((wire.level - 1, entry.key.clone()));
+        *self = self.child(wire, at)?;
         Ok(BindingStep::Child)
     }
+
+    /// Only the leftmost child inherits our lower fence. A grouped descent
+    /// visits each selected child once, so it can move that fence too.
+    fn child(&mut self, wire: &Wire<PathName, u64>, at: usize) -> ContentResult<Self> {
+        let entry = &wire.entries[at];
+        Ok(Self {
+            id: entry
+                .child
+                .ok_or(ContentError::InvalidRecord("directory child"))?,
+            expected: Some((wire.level - 1, entry.key.clone())),
+            minimum: if at == 0 {
+                self.minimum.take()
+            } else {
+                Some(wire.entries[at - 1].key.clone())
+            },
+        })
+    }
+}
+
+fn leaf_value(wire: &Wire<PathName, u64>, name: &PathName) -> Option<u64> {
+    wire.entries
+        .binary_search_by(|entry| entry.key.cmp(name))
+        .ok()
+        .map(|at| wire.entries[at].value.expect("directory leaf value"))
 }
 
 /// Resolves many names, sharing each level's demand wave across the batch.
@@ -138,11 +151,34 @@ pub fn lookup_many(
     names: &[PathName],
     work: &mut DirectoryReadWork,
 ) -> ContentResult<Vec<Option<u64>>> {
-    if names.is_empty() {
+    lookup_by(reader, root, names.len(), |i| &names[i], work)
+}
+
+impl ListingPage {
+    /// Resolve the listed names in another directory, in listing order.
+    pub fn lookup_in(
+        &self,
+        reader: &dyn AuthenticatedObjects,
+        root: DirectoryRoot,
+        work: &mut DirectoryReadWork,
+    ) -> ContentResult<Vec<Option<u64>>> {
+        let entries = &self.entries;
+        lookup_by(reader, root, entries.len(), |i| &entries[i].0, work)
+    }
+}
+
+fn lookup_by<'n>(
+    reader: &dyn AuthenticatedObjects,
+    root: DirectoryRoot,
+    count: usize,
+    name: impl Fn(usize) -> &'n PathName,
+    work: &mut DirectoryReadWork,
+) -> ContentResult<Vec<Option<u64>>> {
+    if count == 0 {
         return Ok(Vec::new());
     }
-    let roots = vec![(root, (0..names.len()).collect())];
-    descend(reader, roots, names.len(), |index| &names[index], work)
+    let roots = vec![(Binding::new(root.0), (0..count).collect())];
+    descend(reader, roots, count, name, work)
 }
 
 /// Resolves names of several directories: answer `i` is `demands[i].1` in the
@@ -155,19 +191,28 @@ pub fn lookup_directories(
     demands: &[(DirectoryRoot, PathName)],
     work: &mut DirectoryReadWork,
 ) -> ContentResult<Vec<Option<u64>>> {
+    lookup_names(reader, demands, work)
+}
+
+/// A demand may borrow the name its caller already holds for the wave.
+pub(crate) fn lookup_names<N: std::borrow::Borrow<PathName>>(
+    reader: &dyn AuthenticatedObjects,
+    demands: &[(DirectoryRoot, N)],
+    work: &mut DirectoryReadWork,
+) -> ContentResult<Vec<Option<u64>>> {
     let mut roots: BTreeMap<ObjectId, Vec<usize>> = BTreeMap::new();
     for (index, (root, _)) in demands.iter().enumerate() {
         roots.entry(root.0).or_default().push(index);
     }
     let roots = roots
         .into_iter()
-        .map(|(root, indices)| (DirectoryRoot(root), indices))
+        .map(|(root, indices)| (Binding::new(root), indices))
         .collect();
     descend(
         reader,
         roots,
         demands.len(),
-        |index| &demands[index].1,
+        |index| demands[index].1.borrow(),
         work,
     )
 }
@@ -176,38 +221,23 @@ pub fn lookup_directories(
 /// indices, one grouped demand wave per level.
 fn descend<'n>(
     reader: &dyn AuthenticatedObjects,
-    roots: Vec<(DirectoryRoot, Vec<usize>)>,
+    mut level: Vec<(Binding, Vec<usize>)>,
     count: usize,
     name: impl Fn(usize) -> &'n PathName,
     work: &mut DirectoryReadWork,
 ) -> ContentResult<Vec<Option<u64>>> {
     let mut answers = vec![None; count];
-    struct Demand {
-        id: ObjectId,
-        expected: Option<(u8, PathName)>,
-        minimum: Option<PathName>,
-        indices: Vec<usize>,
-    }
-    let mut level: Vec<Demand> = roots
-        .into_iter()
-        .map(|(root, indices)| Demand {
-            id: root.0,
-            expected: None,
-            minimum: None,
-            indices,
-        })
-        .collect();
     let mut depth = 0_u8;
     while !level.is_empty() {
         if depth > crate::filesystem::limits::MAXIMUM_TREE_LEVEL {
             return Err(ContentError::MappingDepthExceeded);
         }
         let mut next = Vec::new();
-        for demands in level.chunks(MAXIMUM_READ_DEMANDS) {
+        for demands in level.chunks_mut(MAXIMUM_READ_DEMANDS) {
             // Two directories may share a page below their roots.
             let mut places = BTreeMap::new();
             let mut ids = Vec::with_capacity(demands.len());
-            for demand in demands {
+            for (demand, _) in demands.iter() {
                 places.entry(demand.id).or_insert_with(|| {
                     ids.push(demand.id);
                     ids.len() - 1
@@ -215,7 +245,7 @@ fn descend<'n>(
             }
             let pages = decoded::pages(reader, &ids, Role::Directory)?;
             work.read_waves = work.read_waves.saturating_add(1);
-            for demand in demands {
+            for (demand, indices) in demands {
                 let decoded =
                     pages
                         .get(places[&demand.id])
@@ -227,21 +257,13 @@ fn descend<'n>(
                 let wire =
                     checked_binding(decoded, demand.expected.as_ref(), demand.minimum.as_ref())?;
                 if wire.level == 0 {
-                    for &index in &demand.indices {
-                        if let Ok(position) = wire
-                            .entries
-                            .binary_search_by(|entry| entry.key.cmp(name(index)))
-                        {
-                            answers[index] = wire.entries[position]
-                                .value
-                                .expect("directory leaf value")
-                                .into();
-                        }
+                    for &index in indices.iter() {
+                        answers[index] = leaf_value(wire, name(index));
                     }
                     continue;
                 }
                 let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-                for &index in &demand.indices {
+                for &index in indices.iter() {
                     let position = wire
                         .entries
                         .partition_point(|entry| entry.key < *name(index));
@@ -250,19 +272,7 @@ fn descend<'n>(
                     }
                 }
                 for (position, group) in groups {
-                    let entry = &wire.entries[position];
-                    let minimum = position
-                        .checked_sub(1)
-                        .map(|previous| wire.entries[previous].key.clone())
-                        .or_else(|| demand.minimum.clone());
-                    next.push(Demand {
-                        id: entry
-                            .child
-                            .ok_or(ContentError::InvalidRecord("directory child"))?,
-                        expected: Some((wire.level - 1, entry.key.clone())),
-                        minimum,
-                        indices: group,
-                    });
+                    next.push((demand.child(wire, position)?, group));
                 }
             }
         }

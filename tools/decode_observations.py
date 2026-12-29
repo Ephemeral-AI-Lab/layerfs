@@ -43,6 +43,13 @@ OPERATIONS = {
     13: "Cleanup",
     14: "Branches",
     15: "Sdk",
+    16: "MountNamed",
+    17: "MountPlaced",
+    # The record has no producer version. Before code 21, both requests emitted 18.
+    18: "MountNamedPlaced (or legacy AttachNamed)",
+    19: "AttachWith",
+    20: "Drain",
+    21: "AttachNamed",
 }
 STATEMENT_KINDS = [
     "startup",
