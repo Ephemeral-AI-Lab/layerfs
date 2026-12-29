@@ -48,8 +48,7 @@ pub(crate) fn finish_mount_failure(
         );
     }
     match (failure.bound.as_ref(), &failure.failure.cause) {
-        // its refusal of a writeback or allow_other attach (`Unsupported`),
-        // after which it released the bind unless that Workspace has changes
+        // Unsupported profiles carry the synchronous release result.
         (Some(bound), OperationCause::Unexpected(Reply::SdkRefused(refusal))) => {
             still_bound(refusal.clone(), sandbox, bound)
         }
@@ -57,10 +56,7 @@ pub(crate) fn finish_mount_failure(
         // one synchronous release on the same connection releases it.
         (Some(bound), OperationCause::Remote(refused)) if refused.code != ControlCode::Unknown => {
             let id = id(bound);
-            // a discarding unmount is never answered `Dirty`. A mount's
-            // failed attach answers `Failed` in the daemon's words: its
-            // control code is not a call's (`Busy` there is a mount point in
-            // use, not a daemon to wait for)
+            // Keep the original Attach refusal separate from any release failure.
             match api.release_unattached(bound.token) {
                 Ok(()) => released(failure),
                 // the daemon holds no such Workspace: as released as an
@@ -79,13 +75,8 @@ pub(crate) fn finish_mount_failure(
     }
 }
 
-/// A refused writeback attach whose bind the daemon kept (`released:
-/// false`: the Workspace has changes): the refusal says so, names the
-/// Workspace (`next.workspace`, its id) and how to end it. It is bound but
-/// not mounted and not recorded, so no Workspace handle names it; only a
-/// forced `sandbox remove` ends it, discarding its changes with the rest
-/// of the Sandbox. The host environment is never removed: its daemon
-/// releases the binding only when it exits.
+/// No discovery record exists after a refused Attach. Name the binding
+/// and the recovery available when synchronous release did not finish.
 pub fn still_bound(refusal: SdkRefusal, sandbox: &str, bound: &BoundWorkspace) -> SdkRefusal {
     if refusal.detail.get("released") != Some(&SdkValue::Bool(false)) {
         return refusal;
@@ -96,12 +87,12 @@ pub fn still_bound(refusal: SdkRefusal, sandbox: &str, bound: &BoundWorkspace) -
     // `fix` a Sandbox gets would be refused here
     if is_host(sandbox) {
         refusal.message.push_str(&format!(
-            "; Workspace {id} stays bound in the host environment with changes, not mounted: no Workspace handle names it, and the host environment is never removed, so no `sandbox remove` ends it: its daemon releases it only when it exits"
+            "; Workspace {id} stays bound in the host environment because release failed. It has no mount or Workspace handle. The host daemon releases it on exit."
         ));
         return refusal;
     }
     refusal.message.push_str(&format!(
-        "; Workspace {id} stays bound in Sandbox {sandbox} with changes, not mounted: no Workspace handle names it, and `layerfs sandbox remove {sandbox} --force` ends it, discarding its changes and every other Workspace of that Sandbox"
+        "; Workspace {id} stays bound in Sandbox {sandbox} because release failed. It has no mount or Workspace handle. Removing the Sandbox with `layerfs sandbox remove {sandbox} --force` also discards every other Workspace in it."
     ));
     with_fix(
         refusal,

@@ -423,9 +423,9 @@ fn configured_serial_low_water_reaches_a_mounted_create_on_both_startup_routes()
         );
         // Unmount is admitted on a quiet connection: observe, bounded.
         quiet(&mut control, bound.token);
-        layerfs_sandbox::internal::workspace(&mut control)
-            .unmount(bound.token, false)
-            .unwrap();
+        let mut api = layerfs_sandbox::internal::workspace(&mut control);
+        let ticket = api.revoke_for_unmount(bound.token).unwrap();
+        api.detach_revoked(bound.token, ticket).unwrap();
         drop(guard);
         assert_eq!(
             control.call(Request::EndSession).unwrap(),
@@ -613,9 +613,9 @@ fn a_traced_commit_reports_its_save_and_handoff_walls() {
         "begin_wall_ns and handoff_accept_ns: {save:?}"
     );
     quiet(&mut control, bound.token);
-    layerfs_sandbox::internal::workspace(&mut control)
-        .unmount(bound.token, false)
-        .unwrap();
+    let mut api = layerfs_sandbox::internal::workspace(&mut control);
+    let ticket = api.revoke_for_unmount(bound.token).unwrap();
+    api.detach_revoked(bound.token, ticket).unwrap();
     drop(guard);
     assert_eq!(
         control.call(Request::EndSession).unwrap(),

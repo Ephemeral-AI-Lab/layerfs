@@ -1,11 +1,4 @@
-//! Real kernel mounts: a normal Unmount and a forced unmount with a READ
-//! INSIDE its Store read. A READ records nothing in the engine, so
-//! `revoke_kernel_mount` cannot see it; what keeps `Revoke` and Close behind
-//! it is the kernel's busy answer while its caller lives and the lane's
-//! drain predicate afterwards
-//! ([kernel read custody](../../../../docs/architecture/engine/kernel-routes/README.md),
-//! [forced teardown](../../../../docs/architecture/engine/daemon/control-calls.md)).
-//!
+//! Status and forced teardown while READ is parked inside the Store.
 //! Staging, hook-free. The Store is composed from the public pieces
 //! `open_store` composes, with each read session's pack persistence port
 //! behind `support/store_gate.rs` and no object cache, so every base demand
@@ -13,15 +6,6 @@
 //! opens one base file while the gate is open and reads it when told to,
 //! after the test armed the gate: the READ makes its one owner visit, takes
 //! one reader and is held in that reader's provider call.
-//!
-//! - With `O_DIRECT` the READ is a synchronous kernel request: its caller is
-//!   blocked in read(2), and the kernel answers a plain detach with busy.
-//! - Without it the READ is a readahead request of the page cache
-//!   (`FUSE_ASYNC_READ` is in the mount profile) and its caller waits
-//!   killably for the page. The test kills and reaps that caller; the kernel
-//!   then holds no reference for the request, so the product's plain detach
-//!   succeeds while the daemon is still inside the Store read. This is the
-//!   one case in which only the drain predicate stands before `Revoke`.
 //!
 //! Observed: the product's replies and stored custody, control Status, the
 //! engine's maintained counts and point states through ordinary owner jobs,
@@ -239,16 +223,6 @@ impl Caller {
     }
     fn silent(&self) -> bool {
         matches!(self.lines.try_recv(), Err(mpsc::TryRecvError::Empty))
-    }
-    /// SIGKILL and a bounded reap; `None` if the kernel did not let it die.
-    fn kill(&mut self) -> Option<ExitStatus> {
-        let mut child = self.child.take().unwrap();
-        child.kill().unwrap();
-        let status = exited(&mut child, WAIT);
-        if status.is_none() {
-            self.child = Some(child);
-        }
-        status
     }
     /// Told to leave: the status it exited with by itself.
     fn leave(mut self) -> ExitStatus {
@@ -517,7 +491,7 @@ impl Staged {
             ..
         } = self;
         drop((open, caller, guard));
-        let closed = harness.try_unmount(helper).unwrap();
+        let closed = harness.release(helper).unwrap();
         assert_eq!(closed.reply, Reply::Unmounted(helper));
         drop(closed);
         harness.stop();
@@ -552,30 +526,17 @@ impl Staged {
     }
 }
 
-/// Normal Unmount beside a READ whose caller is blocked in read(2).
-/// Contract (architecture 73): "Normal Unmount makes the kernel's reversible
-/// detach first, which answers busy while a caller is blocked in the READ".
-/// Released, the READ answers the file's bytes (no fence was stopped) and
-/// the same Unmount then completes and retires the Workspace's rows.
+/// A parked READ remains live and answers exactly before teardown.
 #[test]
-fn unmount_is_busy_beside_a_read_inside_its_store_read_and_completes_after_its_reply() {
-    let name = "STORE-READ unmount(busy)";
+fn a_held_store_read_answers_before_teardown() {
+    let name = "STORE-READ held";
     let mut checks = Checks::default();
     let _kept = kept();
     let mut staged = Staged::new("store-read-busy", "direct");
     let token = staged.ready.token;
     let held = staged.hold(name, &mut checks);
 
-    // Twenty attempts while the READ is held: each is the reversible busy
-    // answer with no effect, and the READ is still inside its Store read.
     for round in 0..20 {
-        match staged.harness.try_unmount(token) {
-            Err(Failure::Kernel(failure)) => checks.that(
-                (failure.code, failure.phase) == (ControlCode::Busy, "unmount:kernel"),
-                || format!("{name}: Unmount beside the held READ: {failure:?}"),
-            ),
-            other => panic!("{name}: Unmount beside the held READ: {}", brief(&other)),
-        }
         let status = staged.harness.status(token);
         let now = staged.work();
         checks.that(
@@ -585,16 +546,12 @@ fn unmount_is_busy_beside_a_read_inside_its_store_read_and_completes_after_its_r
                 && staged.gate.observe().holding == 1
                 && mount_entry(&staged.ready.directory).is_some()
                 && staged.caller.silent(),
-            || format!("{name}: busy Unmount {round} had an effect: {status:?} {now:?}"),
+            || format!("{name}: status observation {round} had an effect: {status:?} {now:?}"),
         );
     }
     checks.that(staged.live(), || {
         format!("{name}: the Workspace was revoked or closed under the reader")
     });
-    println!(
-        "{name}: 20 x Unmount=Busy@unmount:kernel phase=Ready admitted=1 engine_mount=Live cleanup=Live caller_blocked=true"
-    );
-
     staged.gate.release();
     let answer = staged.caller.line();
     checks.that(answer == format!("ok {}", hex(&content())), || {
@@ -622,145 +579,6 @@ fn unmount_is_busy_beside_a_read_inside_its_store_read_and_completes_after_its_r
     staged.finish();
     checks.done(name);
 }
-
-enum Left {
-    Unmounted {
-        exact: bool,
-        closed: bool,
-        receipt: String,
-    },
-    Retained(Box<TeardownCustody>),
-    Other(String),
-}
-/// One normal Unmount, attempted once on its own thread. The thread ends
-/// with the product's own bounded drain; it waits for no thread of the test.
-fn unmount_apart(harness: &Harness, token: WorkspaceToken) -> (Receiver<Left>, JoinHandle<()>) {
-    let service = harness.service.clone();
-    let (sender, receiver) = mpsc::channel();
-    let worker = thread::spawn(move || {
-        let left = match service.execute_control(&Request::Unmount(
-            layerfs_protocol::daemon::UnmountControl {
-                token,
-                discard: true,
-            },
-        )) {
-            Ok(done) => Left::Unmounted {
-                exact: done.reply == Reply::Unmounted(token),
-                closed: matches!(done.reply, Reply::Unmounted(_) | Reply::ForceUnmounted(_)),
-                receipt: format!("{:?}", done.kernel),
-            },
-            Err(Failure::Retained(custody)) => Left::Retained(custody),
-            Err(other) => Left::Other(format!("{other:?}")),
-        };
-        let _ = sender.send(left);
-    });
-    (receiver, worker)
-}
-
-/// Normal Unmount past its detach, with the READ still inside its Store
-/// read: the case that rests on the drain predicate alone. Contract
-/// (architecture 73): Unmount "requires the lane's drain (`received == 0 &&
-/// admitted == 0`) before `Revoke` is submitted", and a READ "stays
-/// `admitted` from its receive until its future ends, whether it is parked
-/// for a reader or inside a Store read". The READ's caller was killed, so
-/// its bytes have no reader; what is asserted is that the Unmount stays in
-/// its drain with the Workspace live, and completes once the read returns.
-#[test]
-fn a_detached_unmount_drains_behind_a_read_inside_its_store_read_before_it_revokes() {
-    let name = "STORE-READ unmount(drain)";
-    let mut checks = Checks::default();
-    let _kept = kept();
-    let mut staged = Staged::new("store-read-drain", "buffered");
-    let token = staged.ready.token;
-    let held = staged.hold(name, &mut checks);
-
-    // The caller waits killably for the page its readahead READ fills.
-    let killed = staged.caller.kill();
-    assert!(
-        killed.is_some(),
-        "{name}: NOT STAGED: the caller of the held READ could not be killed, so the READ was not a background readahead request"
-    );
-    let after_kill = staged.work();
-    assert_eq!(
-        (after_kill.active, staged.gate.observe().holding),
-        (1, 1),
-        "{name}: the READ left its Store read when its caller died: {after_kill:?}"
-    );
-
-    let (left, worker) = unmount_apart(&staged.harness, token);
-    // The loop serving the READ runs it itself, so it alone has not left.
-    within("detach known and every other loop exited", || {
-        let kernel = staged.harness.status(token).kernel.unwrap();
-        let work = kernel.work.unwrap();
-        kernel.phase == MountPhase::Draining
-            && kernel.detached
-            && work.loops_exited + 1 == work.loops_configured
-    });
-    // Detach and the other loops' exit alone revoke nothing: at every one of fifty
-    // observations the Unmount is still draining, the READ is still inside
-    // its Store read and the Workspace is live.
-    for round in 0..50 {
-        let status = staged.harness.status(token);
-        let kernel = status.kernel.unwrap();
-        let now = kernel.work.unwrap();
-        assert_eq!(status.activity, Activity::Closing);
-        assert_eq!(kernel.phase, MountPhase::Draining, "{now:?}");
-        assert_eq!(now.active, 1, "{now:?}");
-        assert_eq!(staged.gate.observe().holding, 1);
-        if round % 10 == 0 {
-            assert!(staged.live(), "{name}: revoked or closed under the reader");
-        }
-        thread::sleep(Duration::from_millis(2));
-    }
-    assert!(mount_entry(&staged.ready.directory).is_none(), "detached");
-    assert!(
-        matches!(left.try_recv(), Err(mpsc::TryRecvError::Empty)),
-        "{name}: the Unmount returned with the READ inside its Store read"
-    );
-    let waiting = staged.work();
-    println!(
-        "{name}: caller_killed={killed:?} phase=Draining detached=true loops_joined={} steady_observations=50 active={} completed={}->{} engine_mount=Live cleanup=Live unmount_returned=false",
-        waiting.loops_joined,
-        waiting.active,
-        held.completed,
-        waiting.completed
-    );
-
-    staged.gate.release();
-    let done = left
-        .recv_timeout(WAIT)
-        .expect("the Unmount did not return after the Store read was released");
-    worker.join().unwrap();
-    match done {
-        Left::Unmounted {
-            exact,
-            closed,
-            receipt,
-        } => {
-            assert!(exact, "{name}: the reply is Unmounted of this token");
-            assert!(closed, "logical Close receipt");
-            assert!(receipt.contains("Drained"), "{receipt}");
-            println!("{name}: released: reply=Unmounted revocation_receipts=1 close_receipt=true receipt={}", brief(&receipt));
-        }
-        Left::Retained(custody) => {
-            panic!("{name}: released inside the drain window, yet {custody:?}")
-        }
-        Left::Other(other) => panic!("{name}: {other}"),
-    }
-    assert!(mount_entry(&staged.ready.directory).is_none());
-    assert!(matches!(
-        staged
-            .harness
-            .service
-            .execute_control(&Request::Status(token)),
-        Err(Failure::Rejected(ControlCode::Missing, _))
-    ));
-    staged.retired(name, &mut checks);
-    println!("{name}: cleanup=Gone; engine counts equal the baseline");
-    staged.finish();
-    checks.done(name);
-}
-
 /// Forced unmount beside a READ inside its Store read. Contract
 /// (architecture 73): "one inside a Store read runs to its own result while
 /// the drain waits for it"; (architecture 80) `force_drain` "waits, bounded
@@ -785,7 +603,7 @@ fn force_beside_a_read_inside_its_store_read_stops_at_requests_and_revokes_nothi
     let grants = staged.store.read_work().requests;
 
     // One Force, on this thread: it returns at the end of its drain window.
-    let custody = match staged.harness.try_force(token, false) {
+    let custody = match staged.harness.try_unmount(token) {
         Err(Failure::Retained(custody)) => *custody,
         Ok(done) => panic!(
             "{name}: forced to completion with a READ inside its Store read: {:?}",
@@ -880,23 +698,11 @@ fn force_beside_a_read_inside_its_store_read_stops_at_requests_and_revokes_nothi
     checks.that(staged.live(), || {
         format!("{name}: the Workspace was revoked or closed after the release")
     });
-    for (what, request) in [
-        (
-            "Unmount",
-            Request::Unmount(layerfs_protocol::daemon::UnmountControl {
-                token,
-                discard: true,
-            }),
-        ),
-        (
-            "ForceUnmount",
-            Request::ForceUnmount {
-                token,
-                relinquish_unknown: false,
-            },
-        ),
+    for (what, result) in [
+        ("Attach", staged.harness.try_attach(token)),
+        ("Unmount", staged.harness.try_unmount(token)),
     ] {
-        match staged.harness.service.execute_control(&request) {
+        match result {
             Err(Failure::Retained(again)) => checks.that(
                 (again.stage, again.detached, &again.detail, &again.forced)
                     == (
@@ -952,11 +758,7 @@ fn force_apart(harness: &Harness, token: WorkspaceToken) -> (Receiver<Forced>, J
     let service = harness.service.clone();
     let (sender, receiver) = mpsc::channel();
     let worker = thread::spawn(move || {
-        let request = Request::ForceUnmount {
-            token,
-            relinquish_unknown: false,
-        };
-        let left = match service.execute_control(&request) {
+        let left = match service.unmount(token) {
             Ok(done) => match &done.reply {
                 Reply::ForceUnmounted(closed) if closed.token == token => Forced::Unmounted(
                     Box::new(closed.outcome.clone()),

@@ -134,11 +134,8 @@ pub fn prune(state: &SandboxState) -> Result<()> {
     let deadline = Instant::now() + Duration::from_millis(150);
     let instance = hex(&state.controls.dial().instance);
     let mut outstanding = 0;
-    for entry in unmounts(state)? {
-        let file = entry.map_err(failed)?.path();
-        if file.extension().is_none_or(|ext| ext != "unmount")
-            || file.with_extension("json").try_exists().map_err(failed)?
-        {
+    for file in unmounts(&state.directory)? {
+        if file.with_extension("json").try_exists().map_err(failed)? {
             continue;
         }
         let Some(id) = file.file_stem().and_then(|name| name.to_str()) else {
@@ -216,11 +213,7 @@ pub(crate) fn retired_by(directory: &Path, store: &str) -> Result<Vec<Retired>> 
     };
     let instance = hex(&instance);
     let mut retired = Vec::new();
-    for entry in super::unmounts_in(directory)? {
-        let file = entry.map_err(failed)?.path();
-        if file.extension().is_none_or(|ext| ext != "unmount") {
-            continue;
-        }
+    for file in unmounts(directory)? {
         let Some(id) = file.file_stem().and_then(|name| name.to_str()) else {
             continue;
         };

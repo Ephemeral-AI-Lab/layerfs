@@ -1,4 +1,7 @@
 //! One real kernel serving assembly over an installed Store, for mounted proofs.
+#[path = "kernel/fusectl.rs"]
+#[allow(dead_code)]
+pub(crate) mod fusectl;
 use layerfs_daemon::{
     store::Store,
     workspace::{Failure, KernelConfig, KernelServing, Service, Success},
@@ -25,7 +28,7 @@ pub const READ_HANDLES: usize = 4;
 pub const DRAIN_WAIT: Duration = Duration::from_secs(3);
 /// F-046: a process forked by any thread of the test process copies the
 /// whole descriptor table and, until its exec closes the copies, holds every
-/// mount file another thread had open at that moment. A plain unmount in that
+/// mount file another thread had open at that moment. A detach in that
 /// window is the kernel's correct EBUSY. So a test process runs one mounted
 /// test at a time: a Harness holds this gate for its whole life, and nested
 /// Harnesses on the same thread share it.
@@ -186,6 +189,7 @@ impl Harness {
         mounting: layerfs_fuse::mount::Mounting,
     ) -> Self {
         let serial = Serial::take();
+        fusectl::mount();
         let owner = Owner::start(
             &directory.join("overlay.sqlite"),
             profile,
@@ -281,15 +285,6 @@ impl Harness {
     pub fn try_drain(&self, token: WorkspaceToken) -> Result<Success, Failure> {
         self.service.execute_control(&Request::Drain(token))
     }
-    /// One normal unmount that keeps uncommitted changes (refuses them).
-    pub fn try_unmount_kept(&self, token: WorkspaceToken) -> Result<Success, Failure> {
-        self.service.execute_control(&Request::Unmount(
-            layerfs_protocol::daemon::UnmountControl {
-                token,
-                discard: false,
-            },
-        ))
-    }
     pub fn status(&self, token: WorkspaceToken) -> WorkspaceStatus {
         match self
             .service
@@ -316,31 +311,44 @@ impl Harness {
                 expected: None,
             }))
     }
-    pub fn try_unmount(&self, token: WorkspaceToken) -> Result<Success, Failure> {
-        self.service.execute_control(&Request::Unmount(
-            layerfs_protocol::daemon::UnmountControl {
-                token,
-                discard: true,
-            },
-        ))
+    pub fn release(&self, token: WorkspaceToken) -> Result<Success, Failure> {
+        self.service
+            .execute_control(&Request::ReleaseUnattached(token))
     }
-    /// One forced terminal unmount, attempted once.
-    pub fn try_force(
-        &self,
-        token: WorkspaceToken,
-        relinquish_unknown: bool,
-    ) -> Result<Success, Failure> {
-        self.service.execute_control(&Request::ForceUnmount {
-            token,
-            relinquish_unknown,
-        })
+    pub fn try_unmount(&self, token: WorkspaceToken) -> Result<Success, Failure> {
+        self.service.unmount(token)
     }
     /// Terminal success with its complete receipts checked.
     pub fn unmount(&self, ready: &ReadyMount) -> Success {
         let done = self.try_unmount(ready.token).unwrap();
-        assert_eq!(done.reply, Reply::Unmounted(ready.token));
-        let receipt = format!("{:?}", done.kernel.as_ref().expect("drain receipt"));
-        assert!(receipt.contains("Drained"), "{receipt}");
+        let Reply::ForceUnmounted(closed) = &done.reply else {
+            panic!("unexpected unmount reply: {:?}", done.reply);
+        };
+        assert_eq!(closed.token, ready.token);
+        let work = &closed.outcome.work;
+        assert_eq!((work.active, work.retained), (0, 0));
+        assert_eq!(work.loops_joined, work.loops_configured);
+        assert_eq!(
+            closed.outcome.facts.detach,
+            layerfs_protocol::daemon::DetachDisposition::Detached
+        );
+        if let Some(receipt) = &done.kernel {
+            assert!(format!("{receipt:?}").contains("Drained"), "{receipt:?}");
+        } else {
+            assert_eq!(
+                closed.outcome.cleanup,
+                layerfs_protocol::daemon::ForcedCleanup::Held
+            );
+            until("deferred close retires this generation", || {
+                matches!(
+                    self.service.execute_control(&Request::Status(ready.token)),
+                    Err(Failure::Rejected(
+                        layerfs_protocol::daemon::ControlCode::Missing,
+                        _
+                    ))
+                )
+            });
+        }
         assert!(mount_entry(&ready.directory).is_none());
         assert!(!Path::new(&ready.directory).exists());
         done

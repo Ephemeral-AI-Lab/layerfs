@@ -151,7 +151,6 @@ layerfs-daemon	store	lane_merge::a_large_hidden_folder_leaves_the_lane_step_its_
 layerfs-daemon	store	merge_report::a_written_list_past_its_bound_says_truncated	0.7
 layerfs-daemon	store	read_pause::a_pause_after_a_large_read_has_the_heap_trimmed_once	2.9
 layerfs-daemon	store	shared_cache_pressure::eviction_changes_no_byte_and_keeps_exact_accounts	0.8
-layerfs-daemon	unmount_stalled	stalled_abort_facts_survive_a_second_drain_stop	0.9
 layerfs-daemon	writeback	merge::a_lookup_after_the_held_check_defers_the_install_to_the_next_commit	5.4
 layerfs-daemon	writeback_faults	concurrency::writers_and_commit_loop	2.5
 layerfs-daemon	writeback_faults	drain_paths::many_open_writable_files	0.5
@@ -504,8 +503,6 @@ layerfs-sandbox	lifecycle	machine_close::a_closed_sandbox_s_run_folder_and_priva
 layerfs-sandbox	local	stuck_daemon::clearing_a_dead_host_daemons_mounts_ends_what_waits_on_them	0.6
 layerfs-sandbox	local	stuck_daemon::closing_a_gone_host_workspace_ends_its_own_mount_and_never_a_newer_one_in_its_folder	1.1
 layerfs-sandbox	local	stuck_daemon::freeing_a_killed_sandbox_leaves_the_machines_own_mounts_alone	0.6
-layerfs-sandbox	mount	unmount_dirty::a_change_after_many_no_op_rows_is_named	0.5
-layerfs-sandbox	mount	unmount_dirty::no_op_rows_past_the_old_cap_do_not_refuse_an_unmount	0.5
 layerfs-sandbox	mount_control	control_busy_keeps_the_channel_healthy_for_a_later_explicit_call	1.1
 layerfs-sandbox	namespaces	commands::a_command_a_real_time_signal_ends_answers_it_and_leaves_the_stage	1.2
 layerfs-sandbox	namespaces	commands::a_command_whose_asker_is_gone_runs_to_its_end	0.6

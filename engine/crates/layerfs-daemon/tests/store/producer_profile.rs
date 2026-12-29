@@ -207,7 +207,7 @@ fn published(harness: &Harness, fresh: &Cell<u8>, root: ObjectId) -> Flat {
     let flat = model::canonical(operation.client(), root);
     assert!(operation.ports().failure().unwrap().is_none());
     drop(operation);
-    let closed = harness.try_unmount(token).unwrap();
+    let closed = harness.release(token).unwrap();
     assert_eq!(closed.reply, Reply::Unmounted(token));
     flat
 }

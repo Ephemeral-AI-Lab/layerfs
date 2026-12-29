@@ -30,9 +30,11 @@
 //! stay non-dialing readers.
 use crate::lifecycle::registry::SandboxState;
 use crate::record::{discovery, WorkspaceRecord};
+use layerfs_home::disk::with_field;
 use layerfs_home::reply::outcome::{failed, refused, Outcome};
 use layerfs_protocol::daemon::WorkspaceToken;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
+use layerfs_store::data::project::record::discovery::save;
 use std::{
     fs::{File, OpenOptions},
     os::unix::fs::OpenOptionsExt,
@@ -53,14 +55,37 @@ impl Drop for Lease {
     }
 }
 fn lease(path: &std::path::Path, exclusive: bool) -> Result<Option<Lease>, SdkRefusal> {
-    let file = OpenOptions::new()
+    open_lease(path, exclusive, false)
+}
+fn open_lease(
+    path: &std::path::Path,
+    exclusive: bool,
+    create: bool,
+) -> Result<Option<Lease>, SdkRefusal> {
+    let file = match OpenOptions::new()
         .read(true)
         .write(true)
-        .create(true)
+        .create(create)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
-        .map_err(failed)?;
+    {
+        Ok(file) => file,
+        Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => {
+            // Prune removes the receipt before its lock. Recheck after open
+            // failed: only an existing legacy receipt can need a new lock.
+            return if path
+                .with_extension("unmount")
+                .try_exists()
+                .map_err(failed)?
+            {
+                open_lease(path, exclusive, true)
+            } else {
+                Ok(None)
+            };
+        }
+        Err(e) => return Err(failed(e)),
+    };
     layerfs_store::data::project::record::discovery::private(path, false)?;
     if layerfs_home::lock::flock::try_lock(&file, exclusive).map_err(failed)? {
         Ok(Some(Lease(file)))
@@ -76,12 +101,11 @@ pub struct Attempt {
     started: i64,
     forced: bool,
     /// The record this attempt replaced, put back when the attempt has no
-    /// effect of its own (see [`restore`]).
+    /// effect of its own (see [`cancel`]).
     prior: Option<SdkValue>,
 }
-fn result(value: &SdkValue) -> Outcome {
+pub fn repeat(value: &SdkValue) -> Outcome {
     if value.get_text("state") == Some("Unmounted") {
-        use layerfs_home::disk::with_field;
         let mut answer = value.get("answer").cloned().unwrap_or_else(|| {
             // Missing proves departure only. A lost reply says nothing
             // about a Commit that was still authorized to publish.
@@ -99,14 +123,7 @@ fn result(value: &SdkValue) -> Outcome {
     }
     let detail = SdkValue::map([
         ("state", SdkValue::text("Retained")),
-        (
-            "elapsedMs",
-            SdkValue::Int(
-                millis()
-                    .saturating_sub(value.get_int("startedMs").unwrap_or(millis()))
-                    .max(0),
-            ),
-        ),
+        ("elapsedMs", SdkValue::Int(elapsed(value))),
         ("original", value.get("detail").cloned().unwrap_or_default()),
     ]);
     Err(SdkRefusal {
@@ -118,10 +135,13 @@ fn result(value: &SdkValue) -> Outcome {
         detail,
     })
 }
+fn elapsed(value: &SdkValue) -> i64 {
+    let now = millis();
+    now.saturating_sub(value.get_int("startedMs").unwrap_or(now))
+        .max(0)
+}
 pub(crate) fn progress(value: &SdkValue, active: bool) -> SdkRefusal {
-    let elapsed = millis()
-        .saturating_sub(value.get_int("startedMs").unwrap_or(millis()))
-        .max(0);
+    let elapsed = elapsed(value);
     SdkRefusal {
         code: if active { "Busy" } else { "Unknown" }.into(),
         message: if active {
@@ -166,31 +186,10 @@ fn inspect(path: &std::path::Path) -> Result<Option<SdkValue>, SdkRefusal> {
         Some(_) if available.is_none() => Err(progress(&value, true)),
         Some(value) => {
             let error = progress(&value, false);
-            Ok(Some(SdkValue::map([
-                ("v", value.get("v").cloned().unwrap_or_default()),
-                ("state", SdkValue::text("Retained")),
-                (
-                    "startedMs",
-                    value.get("startedMs").cloned().unwrap_or_default(),
-                ),
-                ("path", value.get("path").cloned().unwrap_or_default()),
-                (
-                    "forced",
-                    value
-                        .get("forced")
-                        .cloned()
-                        .unwrap_or(SdkValue::Bool(false)),
-                ),
-                ("revoking", SdkValue::Bool(value.get_bool("revoking"))),
-                (
-                    "instance",
-                    value.get("instance").cloned().unwrap_or_default(),
-                ),
-                ("attempt", value.get("attempt").cloned().unwrap_or_default()),
-                ("code", SdkValue::text(error.code)),
-                ("message", SdkValue::text(error.message)),
-                ("detail", error.detail),
-            ])))
+            let value = with_field(value, "state", SdkValue::text("Retained"));
+            let value = with_field(value, "code", SdkValue::text(error.code));
+            let value = with_field(value, "message", SdkValue::text(error.message));
+            Ok(Some(with_field(value, "detail", error.detail)))
         }
     }
 }
@@ -210,38 +209,39 @@ pub(crate) fn in_flight(record: &std::path::Path) -> Result<(), SdkRefusal> {
 /// Fail closed before Sandbox-wide settlement or deletion, including
 /// records whose Workspace JSON is already gone.
 pub(crate) fn preflight(directory: &std::path::Path) -> Result<(), SdkRefusal> {
-    for entry in unmounts_in(directory)? {
-        let path = entry.map_err(failed)?.path();
-        if path.extension().is_some_and(|ext| ext == "unmount") {
-            in_flight(&path)?;
-        }
+    for file in unmounts(directory)? {
+        in_flight(&file)?;
     }
     Ok(())
 }
 
-/// The entries of the Sandbox's `workspace/` folder; none before its first
-/// Workspace.
-fn unmounts(state: &SandboxState) -> Result<Vec<std::io::Result<std::fs::DirEntry>>, SdkRefusal> {
-    unmounts_in(&state.directory)
-}
-/// [`unmounts`] of Sandbox folder `directory`.
-fn unmounts_in(
-    directory: &std::path::Path,
-) -> Result<Vec<std::io::Result<std::fs::DirEntry>>, SdkRefusal> {
+fn unmounts(directory: &std::path::Path) -> Result<Vec<PathBuf>, SdkRefusal> {
+    let mut files = Vec::new();
     match std::fs::read_dir(directory.join("workspace")) {
-        Ok(entries) => Ok(entries.collect()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(failed(error)),
+        Ok(entries) => {
+            for entry in entries {
+                let file = entry.map_err(failed)?.path();
+                if file.extension().is_some_and(|ext| ext == "unmount") {
+                    files.push(file);
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(failed(error)),
     }
+    Ok(files)
 }
 pub fn check(state: &SandboxState, path: &str) -> Result<(), SdkRefusal> {
-    if let Some(value) = find(state, path)? {
-        if value.get_text("state") == Some("Unmounted") {
-            return Err(refused("NotMounted", "Workspace already unmounted"));
+    check_record(find(state, path)?)
+}
+fn check_record(record: Option<SdkValue>) -> Result<(), SdkRefusal> {
+    match record {
+        Some(value) if value.get_text("state") == Some("Unmounted") => {
+            Err(refused("NotMounted", "Workspace already unmounted"))
         }
-        return result(&value).map(drop);
+        Some(value) => repeat(&value).map(drop),
+        None => Ok(()),
     }
-    Ok(())
 }
 pub fn find(state: &SandboxState, path: &str) -> Result<Option<SdkValue>, SdkRefusal> {
     // Steady-state token/directory lookups already have a token: avoid a
@@ -272,13 +272,7 @@ pub fn find_token(
 /// [`check`] in Sandbox folder `directory`, with no live Sandbox: a caller
 /// that sends the Workspace's command to its machine (#535 G4).
 pub fn check_in(directory: &std::path::Path, path: &str) -> Result<(), SdkRefusal> {
-    if let Some(value) = find_in(directory, path)? {
-        if value.get_text("state") == Some("Unmounted") {
-            return Err(refused("NotMounted", "Workspace already unmounted"));
-        }
-        return result(&value).map(drop);
-    }
-    Ok(())
+    check_record(find_in(directory, path)?)
 }
 /// A retained terminal receipt can outlive the path occupant. Once a
 /// new Workspace exists only its own lease can block operations on it.
@@ -295,111 +289,66 @@ fn current_record(directory: &std::path::Path, path: &str) -> Result<Option<Path
     ))
 }
 
-/// [`find`] by scanning Sandbox folder `directory`'s unmount records.
-pub fn find_in(directory: &std::path::Path, path: &str) -> Result<Option<SdkValue>, SdkRefusal> {
+fn matching_file(directory: &std::path::Path, path: &str) -> Result<Option<PathBuf>, SdkRefusal> {
     if let Some(file) = current_record(directory, path)? {
-        return inspect(&file);
+        return Ok(Some(file));
     }
-    for entry in unmounts_in(directory)? {
-        let entry = entry.map_err(failed)?;
-        if entry.path().extension().is_some_and(|ext| ext == "unmount") {
-            if let Some(value) = observed(&entry.path())? {
-                if value.get_text("path") == Some(path) {
-                    return inspect(&entry.path());
-                }
-            }
+    for file in unmounts(directory)? {
+        if observed(&file)?.is_some_and(|value| value.get_text("path") == Some(path)) {
+            return Ok(Some(file));
         }
     }
     Ok(None)
 }
-/// The machine's terminal write for a Workspace the refresh found
-/// `EntryPresence::Missing` (#538 item 3): hold the exclusive
-/// `.unmount-lock`, re-read the record, and publish
-/// `{state:Unmounted, detail:{detached:true}}`; the terminal path removes
-/// `workspace/<id>.json`. Read-only when another attempt holds the lease,
-/// the record names another path or Store, or it is already terminal.
+
+pub fn find_in(directory: &std::path::Path, path: &str) -> Result<Option<SdkValue>, SdkRefusal> {
+    match matching_file(directory, path)? {
+        Some(file) => inspect(&file),
+        None => Ok(None),
+    }
+}
+/// Reconcile only the token the daemon proved absent. A competing
+/// publisher keeps its lease and the caller reads its progress.
 pub fn terminalize_missing(
     state: &SandboxState,
     path: &str,
-    target: Option<WorkspaceToken>,
+    token: WorkspaceToken,
     deadline: std::time::Instant,
-) -> Result<bool, SdkRefusal> {
-    for entry in unmounts(state)? {
-        let entry = entry.map_err(failed)?;
-        if entry.path().extension().is_none_or(|ext| ext != "unmount") {
-            continue;
-        }
-        let Some(found) = observed(&entry.path())? else {
-            continue;
-        };
-        if found.get_text("path") != Some(path) {
-            continue;
-        }
-        let file = entry.path();
-        let Some(_lease) = lease(&file.with_extension("unmount-lock"), true)? else {
-            // Another attempt is publishing it; `find` answers its progress.
-            continue;
-        };
-        // Re-read under the lease: the record may have changed while the
-        // refresh ran, and only the record read here is written.
-        let Some(value) = observed(&file)? else {
-            continue;
-        };
-        if value.get_text("path") != Some(path) {
-            continue;
-        }
-        let json = file.with_extension("json");
-        if target.is_some_and(|token| discovery::workspace_file(state, token) != json) {
-            continue;
-        }
-        // A record of another Store's Workspace is not this daemon's entry.
-        if json.exists() {
-            if let Some(record) = WorkspaceRecord::read(&json)? {
-                if record.store() != Some(state.store.as_str()) {
-                    continue;
-                }
-            }
-        }
-        if value.get_text("state") != Some("Unmounted") {
-            let started = value.get_int("startedMs").unwrap_or_else(millis);
-            let forced = value
-                .get("forced")
-                .cloned()
-                .unwrap_or(SdkValue::Bool(false));
-            let version = value.get("v").cloned().unwrap_or(SdkValue::Int(VERSION));
-            layerfs_store::data::project::record::discovery::save(
-                &file,
-                SdkValue::map([
-                    ("v", version),
-                    ("state", SdkValue::text("Unmounted")),
-                    ("startedMs", SdkValue::Int(started)),
-                    ("path", SdkValue::text(path)),
-                    ("forced", forced),
-                    ("controlCleanup", SdkValue::Bool(true)),
-                    (
-                        "detail",
-                        SdkValue::map([("detached", SdkValue::Bool(true))]),
-                    ),
-                ]),
-            )?;
-        }
-        let wsid = json
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| refused("Failed", "missing Workspace identity during unmount"))?;
-        let settled = if value.get_bool("forced") {
-            crate::exec::settle::settle_until(&state.directory, &state.id, Some(wsid), deadline)
-        } else {
-            Ok(())
-        };
-        let cleanup = settled.and_then(|()| cleanup_exact(state, &json, wsid, deadline));
-        if let Err(error) = cleanup {
-            record_cleanup(&file, Some(&error))?;
-            return Err(error);
-        }
-        return Ok(true);
+) -> Result<(), SdkRefusal> {
+    let file = record(state, token);
+    let Some(_lease) = lease(&file.with_extension("unmount-lock"), true)? else {
+        return Ok(());
+    };
+    let Some(value) = observed(&file)? else {
+        return Ok(());
+    };
+    let json = file.with_extension("json");
+    if value.get_text("path") != Some(path)
+        || WorkspaceRecord::read(&json)?
+            .is_some_and(|record| record.store() != Some(state.store.as_str()))
+    {
+        return Ok(());
     }
-    Ok(false)
+    if value.get_text("state") != Some("Unmounted") {
+        terminal(
+            &file,
+            path,
+            value.get_int("v").unwrap_or(VERSION),
+            value.get_int("startedMs").unwrap_or_else(millis),
+            value.get_bool("forced"),
+        )?;
+    }
+    let settled = if value.get_bool("forced") {
+        let id = layerfs_protocol::sdk::hex(&token.workspace.to_bytes());
+        crate::exec::settle::settle_until(&state.directory, &state.id, Some(&id), deadline)
+    } else {
+        Ok(())
+    };
+    if let Err(error) = settled.and_then(|()| cleanup(state, token, deadline)) {
+        record_cleanup(&file, Some(&error))?;
+        return Err(error);
+    }
+    Ok(())
 }
 /// Remove the `workspace/<id>.json` of a terminal record, moving the folder's
 /// generation the way a successful unmount does.
@@ -410,21 +359,9 @@ pub fn cleanup(
     token: WorkspaceToken,
     deadline: std::time::Instant,
 ) -> Result<(), SdkRefusal> {
-    let json = discovery::workspace_file(state, token);
-    cleanup_exact(
-        state,
-        &json,
-        &layerfs_protocol::sdk::hex(&token.workspace.to_bytes()),
-        deadline,
-    )
-}
-
-fn cleanup_exact(
-    state: &SandboxState,
-    json: &std::path::Path,
-    wsid: &str,
-    deadline: std::time::Instant,
-) -> Result<(), SdkRefusal> {
+    let json = &discovery::workspace_file(state, token);
+    let wsid = layerfs_protocol::sdk::hex(&token.workspace.to_bytes());
+    let wsid = wsid.as_str();
     discovery::cleanup_commands(state.runtime().ok(), wsid)?;
     let _sandbox = crate::record::lock_within(
         &state.directory,
@@ -462,7 +399,7 @@ pub use receipts::{completed, join, prune, repeat_completed, subject};
 /// The paths split by what a non-force close may do with them: `recoverable`
 /// holds the terminal records only (nothing can dial them again, so their
 /// custody may go with the Sandbox); `dialable` holds the records a later
-/// call still sends (`admits(.., true)`), which the close unions into the
+/// call still sends (`admits(..)`), which the close unions into the
 /// mounts it reports so their custody is not deleted (#538).
 pub fn check_all(state: &SandboxState) -> Result<(Vec<String>, Vec<String>), SdkRefusal> {
     check_all_in(&state.directory)
@@ -474,33 +411,16 @@ pub(crate) fn check_all_in(
 ) -> Result<(Vec<String>, Vec<String>), SdkRefusal> {
     let mut recoverable = Vec::new();
     let mut dialable = Vec::new();
-    for entry in unmounts_in(directory)? {
-        let entry = entry.map_err(failed)?;
-        if entry.path().extension().is_none_or(|ext| ext != "unmount") {
-            continue;
-        }
-        // The raw record first: a crashed attempt (`Unmounting`, its lease
-        // released) must never be read through `inspect`, which would
-        // synthesize a terminal `Retained` shape and let the close delete a
-        // pending unmount.
-        let Some(value) = observed(&entry.path())? else {
+    for file in unmounts(directory)? {
+        let Some(value) = observed(&file)? else {
             continue;
         };
-        // The lease is probed for every record, whatever its state: even a
-        // published result may still be cleaning its Workspace record, and
-        // Close must not delete/reuse the Sandbox directory in that short
-        // interval while the original lease is held.
-        if !lease_free(&entry.path())? {
-            return Err(progress(&value, true));
-        }
-        if value.get_text("state") == Some("Unmounting") {
-            return Err(progress(&value, false));
-        }
+        check_idle(&file, &value)?;
         if value.get_text("state") != Some("Retained") {
             continue;
         }
         let path = layerfs_home::reply::values::text(&value, "path")?.to_owned();
-        if admits(&value, true) {
+        if admits(&value) {
             dialable.push(path);
         } else {
             recoverable.push(path);
@@ -509,51 +429,27 @@ pub(crate) fn check_all_in(
     Ok((recoverable, dialable))
 }
 
-/// What one caller-recorded Workspace path is to a close (#538): it may
-/// refuse the close, be terminal (nothing left to keep), still be dialable
-/// (its custody must survive), or have no unmount record at all (a live
-/// mount, which cannot be proven terminal).
-#[derive(Debug)]
-pub(crate) enum Held {
-    /// The record refuses the close with its own progress answer.
-    Refuse(SdkRefusal),
-    /// A terminal record: no custody can be dialed again.
-    Terminal,
-    /// A record a later call may still dial.
-    Dialable,
-    /// No unmount record names it.
-    Mounted,
-}
-/// What `path` is for a close, read from its raw record and lease without
-/// `find_in`/`inspect`: a crashed attempt's `Unmounting` is never mistaken
-/// for a terminal one, and a live mount with no record is kept.
-pub(crate) fn held(directory: &std::path::Path, path: &str) -> Result<Held, SdkRefusal> {
-    let current = current_record(directory, path)?;
-    for entry in unmounts_in(directory)? {
-        let entry = entry.map_err(failed)?;
-        if current.as_ref().is_some_and(|file| *file != entry.path()) {
-            continue;
-        }
-        if entry.path().extension().is_none_or(|ext| ext != "unmount") {
-            continue;
-        }
-        let Some(value) = observed(&entry.path())? else {
-            continue;
-        };
-        if value.get_text("path") != Some(path) {
-            continue;
-        }
-        let free = lease_free(&entry.path())?;
-        if !free || value.get_text("state") == Some("Unmounting") {
-            return Ok(Held::Refuse(progress(&value, !free)));
-        }
-        return Ok(if admits(&value, true) {
-            Held::Dialable
-        } else {
-            Held::Terminal
-        });
+/// Even a published result can still own cleanup. A crashed attempt
+/// must refuse close instead of becoming a synthetic terminal result.
+fn check_idle(file: &std::path::Path, value: &SdkValue) -> Result<(), SdkRefusal> {
+    let active = !lease_free(file)?;
+    if active || value.get_text("state") == Some("Unmounting") {
+        return Err(progress(value, active));
     }
-    Ok(Held::Mounted)
+    Ok(())
+}
+
+/// Keep a caller's mount unless a matching terminal record releases it.
+pub(crate) fn held(directory: &std::path::Path, path: &str) -> Result<bool, SdkRefusal> {
+    if let Some(file) = matching_file(directory, path)? {
+        if let Some(value) = observed(&file)? {
+            if value.get_text("path") == Some(path) {
+                check_idle(&file, &value)?;
+                return Ok(admits(&value));
+            }
+        }
+    }
+    Ok(true)
 }
 /// Whether the record at `record` (a `workspace/<id>.unmount`) holds no
 /// lease: a free one has no attempt in progress.
@@ -570,16 +466,14 @@ pub fn forceable(value: &SdkValue) -> bool {
     // connect failure or a refusal before any effect (code `Failed` without
     // the daemon's `stage`), one kept at another stage, one already forced,
     // and a record written before this field existed keep their answer.
+    retained_detach(value) && value.get("forced") == Some(&SdkValue::Bool(false))
+}
+fn retained_detach(value: &SdkValue) -> bool {
     value.get_text("state") == Some("Retained")
         && value.get_int("v") == Some(VERSION)
-        && value.get("forced") == Some(&SdkValue::Bool(false))
         && value.get_text("code") == Some("Failed")
-        && value.get_text("stage") == Some(FORCEABLE_STAGE)
+        && value.get_text("stage") == Some("Detach")
 }
-/// The daemon's retained stage one forced client unmount can still finish:
-/// an NFS export kept because its client unmount was not established
-/// (`ExportKept::forceable` in the daemon). Any other stage keeps its answer.
-const FORCEABLE_STAGE: &str = "Detach";
 /// Whether a later unmount or force may send the record's Workspace to the
 /// daemon again instead of answering the record: a forced teardown whose
 /// abort was written and whose one detach did not happen, either refused
@@ -591,23 +485,20 @@ const FORCEABLE_STAGE: &str = "Detach";
 pub fn retryable(value: &SdkValue) -> bool {
     let original = value.get("detail");
     let detail = |key| original.and_then(|detail| detail.get_text(key));
-    value.get_text("state") == Some("Retained")
-        && value.get_int("v") == Some(VERSION)
-        && value.get_text("code") == Some("Failed")
-        && value.get_text("stage") == Some(FORCEABLE_STAGE)
+    retained_detach(value)
         && match original.and_then(|value| value.get("retryable")) {
             Some(admitted) => admitted == &SdkValue::Bool(true),
             None => detail("abort") == Some("Written"),
         }
         && matches!(detail("detach"), Some("Busy" | "Failed"))
 }
-/// Whether an unmount (`force` when forced) is sent for a Workspace that
+/// Whether an unmount is sent for a Workspace that
 /// has a terminal record `value`, instead of answering that record.
-pub fn admits(value: &SdkValue, force: bool) -> bool {
+pub fn admits(value: &SdkValue) -> bool {
     let revoking = value.get_int("v") == Some(VERSION)
         && value.get_text("state") == Some("Retained")
         && value.get_bool("revoking");
-    retryable(value) || (force && (forceable(value) || revoking))
+    retryable(value) || forceable(value) || revoking
 }
 
 /// Called under the Sandbox guard, after all before-effect checks.
@@ -615,12 +506,11 @@ pub fn begin(
     state: &SandboxState,
     token: WorkspaceToken,
     path: &str,
-    forced: bool,
 ) -> Result<Attempt, SdkRefusal> {
     begin_inner(
         record(state, token),
         path,
-        forced,
+        true,
         Some(state.controls.dial().instance),
     )
 }
@@ -637,7 +527,7 @@ fn begin_inner(
     forced: bool,
     instance: Option<[u8; 32]>,
 ) -> Result<Attempt, SdkRefusal> {
-    let file = lease(&path_record.with_extension("unmount-lock"), true)?
+    let file = open_lease(&path_record.with_extension("unmount-lock"), true, true)?
         .ok_or_else(|| refused("Busy", "Workspace is Unmounting"))?;
     let attempt = Attempt {
         _lease: file,
@@ -647,7 +537,7 @@ fn begin_inner(
         started: millis(),
         forced,
     };
-    layerfs_store::data::project::record::discovery::save(
+    save(
         &attempt.path,
         SdkValue::map([
             ("v", SdkValue::Int(VERSION)),
@@ -677,9 +567,8 @@ fn begin_inner(
 pub fn detaching(attempt: &mut Attempt) -> Result<(), SdkRefusal> {
     let revoked =
         observed(&attempt.path)?.ok_or_else(|| refused("Failed", "missing revocation record"))?;
-    let detaching =
-        layerfs_home::disk::with_field(revoked.clone(), "revoking", SdkValue::Bool(false));
-    layerfs_store::data::project::record::discovery::save(&attempt.path, detaching)?;
+    let detaching = with_field(revoked.clone(), "revoking", SdkValue::Bool(false));
+    save(&attempt.path, detaching)?;
     attempt.prior = Some(revoked);
     Ok(())
 }
@@ -689,11 +578,9 @@ pub fn detaching(attempt: &mut Attempt) -> Result<(), SdkRefusal> {
 /// [`BEFORE_EFFECT`]), so the earlier record —
 /// possibly one that says "do not resend" — must not be lost with it. A call
 /// that sent nothing is the same case.
-fn restore(attempt: &Attempt) -> Result<(), SdkRefusal> {
+pub fn cancel(attempt: &Attempt) -> Result<(), SdkRefusal> {
     match &attempt.prior {
-        Some(prior) => {
-            layerfs_store::data::project::record::discovery::save(&attempt.path, prior.clone())
-        }
+        Some(prior) => save(&attempt.path, prior.clone()),
         None => std::fs::remove_file(&attempt.path).map_err(failed),
     }
 }
@@ -730,15 +617,21 @@ fn unchanged(error: &SdkRefusal) -> bool {
 }
 /// Write the detached terminal a call that already left the kernel's
 /// ownership ends in: `{state:Unmounted, detail:{detached:true}}`.
-fn terminal(attempt: &Attempt, path: &str) -> Result<(), SdkRefusal> {
-    layerfs_store::data::project::record::discovery::save(
-        &attempt.path,
+fn terminal(
+    file: &std::path::Path,
+    path: &str,
+    version: i64,
+    started: i64,
+    forced: bool,
+) -> Result<(), SdkRefusal> {
+    save(
+        file,
         SdkValue::map([
-            ("v", SdkValue::Int(VERSION)),
+            ("v", SdkValue::Int(version)),
             ("state", SdkValue::text("Unmounted")),
-            ("startedMs", SdkValue::Int(attempt.started)),
+            ("startedMs", SdkValue::Int(started)),
             ("path", SdkValue::text(path)),
-            ("forced", SdkValue::Bool(attempt.forced)),
+            ("forced", SdkValue::Bool(forced)),
             ("controlCleanup", SdkValue::Bool(true)),
             (
                 "detail",
@@ -765,22 +658,19 @@ pub fn finish(
     detached: bool,
 ) -> Result<bool, SdkRefusal> {
     if let Err(error) = outcome {
-        // A post-detach Close/depart failure is not a restore: the kernel
-        // ownership is already gone (phase `force:detached`, outside
-        // `BEFORE_EFFECT`).
-        if error.detail.get_text("phase") == Some("force:detached") {
-            terminal(attempt, path)?;
-            return Ok(true);
-        }
-        // A refusal before any effect, or an unanswered pre-depart attempt,
-        // leaves the Workspace as it was: its prior record (with its
-        // retryable facts, when it had them) answers the next call.
-        if unchanged(error) || (unanswered && !detached) {
-            restore(attempt)?;
+        let departed = error.detail.get_text("phase") == Some("force:detached");
+        if !departed && (unchanged(error) || (unanswered && !detached)) {
+            cancel(attempt)?;
             return Ok(false);
         }
-        if unanswered {
-            terminal(attempt, path)?;
+        if departed || unanswered {
+            terminal(
+                &attempt.path,
+                path,
+                VERSION,
+                attempt.started,
+                attempt.forced,
+            )?;
             return Ok(true);
         }
     }
@@ -795,11 +685,8 @@ pub fn finish(
     };
     // The daemon's own retained stage, when it answered one; `Null` for a
     // failure that never got that answer (see [`forceable`]).
-    let stage = match outcome {
-        Ok(_) => SdkValue::Null,
-        Err(error) => error.detail.get("stage").cloned().unwrap_or(SdkValue::Null),
-    };
-    layerfs_store::data::project::record::discovery::save(
+    let stage = detail.get("stage").cloned().unwrap_or_default();
+    save(
         &attempt.path,
         SdkValue::map([
             ("v", SdkValue::Int(VERSION)),
@@ -833,19 +720,13 @@ fn record_cleanup(path: &std::path::Path, error: Option<&SdkRefusal>) -> Result<
     let value = error.map_or(SdkValue::Bool(false), |error| {
         SdkValue::text(&error.message)
     });
-    layerfs_store::data::project::record::discovery::save(
-        path,
-        layerfs_home::disk::with_field(receipt, "controlCleanup", value),
-    )
+    save(path, with_field(receipt, "controlCleanup", value))
 }
 
 pub fn settled(attempt: &Attempt, error: Option<&SdkRefusal>) -> Result<(), SdkRefusal> {
     record_cleanup(&attempt.path, error)
 }
 
-pub fn cancel(attempt: &Attempt) -> Result<(), SdkRefusal> {
-    restore(attempt)
-}
 pub fn cleanup_failure(mut outcome: Outcome, error: SdkRefusal) -> Outcome {
     // Do not replace a known daemon success with a cleanup Busy/Failed.
     match &mut outcome {
@@ -861,7 +742,4 @@ pub fn cleanup_failure(mut outcome: Outcome, error: SdkRefusal) -> Outcome {
         _ => {}
     }
     outcome
-}
-pub fn repeat(value: &SdkValue) -> Outcome {
-    result(value)
 }

@@ -17,7 +17,6 @@ mod history;
 mod mount;
 mod reply;
 pub(crate) mod request;
-mod unmount;
 
 pub use capacity::{
     AdmissionModel, CapacityModel, RetainedFailureModel, RetainedModel, OPERATION, RECLAIM,
@@ -42,4 +41,3 @@ pub use request::{
     Activity, Answer, Call, ControlCode, ControlRefusal, LocalObservation, MountPlace, Reply,
     Request, WorkspaceStatus, WorkspaceToken,
 };
-pub use unmount::{DirtyReport, UnmountControl};

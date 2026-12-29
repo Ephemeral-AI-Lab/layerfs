@@ -84,16 +84,15 @@ fn removed_cleanup_wire_tags_13_and_16_are_rejected() {
 fn destructive_unmount_requires_the_new_operation() {
     let call = Call {
         id: 1,
-        request: Request::ForceUnmount {
-            token: token(),
-            relinquish_unknown: true,
-        },
+        request: Request::RevokeForUnmount(token()),
     };
     let mut encoded = call.encode().unwrap();
     assert_eq!(Call::decode(&encoded).unwrap(), call);
-    assert_eq!(encoded[13], 27);
-    encoded[13] = 11;
-    assert!(Call::decode(&encoded).is_err());
+    assert_eq!(encoded[13], 30);
+    for tag in [4, 11, 27] {
+        encoded[13] = tag;
+        assert!(Call::decode(&encoded).is_err());
+    }
 }
 
 #[test]

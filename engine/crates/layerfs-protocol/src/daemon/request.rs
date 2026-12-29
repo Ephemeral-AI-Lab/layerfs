@@ -122,10 +122,6 @@ impl Call {
                 out.byte(3)?;
                 put_token(&mut out, *token)?;
             }
-            Request::Unmount(value) => {
-                out.byte(4)?;
-                crate::daemon::unmount::put_unmount(&mut out, value)?;
-            }
             Request::Attach(token) => {
                 out.byte(9)?;
                 put_token(&mut out, *token)?;
@@ -186,15 +182,6 @@ impl Call {
             Request::RevokeForUnmount(token) => {
                 out.byte(30)?;
                 put_token(&mut out, *token)?;
-            }
-            Request::ForceUnmount {
-                token,
-                relinquish_unknown,
-            } => {
-                // Tag 11 did not allow revocation during Commit. Never downgrade.
-                out.byte(27)?;
-                put_token(&mut out, *token)?;
-                out.byte(u8::from(*relinquish_unknown))?;
             }
         }
         Ok(out.0)
@@ -259,7 +246,6 @@ impl Call {
             2 => Request::Commit(crate::daemon::commit::commit_control(&mut input)?),
             20 => Request::Sdk(crate::sdk::call(&mut input)?),
             3 => Request::Status(token(&mut input)?),
-            4 => Request::Unmount(crate::daemon::unmount::unmount(&mut input)?),
             9 => Request::Attach(token(&mut input)?),
             18 => Request::AttachNamed {
                 token: token(&mut input)?,
@@ -287,10 +273,6 @@ impl Call {
             32 => Request::ResumeRelease(token(&mut input)?),
             31 => Request::ReleaseUnattached(token(&mut input)?),
             30 => Request::RevokeForUnmount(token(&mut input)?),
-            27 => Request::ForceUnmount {
-                token: token(&mut input)?,
-                relinquish_unknown: boolean(&mut input)?,
-            },
             _ => return Err(ControlError("control operation")),
         };
         input.finish()?;
@@ -514,9 +496,6 @@ pub enum Request {
     ),
     /// Observe maintained local state without reading or refreshing the Store.
     Status(WorkspaceToken),
-    /// Terminally close a quiescent local binding and transfer cleanup to the
-    /// owner; uncommitted changes refuse it unless discarded.
-    Unmount(crate::daemon::unmount::UnmountControl),
     /// Mount the bound Workspace mountly; acknowledged only when it is Ready.
     /// The kernel writeback cache stays off, as for [`Request::AttachWith`]
     /// with `writeback: false`.
@@ -573,13 +552,6 @@ pub enum Request {
     RevokeForUnmount(WorkspaceToken),
     /// Consume this generation's most recently acknowledged detach ticket.
     DetachRevoked(WorkspaceToken, u64),
-    /// Abort the owned connection and close terminally; no caller process is signalled.
-    ForceUnmount {
-        /// Exact incarnation to tear down.
-        token: WorkspaceToken,
-        /// Permit local disposal of stopped unknown Commit custody; it stays unknown.
-        relinquish_unknown: bool,
-    },
 }
 impl Request {
     /// Returns the original operation after validating at most one observation
@@ -747,8 +719,6 @@ pub enum Reply {
     /// [`Request::Drain`] finished: every page the kernel held dirty for a
     /// file open for writing reached the Workspace's overlay.
     Drained(WorkspaceToken),
-    /// Unmount refused for uncommitted changes: nothing was closed.
-    Dirty(Box<crate::daemon::unmount::DirtyReport>),
     /// Original typed refusal.
     Refused(ControlRefusal),
     /// Mounted, handshake complete and every receive loop serving.

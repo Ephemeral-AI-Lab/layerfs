@@ -50,7 +50,7 @@ impl Service {
                     .as_ref()
                     .is_some_and(|ready| ready.directory == directory) =>
             {
-                Some((value.activity, value.phase, value.since_ms))
+                Some((value.activity(), value.phase(), value.since_ms))
             }
             _ => None,
         })
@@ -94,7 +94,6 @@ impl Service {
 pub(crate) fn request_token(request: &Request) -> Option<WorkspaceToken> {
     match request {
         Request::Commit(control) | Request::CommitAttempt(control, _) => Some(control.token),
-        Request::Unmount(control) => Some(control.token),
         Request::Status(token)
         | Request::Attach(token)
         | Request::AttachNamed { token, .. }
@@ -103,8 +102,7 @@ pub(crate) fn request_token(request: &Request) -> Option<WorkspaceToken> {
         | Request::DetachRevoked(token, _)
         | Request::ResumeRelease(token)
         | Request::ReleaseUnattached(token)
-        | Request::RevokeForUnmount(token)
-        | Request::ForceUnmount { token, .. } => Some(*token),
+        | Request::RevokeForUnmount(token) => Some(*token),
         _ => None,
     }
 }
@@ -120,7 +118,6 @@ pub(crate) fn reply_token(reply: &Reply) -> Option<WorkspaceToken> {
         Reply::Ready(value) => Some(value.token),
         Reply::Retained(value) => Some(value.token),
         Reply::ForceUnmounted(value) => Some(value.token),
-        Reply::Dirty(value) => Some(value.token),
         _ => None,
     }
 }

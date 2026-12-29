@@ -1,5 +1,5 @@
 //! A forced teardown that stopped at its one plain detach because the kernel
-//! refused it `EBUSY` (#538): a later unmount or force asks for that detach
+//! refused it `EBUSY` (#538): a later unmount asks for that detach
 //! again, since the process that held the mount may have exited. The abort
 //! write is never repeated. A holder still present keeps the same custody,
 //! with the facts of this attempt.
@@ -7,7 +7,7 @@ use super::super::{
     fuse::dispatcher::{Evidence, Kept, Leaving},
     kernel::Kernel,
     registry::bound_mut,
-    Failure, Service, Success,
+    Failure, Service,
 };
 use crate::store::BoundWorkspace;
 use layerfs_fuse::session::{Drained, SessionObserver, Undrained};
@@ -36,7 +36,7 @@ impl Service {
     pub(super) fn take_retryable(
         &self,
         token: WorkspaceToken,
-        ticket: Option<u64>,
+        ticket: u64,
     ) -> Result<Option<Retry>, Failure> {
         let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
         let value = bound_mut(&mut entries, token)?;
@@ -99,27 +99,5 @@ impl Service {
                 Err(self.keep_forced(token, "detach retry", observer, undrained, facts))
             }
         }
-    }
-    /// A normal unmount's retry whose detach held: Revoke, then the logical
-    /// Close, answered `Unmounted` like any normal unmount. The earlier
-    /// force already dropped uncommitted changes, so no dirty check applies.
-    pub(super) fn unmount_retried(
-        &self,
-        token: WorkspaceToken,
-        retried: Retried,
-    ) -> Result<Success, Failure> {
-        let Retried {
-            workspace,
-            mount,
-            observer,
-            drained,
-            mut facts,
-        } = retried;
-        facts.detach = layerfs_protocol::daemon::DetachDisposition::Detached;
-        let drained = self.revoke(token, &workspace, mount, &observer, drained, &facts)?;
-        // The retried facts go on: a Close failure keeps the original Commit
-        // custody instead of recomputing it as Absent (#538).
-        let commit = facts.commit.clone();
-        self.close(token, &workspace, Some(drained), Some(facts), true, commit)
     }
 }

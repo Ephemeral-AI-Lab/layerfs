@@ -220,7 +220,7 @@ impl Rig {
         let flat = model::canonical(operation.client(), root);
         assert!(operation.ports().failure().unwrap().is_none());
         drop(operation);
-        let closed = self.harness.try_unmount(token).unwrap();
+        let closed = self.harness.release(token).unwrap();
         assert_eq!(closed.reply, Reply::Unmounted(token));
         flat
     }

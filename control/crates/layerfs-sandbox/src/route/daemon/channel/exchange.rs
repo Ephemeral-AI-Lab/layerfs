@@ -245,11 +245,6 @@ fn matches_reply(request: &Request, reply: &Reply) -> bool {
         ) => true,
         (Request::Status(token), Reply::Status(status)) => *token == status.token,
         (
-            Request::Unmount(control),
-            Reply::Unmounted(closed) | Reply::UnmountedWithCommit(closed, _),
-        ) => control.token == *closed,
-        (Request::Unmount(control), Reply::Dirty(report)) => control.token == report.token,
-        (
             Request::Attach(token)
             | Request::AttachNamed { token, .. }
             | Request::AttachWith { token, .. },
@@ -260,21 +255,17 @@ fn matches_reply(request: &Request, reply: &Reply) -> bool {
         (Request::ReleaseUnattached(token), Reply::Unmounted(closed)) => token == closed,
         (Request::RevokeForUnmount(token), Reply::Revoked(revoked, _)) => token == revoked,
         (
-            Request::ResumeRelease(token)
-            | Request::ForceUnmount { token, .. }
-            | Request::DetachRevoked(token, _),
+            Request::ResumeRelease(token) | Request::DetachRevoked(token, _),
             Reply::UnmountPending(closed, _),
         ) => token == closed,
         (
-            Request::ResumeRelease(token)
-            | Request::ForceUnmount { token, .. }
-            | Request::DetachRevoked(token, _),
+            Request::ResumeRelease(token) | Request::DetachRevoked(token, _),
             Reply::ForceUnmounted(closed),
         ) => *token == closed.token,
         // A logical Close of an entry with no kernel connection is the same
         // terminal success (#538).
         (
-            Request::ForceUnmount { token, .. } | Request::DetachRevoked(token, _),
+            Request::DetachRevoked(token, _),
             Reply::Unmounted(closed) | Reply::UnmountedWithCommit(closed, _),
         ) => *token == *closed,
         (
@@ -282,11 +273,9 @@ fn matches_reply(request: &Request, reply: &Reply) -> bool {
             | Request::AttachNamed { token, .. }
             | Request::AttachWith { token, .. }
             | Request::RevokeForUnmount(token)
-            | Request::ForceUnmount { token, .. }
             | Request::DetachRevoked(token, _),
             Reply::Retained(custody),
         ) => *token == custody.token,
-        (Request::Unmount(control), Reply::Retained(custody)) => control.token == custody.token,
         (Request::Locate(workspace), Reply::Located(status)) => {
             *workspace == status.token.workspace
         }

@@ -577,13 +577,8 @@ pub fn close_held(
         if mounted.iter().any(|(_, known)| known == path) {
             continue;
         }
-        match crate::record::unmount_guard::held(directory, path)? {
-            crate::record::unmount_guard::Held::Refuse(refusal) => return Err(refusal),
-            crate::record::unmount_guard::Held::Terminal => {}
-            crate::record::unmount_guard::Held::Dialable
-            | crate::record::unmount_guard::Held::Mounted => {
-                mounted.push((String::new(), path.to_owned()));
-            }
+        if crate::record::unmount_guard::held(directory, path)? {
+            mounted.push((String::new(), path.to_owned()));
         }
     }
     if !mounted.is_empty() && !force {

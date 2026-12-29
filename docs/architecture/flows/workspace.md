@@ -36,9 +36,11 @@
  workspace.exec: bash -c via the Sandbox runtime; daemon not involved
 
  workspace.unmount
- ==|== Unmount{token, discard} ====>|  dirty? detach, drain,
-                                      revoke, close, delete
-                                      <n>.sqlite -> Unmounted
+ ==|== RevokeForUnmount(token) ===>|  fence the generation
+ <== Revoked(token, ticket) ========|
+       stop commands
+ ==|== DetachRevoked(token,ticket) >|  abort FUSE or force NFS detach
+ <== receipt ======================|  close after the last worker exits
 ```
 
 Terminal unmount deletes only the Workspace's own overlay file; committed
@@ -59,7 +61,7 @@ history is never touched. `workspace.commit` is followed in
 | 8 | Attach makes the kernel mount: a FUSE session on Linux, a loopback NFSv3 export on macOS. | [Kernel routes](../engine/kernel-routes/README.md), [FUSE](../engine/kernel-routes/fuse.md), [NFS](../engine/kernel-routes/nfs.md) |
 | 9 | Any process that sees the mount uses ordinary system calls; each change is one short overlay job under the Workspace's lock. No Exec registration is needed. | [Workspace: mutation](../engine/workspace/README.md#mutation), [Workspace operations: kernel mutations](../engine/workspace/operations.md#kernel-mutations) |
 | 10 | `workspace.exec` runs `bash -c <command>` through the Sandbox runtime in the Workspace directory; the daemon is not involved. | [Daemon channel and exec: commands and cancel](../control/sandboxes/daemon-channel-and-exec.md#exec-commands-and-cancel) |
-| 11 | `workspace.unmount` refuses a dirty Workspace unless `discard`; else the daemon detaches, drains, revokes, closes the overlay and Store reader, and deletes the overlay file. | [Daemon control calls: unmount](../engine/daemon/control-calls.md#unmount), [Overlay lifetimes: terminal disposal](../engine/overlay/lifetimes.md#terminal-disposal) |
+| 11 | `workspace.unmount` revokes the generation, stops commands and consumes the ticket to detach. The daemon reports outstanding cleanup and any known publication. It discards unpublished edits. | [Daemon control calls: unmount](../engine/daemon/control-calls.md#unmount), [Overlay lifetimes: terminal disposal](../engine/overlay/lifetimes.md#terminal-disposal) |
 
 ## Related
 

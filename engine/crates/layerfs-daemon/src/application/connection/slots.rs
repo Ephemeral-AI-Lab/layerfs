@@ -372,7 +372,6 @@ pub fn recovery_request(request: &layerfs_protocol::daemon::Request) -> bool {
     use layerfs_protocol::daemon::Request;
     match request {
         Request::Status(_)
-        | Request::Unmount(_)
         | Request::ResumeRelease(_)
         | Request::RevokeForUnmount(_)
         | Request::DetachRevoked(_, _)

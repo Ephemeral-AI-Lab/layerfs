@@ -63,7 +63,7 @@ fn status(
 }
 fn close(client: &mut Control, token: WorkspaceToken) {
     layerfs_sandbox::internal::workspace(client)
-        .unmount(token, false)
+        .release_unattached(token)
         .unwrap();
 }
 
@@ -92,7 +92,7 @@ fn serve(
                     );
                 }
             }
-            let done = matches!(served.call.request,Request::Unmount(layerfs_protocol::daemon::UnmountControl { token, .. }) if token.workspace==last)
+            let done = matches!(served.call.request, Request::ReleaseUnattached(token) if token.workspace == last)
                 && served.outcome.is_ok();
             drop(served);
             if done {
@@ -213,7 +213,7 @@ fn original_lost_control_reply_is_not_replayed_or_settled_by_an_observer() {
 }
 
 #[test]
-fn another_control_channel_observes_running_commit_and_refuses_unmount_before_effect() {
+fn another_channel_observes_running_commit_and_refuses_release_before_effect() {
     let f = fixture::Fixture::new("control-concurrent");
     let branch = f.host.project.branch.branch.id;
     let service = f.service.clone();
@@ -257,7 +257,7 @@ fn another_control_channel_observes_running_commit_and_refuses_unmount_before_ef
     assert!(observed.local.as_ref().unwrap().captured.is_some());
     assert_eq!(f.statements(), sql);
     assert!(
-        matches!(observer.call(Request::Unmount(layerfs_protocol::daemon::UnmountControl { token, discard: true })).unwrap(),Reply::Refused(value) if value.code==ControlCode::Busy)
+        matches!(observer.call(Request::ReleaseUnattached(token)).unwrap(), Reply::Refused(value) if value.code == ControlCode::Busy)
     );
     observing.join();
     send_release.send(()).unwrap();
@@ -268,7 +268,7 @@ fn another_control_channel_observes_running_commit_and_refuses_unmount_before_ef
     let completed = worker.join().unwrap();
     assert!(completed.outcome.is_ok());
     drop(completed);
-    println!("CONTROL_CONCURRENT status_while_constructing=true Store_SQL_for_status=0 unmount=Busy_before_effect later_commit=Committed");
+    println!("CONTROL_CONCURRENT status_while_constructing=true Store_SQL_for_status=0 release=Busy_before_effect later_commit=Committed");
     f.cleanup();
 }
 
@@ -327,7 +327,7 @@ fn an_original_local_unknown_blocks_another_commit_but_allows_unmount() {
 /// Finding #4: an unknown Store outcome during construction, before the
 /// Publish phase, cannot have published. The capture folds back, the reply
 /// is `Failed`, the Workspace stays `Idle`, the change is kept, and a later
-/// Commit and a normal unmount are admitted.
+/// Commit and release of the unattached binding are admitted.
 #[test]
 fn a_store_unknown_before_publication_folds_back_and_admits_a_commit() {
     let f = fixture::Fixture::new("control-unknown-folds");
@@ -385,7 +385,7 @@ fn a_store_unknown_before_publication_folds_back_and_admits_a_commit() {
         other => panic!("{:?}", other.as_ref().err()),
     };
     assert!(failed.locally_settled && !failed.uncertain());
-    println!("CONTROL_UNKNOWN_FOLDS producer_unknown_before_publish=Failed capture=folded_back later_commit=Committed normal_unmount=allowed");
+    println!("CONTROL_UNKNOWN_FOLDS producer_unknown_before_publish=Failed capture=folded_back later_commit=Committed release=allowed");
     drop(original);
     f.cleanup();
 }
@@ -582,25 +582,15 @@ fn product_control_commit_captures_the_frontier_releases_its_owners_and_is_then_
         other => panic!("{other:?}"),
     };
     f.service
-        .execute_control(&Request::Unmount(
-            layerfs_protocol::daemon::UnmountControl {
-                token: other,
-                discard: true,
-            },
-        ))
+        .execute_control(&Request::ReleaseUnattached(other))
         .unwrap();
     f.service
-        .execute_control(&Request::Unmount(
-            layerfs_protocol::daemon::UnmountControl {
-                token,
-                discard: true,
-            },
-        ))
+        .execute_control(&Request::ReleaseUnattached(token))
         .unwrap();
     f.cleanup();
 }
 #[test]
-fn forced_unmount_refuses_a_workspace_without_a_connection_before_any_effect() {
+fn revocation_checks_tokens_and_detach_reports_pending_cleanup() {
     use layerfs_daemon::workspace::Failure;
     let f = fixture::Fixture::new("control-force-unattached");
     let branch = f.host.project.branch.branch.id;
@@ -608,28 +598,23 @@ fn forced_unmount_refuses_a_workspace_without_a_connection_before_any_effect() {
     let (mut client, worker) = serve(
         f.service.clone(),
         Arc::new(AtomicU8::new(b'F')),
-        last,
+        identity(93),
         f.installed.opened.store.policy().construction(),
     );
     let (token, binding) = mount(&mut client, last, branch);
     let before = status(&mut client, token);
     // The token refusals come first and leave the binding alone: a stale
     // namespace, then an absent Workspace.
-    let force = |token| {
-        f.service.execute_control(&Request::ForceUnmount {
-            token,
-            relinquish_unknown: false,
-        })
-    };
+    let revoke = |token| f.service.execute_control(&Request::RevokeForUnmount(token));
     assert!(matches!(
-        force(WorkspaceToken {
+        revoke(WorkspaceToken {
             namespace: token.namespace + 1,
             ..token
         }),
         Err(Failure::Rejected(ControlCode::Invalid, _))
     ));
     assert!(matches!(
-        force(WorkspaceToken {
+        revoke(WorkspaceToken {
             workspace: identity(92),
             ..token
         }),
@@ -640,47 +625,30 @@ fn forced_unmount_refuses_a_workspace_without_a_connection_before_any_effect() {
     assert_eq!(after.activity, Activity::Idle);
     assert_eq!(after.epoch, before.epoch);
     assert_eq!(after.binding, binding);
-    // A binding with no kernel connection is closed logically: the daemon
-    // answers `Unmounted`, departs the entry, and the same token then reads
-    // `Missing`. The first success removes the binding, so the second flag
-    // needs a new one (mounting over a live incarnation is `Busy`).
-    for relinquish_unknown in [false, true] {
-        let held = match relinquish_unknown {
-            false => token,
-            true => mount(&mut client, last, branch).0,
-        };
-        match client
-            .call(Request::ForceUnmount {
-                token: held,
-                relinquish_unknown,
-            })
-            .unwrap()
-        {
-            Reply::Unmounted(answered) => assert_eq!(answered, held),
-            other => panic!("{other:?}"),
-        }
-        match client.call(Request::Status(held)).unwrap() {
+    let mut api = layerfs_sandbox::internal::workspace(&mut client);
+    let ticket = api.revoke_for_unmount(token).unwrap();
+    assert_eq!(
+        api.detach_revoked(token, ticket).unwrap(),
+        layerfs_sandbox::Unmounted::Pending(layerfs_protocol::daemon::CommitKnowledge::Absent)
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match client.call(Request::Status(token)).unwrap() {
+            Reply::Status(_) if std::time::Instant::now() < deadline => std::thread::yield_now(),
             Reply::Refused(value) => {
                 assert_eq!(value.code, ControlCode::Missing, "{value:?}");
                 assert_eq!(value.phase, "admission");
+                break;
             }
             other => panic!("{other:?}"),
         }
     }
-    // The SDK operation on a live binding carries the same logical success.
-    let (live, _binding) = mount(&mut client, last, branch);
-    assert_eq!(
-        layerfs_sandbox::internal::workspace(&mut client)
-            .unmount(live, true)
-            .unwrap(),
-        layerfs_sandbox::Unmounted::Closed
-    );
-    // A last live binding closes normally to end the worker loop.
-    let (final_token, _snapshot) = mount(&mut client, last, branch);
+    // A distinct final binding ends the worker loop.
+    let (final_token, _snapshot) = mount(&mut client, identity(93), branch);
     close(&mut client, final_token);
     let served = worker.join();
     println!(
-        "CONTROL_FORCE_UNATTACHED relinquish_unknown=both reply=Unmounted reused_status=Missing stale_namespace=Invalid absent=Missing refusals_unchanged={} activity={:?} served={served}",
+        "CONTROL_FORCE_UNATTACHED reply=UnmountPending reused_status=Missing stale_namespace=Invalid absent=Missing refusals_unchanged={} activity={:?} served={served}",
         after.epoch == before.epoch,
         after.activity
     );

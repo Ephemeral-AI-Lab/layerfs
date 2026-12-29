@@ -1,4 +1,4 @@
-//! Keep a receive loop alive across a real abort and both Join deadlines.
+//! Keep a receive loop alive across a real abort and the Join deadline.
 use nix::libc;
 use std::{
     fs,

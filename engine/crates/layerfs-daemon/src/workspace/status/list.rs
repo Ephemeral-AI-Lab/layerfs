@@ -60,7 +60,7 @@ impl Service {
                         Some((
                             value.workspace.clone(),
                             value.snapshot.clone(),
-                            value.activity,
+                            value.activity(),
                             value.kernel.block(),
                             value.broken(),
                         ))
