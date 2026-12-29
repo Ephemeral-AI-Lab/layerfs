@@ -1,7 +1,8 @@
 //! The SDK's public surface: the call table, one file per call under its
 //! family (`families/<family>/<call>.rs`: the call's entry and the function
-//! that runs it, one call of a control crate), each family's calls listed in
-//! its `mod.rs`, and the call machinery in `dispatch/` (argument checks,
+//! that runs it, one call of a control crate). Windows selects the smaller
+//! table under `families/windows/`. Each family's `mod.rs` lists its calls.
+//! The call machinery lives in `dispatch/` (argument checks,
 //! folder scope, the one dispatcher, and the forms of an answer and a
 //! refusal; layerfs-project#107, call surface 2.0). Only this crate speaks
 //! the SDK; the control crates' public paths the front ends use are
@@ -17,6 +18,7 @@
 #![deny(missing_docs)]
 
 pub mod dispatch;
+#[cfg_attr(windows, path = "families/windows/mod.rs")]
 mod families;
 #[cfg(unix)]
 pub mod worker;

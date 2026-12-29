@@ -622,13 +622,16 @@ fn an_explicit_home_must_be_absolute() {
     assert_eq!(refused.code, "InvalidInput");
 }
 
+#[path = "../support/windows_table.rs"]
+mod windows_table;
+
 #[test]
 fn the_source_is_one_file_per_call_under_its_family() {
     // src/ holds lib.rs, the call machinery (dispatch/, layerfs-project#107),
     // the host worker (worker/) and families/ (#828), which holds its mod.rs
-    // and one folder per family; a family folder holds one <call>.rs per
-    // call, in it or in purpose subfolders (#828), and a mod.rs in each
-    // folder, nothing else
+    // and one folder per family plus the separately checked Windows tree.
+    // Each family has one <call>.rs per call, here or in a purpose
+    // subfolder (#828), and a mod.rs in each folder, nothing else.
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let names = |dir: &std::path::Path| -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(dir)
@@ -642,8 +645,11 @@ fn the_source_is_one_file_per_call_under_its_family() {
     let src = root.join("families");
     let mut expected: Vec<String> = families().iter().map(|f| f.name.to_owned()).collect();
     expected.push("mod.rs".to_owned());
+    expected.push("windows".to_owned());
     expected.sort();
     assert_eq!(names(&src), expected);
+    #[cfg(unix)]
+    assert!(layerfs_api::find("workspace.rename").is_none());
     // the call files under `dir`, each folder holding its mod.rs
     fn call_files(dir: &std::path::Path, files: &mut Vec<String>) {
         let mut has_mod = false;
@@ -666,12 +672,6 @@ fn the_source_is_one_file_per_call_under_its_family() {
             .iter()
             .map(|c| format!("{}.rs", c.call))
             .collect();
-        #[cfg(unix)]
-        if family.name == "workspace" {
-            // This file belongs to the separately checked Windows table.
-            assert!(layerfs_api::find("workspace.rename").is_none());
-            expected.push("rename.rs".to_owned());
-        }
         expected.sort();
         let mut files = Vec::new();
         call_files(&src.join(family.name), &mut files);

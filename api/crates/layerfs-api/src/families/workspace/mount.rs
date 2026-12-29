@@ -1,22 +1,15 @@
 //! `workspace.mount`: mount a project's Branch in a Sandbox, or straight on
 //! this host (`--host`, H-2), records layout 4: the mount starts the
 //! project's Store daemon there when none runs.
-#[cfg(unix)]
 use crate::dispatch::guard::scope::Rule;
-#[cfg(unix)]
-use crate::dispatch::table::Kind::Text;
-use crate::dispatch::table::Kind::{Bool, Name, Project};
+use crate::dispatch::table::Kind::{Bool, Name, Project, Text};
 use crate::dispatch::table::{a, call, opt, Call};
 use crate::dispatch::{Context, Form, Policy};
 use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_protocol::sdk::SdkValue;
-#[cfg(unix)]
 use layerfs_workspace::answers::mounted;
-use layerfs_workspace::route::send::mount;
-#[cfg(unix)]
-use layerfs_workspace::route::send::MountRequest;
+use layerfs_workspace::route::send::{mount, MountRequest};
 
-#[cfg(unix)]
 const FORM: Form = Form::of(
     &["workspace", "path"],
     &[],
@@ -33,7 +26,6 @@ const FORM: Form = Form::of(
     ],
 );
 
-#[cfg(unix)]
 /// Its table entry.
 pub(crate) const CALL: Call = call(
     "workspace",
@@ -55,7 +47,6 @@ pub(crate) const CALL: Call = call(
 .scoped(Rule::WorkspaceMount)
 .policy(Policy::Mount("sandbox", "project"));
 
-#[cfg(unix)]
 /// Runs `workspace.mount`: the handle `<sandbox>:<name>` (`host:<name>`
 /// on this host), the name the Branch's own made valid when none is
 /// given; `writeback` mounts it with the kernel's writeback cache;
@@ -113,57 +104,4 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     };
     let (home, events) = context.parts();
     Ok(mounted(&mount(home, events, &request)?))
-}
-
-/// A private Windows offer. Only the long form carries its bearer path.
-#[cfg(windows)]
-const FORM: Form = Form::of(
-    &["workspace", "namespace", "mount", "outcome", "read_only"],
-    &[],
-    &[
-        "workspace",
-        "namespace",
-        "mount",
-        "outcome",
-        "read_only",
-        "branch",
-        "commit",
-        "base_layer",
-        "root",
-        "id",
-        "path",
-        "port",
-    ],
-);
-
-#[cfg(windows)]
-pub(crate) const CALL: Call = call(
-    "workspace",
-    "mount",
-    &[a("project", Project), a("branch", Name)],
-    &[
-        opt("host", Bool).required(),
-        opt("writable", Bool),
-        super::CONTROLLER,
-    ],
-    "offer a Windows UNC export (read only by default, private path in --detail)",
-    run,
-)
-.form(&FORM)
-.policy(Policy::Mount("sandbox", "project"));
-
-#[cfg(windows)]
-fn run(_: &mut Context<'_>, args: &SdkValue) -> Outcome {
-    if !args.get_bool("host") {
-        return Err(refused(
-            "InvalidInput",
-            "a native Windows export requires --host",
-        ));
-    }
-    mount(
-        args.get_text("controller").unwrap_or_default(),
-        args.get_text("project").unwrap_or_default(),
-        args.get_text("branch").unwrap_or_default(),
-        args.get_bool("writable"),
-    )
 }

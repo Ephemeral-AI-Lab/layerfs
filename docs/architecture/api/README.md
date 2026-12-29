@@ -37,7 +37,7 @@ The public surface: the `layerfs-api` call table with its one dispatcher, and th
 
 | Part | What it holds | Source |
 | --- | --- | --- |
-| `families()` | the ten families in help order: `home`, `project`, `branch`, `commit`, `file`, `sandbox`, `workspace`, `machine`, `store`, `backup` | [`families/mod.rs`](../../../api/crates/layerfs-api/src/families/mod.rs) |
+| `families()` | Unix lists ten families in help order, `home`, `project`, `branch`, `commit`, `file`, `sandbox`, `workspace`, `machine`, `store`, `backup`. The experimental Windows build selects [five families](sdk/windows-nfs.md) at compile time. | [Unix](../../../api/crates/layerfs-api/src/families/mod.rs), [Windows](../../../api/crates/layerfs-api/src/families/windows/mod.rs) |
 | `dispatch/` | the table types, argument checks, folder scope, dispatcher, argv rendering, key casing, the short and long answer forms, refusals, text form, platform policy and call context. The seven doctors share an [answer form](../../../api/crates/layerfs-api/src/dispatch/answer/doctor.rs) | [`dispatch/`](../../../api/crates/layerfs-api/src/dispatch), [Calls](calls/README.md) |
 | `families/<family>/` | Each call has one `<call>.rs` file in its family or a subfolder. The family's `mod.rs` lists the calls in help order. Each `run` builds a typed request for control | [`families/`](../../../api/crates/layerfs-api/src/families), [SDK](sdk/README.md) |
 | Entry points | `calls()`, `find` and `table_json` expose the table. Rust callers use `call`, `call_scoped`, `call_json` or their stop variants. The CLI uses `call_cli_with_stop` and Node uses `call_json_cancellable` | [`lib.rs`](../../../api/crates/layerfs-api/src/lib.rs), [`run/entry.rs`](../../../api/crates/layerfs-api/src/dispatch/run/entry.rs) |

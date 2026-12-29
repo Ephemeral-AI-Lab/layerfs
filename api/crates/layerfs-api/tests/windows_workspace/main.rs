@@ -16,6 +16,8 @@ mod live;
 mod local;
 #[path = "../../../../../control/crates/layerfs-sandbox/tests/support/windows_alias.rs"]
 mod windows_alias;
+#[path = "../support/windows_table.rs"]
+mod windows_table;
 
 fn directory() -> PathBuf {
     use std::sync::atomic::{AtomicU32, Ordering};

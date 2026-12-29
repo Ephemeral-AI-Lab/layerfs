@@ -7,7 +7,7 @@ use layerfs_workspace::route::send::rename;
 
 const FORM: Form = Form::of(&["outcome"], &[], &["outcome"]);
 
-pub(crate) const CALL: Call = call(
+pub(super) const CALL: Call = call(
     "workspace",
     "rename",
     &[

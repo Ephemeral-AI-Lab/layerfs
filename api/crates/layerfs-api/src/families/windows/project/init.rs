@@ -23,11 +23,7 @@ const FORM: Form = Form::of(
     ],
 );
 
-pub(crate) fn calls() -> crate::dispatch::Calls {
-    &[CALL]
-}
-
-const CALL: Call = call(
+pub(super) const CALL: Call = call(
     "project",
     "init",
     &[a("project", Project), a("folder", Text)],
@@ -37,6 +33,7 @@ const CALL: Call = call(
 )
 .policy(Policy::Project("project"))
 .form(&FORM);
+
 fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
     let project = ProjectRef::parse(args.get_text("project").unwrap_or_default())?;
     layerfs_store::backend::sqlite::init(

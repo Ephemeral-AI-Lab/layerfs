@@ -19,11 +19,7 @@ const FORM: Form = Form::of(
     ],
 );
 
-pub(crate) fn calls() -> crate::dispatch::Calls {
-    &[CALL]
-}
-
-const CALL: Call = call(
+pub(super) const CALL: Call = call(
     "store",
     "create",
     &[a("name", Name)],

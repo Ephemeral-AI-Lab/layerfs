@@ -4,9 +4,14 @@
 > This page describes the Windows Rust call table and its CLI. The controller
 > uses an existing Windows Client for NFS installation.
 
-The Windows build exposes `home.init`, `home.get`, `store.create`,
-`project.init`, `branch.fork` and five
-[Workspace calls](../../../../api/crates/layerfs-api/src/families/workspace).
+The CLI and Rust SDK select the same [Windows call table](../../../../api/crates/layerfs-api/src/families/windows/mod.rs)
+at compile time. The two [Home calls](../../../../api/crates/layerfs-api/src/families/windows/home/mod.rs)
+share their implementations with Unix. The table also exposes `project.init`,
+`branch.fork`, `store.create` and five
+[Workspace calls](../../../../api/crates/layerfs-api/src/families/windows/workspace).
+The [table tests](../../../../api/crates/layerfs-api/tests/support/windows_table.rs)
+check the Windows files on both platforms and the live call order on Windows.
+
 A trusted controller owns the daemon, its private control channel and client
 lifetimes. The CLI is one process per call. The Windows Client for NFS opens
 a letterless UNC share on the same host. It uses the existing

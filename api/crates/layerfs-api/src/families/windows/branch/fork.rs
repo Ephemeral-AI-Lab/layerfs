@@ -14,11 +14,7 @@ const FORM: Form = Form::of(
     &["commit", "outcome", "branch", "base", "root"],
 );
 
-pub(crate) fn calls() -> crate::dispatch::Calls {
-    &[CALL]
-}
-
-pub(crate) const CALL: Call = call(
+pub(super) const CALL: Call = call(
     "branch",
     "fork",
     &[
