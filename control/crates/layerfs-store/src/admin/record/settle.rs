@@ -3,7 +3,6 @@
 //! result. A worker close is checked under the Store lock, never replayed.
 use crate::admin::record::intent;
 use crate::admin::record::store::{self, StoreRecord};
-use crate::backup::jobs::restore_settle::Rebuild;
 use layerfs_home::disk;
 use layerfs_home::record::intent::Op;
 use layerfs_home::record::settle::{self as core, Decision, Reach};
@@ -91,16 +90,13 @@ impl Leftover {
 
 /// What a decision on a dead Store `op` writes besides `last_op`: the
 /// record (its `op` re-phased when the truth names a later phase), the
-/// leftovers the operation left, and any project records it completes.
+/// leftovers the operation left.
 #[doc(hidden)]
 pub struct Settled {
     /// Updated Store record to persist.
     pub record: StoreRecord,
     /// Leftover residue entries to record.
     pub left: Vec<Leftover>,
-    /// A restore's projects, whose entries the write reads and rebuilds
-    /// under the home lock alongside the Store record.
-    pub(crate) projects: Option<Rebuild>,
 }
 
 impl Settled {
@@ -109,7 +105,6 @@ impl Settled {
         Self {
             record: record.clone(),
             left: Vec::new(),
-            projects: None,
         }
     }
 }
@@ -183,8 +178,6 @@ fn decide(home: &Path, record: &StoreRecord, op: &Op, reach: Reach) -> Decided {
     match op.name() {
         name if intent::is_move(name) => crate::backend::sqlite::move_leftover::settle(record, op),
         intent::REMOVE => Ok(Decision::Before(removed(record, op))),
-        intent::BACKUP => crate::backup::jobs::ended::settle(record, op),
-        intent::RESTORE => crate::backup::jobs::restore_settle::settle(home, record, op),
         intent::COMPACT => crate::admin::maintenance::compact::settle(home, record, op, reach),
         intent::UPGRADE => crate::admin::maintenance::upgrade::settle(home, record, op, reach),
         intent::CREATE => Ok(Decision::Before(Settled::kept(record))),
@@ -224,17 +217,15 @@ fn recover(
         }
         return Ok(Some(read));
     }
+    if !close && matches!(op.name(), intent::BACKUP | intent::RESTORE) {
+        return crate::backup::jobs::restore_settle::recover(home, read, &op, reach, stop);
+    }
     let decision = decide(home, &read, &op, reach)?;
     let upgraded = op.name() == intent::UPGRADE && matches!(decision, Decision::After(_));
     let change = match decision {
         Decision::CannotTell(_) if reach == Reach::Records => return Ok(Some(read)),
         Decision::CannotTell(error) | Decision::Live(error) => return Err(error),
         Decision::Before(change) | Decision::After(change) => change,
-    };
-    let _home = if op.name() == intent::RESTORE {
-        Some(layerfs_home::lock::home::take_stoppable(home, stop)?)
-    } else {
-        None
     };
     let _store = store::lock_stoppable(home, name, stop)?;
     let Some(now) = StoreRecord::read(home, name)? else {
@@ -261,15 +252,6 @@ fn recover(
                 Reach::Calls => Err(error),
             };
         }
-    }
-    if let Some(projects) = change.projects {
-        if let Err(error) = projects.refuse_live(home, &op) {
-            if reach == Reach::Records && error.code == "Busy" {
-                return Ok(Some(now));
-            }
-            return Err(error);
-        }
-        projects.write(home)?;
     }
     let mut record = if upgraded {
         change.record.finish_op(op.name())
@@ -330,7 +312,6 @@ fn removed(record: &StoreRecord, op: &Op) -> Settled {
                 at,
             })
             .collect(),
-        projects: None,
     }
 }
 

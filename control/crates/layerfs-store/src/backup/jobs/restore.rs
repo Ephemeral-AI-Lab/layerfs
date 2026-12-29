@@ -350,7 +350,7 @@ fn run(
         ));
     }
     let pinned = Verified::new(download.metadata().map_err(failed)?)?;
-    let record = match (existing, &identity) {
+    let mut record = match (existing, &identity) {
         (Some(record), Some(identity)) => {
             if loaded.binding != identity.binding {
                 return Err(refused(
@@ -390,13 +390,17 @@ fn run(
         stage!("backup.restore", "AfterVerify", events.stopped());
         let args = install_args(bucket, file, pinned.identity, &loaded);
         let next = op.clone().with_args(args).at("install").as_uncertain();
-        intent::replace_stop(home, store, op.id(), Some(&next), Some(&stop_flag))
+        intent::replace_held(home, store, op, &next, Some(&stop_flag))
             .map_err(|r| stop_as(where_machine, op.phase(), false, r))?;
+        record = record.with("op", next.to_record().clone());
         *op = next;
     }
     shown.phase(events, "install");
     let _lock = layerfs_home::lock::home::take_stoppable(home, Some(&stop_flag))
         .map_err(|r| stop_as(where_machine, "install", false, r))?;
+    if existing.is_none() {
+        require_empty_index(home, store)?;
+    }
     let projects = records(home, store, &restored, &found)?;
     let link = StoreLink::new(
         file,
@@ -552,7 +556,8 @@ fn install_stoppable(
     };
     let now = StoreRecord::read(home, store)?;
     match (&existing, now) {
-        (None, None) if !destination.exists() => {
+        (None, None) if !remote::guard::exists(&destination).map_err(failed)? => {
+            require_empty_index(home, store)?;
             disk::private_dir(&paths::store_dir(home, store))?;
             // a link never replaces a Store that appeared meanwhile
             verify()?;
@@ -591,7 +596,7 @@ fn install_stoppable(
         (Some(admitted), Some(now)) => {
             if now.field("binding") != record.field("binding")
                 || now.link(bucket) != admitted.link(bucket)
-                || now.op().as_ref().map(Op::id) != admitted.op().as_ref().map(Op::id)
+                || now.field("op") != record.field("op")
             {
                 return Err(refused(
                     "Conflict",
@@ -599,11 +604,35 @@ fn install_stoppable(
                 ));
             }
             replaceable(home, store, bucket, &now, related)?;
+            // Two unrelated databases can have identical heads, including
+            // the empty catalog. Verify the local file's binding as well.
+            let binding = now
+                .binding()
+                .ok_or_else(|| refused("Conflict", "missing Store binding"))?;
+            if !layerfs_persistence::diagnostic::sqlite_copy_identity(&destination, binding)
+                .map_err(failed)?
+            {
+                return Err(refused("Conflict", "the destination Store was replaced"));
+            }
+            remote::guard::refuse_open(&destination).map_err(|why| refused("InUse", why))?;
             verify()?;
             std::fs::rename(staged, &destination).map_err(failed)?;
         }
     }
     drop(store_lock);
+    Ok(())
+}
+
+/// Staging swept proven orphan links before download. Any remaining
+/// project directory belongs to someone else, even without a Store file.
+fn require_empty_index(home: &Path, store: &str) -> Result<()> {
+    let path = paths::store_dir(home, store).join("project");
+    if remote::guard::exists(&path).map_err(failed)? {
+        return Err(refused(
+            "Exists",
+            format!("Store {store} already has a project directory"),
+        ));
+    }
     Ok(())
 }
 

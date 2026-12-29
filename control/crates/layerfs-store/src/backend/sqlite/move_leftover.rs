@@ -92,7 +92,6 @@ pub(crate) fn settle(record: &StoreRecord, op: &Op) -> Decided {
         return Ok(Decision::Before(Settled {
             record: cleared,
             left,
-            projects: None,
         }));
     }
     if machine == to {
@@ -101,7 +100,6 @@ pub(crate) fn settle(record: &StoreRecord, op: &Op) -> Decided {
         return Ok(Decision::After(Settled {
             record: cleared,
             left: Vec::new(),
-            projects: None,
         }));
     }
     Ok(Decision::CannotTell(settle::busy(

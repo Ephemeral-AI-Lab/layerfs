@@ -34,6 +34,19 @@ impl StoreLink {
         sha256: &[u8; 32],
         heads: Option<&[u8; 32]>,
     ) -> Self {
+        Self::transfer(file, op, Some(bytes), sha256, heads, Some(disk::now_ms()))
+    }
+
+    /// A lost reply can leave only the digest known. Never date a prior
+    /// upload from the time of its retry or infer missing logical bytes.
+    pub(crate) fn transfer(
+        file: &str,
+        op: &str,
+        bytes: Option<u64>,
+        sha256: &[u8; 32],
+        heads: Option<&[u8; 32]>,
+        at: Option<i64>,
+    ) -> Self {
         Self::from_record(SdkValue::map([
             ("file", SdkValue::text(file)),
             (
@@ -44,8 +57,11 @@ impl StoreLink {
                 "last",
                 SdkValue::map([
                     ("op", SdkValue::text(op)),
-                    ("at", SdkValue::Int(disk::now_ms())),
-                    ("bytes", SdkValue::Int(bytes as i64)),
+                    ("at", at.map(SdkValue::Int).unwrap_or_default()),
+                    (
+                        "bytes",
+                        bytes.map(|n| SdkValue::Int(n as i64)).unwrap_or_default(),
+                    ),
                     ("sha256", hex_text(sha256)),
                 ]),
             ),

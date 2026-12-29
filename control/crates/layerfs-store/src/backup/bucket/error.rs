@@ -17,7 +17,7 @@ pub enum RemoteError {
     Missing,
     /// The file is larger than this provider or layout allows.
     TooLarge { bytes: u64, max: u64 },
-    /// Downloaded bytes do not match their recorded size or sha256.
+    /// Transferred bytes do not match their recorded size or sha256.
     Integrity(String),
     /// A local file operation failed.
     Local(String),
