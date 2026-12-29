@@ -454,7 +454,7 @@ pub fn status_with(
         fields.push(("branch".to_owned(), SdkValue::opt_text(branch)));
         let drain = observed.drain.map(|refusal| refusal.message);
         fields.push(("drain".to_owned(), SdkValue::opt_text(drain)));
-        fields.extend(changes_of(&status, &changes));
+        fields.extend(changes_of(&status, changes));
     }
     Ok(value)
 }
@@ -464,16 +464,24 @@ pub fn status_with(
 /// only while the activity that read observed is the Status record's.
 fn changes_of(
     status: &layerfs_protocol::daemon::WorkspaceStatus,
-    found: &SdkValue,
+    mut found: SdkValue,
 ) -> Vec<(String, SdkValue)> {
-    let held = |name: &str| found.get(name).cloned().unwrap_or_default();
+    let same = found.get_text("activity") == Some(format!("{:?}", status.activity).as_str());
+    let mut held = |name: &str| match &mut found {
+        SdkValue::Map(items) => items
+            .iter_mut()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| std::mem::take(value))
+            .unwrap_or_default(),
+        _ => SdkValue::Null,
+    };
     let mut fields = vec![
         ("changes".to_owned(), held("entries")),
         ("partial".to_owned(), held("partial")),
         ("next".to_owned(), held("next")),
         ("pendingMerge".to_owned(), held("pendingMerge")),
     ];
-    if found.get_text("activity") == Some(format!("{:?}", status.activity).as_str()) {
+    if same {
         fields.push(("activityPhase".to_owned(), held("activityPhase")));
         fields.push(("activitySinceMs".to_owned(), held("activitySinceMs")));
     }

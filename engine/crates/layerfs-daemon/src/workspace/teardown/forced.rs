@@ -33,6 +33,7 @@ use nix::errno::Errno;
 use std::sync::Arc;
 
 const ADMISSION: &str = "force:admission";
+#[cfg(target_os = "linux")]
 const CAPABILITY: &str = "force:capability";
 
 fn refused(code: ControlCode, phase: &'static str, detail: &'static str) -> Failure {
@@ -43,67 +44,47 @@ fn refused(code: ControlCode, phase: &'static str, detail: &'static str) -> Fail
         evidence: None,
     }))
 }
-/// The whole before-effect decision, made under the registry lock and in this
-/// order. A refusal changes nothing. Admitted, it returns the Commit knowledge
-/// the receipt will carry: copied here, never settled by a later read.
-fn guard(value: &Binding, token: WorkspaceToken) -> Result<CommitKnowledge, Failure> {
-    if let Kernel::ExportKept(kept) = &value.kernel {
-        return Err(Failure::Retained(Box::new(kept.custody(token))));
-    }
-    #[cfg(target_os = "linux")]
-    if let Kernel::Retained(kept) = &value.kernel {
-        return Err(Failure::Retained(Box::new(kept.custody(token))));
-    }
-    if matches!(value.work, Work::Mount) {
-        return Err(refused(
+
+/// Decide fresh admission under the registry lock, before revocation.
+/// Retained custody takes precedence even over an active mount.
+fn fresh_commit(value: &Binding, token: WorkspaceToken) -> Result<CommitKnowledge, Failure> {
+    let leaving = || {
+        refused(
+            ControlCode::Busy,
+            ADMISSION,
+            "terminal unmount already admitted",
+        )
+    };
+    match &value.kernel {
+        Kernel::ExportKept(kept) => Err(Failure::Retained(Box::new(kept.custody(token)))),
+        #[cfg(target_os = "linux")]
+        Kernel::Retained(kept) => Err(Failure::Retained(Box::new(kept.custody(token)))),
+        _ if matches!(value.work, Work::Mount) => Err(refused(
             ControlCode::Busy,
             ADMISSION,
             "Workspace control operation active",
-        ));
-    }
-    let abort_bound = connection(&value.kernel)?;
-    if !abort_bound {
-        return Err(refused(
-            ControlCode::Failed,
-            CAPABILITY,
-            "no abort control is bound to this connection",
-        ));
-    }
-    Ok(value.closing_commit())
-}
-/// Only a serving connection can be forced; answers whether its abort control
-/// is bound. Outside Linux no entry ever owns a connection.
-fn connection(kernel: &Kernel) -> Result<bool, Failure> {
-    match kernel {
-        Kernel::Unattached => Err(refused(
-            ControlCode::Invalid,
-            ADMISSION,
-            "Workspace owns no kernel connection",
         )),
         Kernel::Attaching => Err(refused(
             ControlCode::Unknown,
             ADMISSION,
             "original Attach outcome retained",
         )),
-        // A terminal operation owns the connection; its activity or stored
-        // custody answered above.
         #[cfg(target_os = "linux")]
-        Kernel::Leaving(_) | Kernel::Retained(_) => Err(refused(
-            ControlCode::Busy,
-            ADMISSION,
-            "terminal unmount already admitted",
+        Kernel::Ready(attached) if !attached.session.abort_bound() => Err(refused(
+            ControlCode::Failed,
+            CAPABILITY,
+            "no abort control is bound to this connection",
         )),
         #[cfg(target_os = "linux")]
-        Kernel::Ready(attached) => Ok(attached.session.abort_bound()),
-        // The forced client unmount is the export's abort.
-        Kernel::Exported(_) => Ok(true),
-        Kernel::ExportLeaving(_) | Kernel::ExportKept(_) => Err(refused(
-            ControlCode::Busy,
-            ADMISSION,
-            "terminal unmount already admitted",
-        )),
+        Kernel::Ready(_) => Ok(value.closing_commit()),
+        // Logical release needs no abort. NFS aborts by forced client unmount.
+        Kernel::Unattached | Kernel::Exported(_) => Ok(value.closing_commit()),
+        #[cfg(target_os = "linux")]
+        Kernel::Leaving(_) => Err(leaving()),
+        Kernel::ExportLeaving(_) => Err(leaving()),
     }
 }
+
 impl Service {
     /// A refused Attach has no discovery record to own pending cleanup.
     /// Claim only an idle logical binding and wait for Close before replying.
@@ -200,17 +181,7 @@ impl Service {
                     ))
                 }
             },
-            None if matches!(value.kernel, Kernel::Unattached) => {
-                if matches!(value.work, Work::Mount) {
-                    return Err(refused(
-                        ControlCode::Busy,
-                        ADMISSION,
-                        "Workspace control operation active",
-                    ));
-                }
-                value.closing_commit()
-            }
-            None => guard(value, token)?,
+            None => fresh_commit(value, token)?,
         };
         let retired = value.revoke();
         retired.ticket = ticket;

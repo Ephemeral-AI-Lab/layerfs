@@ -141,20 +141,34 @@ pub fn unmount_fix(workspace: &str) -> String {
 /// `broken` flag: broken, `failed` and `local_failure` are `failed`;
 /// `uncertain` is `unresolved`; idle is ready, others busy or `unknown`.
 pub fn activity(activity: &str, broken: bool, workspace: &str) -> State {
-    let busy = |name: &str| State::Busy {
+    let broken = broken || activity == "failed";
+    workspace_state(activity, broken, Some(activity), None, workspace)
+}
+
+/// A Workspace's state from its daemon's `activity` and `broken` flag:
+/// broken is `failed` with unmount; idle is ready;
+/// busy activities stay busy, `uncertain` unresolved, `local_failure` failed.
+pub fn workspace_state(
+    activity: &str,
+    broken: bool,
+    phase: Option<&str>,
+    since_ms: Option<i64>,
+    ws: &str,
+) -> State {
+    let busy = |name: &str, first: &str| State::Busy {
         name: name.to_owned(),
-        phase: activity.to_owned(),
-        started_ms: None,
+        phase: phase.unwrap_or(first).to_owned(),
+        started_ms: since_ms,
     };
-    let fix = unmount_fix(workspace);
+    let fix = || unmount_fix(ws);
     match activity {
-        _ if broken => State::broken(Reason::Failed, Some(&fix)),
-        "uncertain" => State::broken(Reason::Unresolved, Some(&fix)),
-        "failed" | "local_failure" => State::broken(Reason::Failed, Some(&fix)),
+        _ if broken => State::broken(Reason::Failed, Some(&fix())),
+        "uncertain" => State::broken(Reason::Unresolved, Some(&fix())),
+        "local_failure" => State::broken(Reason::Failed, Some(&fix())),
+        "attaching" => busy("mount", "attach"),
+        "committing" => busy("commit", "publish"),
+        "closing" => busy("unmount", "close"),
         "idle" => State::Ready,
-        "attaching" => busy("mount"),
-        "committing" => busy("commit"),
-        "closing" => busy("unmount"),
         _ => State::Unknown { observed_ms: None },
     }
 }

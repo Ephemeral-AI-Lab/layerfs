@@ -60,15 +60,25 @@ pub enum Phase {
     InFlight { started: Instant, deadline: Instant },
 }
 
-/// One admission slot: free, or running one worker generation in a phase.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum SlotState {
-    Vacant,
-    Running {
-        generation: u64,
-        class: SlotClass,
-        phase: Phase,
-    },
+#[derive(Clone)]
+struct Running {
+    generation: u64,
+    class: SlotClass,
+    phase: Phase,
+}
+
+impl Running {
+    fn owns(&self, ticket: SlotTicket) -> bool {
+        self.generation == ticket.generation && self.class == ticket.class
+    }
+
+    fn ticket(&self, index: usize) -> SlotTicket {
+        SlotTicket {
+            index,
+            generation: self.generation,
+            class: self.class,
+        }
+    }
 }
 
 /// Proof that one admission owns a slot and generation. Every path ends in
@@ -105,13 +115,13 @@ pub struct SlotCounts {
 /// The fixed control-slot table; the bounded retained-failure store lives
 /// beside it in the startup lifecycle `State`.
 ///
-/// A retained failure never owns a slot: `finish` always leaves it `Vacant`
+/// A retained failure never owns a slot: `finish` always leaves it vacant
 /// and only describes the failure. Admission capacity therefore cannot leak
 /// (#540). The layout is `connections` `Pool` entries followed by
 /// [`RESERVED_SLOTS`] `Reserved` entries; a class only ever admits within its
 /// own range.
 pub struct Slots {
-    slots: Vec<SlotState>,
+    slots: Vec<Option<Running>>,
     pool: usize,
     next_generation: u64,
 }
@@ -119,88 +129,72 @@ pub struct Slots {
 impl Slots {
     pub fn new(count: usize) -> Self {
         let pool = count.saturating_sub(RESERVED_SLOTS);
-        let mut slots = Vec::with_capacity(pool + RESERVED_SLOTS);
-        slots.resize(pool, SlotState::Vacant);
-        slots.resize(pool + RESERVED_SLOTS, SlotState::Vacant);
         Self {
-            slots,
+            slots: vec![None; pool + RESERVED_SLOTS],
             pool,
             next_generation: 0,
-        }
-    }
-
-    fn class_of(&self, index: usize) -> SlotClass {
-        if index < self.pool {
-            SlotClass::Pool
-        } else {
-            SlotClass::Reserved
         }
     }
 
     /// Claims one vacant slot of `class`, or `None` when that class is full.
     /// A pool admission never takes a reserved slot and vice versa.
     pub fn admit(&mut self, class: AdmissionClass) -> Option<SlotTicket> {
-        let wanted = class.slot_class();
-        let index = self.slots.iter().enumerate().find_map(|(index, value)| {
-            (self.class_of(index) == wanted && matches!(value, SlotState::Vacant)).then_some(index)
-        })?;
-        self.generation_ticket(index, wanted)
-    }
-
-    fn generation_ticket(&mut self, index: usize, class: SlotClass) -> Option<SlotTicket> {
+        let class = class.slot_class();
+        let mut range = match class {
+            SlotClass::Pool => 0..self.pool,
+            SlotClass::Reserved => self.pool..self.slots.len(),
+        };
+        let index = range.find(|&i| self.slots[i].is_none())?;
         self.next_generation = self.next_generation.saturating_add(1);
-        let generation = self.next_generation;
-        *self.slots.get_mut(index)? = SlotState::Running {
-            generation,
+        let ticket = SlotTicket {
+            index,
+            generation: self.next_generation,
+            class,
+        };
+        self.slots[index] = Some(Running {
+            generation: ticket.generation,
             class,
             phase: Phase::Busy,
-        };
-        Some(SlotTicket {
-            index,
-            generation,
-            class,
-        })
+        });
+        Some(ticket)
     }
 
     /// Whether `ticket` still owns its slot and generation.
     pub fn holds(&self, ticket: SlotTicket) -> bool {
-        matches!(
-            self.slots.get(ticket.index),
-            Some(SlotState::Running { generation, class, .. })
-                if *generation == ticket.generation && *class == ticket.class
-        )
+        matches!(self.slots.get(ticket.index), Some(Some(owner)) if owner.owns(ticket))
+    }
+
+    fn transition(&mut self, ticket: SlotTicket, phase: Phase) -> bool {
+        let Some(Some(owner)) = self.slots.get_mut(ticket.index) else {
+            return false;
+        };
+        if !owner.owns(ticket) {
+            return false;
+        }
+        owner.phase = phase;
+        true
     }
 
     /// Marks one running slot as blocked in `receive()`; a stale ticket
     /// changes nothing.
     pub fn idle(&mut self, ticket: SlotTicket, since: Instant) -> bool {
-        let running = self.holds(ticket);
-        if running {
-            self.slots[ticket.index] = SlotState::Running {
-                generation: ticket.generation,
-                class: ticket.class,
-                phase: Phase::Idle { since },
-            };
-        }
-        running
+        self.transition(ticket, Phase::Idle { since })
     }
 
     /// Marks one running slot as executing one decoded request with its
     /// expiry deadline (#547 slice 5); a stale ticket changes nothing.
     pub fn inflight(&mut self, ticket: SlotTicket, started: Instant, deadline: Instant) -> bool {
-        let running = matches!(
-            self.slots.get(ticket.index),
-            Some(SlotState::Running { generation, class, .. })
-                if *generation == ticket.generation && *class == ticket.class
-        );
-        if running {
-            self.slots[ticket.index] = SlotState::Running {
-                generation: ticket.generation,
-                class: ticket.class,
-                phase: Phase::InFlight { started, deadline },
-            };
+        self.transition(ticket, Phase::InFlight { started, deadline })
+    }
+
+    fn reap_pool(&mut self, due: impl Fn(Phase) -> bool) -> Vec<SlotTicket> {
+        let mut tickets = Vec::new();
+        for (index, slot) in self.slots[..self.pool].iter_mut().enumerate() {
+            if let Some(owner) = slot.take_if(|owner| due(owner.phase)) {
+                tickets.push(owner.ticket(index));
+            }
         }
-        running
+        tickets
     }
 
     /// Frees every pool slot whose worker has been parked in `receive()` for
@@ -209,29 +203,9 @@ impl Slots {
     /// ticket and change nothing (invariant 1). Reserved slots are never
     /// reaped: recovery is closed after one request and install is one-time.
     pub fn reap_idle(&mut self, now: Instant, idle_ttl: Duration) -> Vec<SlotTicket> {
-        let pool = self.pool;
-        let mut reaped = Vec::new();
-        for (index, slot) in self.slots.iter_mut().enumerate() {
-            if index >= pool {
-                break;
-            }
-            if let SlotState::Running {
-                generation,
-                class,
-                phase: Phase::Idle { since },
-            } = slot
-            {
-                if now.saturating_duration_since(*since) >= idle_ttl {
-                    reaped.push(SlotTicket {
-                        index,
-                        generation: *generation,
-                        class: *class,
-                    });
-                    *slot = SlotState::Vacant;
-                }
-            }
-        }
-        reaped
+        self.reap_pool(|phase| {
+            matches!(phase, Phase::Idle { since } if now.saturating_duration_since(since) >= idle_ttl)
+        })
     }
 
     /// Frees every pool slot whose in-flight request passed its `deadline`,
@@ -241,29 +215,7 @@ impl Slots {
     /// reserved slot is never expired automatically: install is one-time and
     /// recovery is closed after one request.
     pub fn reap_expired(&mut self, now: Instant) -> Vec<SlotTicket> {
-        let pool = self.pool;
-        let mut expired = Vec::new();
-        for (index, slot) in self.slots.iter_mut().enumerate() {
-            if index >= pool {
-                break;
-            }
-            if let SlotState::Running {
-                generation,
-                class,
-                phase: Phase::InFlight { deadline, .. },
-            } = slot
-            {
-                if now >= *deadline {
-                    expired.push(SlotTicket {
-                        index,
-                        generation: *generation,
-                        class: *class,
-                    });
-                    *slot = SlotState::Vacant;
-                }
-            }
-        }
-        expired
+        self.reap_pool(|phase| matches!(phase, Phase::InFlight { deadline, .. } if now >= deadline))
     }
 
     /// Frees one running slot whose generation matches, returning its ticket;
@@ -271,37 +223,20 @@ impl Slots {
     /// 5). Unlike `finish`, this is operator-initiated: the caller closes the
     /// socket and records `Reclaimed`. Any class may be reclaimed.
     pub fn reclaim(&mut self, slot: usize, generation: u64) -> Option<SlotTicket> {
-        match self.slots.get(slot) {
-            Some(SlotState::Running {
-                generation: owned,
-                class,
-                ..
-            }) if *owned == generation => {
-                let ticket = SlotTicket {
-                    index: slot,
-                    generation: *owned,
-                    class: *class,
-                };
-                self.slots[slot] = SlotState::Vacant;
-                Some(ticket)
-            }
-            _ => None,
-        }
+        self.slots
+            .get_mut(slot)?
+            .take_if(|owner| owner.generation == generation)
+            .map(|owner| owner.ticket(slot))
     }
 
     /// Ends one worker: releases its slot and, for a failed one, hands back
     /// its already-classified failure for the caller to log or store. A ticket
     /// whose generation or class no longer matches changes nothing.
     pub fn finish(&mut self, ticket: SlotTicket, outcome: Result<(), Failed>) -> Finished {
-        let running = matches!(
-            self.slots.get(ticket.index),
-            Some(SlotState::Running { generation, class, .. })
-                if *generation == ticket.generation && *class == ticket.class
-        );
-        if !running {
+        if !self.holds(ticket) {
             return Finished::Stale;
         }
-        self.slots[ticket.index] = SlotState::Vacant;
+        self.slots[ticket.index] = None;
         match outcome {
             Ok(()) => Finished::Clean,
             Err(Failed {
@@ -316,21 +251,15 @@ impl Slots {
 
     /// Admission counts for each class.
     pub fn counts(&self) -> SlotCounts {
-        let mut counts = SlotCounts {
-            pool_vacant: 0,
-            pool_running: 0,
-            reserved_vacant: 0,
-            reserved_running: 0,
-        };
-        for (index, value) in self.slots.iter().enumerate() {
-            match (self.class_of(index), value) {
-                (SlotClass::Pool, SlotState::Vacant) => counts.pool_vacant += 1,
-                (SlotClass::Pool, SlotState::Running { .. }) => counts.pool_running += 1,
-                (SlotClass::Reserved, SlotState::Vacant) => counts.reserved_vacant += 1,
-                (SlotClass::Reserved, SlotState::Running { .. }) => counts.reserved_running += 1,
-            }
+        let (pool, reserved) = self.slots.split_at(self.pool);
+        let pool_running = pool.iter().flatten().count();
+        let reserved_running = reserved.iter().flatten().count();
+        SlotCounts {
+            pool_vacant: pool.len() - pool_running,
+            pool_running,
+            reserved_vacant: reserved.len() - reserved_running,
+            reserved_running,
         }
-        counts
     }
 }
 

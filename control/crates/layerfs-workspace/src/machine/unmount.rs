@@ -45,7 +45,7 @@ fn unmount_inner(
         deadline
             .checked_duration_since(std::time::Instant::now())
             .filter(|left| !left.is_zero())
-            .ok_or_else(|| refused("Capacity", "force wait expired"))
+            .ok_or_else(|| refused("Capacity", "unmount wait expired"))
     };
     let take_turn = |dir: &std::path::Path| {
         if held.is_some() {
@@ -94,13 +94,13 @@ fn unmount_inner(
                     return departed(&directory, id);
                 }
             }
-            return discovery::forget_orphan_held(host, path, true, &directory, turn)?
+            return discovery::forget_orphan_held(host, path, &directory, turn)?
                 .then(|| values::unmounted(&Unmounted::Closed))
                 .ok_or(refusal);
         }
         Err(refusal) => return Err(refusal),
     };
-    // A fresh force needs no owner observation or pooled call. Only a
+    // A fresh unmount needs no owner observation or pooled call. Only a
     // prior attempt needs a probe to reconcile a crash (#538).
     let target = discovery::workspace_token(&state, path)?;
     if let Some(id) = expected {
@@ -269,7 +269,7 @@ fn unmount_inner(
                 if !matches!(gone, Ok(true)) {
                     return outcome;
                 }
-                unmount_guard::finish(&attempt, path, &outcome, true, true)
+                unmount_guard::finish(&attempt, path, &outcome, true)
             };
             (outcome, saved)
         }
@@ -284,7 +284,7 @@ fn unmount_inner(
                 }
                 Err(error) => Err(error),
             };
-            let saved = unmount_guard::finish(&attempt, path, &outcome, false, false);
+            let saved = unmount_guard::finish(&attempt, path, &outcome, false);
             (outcome, saved)
         }
     };

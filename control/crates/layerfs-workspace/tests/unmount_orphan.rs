@@ -166,7 +166,7 @@ fn an_unmount_never_forgets_another_store_s_workspace() {
     for named in [peer.to_str().unwrap(), "peer"] {
         let refused = serve::unmount(&shop, Some(named), None).unwrap_err();
         assert_eq!(refused.code, "NotMounted", "{refused:?}");
-        assert!(!discovery::forget_orphan(&shop, named, true).unwrap());
+        assert!(!discovery::forget_orphan(&shop, named).unwrap());
     }
     assert_eq!(left(&home), ["agent", "peer"]);
     assert!(folder_of(&home, 2).is_dir());

@@ -84,9 +84,13 @@ fn home(tag: &str) -> std::path::PathBuf {
     .unwrap();
     let (daemon, _) = layerfs_machine::host_daemon_place().unwrap();
     std::fs::create_dir_all(daemon.parent().unwrap()).unwrap();
-    if !daemon.exists() {
-        std::os::unix::fs::symlink("/bin/sh", daemon).unwrap();
-    }
+    // Both tests share the daemon path even though their homes differ.
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        if !daemon.exists() {
+            std::os::unix::fs::symlink("/bin/sh", daemon).unwrap();
+        }
+    });
     home
 }
 

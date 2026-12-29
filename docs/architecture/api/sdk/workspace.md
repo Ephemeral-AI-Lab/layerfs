@@ -637,7 +637,7 @@ $ layerfs workspace commit tests:agent -m 'test output'
 ### workspace.unmount
 
 Permanently destroy this Workspace. Commit first to preserve changes.
-Unmount stops its commands and can lose all unpublished work, including
+Unmount stops its commands and can lose all uncommitted work, including
 writes still in the kernel cache. It does not publish or repair a Commit.
 
 ```text
@@ -666,7 +666,7 @@ and `commit` describe separate facts. Detached means the mount has gone.
 Cleanup may still hold resources while a worker exits. A failed or unknown
 detach is not success. Check the mount identity before retrying. Never
 reissue a request by name against a replacement. Mounting that name again
-creates a new Workspace and cannot recover unpublished edits.
+creates a new Workspace and cannot recover uncommitted edits.
 
 ### workspace.status
 

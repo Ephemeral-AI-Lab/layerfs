@@ -212,7 +212,7 @@ const CLOSES: [(&str, Close); 2] = [
         reclaim_daemon(host, &host.store).unwrap();
     }),
     ("unmount", |host, name| {
-        assert!(discovery::forget_orphan(host, name, true).unwrap());
+        assert!(discovery::forget_orphan(host, name).unwrap());
     }),
 ];
 

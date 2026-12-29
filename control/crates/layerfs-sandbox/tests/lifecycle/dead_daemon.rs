@@ -547,6 +547,19 @@ fn an_unmount_never_reads_or_sends_postgresql_url_and_ends_handed_reclaimed_inte
             ),
         ]),
     );
+    // Only a named binding can be reclaimed, even for a known Store and valid ids.
+    let id_only = SdkValue::map([
+        ("store", t("shop")),
+        ("workspace", t(&hex(&[7; 32]))),
+        ("branch", t(&hex(&B1))),
+    ]);
+    let ignored = end_reclaimed_handed(
+        &f.home,
+        &sandbox,
+        SdkValue::map([(HANDED, SdkValue::List(vec![id_only]))]),
+    );
+    assert!(ignored.get(HANDED).is_none());
+    assert_eq!(intents(&f, 0).len(), 1);
     let build = f.home.join("build");
     std::fs::create_dir_all(build.join("bin")).unwrap();
     std::os::unix::fs::symlink("/bin/sh", build.join("bin").join("layerfs-daemon")).unwrap();

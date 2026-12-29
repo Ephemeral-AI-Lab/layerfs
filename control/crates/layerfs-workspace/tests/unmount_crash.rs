@@ -1056,7 +1056,7 @@ fn concurrent_unmount_joins_the_exact_owner_without_dispatch() {
             ("commit", SdkValue::text("unknown")),
             ("cleanup", SdkValue::text("Held")),
         ]);
-        unmount_guard::finish(&owner, MOUNT, &Ok(answer), false, false).unwrap();
+        unmount_guard::finish(&owner, MOUNT, &Ok(answer), false).unwrap();
     });
     let response = unmount(&home).unwrap();
     worker.join().unwrap();
@@ -1142,7 +1142,7 @@ fn crash_after_receipt_before_unlink_can_resume_a_refused_release() {
         ("commit", SdkValue::text("unknown")),
         ("cleanup", SdkValue::text("Held")),
     ]);
-    unmount_guard::finish(&owner, MOUNT, &Ok(answer.clone()), false, false).unwrap();
+    unmount_guard::finish(&owner, MOUNT, &Ok(answer.clone()), false).unwrap();
     drop(owner);
     assert!(json_path(&home).exists());
     mode.lock().unwrap().pending_release = true;
@@ -1166,7 +1166,7 @@ fn crash_after_json_unlink_leaves_a_reclaimable_receipt() {
         ("kind", SdkValue::text("Unmounted")),
         ("commit", SdkValue::text("unknown")),
     ]);
-    unmount_guard::finish(&owner, MOUNT, &Ok(answer.clone()), false, false).unwrap();
+    unmount_guard::finish(&owner, MOUNT, &Ok(answer.clone()), false).unwrap();
     unmount_guard::cleanup(
         &state,
         token(),
@@ -1241,7 +1241,7 @@ fn stale_probe(label: &str, pending_release: bool, completed: bool, change: Chan
             ("kind", SdkValue::text("Unmounted")),
             ("cleanup", SdkValue::text("Held")),
         ]);
-        unmount_guard::finish(&owner, MOUNT, &Ok(answer), false, false).unwrap();
+        unmount_guard::finish(&owner, MOUNT, &Ok(answer), false).unwrap();
     }
     drop(owner);
     let cmd = command(&home);
