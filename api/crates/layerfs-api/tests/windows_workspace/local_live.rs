@@ -38,7 +38,17 @@ fn public_store_restart() {
     }
     reject(&root, &root.join("home").join("bad"));
     assert!(!root.join("home").join("bad").exists());
+    let home = layerfs_home::disk::root::home(Some(&root)).unwrap();
+    let records = [
+        layerfs_home::disk::paths::store_record(&home, "store"),
+        layerfs_home::disk::paths::project_record(&home, "store", "windows"),
+    ];
+    let bytes_before = records.each_ref().map(|path| std::fs::read(path).unwrap());
+    let writable = |path: &Path| std::fs::OpenOptions::new().write(true).open(path);
     let mut first = Daemon::local(&root, runtime.join("first"), 188);
+    for record in &records {
+        assert_eq!(writable(record).unwrap_err().raw_os_error(), Some(32));
+    }
     for bad in [
         Ipv4Addr::LOCALHOST,
         Ipv4Addr::new(192, 0, 2, 1),
@@ -68,6 +78,13 @@ fn public_store_restart() {
     writer.end(&first);
     first.process.finish().unwrap();
     assert_eq!(first.process.finish().unwrap_err().code, "InvalidInput");
+    for (record, before) in records.iter().zip(&bytes_before) {
+        drop(writable(record).unwrap());
+        assert!(&std::fs::read(record).unwrap() == before);
+    }
+    println!(
+        "CHECK SDK held both NTFS records until confirmed idle close and released them unchanged"
+    );
     assert!(first.process.controller(super::address(188)).is_err());
     assert!(writer.backing(&first).is_file());
     reject(&root, &first.state);
@@ -307,7 +324,17 @@ fn public_service_loss() {
     );
     let (root, initial) = provision(&new_root());
     let runtime = directory();
-    let (service, driver) = Daemon::local(&root, runtime.join("first"), 192).separate();
+    use layerfs_home::{disk, names::ProjectRef};
+    use layerfs_protocol::sdk::unhex;
+    let (mut service, driver) = Daemon::local(&root, runtime.join("first"), 192).separate();
+    let home = disk::root::home(Some(&root)).unwrap();
+    let project = ProjectRef::parse("store/windows").unwrap();
+    let (_, pins) =
+        layerfs_store::backend::sqlite::installed_with_custody(&home, &project).unwrap();
+    let identity: [u8; 32] = unhex(driver.config.get_text("instance").unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
     let mut live = Offered::with_controller(&driver, 192, true, driver.config.clone());
     assert_eq!(live.head, initial);
     let registration = mounts(&root, &[&live]);
@@ -317,6 +344,14 @@ fn public_service_loss() {
     live.write("private.bin", b"lost");
     live.check("private.bin", Some(b"lost"));
 
+    assert_eq!(
+        service
+            .release_lost_mount("work", &live.ws)
+            .unwrap_err()
+            .code,
+        "Busy"
+    );
+    assert_eq!(mounts(&root, &[&live]), registration);
     let owner = service.process_id();
     let mut failed = super::fixture::Process(service.into_service_process());
     assert_eq!(failed.0.id(), owner);
@@ -349,6 +384,40 @@ fn public_service_loss() {
     read.check("receipt.txt", Some(b"published"));
     read.check("private.bin", None);
     assert_eq!(mounts(&root, &[&live, &read])[0], registration[0]);
+    let both = mounts(&root, &[&live, &read]);
+    let mut foreign = identity;
+    foreign[1] ^= 1;
+    for handle in [
+        live.ws.strip_prefix("host:").unwrap().to_owned(),
+        live.ws.replacen("host:", "other:", 1),
+    ] {
+        assert_eq!(
+            pins.release_after_exit(&mut failed.0, &identity, "work", &handle)
+                .unwrap_err()
+                .code,
+            "InvalidInput"
+        );
+        assert_eq!(mounts(&root, &[&live, &read]), both);
+    }
+    for (instance, ws) in [(&foreign, &live.ws), (&identity, &read.ws)] {
+        assert_eq!(
+            pins.release_after_exit(&mut failed.0, instance, "work", ws)
+                .unwrap_err()
+                .code,
+            "Unresolved"
+        );
+        assert_eq!(mounts(&root, &[&live, &read]), both);
+    }
+    assert_eq!(
+        fresh
+            .process
+            .release_lost_mount("work", &live.ws)
+            .unwrap_err()
+            .code,
+        "Busy"
+    );
+    read.status(&fresh);
+    println!("CHECK SDK refused foreign service identity and other live registration");
     println!("CHECK SDK new service saw only committed bytes before old drain");
     read.drain(&fresh, "receipt.txt");
     lost.wait().unwrap();
@@ -364,4 +433,17 @@ fn public_service_loss() {
     assert!(fs::read(&path).unwrap() == original);
     assert_eq!(mounts(&root, &[&live]), registration);
     println!("CHECK SDK new registration released, lost registration and overlay preserved");
+    assert_eq!(
+        fresh
+            .process
+            .release_lost_mount("work", &live.ws)
+            .unwrap_err()
+            .code,
+        "InvalidInput"
+    );
+    pins.release_after_exit(&mut failed.0, &identity, "work", &live.ws)
+        .unwrap();
+    assert!(mounts(&root, &[]).is_empty());
+    assert!(fs::read(&path).unwrap() == original);
+    println!("CHECK SDK original abnormal child settled only its own registration without deleting files");
 }

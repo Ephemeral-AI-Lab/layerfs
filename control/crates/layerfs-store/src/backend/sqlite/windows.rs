@@ -6,7 +6,10 @@ mod branch;
 #[path = "windows_project.rs"]
 mod project;
 pub use branch::fork;
-pub use project::{init, installed};
+#[path = "windows_loss.rs"]
+mod loss;
+pub use loss::MountCustody;
+pub use project::{init, installed, installed_with_custody};
 
 use crate::admin::record::store::{StoreKind, StoreRecord, PROFILE};
 use layerfs_history::HistoryCatalogConfig;

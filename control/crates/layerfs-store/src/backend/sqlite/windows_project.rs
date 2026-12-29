@@ -56,8 +56,11 @@ fn bytes<'a>(v: &'a SdkValue, key: &str) -> Result<&'a [u8]> {
 
 impl Ready {
     fn load(home: &Path, project: &ProjectRef, local: &Local) -> Result<Self> {
+        Self::load_pinned(home, project, local).map(|(ready, _)| ready)
+    }
+    fn load_pinned(home: &Path, project: &ProjectRef, local: &Local) -> Result<(Self, Record)> {
         let path = paths::project_record(home, project.store.as_str(), project.project.as_str());
-        let _pin = Record::pin(&path).map_err(private)?;
+        let pin = Record::pin(&path).map_err(private)?;
         let record = disk::read_record(&path)?.ok_or_else(invalid)?;
         if record.get_int("v") != Some(disk::RECORD_VERSION)
             || record.get_text("store") != Some(project.store.as_str())
@@ -110,12 +113,15 @@ impl Ready {
         {
             return Err(invalid());
         }
-        Ok(Self {
-            manifest,
-            layer,
-            folder: record.get_text("folder").ok_or_else(invalid)?.to_owned(),
-            created: record.get_int("created").ok_or_else(invalid)?,
-        })
+        Ok((
+            Self {
+                manifest,
+                layer,
+                folder: record.get_text("folder").ok_or_else(invalid)?.to_owned(),
+                created: record.get_int("created").ok_or_else(invalid)?,
+            },
+            pin,
+        ))
     }
 
     fn record(&self, project: &ProjectRef) -> Result<SdkValue> {
@@ -161,12 +167,29 @@ impl Ready {
 /// Resolve a private existing project to a daemon setup. The result
 /// contains catalog authority and must never be logged or put on argv.
 pub fn installed(home: &Path, project: &ProjectRef) -> Result<DaemonStore> {
+    installed_with_custody(home, project).map(|(store, _)| store)
+}
+
+/// Keep the Store and its private records pinned for this session.
+pub fn installed_with_custody(
+    home: &Path,
+    project: &ProjectRef,
+) -> Result<(DaemonStore, super::MountCustody)> {
     let local = Local::open(home, &project.store)?;
-    let ready = Ready::load(home, project, &local)?;
-    Ok(DaemonStore::Sqlite {
-        locator: ready.manifest.locator.clone(),
-        install: Some(ready.manifest),
-    })
+    let (ready, pin) = Ready::load_pinned(home, project, &local)?;
+    let custody = super::MountCustody {
+        local,
+        project: project.project.as_str().to_owned(),
+        stack: ready.manifest.stack,
+        _record: pin,
+    };
+    Ok((
+        DaemonStore::Sqlite {
+            locator: ready.manifest.locator.clone(),
+            install: Some(ready.manifest),
+        },
+        custody,
+    ))
 }
 
 pub(super) fn verify(home: &Path, project: &ProjectRef, local: &Local) -> Result<()> {

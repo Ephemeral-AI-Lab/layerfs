@@ -47,6 +47,12 @@ reference checks. It creates no overlay. No worker, implicit migration,
 new persistence profile or platform registration is involved. See the
 [Windows commands](../../api/sdk/windows-nfs.md#prepare-a-new-local-store).
 
+The foreground launcher pins both private records and the NTFS Store
+file through its session. On abnormal exit [mount custody](../../../../control/crates/layerfs-store/src/backend/sqlite/windows_loss.rs)
+checks the original child, authenticated instance, Store binding, project
+stack, named Branch and Workspace before asking the [SQLite lane](../../engine/store/sqlite.md#lost-windows-mount-registrations)
+to settle the one matching registration. It leaves all files in place.
+
 ## Picture
 
 ```text

@@ -365,6 +365,13 @@ intervening Bind prevents exit. Only a successful idle close emits
 `LAYERFS_DAEMON_IDLE_EXIT` on stderr and exits zero. Closing the owner
 handle never requests a Commit, discard, forced unmount or file deletion.
 
+Before accepting clients, a Windows foreground service with an installed
+SQLite Store binds its fresh Hello instance to that Store handle once.
+[Mount admission](../../../../engine/crates/layerfs-store-service/src/workspace/bind/run.rs)
+records the instance in each mount's owner token. Neither a replacement
+service nor a normal idle exit settles an old registration. See the
+[explicit loss procedure](../store/sqlite.md#lost-windows-mount-registrations).
+
 Supply a new empty folder on local NTFS with access restricted to the
 launcher account and SYSTEM. The setup names `template.sqlite` in it and
 a separate unused mount home. The caller owns those ACL and disk checks.

@@ -156,6 +156,36 @@ fn sweep_row(row: &Record, postgres: bool) -> HistoryResult<SweepRow> {
     })
 }
 
+#[cfg(windows)]
+impl crate::SqliteHandles {
+    /// Release one local unplaced mount after the controller has proved
+    /// loss. The reader supplies the exact operation and owner. Keep the
+    /// existing SQLite conditional release, including its uncertainty,
+    /// raw evidence and retained-row checks. No shared Store uses this.
+    pub fn release_lost_windows_mount(&self, intent: GcIntent) -> HistoryResult<bool> {
+        if intent.kind != GcIntentKind::Mount
+            || intent.scope_kind != layerfs_history::GcScopeKind::Branch
+            || intent.uncertain
+            || intent.workspace.is_none()
+            || intent.owner_runtime.is_none()
+            || intent.owner_boot.is_none()
+            || intent.phase.is_some()
+            || intent.sandbox.is_some()
+            || intent.machine.is_some()
+            || intent.machine_incarnation.is_some()
+            || intent.sandbox_generation.is_some()
+        {
+            return Ok(false);
+        }
+        let row = SweepRow {
+            intent,
+            evidence: None,
+            updated_ms: None,
+        };
+        apply_candidate(&self.history, &row).map(|count| count == 1)
+    }
+}
+
 /// Applies the tuple-conditioned delete for one judged row.
 ///
 /// The tuple is `(op_id, owner_runtime, owner_boot, evidence)` on SQLite and

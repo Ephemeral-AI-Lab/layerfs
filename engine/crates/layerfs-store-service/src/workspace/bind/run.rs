@@ -212,6 +212,17 @@ impl Store {
                 &place,
                 authority,
             );
+            #[cfg(windows)]
+            let intent = {
+                let mut row = intent;
+                if let Some(instance) = self.windows_instance.get() {
+                    row.owner_runtime = Some(crate::history::gc_admission::windows_mount_owner(
+                        std::process::id(),
+                        instance,
+                    ));
+                }
+                row
+            };
             // The bound node's markers come with the registration where the
             // provider reads them after the intent committed (PostgreSQL,
             // #768 step B); otherwise they are read after it, below.

@@ -183,6 +183,7 @@ fn hex16(bytes: &[u8]) -> String {
 
 /// This process's PID-namespace inode, when the platform names one. A pid is
 /// only meaningful inside the namespace that wrote it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn pid_namespace() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
@@ -236,6 +237,13 @@ pub fn owner_tokens(suffix: &str) -> (String, String) {
     {
         (format!("pid:{pid}"), format!("boot:unknown:{suffix}"))
     }
+}
+
+/// Owner of a native NTFS mount. Keep the random Hello instance separate
+/// from a Unix process start time. Automatic owner probes cannot adopt it.
+#[cfg(windows)]
+pub fn windows_mount_owner(pid: u32, instance: &[u8; 32]) -> String {
+    format!("pid:{pid}@windows-nfs:{}", hex16(instance))
 }
 
 /// The owner tokens of one operation identity, unique within its scope.

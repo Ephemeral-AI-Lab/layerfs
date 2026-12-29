@@ -203,6 +203,15 @@ impl Application {
                 ReservationBlocks::default(),
             ) {
                 Ok(mut opened) => {
+                    #[cfg(windows)]
+                    if matches!(&setup.store, layerfs_protocol::DaemonStore::Sqlite { .. }) {
+                        if let Err(cause) = opened.store.set_windows_instance(instance) {
+                            return Err(ApplicationError::AfterOverlay {
+                                owner: Box::new(owner),
+                                cause: Box::new(ApplicationError::Io(cause)),
+                            });
+                        }
+                    }
                     // #768: the daemon mounts, so the statements of its
                     // mounts and Commits are prepared now.
                     if let Err(cause) = opened.prepare_mounts() {

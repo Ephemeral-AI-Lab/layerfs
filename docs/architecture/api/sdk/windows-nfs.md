@@ -106,7 +106,9 @@ be absent. Use an ordinary absolute drive path with backslash separators.
 3. Keep the owner alive. After verified client drains and terminal closes
    for **all** Workspaces, call `session.finish()` once. This releases
    the guard and waits up to six seconds for that child to exit, then up to
-   one second for its idle marker. A missing confirmation is unresolved.
+   one second for its idle marker. Confirmation releases the private
+   Store, record and runtime pins even while the closed session object
+   remains alive. A missing confirmation is unresolved.
    Dropping the owner never requests unmount or discard. Retain runtime
    files, including the empty guard, on all outcomes. Use fresh names,
    authority and discovery addresses for a restart.
@@ -271,12 +273,25 @@ unknown. An independently observed head cannot settle the original reply.
 ## If the foreground daemon dies
 
 The trusted Rust controller owns the original process and the private mount
-answer. On suspected loss stop all calls and retain every original
-offer. With `WindowsNfsSession` use `let mut child = session.into_service_process();`
-to transfer that same child once. This consumes the session and releases
-its guard and directory pins. Keep all paths private and stable. The
-transfer neither kills the child nor proves a loss. Use `finish` for a
-normal idle shutdown. For each affected offer verify an abnormal exit with
+answer. Stop calls and close clients. Keep every original offer and
+all paths private and stable. Use `finish` for normal idle shutdown.
+
+1. While the original `WindowsNfsSession` still owns the child and Store
+   pins, the operator may call `session.release_lost_mount(branch, workspace)`
+   once per affected local Workspace. Use the exact Branch and `workspace`
+   handle (`host:<id>`) from the original call. A running child gives
+   `Busy` and a clean exit gives `InvalidInput`. Only a proven abnormal
+   exit and a [matching
+   registration](../../engine/store/sqlite.md#lost-windows-mount-registrations)
+   can release the old GC protection. Keep unresolved results and
+   retained files. Never infer a Commit, discard, client detach or cleanup.
+2. Use `let mut child = session.into_service_process();` to transfer that
+   same child once. This consumes the session and releases its guard and
+   directory and Store pins, ending access to the settlement operation.
+   It neither kills the child nor proves a loss. Without the controller,
+   original instance and child there is no automatic adoption.
+
+For each affected offer verify an abnormal exit with
 [`layerfs_nfs::LostUnc::after_exit`](../../../../engine/crates/layerfs-nfs/src/discovery/lost.rs)
 with `&mut child`, the original UNC root as a `&Path` and the original NFS
 port. This is a Windows library operation in the parent. The CLI cannot

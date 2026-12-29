@@ -42,6 +42,7 @@ fn bad_path() -> SdkRefusal {
 /// unmounts a Workspace, publishes changes or removes a backing file.
 pub struct WindowsNfsSession {
     child: Child,
+    mounts: Option<layerfs_store::backend::sqlite::MountCustody>,
     guard: Option<File>,
     marker: Receiver<bool>,
     endpoint: SocketAddr,
@@ -49,7 +50,7 @@ pub struct WindowsNfsSession {
     server: [u8; 32],
     instance: [u8; 32],
     store: String,
-    _parents: Vec<File>,
+    parents: Vec<File>,
 }
 
 impl WindowsNfsSession {
@@ -62,7 +63,8 @@ impl WindowsNfsSession {
         let home = disk::root::home(Some(root))?;
         disk::opened(&home)?;
         let (exe, _pin) = image()?;
-        let store = layerfs_store::backend::sqlite::installed(&home, &project)?;
+        let (store, mounts) =
+            layerfs_store::backend::sqlite::installed_with_custody(&home, &project)?;
         let mut parents = runtime(state, &home)?;
         let guard_path = format!("{}.guard", state.to_str().ok_or_else(bad_path)?);
         let client = duplex::generate_keypair().map_err(|_| unavailable("controller key"))?;
@@ -132,6 +134,7 @@ impl WindowsNfsSession {
         match startup {
             Ok((endpoint, instance, marker)) => Ok(Self {
                 child,
+                mounts: Some(mounts),
                 guard: Some(guard),
                 marker,
                 endpoint,
@@ -139,7 +142,7 @@ impl WindowsNfsSession {
                 server: server.public,
                 instance,
                 store: project.store.as_str().to_owned(),
-                _parents: parents,
+                parents,
             }),
             Err(error) => {
                 drop(guard);
@@ -184,6 +187,17 @@ impl WindowsNfsSession {
         ]))
     }
 
+    /// After an abnormal exit, settle one exact mount registration from
+    /// the original private answer. Stop all calls first. No client drain,
+    /// unmount, Commit, discard or file deletion is implied. Do this before
+    /// transferring the original child for late unmount observation.
+    pub fn release_lost_mount(&mut self, branch: &str, workspace: &str) -> Result<()> {
+        self.mounts
+            .as_ref()
+            .ok_or_else(|| refused("InvalidInput", "session already closed"))?
+            .release_after_exit(&mut self.child, &self.instance, branch, workspace)
+    }
+
     /// Transfer the original child to this controller's loss observer.
     /// Stop issuing calls first. Keep the runtime private and stable and
     /// retain each original UNC offer. This consumes the session, releasing
@@ -207,6 +221,8 @@ impl WindowsNfsSession {
         if wait(&mut self.child, Duration::from_secs(6)).is_some_and(|status| status.success())
             && self.marker.recv_timeout(Duration::from_secs(1)) == Ok(true)
         {
+            self.mounts = None;
+            self.parents.clear();
             Ok(())
         } else {
             Err(refused(

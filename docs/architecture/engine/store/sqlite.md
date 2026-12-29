@@ -49,6 +49,24 @@ neither the Unix lane nor the Store format.
   or production Windows support. A passing NTFS test does not establish
   cross-kernel safety, general Windows ACL support or crash recovery.
 
+### Lost Windows mount registrations
+
+For a private installed NTFS Store a foreground service marks a mount
+with its [random service instance](../../../../engine/crates/layerfs-store-service/src/history/gc_admission.rs)
+and process ID. The boot token still says `unknown` and identifies the
+Workspace. Boot and PID probes cannot adopt these rows. An operator with
+the [original controller](../../api/sdk/windows-nfs.md#if-the-foreground-daemon-dies)
+can explicitly settle one unplaced mount after proving abnormal exit.
+
+The [conditional release](../../../../engine/crates/layerfs-persistence/src/gc/admission/sweep.rs)
+uses the original operation, runtime and boot tokens and requires NULL
+placement evidence. SQLite also refuses to delete a done or uncertain
+row. Exactly one match must be returned. Keep custody on a mismatch or
+an unknown answer. This does not sweep other rows, change Branch
+history, settle an unknown Commit or delete an overlay.
+
+### Native test setup
+
 For a dedicated Windows test account, first build `windows_store` and
 `windows_sqlite` with `cargo test --locked --workspace --no-run` and one
 `--test` per target. Run each ignored case separately with a fresh
@@ -101,9 +119,9 @@ UPDATE and DELETE on `pack` and `pack_unit`. Open checks `application_id`,
 | `open_read_only` | same checks, no migrations; every write refused before `BEGIN` | same |
 | `open_diagnostic` | read-only, never changes journal or checkpoint settings; see [Diagnostics](diagnostics.md) | [`sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs) |
 
-Windows builds of the shared NFS code do not enable a Windows SQLite
-Store. Store installation refuses unsupported directory ownership before
-creation. Unix immutable-URI handling for compaction and file-backed pack
+The native [NTFS route](#native-windows-store-admission) checks
+directory ownership before Store creation. Compiling the shared NFS
+server alone does not qualify a Windows Store. Unix immutable-URI handling for compaction and file-backed pack
 spill are unavailable on Windows. The Windows Workspace uses a separate
 [overlay](../overlay/README.md#database).
 

@@ -111,6 +111,10 @@ pub struct Store {
     /// (#768 step B, PostgreSQL): with its admission and markers it is then
     /// two writer messages and no reader round trip.
     pub(crate) mount_on_writer: bool,
+    /// Only a Windows foreground service using an installed local Store
+    /// can supply the instance verified by its private controller.
+    #[cfg(windows)]
+    pub(crate) windows_instance: std::sync::OnceLock<[u8; 32]>,
     /// The recorded logical size of the node any of this Store's
     /// Workspaces last read or published (#818 W3), so a Workspace bound
     /// to the Commit another one just published reads none. A node's
@@ -130,6 +134,14 @@ pub struct Store {
     sqlite_writer: Option<Arc<layerfs_persistence::DeferredSqliteWriter>>,
 }
 impl Store {
+    /// Bind the foreground Windows daemon identity before the first call.
+    #[cfg(windows)]
+    pub fn set_windows_instance(&self, instance: [u8; 32]) -> std::io::Result<()> {
+        self.windows_instance
+            .set(instance)
+            .map_err(|_| std::io::Error::other("Store already has a Windows service instance"))
+    }
+
     /// Takes the control reader and a mount-time factory under explicit capacity.
     pub fn new(
         writer: Arc<dyn PackPersistence>,
@@ -244,6 +256,8 @@ impl Store {
             committer: None,
             fused: Default::default(),
             mount_on_writer: false,
+            #[cfg(windows)]
+            windows_instance: std::sync::OnceLock::new(),
             last_logical: Mutex::default(),
             read_session_batches: false,
             construct_pool: Default::default(),

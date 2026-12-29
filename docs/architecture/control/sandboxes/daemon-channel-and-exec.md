@@ -121,11 +121,17 @@ inputs. The private runtime and guard have fresh names. The Rust owner
 keeps both the child handle and the guard through the last Workspace
 call. A [guarded idle close](../../engine/daemon/README.md#windows-foreground-startup)
 requires the service's exact marker and exit zero from that process.
+A confirmed close releases the Store, record and directory pins immediately.
+An unresolved close keeps those pins while the controller owns the child.
 No launch failure or timeout triggers a substitute process or a replay.
-On loss, after stopping calls, the Rust owner can instead consume the
+On abnormal exit, after stopping calls, the owner can explicitly release
+one [lost mount registration](../../engine/store/sqlite.md#lost-windows-mount-registrations)
+per original Workspace with `release_lost_mount`. The session must still
+own the original child, installation pins and authenticated instance.
+After any such settlement attempts the Rust owner can consume the
 session with `into_service_process` to retain the exact child for
 [exit verification](../../api/sdk/windows-nfs.md#if-the-foreground-daemon-dies).
-This releases the controller guard and directory pins. It cannot certify
+This releases the guard, directory and Store pins. It cannot certify
 a clean close, release a GC registration or remove any files.
 
 The [Windows CLI](../../api/sdk/windows-nfs.md) supplies its
