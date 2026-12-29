@@ -28,9 +28,7 @@
 //! `InvalidRecord("mapping coverage")`.
 
 use crate::error::{ContentError, ContentResult};
-use crate::file::mapping::node::{
-    ChildDescriptor, ExtentNode, ExtentSlice, FileState, NodeSummary,
-};
+use crate::file::mapping::node::{ExtentNode, ExtentSlice, FileState, NodeSummary};
 use crate::filesystem::tree::pages::decoded::{mapping_page, DecodedPages};
 use crate::object::ObjectId;
 use std::sync::Arc;
@@ -373,33 +371,15 @@ fn children(
     page: &ExtentNode,
     start: u64,
 ) -> ContentResult<impl DoubleEndedIterator<Item = Entry> + ExactSizeIterator + '_> {
-    let ExtentNode::Branch {
-        level, children, ..
-    } = page
-    else {
+    if !matches!(page, ExtentNode::Branch { .. }) {
         return Err(ContentError::InvalidRecord("mapping coverage"));
-    };
-    let level = level
-        .checked_sub(1)
-        .ok_or(ContentError::MappingDepthExceeded)?;
+    }
     entry.end()?;
-    let behind = |child: &ChildDescriptor| entry.base + child.cumulative_logical_end <= start;
-    let first = children.partition_point(behind);
-    Ok((first..children.len()).map(move |index| {
-        let (bytes, extents) = match index.checked_sub(1).map(|before| &children[before]) {
-            Some(before) => (before.cumulative_logical_end, before.cumulative_extent_end),
-            None => (0, 0),
-        };
-        let child = &children[index];
-        Entry {
-            summary: NodeSummary {
-                id: child.child_object_id,
-                bytes: child.cumulative_logical_end - bytes,
-                extents: child.cumulative_extent_end - extents,
-                level,
-            },
+    Ok(page
+        .children_from(start.saturating_sub(entry.base))
+        .map(move |(offset, summary)| Entry {
+            summary,
             root: false,
-            base: entry.base + bytes,
-        }
-    }))
+            base: entry.base + offset,
+        }))
 }

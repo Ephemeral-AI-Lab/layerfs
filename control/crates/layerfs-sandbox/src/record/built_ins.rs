@@ -38,7 +38,7 @@ pub fn idle(home: &Path, record: &SandboxRecord) -> bool {
 /// Whether the host daemon of Store `store` that host folder `directory`
 /// records is gone: one look at its recorded endpoint says so
 /// ([`ended`]), or it has no record and no start is running (no placement
-/// or mount holds the folder's discovery turn, `serve.lock`, which a start
+/// or mount holds the folder's discovery turn, `sandbox/.host.lock`, which a start
 /// holds from its `starting` entry to its record; one non-blocking try,
 /// released at once). A daemon record this build cannot read is not gone:
 /// it is left as it is.
@@ -64,29 +64,14 @@ pub fn ended(directory: &Path, store: &str) -> bool {
 }
 
 /// Whether no call holds host folder `directory`'s discovery turn
-/// (`serve.lock`, which a start holds from its `starting` entry to its
+/// (`sandbox/.host.lock`, which a start holds from its `starting` entry to its
 /// record, and a mount or removal while it runs): one non-blocking try,
 /// released at once.
 fn unturned(directory: &Path) -> bool {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        let turn = directory.join(layerfs_store::data::project::record::discovery::TURN);
-        match std::fs::File::open(turn) {
-            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-            Ok(file) => {
-                let free = layerfs_home::lock::flock::try_lock(&file, true).unwrap_or(false);
-                if free {
-                    layerfs_home::lock::flock::unlock(&file);
-                }
-                free
-            }
-        }
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = directory;
-        false
-    }
+    matches!(
+        super::discovery::guard_soon(directory, std::time::Duration::ZERO),
+        Ok(Some(_))
+    )
 }
 
 /// Forgets the host environment's daemon of Store `store` once it is
@@ -111,18 +96,10 @@ pub fn forget_gone(home: &Path, store: &str) -> Result<(), layerfs_protocol::sdk
         return Ok(());
     }
     let directory = layerfs_home::disk::paths::sandbox_dir(home, HOST_ENVIRONMENT);
-    let turn = directory.join(layerfs_store::data::project::record::discovery::TURN);
-    let file = match std::fs::File::open(&turn) {
-        Ok(file) => Some(file),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(layerfs_home::reply::outcome::failed(error)),
-    };
-    let free = (file.as_ref()).map_or(Ok(true), |file| {
-        layerfs_home::lock::flock::try_lock(file, true)
-    });
-    if !free.map_err(layerfs_home::reply::outcome::failed)? {
+    let Some(_turn) = super::discovery::guard_soon(directory.as_path(), std::time::Duration::ZERO)?
+    else {
         return Ok(());
-    }
+    };
     // read with the turn held (so without [`unturned`]'s try, which this
     // process's own lock would fail)
     let forgot = (|| {
@@ -173,8 +150,5 @@ pub fn forget_gone(home: &Path, store: &str) -> Result<(), layerfs_protocol::sdk
         }
         Ok(())
     })();
-    if let Some(file) = &file {
-        layerfs_home::lock::flock::unlock(file);
-    }
     forgot
 }

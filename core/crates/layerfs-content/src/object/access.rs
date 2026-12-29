@@ -38,6 +38,19 @@ use std::sync::Arc;
 use crate::error::{ContentError, ContentResult};
 use crate::object::{ObjectId, VerifiedObject};
 
+/// A speculative error only becomes the operation's when traversal reaches it.
+/// Dropping the closure abandons the guess without latching a Store failure.
+pub type DeferredError = Box<dyn FnOnce() -> ContentError>;
+/// A prefetched value or its deferred failure.
+pub type AheadResult<T> = Result<T, DeferredError>;
+/// Demanded bytes and one optional result per speculative position.
+pub type AheadBatch = (Arc<Vec<u8>>, Vec<Option<AheadResult<Arc<Vec<u8>>>>>);
+
+/// Defer a plain error from a reader without operation state.
+pub fn deferred(error: ContentError) -> DeferredError {
+    Box::new(move || error)
+}
+
 thread_local! {
     /// Objects hashed by a default verified-read fallback on this thread
     /// (when a provider did not override `read_verified_*` / `read_siblings_verified`).
@@ -343,6 +356,46 @@ pub trait AuthenticatedObjects {
     /// versions only where this is true.
     fn reads_each_at_once(&self) -> bool {
         false
+    }
+
+    /// Whether the reader can fetch a demand and a speculative tail together.
+    /// A dedicated read-ahead port need not batch arbitrary per-object reads.
+    fn batches_read_ahead(&self) -> bool {
+        self.reads_each_at_once()
+    }
+
+    /// Reads `demanded` and, when [`Self::batches_read_ahead`] holds, warms
+    /// speculative `ahead` objects in one demand without letting an ahead
+    /// failure fail `demanded`.
+    fn read_canonical_shared_ahead(
+        &self,
+        demanded: ObjectId,
+        ahead: &[ObjectId],
+    ) -> ContentResult<AheadBatch> {
+        if ahead.is_empty() || !self.reads_each_at_once() {
+            return Ok((
+                self.read_canonical_shared(demanded)?,
+                (0..ahead.len()).map(|_| None).collect(),
+            ));
+        }
+        let mut ids = Vec::with_capacity(1 + ahead.len());
+        ids.push(demanded);
+        ids.extend_from_slice(ahead);
+        let mut results = self.read_canonical_each(&ids)?.into_iter();
+        let first = results.next().ok_or(ContentError::BatchCardinality {
+            requested: ids.len(),
+            returned: 0,
+        })??;
+        let rest: Vec<_> = results
+            .map(|value| Some(value.map(Arc::new).map_err(deferred)))
+            .collect();
+        if rest.len() != ahead.len() {
+            return Err(ContentError::BatchCardinality {
+                requested: ids.len(),
+                returned: 1 + rest.len(),
+            });
+        }
+        Ok((Arc::new(first), rest))
     }
 
     /// Decoded pages this provider keeps for reuse (#364): a read that

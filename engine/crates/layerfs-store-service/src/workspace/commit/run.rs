@@ -31,10 +31,8 @@ pub(super) fn answered(snapshot: &BranchSnapshot) -> NodeId {
 /// A fresh Commit attempt (#776 R1): 16 bytes from the kernel's random
 /// source. A failed read fails the Commit before anything is published.
 fn fresh_attempt() -> Result<CommitAttempt, CommitError> {
-    use std::io::Read;
     let mut bytes = [0; 16];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut source| source.read_exact(&mut bytes))
+    layerfs_os::random::fill(&mut bytes)
         .map_err(|_| CommitError::Context("Commit attempt: /dev/urandom read failed"))?;
     Ok(CommitAttempt::from_bytes(bytes))
 }
@@ -53,18 +51,31 @@ pub(super) fn expected_moved(expected: NodeId, current: &BranchSnapshot) -> Comm
     })))
 }
 
-/// Admission belongs to exactly one invocation. It stays held unless that
-/// invocation establishes a safe disposition, including its captured releases.
-/// Unwinding or an unknown result conservatively retains admission.
+/// Admission belongs to exactly one invocation through its captured releases.
+/// Unwinding or an unknown result permanently fences further Commits.
 pub(super) struct CommitAdmission<'a> {
     workspace: &'a BoundWorkspace,
     pub(super) released: bool,
+    pub(super) mounted: bool,
+    pub(super) attempt: Option<CommitAttempt>,
 }
 impl Drop for CommitAdmission<'_> {
     fn drop(&mut self) {
-        if self.released {
-            self.workspace.committing.store(false, Ordering::Release);
+        if !self.released {
+            self.workspace.revoke_publication();
+            if self.mounted {
+                if std::thread::panicking() {
+                    self.workspace
+                        .lost_publication
+                        .store(true, Ordering::Release);
+                }
+                self.workspace
+                    .owner
+                    .break_commit(self.workspace.route(), self.attempt);
+            }
         }
+        // A broken binding stays revoked, but the finalizer can now close it.
+        self.workspace.committing.store(false, Ordering::Release);
     }
 }
 
@@ -105,7 +116,7 @@ impl BoundWorkspace {
                 || None,
                 || (),
                 &CommitOptions::default(),
-                CommitVia::Workspace,
+                (CommitVia::Workspace, None),
                 timing,
             )
         });
@@ -114,7 +125,10 @@ impl BoundWorkspace {
             Err(failure) => failure.locally_settled,
         };
         if let Err(failure) = &result {
-            self.retain(failure, None);
+            admission.attempt = failure
+                .intent
+                .as_ref()
+                .and_then(|intent| intent.meta.attempt);
         }
         result
     }
@@ -128,9 +142,19 @@ impl BoundWorkspace {
                     self.route(),
                 ))
             })?;
+        if self.owner.retired() {
+            self.committing.store(false, Ordering::Release);
+            return Err(Box::new(CommitFailure::new(
+                CommitError::InFlight,
+                self.identity,
+                self.route(),
+            )));
+        }
         Ok(CommitAdmission {
             workspace: self,
             released: false,
+            mounted: true,
+            attempt: None,
         })
     }
     /// The admitted invocation owns the flag through any wrapper's releases.
@@ -154,7 +178,7 @@ impl BoundWorkspace {
         staged: impl Fn() -> Option<Arc<ConstructedObjects>>,
         published: impl FnOnce(),
         options: &CommitOptions,
-        via: CommitVia,
+        (via, supplied): (CommitVia, Option<CommitAttempt>),
         timing: &TimingScope<'_, Active>,
     ) -> Result<CommitSuccess, Box<CommitFailure>> {
         let force = options.force;
@@ -169,6 +193,7 @@ impl BoundWorkspace {
         // reuses them while the head's rule files keep their identities.
         let mut merge_rules = None;
         let mut replaced = None;
+        let mut fold = None;
         let result = (|| {
             let snapshot = self.snapshot().map_err(CommitError::Workspace)?;
             retained.binding = Some(snapshot.clone());
@@ -181,6 +206,7 @@ impl BoundWorkspace {
                 self.job(|job_client: &crate::OwnerClient, job_route| job_client.state(job_route))
                     .map_err(CommitError::Owner)
             })?;
+            let mut required = options.expected;
             if state.dirty_inodes == 0
                 && state.dirty_directory_entries == 0
                 && state.captured.is_none()
@@ -195,6 +221,9 @@ impl BoundWorkspace {
                         .map_err(CommitError::History)?
                         .ok_or(CommitError::Context("bound Branch is absent"))
                 })?;
+                if force {
+                    required.get_or_insert_with(|| answered(&current));
+                }
                 if current.branch.head_commit == snapshot.branch.head_commit
                     && current.branch.base_layer == snapshot.branch.base_layer
                 {
@@ -216,7 +245,7 @@ impl BoundWorkspace {
             }
             // The attempt this Commit publishes under, drawn before anything
             // is captured: a failed draw leaves nothing to fold back.
-            let attempt = fresh_attempt()?;
+            let attempt = supplied.map_or_else(fresh_attempt, Ok)?;
             retained.phase = CommitPhase::Capture;
             let capture = phase(timing, "capture", || {
                 self.job(|job_client: &crate::OwnerClient, job_route| job_client.capture(job_route))
@@ -308,7 +337,7 @@ impl BoundWorkspace {
                     || current.branch.base_layer != snapshot.branch.base_layer;
                 // `expected`: the Commit is made over that head only; the
                 // publication checks it again in its own transaction.
-                if let Some(expected) = options.expected {
+                if let Some(expected) = required {
                     if answered(&current) != expected {
                         return Err(expected_moved(expected, &current));
                     }
@@ -561,8 +590,8 @@ impl BoundWorkspace {
                     .map_err(CommitError::History)?;
                     (Some(lane), unmoved)
                 };
-                // A forced Commit is decided by the publication itself,
-                // which reads the head inside the lane.
+                // Force keeps the observed head for the transaction to check.
+                // A later head must not be merged or displaced.
                 let (current, root, logical) = if force || conflicted || unmoved || fused_published
                 {
                     (current, root, logical)
@@ -689,7 +718,7 @@ impl BoundWorkspace {
                     .saved
                     .as_ref()
                     .ok_or(CommitError::Context("finished Save"))?;
-                retained.intent = Some(super::fused::commit_request(
+                let mut intent = super::fused::commit_request(
                     &snapshot,
                     target,
                     candidate,
@@ -699,7 +728,13 @@ impl BoundWorkspace {
                     options,
                     via,
                     attempt,
-                ));
+                );
+                // The bound snapshot stays the parent. Only the head read
+                // before taking the lane may be displaced, even without --expected.
+                if force {
+                    intent.required_head = Some(answered(&current));
+                }
+                retained.intent = Some(intent);
             }
             retained.phase = CommitPhase::Validate;
             let mut next = target.clone();
@@ -735,8 +770,6 @@ impl BoundWorkspace {
                     return Err(self.live_conflict(snapshot.scope, ours, candidate, &overlap));
                 }
                 let changed: Arc<[u64]> = changed.into();
-                retained.merged_over = Some((ours, changed.clone()));
-                retained.writeback = options.writeback;
                 retained.prepared = retained
                     .prepared
                     .take()
@@ -772,6 +805,7 @@ impl BoundWorkspace {
                 let outcome = match fused_outcome.take() {
                     Some(outcome) => Ok(outcome),
                     None => phase(timing, "publish", || {
+                        self.authorize_publication()?;
                         self.store
                             .history
                             .commit_branch(intent)
@@ -813,10 +847,20 @@ impl BoundWorkspace {
             retained.phase = CommitPhase::Install;
             let prepared = retained.prepared.take().expect("prepared install");
             phase(timing, "install", || {
+                // Preserve the publication receipt if revocation won while
+                // the Store was answering. The owner rechecks under its lock.
+                if self.owner.retired() {
+                    return Err(CommitError::Context("mount revoked"));
+                }
                 self.job(|job_client: &crate::OwnerClient, route| {
                     job_client.install_prepared(route, self.workspace.clone(), prepared)
                 })
-                .map_err(|error| self.install_refused(error, snapshot.scope, ours, candidate))
+                .map_err(|error| {
+                    if options.writeback && !conflicted && !crate::store::owner_uncertain(&error) {
+                        fold = Some((local, ours.0));
+                    }
+                    self.install_refused(error, snapshot.scope, ours, candidate)
+                })
             })?;
             // Mutations resume before the daemon invalidates the kernel's
             // caches: a held FUSE mutation keeps its directory's inode lock
@@ -841,6 +885,9 @@ impl BoundWorkspace {
         }
         if let Err(error) = result {
             retained.error = error;
+            if retained.published.is_none() && !retained.unpublished() {
+                self.lost_publication.store(true, Ordering::Release);
+            }
             // A failed Commit drops its handle: on a definite failure the
             // ordinals it kept (from a finished Save, or the unused rest of
             // one that failed definitely) go back to the Store first, one
@@ -858,7 +905,11 @@ impl BoundWorkspace {
                     }
                 }
             }
-            return Err(self.settle_failure(retained));
+            let mut failed = self.settle_failure(retained, fold);
+            if failed.locally_settled && failed.published.is_some() {
+                failed.folded_merge = merge.map(Box::new);
+            }
+            return Err(failed);
         }
         let save = producer.as_ref().and_then(|storage| {
             let history = storage.save_work();

@@ -2,8 +2,8 @@
 //! blocks, checked as before, and a buffer-wide line scanner splits it.
 use crate::lookup as args;
 use layerfs_content::{
-    compare::EntryFacts,
     file::FileView,
+    filesystem::tree::entries::EntryFacts,
     object::{batch::ReadBudget, inode_leaf::InodeKind},
     AuthenticatedObjects,
 };

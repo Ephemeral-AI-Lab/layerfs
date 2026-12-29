@@ -57,7 +57,8 @@ def commit(home, body, round_):
     """Measured: one Commit of a new file in the Workspace's own folder, through the mount. Returns its wall ms."""
     (home.root / "mount" / home.name / f"f{round_}.bin").write_bytes(body)
     answer, ms = home("workspace", "commit", f"host:{home.name}", "-m", f"round {round_}", "--json")
-    if "commit" not in json.loads(answer):
+    home.measured_head = json.loads(answer).get("commit")
+    if not home.measured_head:
         raise RuntimeError(f"the Commit of round {round_} published nothing: {answer[:200]}")
     return ms
 
@@ -289,9 +290,9 @@ def daemons(home):
         found = [line.split(None, 1) for line in lines]
     else:
         found = []
-        for path in Path("/proc").glob("[0-9]*/cmdline"):
+        for process in Path("/proc").glob("[0-9]*"):
             try:
-                found.append((path.parent.name, path.read_text().replace("\0", " ")))
+                found.append((process.name, (process / "cmdline").read_text().replace("\0", " ")))
             except OSError:
                 pass  # it ended meanwhile
     return [int(pid) for pid, command in found if "layerfs-daemon" in command and str(home) in command]
@@ -302,15 +303,17 @@ def adopted():
     (whose command line names no home). An empty list elsewhere than Linux."""
     found = []
     if not MAC:
-        for path in Path("/proc").glob("[0-9]*/status"):
+        # A process may exit before glob can stat a child. Open both
+        # files inside the same disappearing-process guard.
+        for process in Path("/proc").glob("[0-9]*"):
             try:
-                status = (path.parent / "status").read_text()
-                words = (path.parent / "cmdline").read_bytes().split(b"\0")
+                status = (process / "status").read_text()
+                words = (process / "cmdline").read_bytes().split(b"\0")
             except OSError:
                 continue  # it ended meanwhile
             layerfs = words[:2] == [b"/proc/self/exe", b"worker"] or words[:1] and words[0].endswith(b"layerfs-daemon")
             if layerfs and f"PPid:\t{os.getpid()}\n" in status:
-                found.append(int(path.parent.name))
+                found.append(int(process.name))
     return found
 
 
@@ -398,6 +401,7 @@ class Home:
 
     def __init__(self, build):
         self.build, self.name, self.mounted = Path(build).resolve(), None, False
+        self.measured_head = None
         self.root = Path(tempfile.mkdtemp(prefix="lfs-", dir=tempfile.gettempdir())).resolve()
         self.home = self.root / "home"
         self.home.mkdir()
@@ -421,8 +425,14 @@ class Home:
         (self.root / f"{name}.log").write_text(self("sandbox", "log", "host", "--store", STORE)[0])
 
     def tree(self):
-        """What the home's Workspace's Branch saved, read through the mount."""
-        return saved(self.root / "mount")
+        """Verify the last measured Commit independently of the overlay and the later counts Commit."""
+        exported = self.root / "export"
+        self("project", "export", f"{STORE}/{PROJECT}", str(exported),
+             "--branch", self.name, "--at", self.measured_head)
+        digest = saved(exported)
+        if digest != saved(self.root / "mount"):
+            raise Refused(f"{self.name}: the measured Commit differs from the mounted tree")
+        return digest
 
 
 def measure(build, size, beside):
@@ -448,8 +458,9 @@ def measure(build, size, beside):
         home("branch", "fork", f"{STORE}/{PROJECT}", name)
         (home.root / "mount").mkdir()
         mount = str(home.root / "mount")
+        # A lost reply can leave a live mount. Require cleanup before deleting the folder.
+        home.mounted = True
         home("workspace", "mount", f"{STORE}/{PROJECT}", name, "--host", "--name", name, "--path", mount)
-        home.mounted = True  # from here on, never delete the folder before the unmount
         (home.root / "mount" / name).mkdir()  # the warm-up Commit below saves it
 
     try:
@@ -549,7 +560,9 @@ def measure(build, size, beside):
         for home in committers:
             if home.mounted:
                 try:
-                    home("workspace", "unmount", f"host:{home.name}", "--discard")
+                    home("workspace", "unmount", f"host:{home.name}")
+                    if os.path.ismount(home.root / "mount"):
+                        raise Refused("the Workspace is still mounted")
                     home.mounted = False
                 except Refused as error:
                     print(f"could not unmount the Workspace of {home.root}: {error}; "
@@ -567,6 +580,8 @@ def measure(build, size, beside):
                     if not home.root.exists():
                         break
                     time.sleep(0.1)
+        if any(home.mounted for home in committers) and sys.exc_info()[0] is None:
+            raise Refused("Workspace unmount failed; stopping before the next run")
 
 
 def cell(key, main, change):
@@ -615,6 +630,8 @@ def main(words):
             **{key: [median([pair[arm] for pair in pairs[key]]) if pairs[key][0][arm] is not None else None
                        for arm in (0, 1)] for key in numbers},
             "pairs": pairs,
+            "wait_pairs": {key: [[a["counts"][key], b["counts"][key]] for a, b in zip(*runs)]
+                           for key in ("commit_lane_waits", "holder_lane_waits", "holder_calls")},
             "counts": {key: [counts.get(key) for counts in first] for key in {**first[0], **first[1]}},
         }
 

@@ -3,8 +3,8 @@
 //! worker, so the refusal its daemon gave comes back from the worker exactly
 //! as it was made — `Capacity` on `daemon_control_slot`, with the vacant
 //! slots and retained failures the admission notice carried, and no `code`.
-//! The get reads that refusal the way it reads a forwarded daemon's: the
-//! Sandbox `broken` `not_answering`, its `message` the refusal's own words
+//! The get reads that refusal as the Sandbox `broken` `not_answering`, its
+//! `message` the refusal's own words
 //! with what it observed, and no `daemon_capacity` (a notice is never
 //! mapped into that model) — never a failed call.
 //!
@@ -112,8 +112,8 @@ fn home_records(home: &Path, worker: SocketAddr) {
     .unwrap();
 }
 
-/// Sandbox `s1` on `box`, recorded with its `id` and no forward: this home
-/// reaches it through that machine's worker.
+/// Sandbox `s1` on `box`, recorded with its `id`: this home reaches it
+/// through that machine's worker.
 fn sandbox_record(home: &Path) {
     let fields = [
         ("name", t("s1")),
@@ -217,7 +217,7 @@ fn a_paged_workspace_from_an_older_worker_has_a_null_id() {
 }
 
 #[test]
-fn a_full_pool_s_get_reads_the_worker_route_like_the_forwarded_one() {
+fn a_full_pool_s_get_reads_the_worker_route() {
     let (endpoint, asked) = replying_worker(full_pool());
     let home = tempdir("full");
     home::open(&home).unwrap();
@@ -230,8 +230,7 @@ fn a_full_pool_s_get_reads_the_worker_route_like_the_forwarded_one() {
     assert_eq!(got.get_text("reason"), Some("not_answering"), "{got:?}");
     // the Workspace list is what was refused, so there are none to show
     assert_eq!(got.get("workspaces"), Some(&SdkValue::Null), "{got:?}");
-    // the refusal's words and its counts, in the sentence the forwarded
-    // route answers too
+    // the refusal's words and its counts
     let said = got.get_text("message").unwrap_or_else(|| panic!("{got:?}"));
     assert!(said.contains("no vacant control slot"), "{said}");
     assert!(

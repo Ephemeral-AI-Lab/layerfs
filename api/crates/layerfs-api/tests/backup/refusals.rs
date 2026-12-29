@@ -87,7 +87,7 @@ fn restore_over_a_store_with_a_running_sandbox_is_in_use() {
     write_record(
         &paths::sandbox_record(&home, "tests"),
         &SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", t("tests")),
             ("machine", t("docker")),
             (

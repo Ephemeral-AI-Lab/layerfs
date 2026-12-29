@@ -257,6 +257,5 @@ fn listed_inode(row: &rusqlite::Row<'_>, serial: u64, kind: InodeKind) -> rusqli
         inherited_cutoff: unsigned(row, 9)?,
         born: unsigned(row, 10)?,
         entries: unsigned(row, 11)?,
-        subdirs: unsigned(row, 12)?,
     })
 }

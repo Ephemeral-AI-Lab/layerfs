@@ -61,7 +61,7 @@ pub struct PostgresSelection {
     /// `synchronous_commit` of every write transaction.
     pub synchronous_commit: SynchronousCommit,
     /// `lock_timeout` while a write waits for the publication lane or an
-    /// off-lane row lock (file digests, binding hints), in milliseconds; a
+    /// off-lane row lock, including during nested writes, in milliseconds; a
     /// wait that reaches it fails `Busy`, never retried.
     pub lock_timeout_ms: u32,
     /// What an open checks; see [`PostgresCheck`].

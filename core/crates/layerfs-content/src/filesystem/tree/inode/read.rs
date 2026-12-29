@@ -201,38 +201,47 @@ pub fn lookup_tables(
         }
         let mut ids = level.keys().map(|(id, ..)| *id).collect::<Vec<_>>();
         ids.dedup();
-        let mut pages = BTreeMap::new();
+        let mut places = level.into_iter().peekable();
+        let mut next: BTreeMap<Place, Vec<usize>> = BTreeMap::new();
+        let mut checked = Ok(());
+        let mut progress = *work;
         for wave in ids.chunks(pages_per_demand.max(1)) {
             let read = decoded::pages(reader, wave, Role::Inodes)?;
             work.read_waves = work.read_waves.saturating_add(1);
-            pages.extend(wave.iter().copied().zip(read));
-        }
-        let mut next: BTreeMap<Place, Vec<usize>> = BTreeMap::new();
-        for ((id, root_page, expected), indices) in level {
-            let decoded = pages.get(&id).ok_or(ContentError::BatchCardinality {
-                requested: ids.len(),
-                returned: pages.len(),
-            })?;
-            work.pages_read = work.pages_read.saturating_add(1);
-            match page(decoded.inode_wire()?, root_page, expected)? {
-                Page::Leaf { rows } => {
-                    for index in indices {
-                        work.demands = work.demands.saturating_add(1);
-                        answers[index] = rows.value(demands[index].1)?;
-                    }
-                }
-                Page::Branch { level, children } => {
-                    for index in indices {
-                        let at = children.before(demands[index].1);
-                        if let Some((maximum, child)) = children.child(at)? {
-                            next.entry((child, false, Some((level - 1, maximum))))
-                                .or_default()
-                                .push(index);
+            // Preserve the old priority of demand and decode failures over
+            // edge checks, without retaining the decoded pages of each wave.
+            checked = checked.and_then(|()| {
+                for (id, decoded) in wave.iter().zip(read) {
+                    while let Some(((_, root_page, expected), indices)) =
+                        places.next_if(|((key, ..), _)| key == id)
+                    {
+                        progress.pages_read = progress.pages_read.saturating_add(1);
+                        match page(decoded.inode_wire()?, root_page, expected)? {
+                            Page::Leaf { rows } => {
+                                for index in indices {
+                                    progress.demands = progress.demands.saturating_add(1);
+                                    answers[index] = rows.value(demands[index].1)?;
+                                }
+                            }
+                            Page::Branch { level, children } => {
+                                for index in indices {
+                                    let at = children.before(demands[index].1);
+                                    if let Some((maximum, child)) = children.child(at)? {
+                                        next.entry((child, false, Some((level - 1, maximum))))
+                                            .or_default()
+                                            .push(index);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-            }
+                Ok(())
+            });
         }
+        work.pages_read = progress.pages_read;
+        work.demands = progress.demands;
+        checked?;
         level = next;
         depth = depth.saturating_add(1);
     }

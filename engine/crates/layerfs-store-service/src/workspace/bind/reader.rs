@@ -338,6 +338,22 @@ impl ReadSession {
             })
         })
     }
+    /// Each file retains its own result within one length demand.
+    pub fn sibling_lengths(
+        &self,
+        ids: &[ObjectId],
+    ) -> Result<Vec<layerfs_storage::StorageResult<u64>>, Arc<PortError>> {
+        self.attempt(|handle, cache, counts| {
+            counts.lengths.fetch_add(1, Ordering::Relaxed);
+            counts
+                .length_ids
+                .fetch_add(ids.len() as u64, Ordering::Relaxed);
+            self.cached(cache, |cache| match cache {
+                Some(cache) => handle.storage.lengths_each_kept(cache, ids),
+                None => handle.storage.reader()?.file_lengths_each(ids),
+            })
+        })
+    }
     /// One demand through this session's kept caches. A pooled reader
     /// keeps one [`KeptReads`] while it lives in the pool, so later demands
     /// that borrow it reuse the pack bodies, decoded groups and pooled

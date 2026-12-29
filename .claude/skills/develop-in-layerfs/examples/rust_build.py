@@ -193,18 +193,9 @@ def pinned(project, branch, at=None):
 
 
 def drop(box, name):
-    """Unmount one of ours. A test may leave a process behind; it would hold the mount for minutes, so it is ended."""
+    """Destroy our Workspace and its uncommitted output, including any running commands."""
     ws = "%s:%s" % (box, name)
-    for wait in (0, 1, 3):
-        try:
-            return lfs("workspace", "unmount", ws, "--discard", ok=("not mounted", "NotFound"))
-        except Refused as e:
-            if "Busy" not in str(e):
-                raise
-            print("note: a command left a process running in %s; ending it" % name)
-            lfs("workspace", "cancel", ws, ok=("NotFound",))
-            time.sleep(wait)
-    lfs("workspace", "unmount", ws, "--discard", "--force")
+    lfs("workspace", "unmount", ws, ok=("not mounted", "NotFound", "NotMounted"))
 
 
 def sandbox(conf, box, ok=()):

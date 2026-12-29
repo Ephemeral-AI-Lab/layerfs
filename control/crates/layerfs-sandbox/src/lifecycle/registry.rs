@@ -35,9 +35,7 @@ pub struct SandboxState {
     pub name: String,
     /// Its Sandbox's folder, `<root>/sandbox/<id>/`.
     pub directory: PathBuf,
-    /// Its Sandbox's environment, observed where it runs; `None` for a
-    /// daemon this process reaches only through its forwarded port (#535
-    /// G4), whose environment is in its machine.
+    /// Its Sandbox's environment, observed where it runs.
     pub runtime: Option<Arc<crate::Sandbox>>,
     /// Its daemon process, observed where it runs.
     pub daemon: Option<Box<crate::Daemon>>,
@@ -148,6 +146,16 @@ pub fn sandbox(host: &Host) -> Result<Arc<SandboxState>, SdkRefusal> {
     daemon(host, &host.store)
 }
 
+/// State for one recovery call. Do not cache a cold reopen before its
+/// caller authenticates, or wait for a pooled connection or mount scan.
+pub fn recovery(host: &Host) -> Result<Arc<SandboxState>, SdkRefusal> {
+    let directory = crate::record::discovery::sandbox_dir(host)?;
+    match known(&(directory, host.store.clone()))? {
+        Some(state) => Ok(state),
+        None => crate::record::discovery::reopen_with_pool(host, &host.store, None),
+    }
+}
+
 /// The daemon of Store `store` in the Sandbox `host` names ([`sandbox`]).
 pub fn daemon(host: &Host, store: &str) -> Result<Arc<SandboxState>, SdkRefusal> {
     daemon_within(
@@ -216,11 +224,6 @@ pub fn daemon_live_within(
         return daemon_within(host, store, wait);
     };
     let Some(daemon) = &state.daemon else {
-        // a forwarded daemon: its forward must still run (#535 G4)
-        if let Err(refusal) = crate::route::direct::live(&state) {
-            forget_state(&key, &state)?;
-            return Err(refusal);
-        }
         return Ok(state);
     };
     if let Err(failure) = daemon.endpoint() {
@@ -285,8 +288,7 @@ pub fn end_idle_sessions(within: std::time::Duration) -> usize {
 }
 
 impl SandboxState {
-    /// Its Sandbox's environment; a forwarded daemon's is its machine's,
-    /// which this process does not run (its commands go through the worker).
+    /// Its Sandbox's environment.
     pub fn runtime(&self) -> Result<&crate::Sandbox, SdkRefusal> {
         self.runtime.as_deref().ok_or_else(|| {
             refused(

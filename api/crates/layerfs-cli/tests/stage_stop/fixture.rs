@@ -55,8 +55,14 @@ pub struct WorkerProc {
 /// Starts a worker under `scratch` and records it in `home` as `machine`.
 pub fn spawn_worker(scratch: &Path, home: &Path, machine: &str) -> WorkerProc {
     let secret_path = scratch.join("worker-secret");
-    std::fs::write(&secret_path, "s3cret\n").unwrap();
+    // The port reservation ends before the child binds. Keep two fixtures
+    // from claiming the same port and accepting each other's readiness ping.
+    static START: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let thread = std::thread::current().id();
+    let secret = format!("stage-{}-{thread:?}", std::process::id());
+    std::fs::write(&secret_path, format!("{secret}\n")).unwrap();
     std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let starting = START.lock().unwrap_or_else(|e| e.into_inner());
     let port = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -78,13 +84,14 @@ pub fn spawn_worker(scratch: &Path, home: &Path, machine: &str) -> WorkerProc {
     );
     let endpoint = layerfs_api::worker::Endpoint {
         address: address.parse().unwrap(),
-        secret: "s3cret".to_owned(),
+        secret: secret.clone(),
     };
     let deadline = Instant::now() + crate::gate::WAIT;
     while layerfs_api::worker::ping(&endpoint).is_err() {
         assert!(Instant::now() < deadline, "worker did not listen");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+    drop(starting);
     let t = SdkValue::text;
     layerfs_home::disk::write_record(
         &paths::machine_record(home, machine),
@@ -98,7 +105,7 @@ pub fn spawn_worker(scratch: &Path, home: &Path, machine: &str) -> WorkerProc {
     .unwrap();
     layerfs_home::disk::write_record(
         &paths::worker_record(home, machine),
-        &SdkValue::map([("address", t(&address)), ("secret", t("s3cret"))]),
+        &SdkValue::map([("address", t(&address)), ("secret", t(&secret))]),
     )
     .unwrap();
     WorkerProc {

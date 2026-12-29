@@ -35,7 +35,7 @@ fn new_root(tag: &str) -> PathBuf {
 fn started_on(home: &Path, machine: &str, name: &str, more: &[(&str, SdkValue)]) {
     let mut fields = vec![
         ("name", t(name)),
-        ("layout", SdkValue::Int(4)),
+        ("layout", SdkValue::Int(5)),
         ("machine", t(machine)),
         ("id", t(name)),
         ("platform", t("lima")),
@@ -135,7 +135,7 @@ fn worker_record(root: &Path, name: &str, process: LocalProcess) -> PathBuf {
         &paths::sandbox_record(root, name),
         &SdkValue::map([
             ("name", t(name)),
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("environment", daemon.to_record()),
         ]),
     )
@@ -328,5 +328,45 @@ fn a_starting_worker_closes_the_previous_worker_s_sandboxes_and_keeps_leftovers(
     let again = layerfs_sandbox::record::sweep::worker_start(&root);
     assert!(again.failed.is_empty(), "{again:?}");
     assert!(aside.join("carried").is_file() && saved.join("notes").is_file());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A worker start leaves an earlier-layout record entirely alone (#1732):
+/// the live process it names is not signalled and its run folder stays.
+#[test]
+fn worker_start_leaves_an_outdated_record_untouched() {
+    let root = new_root("outdated");
+    let mut child = std::process::Command::new("/bin/sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let live = LocalProcess::observe(child.id()).unwrap();
+    let (run, daemon) = run_folder(&root, "work", live);
+    write_record(
+        &paths::sandbox_record(&root, "work"),
+        &SdkValue::map([
+            ("name", t("work")),
+            ("layout", SdkValue::Int(4)),
+            ("runtime_id", t("ab")),
+            ("environment", daemon.to_record()),
+        ]),
+    )
+    .unwrap();
+    let swept = layerfs_sandbox::record::sweep::worker_start(&root);
+    assert!(swept.failed.is_empty(), "{:?}", swept.failed);
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the live process named by a layout-4 record was signalled"
+    );
+    assert!(
+        run.join("daemon.log").is_file(),
+        "its run folder was closed"
+    );
+    assert!(
+        paths::sandbox_record(&root, "work").is_file(),
+        "its record was removed"
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }

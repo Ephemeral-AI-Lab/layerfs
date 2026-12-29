@@ -31,7 +31,7 @@ layerfs workspace mount --caller <caller> <project> setup --sandbox <sandbox> --
 layerfs workspace exec --caller <caller> <sandbox>:setup-install 'npm ci > $HOME/setup-install.log 2>&1; rc=$?; tail -20 $HOME/setup-install.log; exit $rc'
 rc=$?
 [ $rc -eq 0 ] && layerfs workspace commit --caller <caller> <sandbox>:setup-install -m 'setup: npm ci (linux)'
-layerfs workspace unmount --caller <caller> <sandbox>:setup-install --discard
+layerfs workspace unmount --caller <caller> <sandbox>:setup-install
 exit $rc
 ```
 
@@ -51,11 +51,11 @@ layerfs file edit --caller <caller> <project> <task> /src/app.ts --old-string '<
 layerfs workspace mount --caller <caller> <project> <task> --sandbox <sandbox> --name <task> || exit
 layerfs workspace exec --caller <caller> <sandbox>:<task> '{ npm run build && npm test; } > $HOME/<task>.log 2>&1; rc=$?; tail -40 $HOME/<task>.log; exit $rc'
 rc=$?
-layerfs workspace unmount --caller <caller> <sandbox>:<task> --discard
+layerfs workspace unmount --caller <caller> <sandbox>:<task>
 exit $rc
 ```
 
-`--discard` drops only the build and test output; the edits are already
+Unmount drops only the build and test output; the edits are already
 Commits on the Branch.
 
 ```bash
@@ -65,7 +65,7 @@ layerfs workspace mount --caller <caller> <project> <task> --sandbox <sandbox> -
 layerfs workspace exec --caller <caller> <sandbox>:<task>-install 'npm install <package> > $HOME/<task>-install.log 2>&1; rc=$?; tail -20 $HOME/<task>-install.log; exit $rc'
 rc=$?
 [ $rc -eq 0 ] && { layerfs workspace commit --caller <caller> <sandbox>:<task>-install -m 'deps: add <package>'; rc=$?; }
-layerfs workspace unmount --caller <caller> <sandbox>:<task>-install --discard
+layerfs workspace unmount --caller <caller> <sandbox>:<task>-install
 exit $rc
 ```
 

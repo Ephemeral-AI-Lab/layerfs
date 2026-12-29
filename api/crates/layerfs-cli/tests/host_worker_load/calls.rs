@@ -6,6 +6,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 #[test]
+#[ignore = "load: tools/run_tests.py load"]
 fn twenty_cli_reads_clear_the_backlog_and_leave_management_available() {
     // the worker accepts 16 callers and runs 8; the rest wait to be accepted
     let (callers, accepted) = (20, 16);

@@ -250,7 +250,7 @@ fn an_idle_host_environment_moves_with_the_home_and_its_paths_follow() {
     write(
         &folder.join("sandbox/host/record.json"),
         &format!(
-            r#"{{"v":1,"layout":4,"name":"host","machine":"{HOST_MACHINE}","id":"h1","environment":{{"directory":"{run}"}},"daemons":[{{"store":"shop","state":"started"}}]}}"#
+            r#"{{"v":1,"layout":5,"name":"host","machine":"{HOST_MACHINE}","id":"h1","environment":{{"directory":"{run}"}},"daemons":[{{"store":"shop","state":"started"}}]}}"#
         ),
     );
     // its daemon of shop ended itself: gone, with the idle marker in its log

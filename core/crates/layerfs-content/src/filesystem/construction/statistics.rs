@@ -14,10 +14,9 @@ use crate::{
     compare::{
         pages::{difference, DifferenceWork},
         tree::ChangedDirectories,
-        TreeTable,
     },
-    AuthenticatedObjects, ContentError, ContentResult, FileView, IndexedConstructionBacking,
-    ObjectId,
+    filesystem::tree::entries::TreeTable,
+    AuthenticatedObjects, ContentError, ContentResult, FileView, IndexedEditBacking, ObjectId,
 };
 use layerfs_telemetry::timer::Timing;
 
@@ -147,7 +146,7 @@ impl LogicalChanges {
     /// The caller still owns the same construction scope that wrote the windows.
     pub fn count(
         mut self,
-        records: &mut dyn IndexedConstructionBacking,
+        records: &mut dyn IndexedEditBacking,
         known: u64,
         lengths: &mut dyn FnMut(&[ObjectId]) -> ContentResult<Vec<u64>>,
     ) -> ContentResult<(u64, ChangedDirectories)> {
@@ -240,8 +239,7 @@ fn add_bytes(left: i128, right: i128) -> ContentResult<i128> {
 
 const WEIGHTED_ROOT_BYTES: usize = crate::object::DIGEST_BYTES + std::mem::size_of::<i128>();
 const WINDOW_BYTES: usize = LENGTH_WINDOW * WEIGHTED_ROOT_BYTES;
-const _: () =
-    assert!(WINDOW_BYTES + std::mem::size_of::<crate::ConstructionRecordChange>() <= 65_536);
+const _: () = assert!(WINDOW_BYTES + std::mem::size_of::<crate::EditRecordChange>() <= 65_536);
 
 /// Pending file roots and each one's signed link count.
 #[derive(Debug, Default)]

@@ -1604,6 +1604,8 @@ fn shared_store_lease_and_concurrent_remove_admission() {
         ],
     );
     assert_same_tree(&source, &busy_dest);
+    assert_eq!(read_record(&store_rec_path).unwrap().unwrap(), dead_rec);
+    layerfs_store::admin::record::settle::settle_dead(&home, "shop").unwrap();
     let settled = read_record(&store_rec_path).unwrap().unwrap();
     assert!(settled.get("op").is_none(), "{settled:?}");
     let last_op = settled.get("last_op").expect("last_op written on settle");
@@ -2169,8 +2171,18 @@ fn path_exports_one_folder_file_or_symlink() {
         ("/zero.txt", "zero.txt"),
     ] {
         let dest = out_parent.join(format!("one-{name}"));
-        export(&dest, path, &mut Vec::new()).unwrap();
-        assert_same_tree(&source.join(&path[1..]), &dest);
+        let mut events = Vec::new();
+        let answer = export(&dest, path, &mut events).unwrap();
+        let original = source.join(&path[1..]);
+        let size = std::fs::metadata(&original).unwrap().len() as i64;
+        assert_eq!(answer.get_int("size"), Some(size));
+        assert_eq!(answer.get_int("file_count"), Some(1));
+        assert!(!events.is_empty());
+        for event in &events {
+            let progress = event.get("progress").unwrap();
+            assert_eq!(progress.get_int("total"), Some(size), "{event:?}");
+        }
+        assert_same_tree(&original, &dest);
     }
 
     // a symlink: its target, never followed

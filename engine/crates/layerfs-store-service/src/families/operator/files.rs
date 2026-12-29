@@ -4,11 +4,11 @@ use super::cursor;
 use crate::filesystem::cache::Cached;
 use crate::history::rows::Rows;
 use crate::{
-    filesystem::{change::run::path as checked, root},
+    filesystem::{path::path as checked, root},
     lookup::{self as args, Answer},
     store::Store,
 };
-use layerfs_content::{compare::EntryFacts, ObjectId};
+use layerfs_content::{filesystem::tree::entries::EntryFacts, ObjectId};
 use layerfs_history::NodeId;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::sync::Arc;

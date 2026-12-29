@@ -13,21 +13,63 @@ class SelectionAgainstTheTree(unittest.TestCase):
     def setUpClass(cls):
         cls.meta = ci_tests.metadata()
 
-    def test_every_listed_target_exists_and_lanes_do_not_overlap(self):
+    def test_every_listed_target_exists_and_mount_tests_run_apart(self):
         self.assertEqual(ci_tests.missing_listed(self.meta), [])
-        slow = ci_tests.nightly_tests(self.meta)
+        slow = ci_tests.slow_tests(self.meta)
         self.assertTrue(slow)
-        self.assertFalse(set(slow) & ci_tests.FAST_KEPT)
         mount = set(ci_tests.mount_targets(self.meta))
-        self.assertFalse({key[:2] for key in slow} & mount)
-        self.assertFalse({(key[0], key[1], key[2].split("::")[0]) for key in slow} & mount)
+        self.assertFalse([key for key in slow if ci_tests.among(key, mount)])
+        self.assertFalse([key for key in ci_tests.BASIC if ci_tests.among(key, mount)])
 
-    def test_only_tests_under_the_limit_or_kept_run_on_every_change(self):
-        seconds = ci_tests.recorded()
-        slow = set(ci_tests.nightly_tests(self.meta))
-        self.assertTrue(all(seconds[key] >= ci_tests.FAST_SECONDS for key in slow))
-        for key in ci_tests.FAST_KEPT:
-            self.assertIn(key, seconds, "a kept test under the limit needs no line in FAST_KEPT")
+    def test_a_load_test_is_marked_in_its_source_and_in_no_other_tier(self):
+        load = ci_tests.load_tests(self.meta)
+        self.assertIn(("layerfs-sandbox", "full_pool", "many_callers_at_once_are_all_served"), load)
+        self.assertIn(("layerfs-daemon", "writeback_faults2", "memory::rss_after_20k_lookups_writeback_vs_default"), load)
+        self.assertFalse(set(load) & ci_tests.BASIC)
+        self.assertFalse(set(load) & set(ci_tests.recorded()), "record leaves them out: the default run skips them")
+        marks = sum(file.read_text().count(ci_tests.LOAD_MARK) for file in ci_tests.ROOT.glob("*/crates/*/tests/**/*.rs"))
+        self.assertEqual(len(load), marks, "a mark in a file no program is made of")
+        quick = ci_tests.picked("quick", self.meta, ci_tests.Change(["Cargo.lock"], self.meta))[1]
+        default, only = ci_tests.picked("default", self.meta)[1], ci_tests.picked("load", self.meta)[1]
+        for key in load:
+            self.assertEqual((quick(key), default(key), only(key)), (False, False, True))
+
+    def test_a_changed_file_brings_in_its_part_or_the_programs_that_use_it(self):
+        def change(*paths):
+            return ci_tests.Change(paths, self.meta)
+
+        source = change("control/crates/layerfs-store/src/lib.rs")
+        self.assertEqual((list(source.packages), source.everything), (["layerfs-store"], []))
+        self.assertTrue(source.takes(("layerfs-store", "bucket", "x")))
+        self.assertFalse(source.takes(("layerfs-api", "store", "x")))
+        test = change("control/crates/layerfs-sandbox/tests/standalone/full_pool.rs")
+        self.assertEqual((test.packages, list(test.programs)), ({}, [("layerfs-sandbox", "full_pool")]))
+        shared = change("engine/crates/layerfs-store-service/tests/support/installed_store.rs")
+        self.assertIn(("layerfs-daemon", "store"), shared.programs)
+        self.assertIn(("layerfs-store-service", "commit"), shared.programs)
+        self.assertEqual(shared.packages, {})
+        read = change("docs/architecture/control/doctor/checks.md")
+        self.assertEqual(list(read.programs), [("layerfs-inspect", "doctor")])
+        gone = change("engine/crates/layerfs-vfs/tests/file/gone.rs")
+        self.assertEqual(list(gone.packages), ["layerfs-vfs"])
+
+    def test_a_file_no_part_owns_brings_in_everything_and_a_document_nothing(self):
+        for path in ("Cargo.lock", "Cargo.toml", ".cargo/config.toml", "new-folder/new.file"):
+            self.assertEqual(ci_tests.Change([path], self.meta).everything, [path])
+        self.assertTrue(ci_tests.Change(["Cargo.lock"], self.meta).takes(("layerfs-vfs", "file", "x")))
+        calls = "core/docs/issues/call-surface-2-0/families/store.json"
+        words = ci_tests.Change(["README.md", "core/README.md", calls], self.meta)
+        self.assertEqual((words.packages, words.programs, words.everything, len(words.nothing)), ({}, {}, [], 3))
+        self.assertEqual(ci_tests.Change(["tools/triage.py"], self.meta).tools, ["tools/triage.py"])
+        self.assertTrue(ci_tests.Change(["api/crates/layerfs-node/src/lib.rs"], self.meta).bindings)
+
+    def test_quick_takes_the_basic_checks_and_no_other_slow_test(self):
+        binaries, takes = ci_tests.picked("quick", self.meta, ci_tests.Change([], self.meta))
+        self.assertEqual(set(binaries), {key[:2] for key in ci_tests.BASIC})
+        self.assertTrue(all(takes(key) for key in ci_tests.BASIC))
+        whole = ci_tests.picked("quick", self.meta, ci_tests.Change(["Cargo.lock"], self.meta))[1]
+        for key in ci_tests.slow_tests(self.meta):
+            self.assertEqual(whole(key), key in ci_tests.BASIC)
 
     def test_featured_targets_exist_are_gated_and_grouped_by_feature(self):
         sources = {(package, name): source for package, name, source in ci_tests.test_targets(self.meta)}
@@ -63,21 +105,22 @@ class SelectionAgainstTheTree(unittest.TestCase):
         self.assertFalse([key for key in mount if key[-1] in {"lane_merge", "staged_lane_merge"}])
         self.assertNotIn(("layerfs-daemon", "unmount"), mount)
 
-    def test_fast_leaves_out_what_nightly_selects_and_the_mount_lane(self):
-        fast = ci_tests.filter_for("fast", self.meta)
-        nightly = ci_tests.filter_for("nightly", self.meta)
-        self.assertTrue(fast.startswith("not ("))
-        slow = ci_tests.tests_filter(ci_tests.nightly_tests(self.meta))
-        self.assertIn(slow, fast)
-        self.assertIn("(binary_id(layerfs-daemon::unmount) & test(/^forced_smoke::/))", fast)
-        self.assertNotIn("forced_smoke", nightly)
-        self.assertEqual(slow.count("test(="), len(ci_tests.nightly_tests(self.meta)))
-        self.assertLess(nightly.count("test(="), slow.count("test(="))
+    def test_the_filters_say_the_same_for_nextest(self):
+        default = ci_tests.filter_for("default", self.meta)
+        self.assertTrue(default.startswith("not ("))
+        self.assertIn("binary_id(layerfs-daemon::mounted)", default)
+        slow = ci_tests.slow_tests(self.meta)
+        self.assertEqual(default.count("test(="), len(slow) - len(ci_tests.due(slow, ci_tests.turn())))
+        quick = ci_tests.filter_for("quick", self.meta, ["control/crates/layerfs-store/src/lib.rs"])
+        self.assertTrue(quick.startswith("((package(=layerfs-store)) & not ("))
+        self.assertTrue(quick.endswith(ci_tests.tests_filter(ci_tests.BASIC)))
+        load = ci_tests.filter_for("load", self.meta)
+        self.assertIn("many_callers_at_once_are_all_served", load)
         # One argument of a Linux command holds 128 KiB.
-        self.assertLess(len(fast), 120_000)
+        self.assertLess(max(map(len, (default, quick, load))), 120_000)
 
     def test_the_turns_together_take_every_slow_test(self):
-        slow = ci_tests.nightly_tests(self.meta)
+        slow = ci_tests.slow_tests(self.meta)
         turns = [ci_tests.due(slow, turn) for turn in range(ci_tests.TURNS)]
         self.assertEqual(sorted(set().union(*turns)), slow)
         self.assertEqual(ci_tests.due(slow, None), slow)
@@ -109,7 +152,7 @@ class SelectionAgainstTheTree(unittest.TestCase):
 
 
 class ExecutablesFromCargoJson(unittest.TestCase):
-    def test_binding_tests_stay_out_of_the_ci_lanes(self):
+    def test_binding_tests_are_in_no_tier(self):
         meta = {
             "packages": [
                 {

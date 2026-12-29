@@ -5,9 +5,10 @@ use crate::store::{BoundWorkspace, CommitError, MergeReport};
 use layerfs_content::object::inode_leaf::{InodeKind, InodeValue};
 use layerfs_content::{
     compare::{
-        inode_changes, listing_changes, root_changes, ChangedDirectory, DifferenceWork, TreeTable,
+        inode_changes, listing_changes, root_changes, ChangedDirectory, DifferenceWork,
         DIRECTORY_WINDOW,
     },
+    filesystem::tree::entries::TreeTable,
     filesystem::FilesystemRootId,
     merge::{
         merge_roots, stamp_workspace_merge, Conflict, LoadedRules, MarkedFiles, MergeInput,
@@ -15,7 +16,7 @@ use layerfs_content::{
     },
     ContentError, ContentResult,
 };
-use layerfs_content::{AuthenticatedObjects, IndexedConstructionBacking, ObjectId};
+use layerfs_content::{AuthenticatedObjects, IndexedEditBacking, ObjectId};
 use layerfs_history::{BranchSnapshot, CommitVia};
 use layerfs_storage::Save;
 use layerfs_telemetry::timer::{Active, TimingScope};
@@ -63,7 +64,7 @@ pub(super) fn written_paths(
 /// A Workspace whose local base or next merge base is not its history
 /// binding's root. A conflicted Workspace: its local base is the merge with
 /// markers, while its history binding is the head it merged with. A
-/// writeback Workspace whose published merge folded back (`resolve.rs`):
+/// writeback Workspace whose published merge folded back (`settle.rs`):
 /// its local base stays, and its next merge is made against the candidate
 /// root of the capture that publication holds, so only what the Workspace
 /// wrote since and what the head gained since are merged.
@@ -449,7 +450,7 @@ impl BoundWorkspace {
         fn stamp(
             save: &Save<'_>,
             input: &WorkspaceMergeTime<'_>,
-            records: Option<&mut dyn IndexedConstructionBacking>,
+            records: Option<&mut dyn IndexedEditBacking>,
             timing: &TimingScope<'_, Active>,
         ) -> ContentResult<FilesystemRootId> {
             stamp_workspace_merge(save, &mut save.sink(), input, records, timing)

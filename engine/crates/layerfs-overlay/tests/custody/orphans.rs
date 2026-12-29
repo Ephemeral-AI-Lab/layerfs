@@ -626,7 +626,6 @@ pub(crate) fn plain(serial: u64, size: u64, nlink: u64) -> Inode {
         inherited_cutoff: 0,
         born: 0,
         entries: 0,
-        subdirs: 0,
     }
 }
 /// One compound job of one inode row and at most one write, its reply attempted.

@@ -65,7 +65,7 @@ pub const PAGE: usize = 4096;
 pub fn tree_of(rig: &rig::Rig, done: &Success, what: &str) -> Option<Flat> {
     let outcome = match &done.reply {
         Reply::Committed(outcome) => outcome,
-        Reply::MergeCommitted(merged) => &merged.outcome,
+        Reply::MergeCommitted(merged) | Reply::MergeFolded(merged) => &merged.outcome,
         Reply::Conflict(_) => return None,
         other => panic!("{what}: unexpected reply {other:?}"),
     };
@@ -148,6 +148,7 @@ pub fn outcome(done: &Result<Success, Failure>) -> String {
             Reply::Committed(CommitOutcome::Committed { .. }) => "Committed".into(),
             Reply::Committed(CommitOutcome::UpToDate { .. }) => "UpToDate".into(),
             Reply::MergeCommitted(_) => "MergeCommitted".into(),
+            Reply::MergeFolded(_) => "MergeFolded".into(),
             Reply::Conflict(_) => "Conflict".into(),
             Reply::Unmounted(_) => "Unmounted".into(),
             Reply::Dirty(report) => {

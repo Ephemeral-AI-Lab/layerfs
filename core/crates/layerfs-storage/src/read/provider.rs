@@ -400,6 +400,14 @@ impl Storage {
     ) -> StorageResult<Vec<StorageResult<u64>>> {
         super::length::read_each(self, ids, |states| self.read_each_with(cache, states))
     }
+    /// Per-file results through the same caches as a grouped length demand.
+    pub fn lengths_each_kept(
+        &self,
+        kept: &mut KeptReads,
+        ids: &[ObjectId],
+    ) -> StorageResult<Vec<StorageResult<u64>>> {
+        super::length::read_each(self, ids, |states| self.read_each_kept(kept, states))
+    }
     /// [`Reader::read_objects_each`] through kept caches and a fresh arena.
     pub fn read_each_kept(
         &self,

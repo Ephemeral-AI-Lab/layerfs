@@ -1,7 +1,7 @@
 //! Different-root equality is exact or refused before payload work, never guessed.
 use crate::support;
 
-use layerfs_content::compare::EntryFacts;
+use layerfs_content::filesystem::tree::entries::EntryFacts;
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_store_service::filesystem::{facts, root};
 use std::fs;

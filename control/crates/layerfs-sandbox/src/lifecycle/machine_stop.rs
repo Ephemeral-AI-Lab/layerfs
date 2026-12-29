@@ -13,7 +13,6 @@
 //! side that ran them.
 use crate::lifecycle::remove::{remove, RemoveRequest, Removed};
 use crate::record::SandboxRecord;
-use crate::route::direct;
 use crate::route::machine::{Call, Host};
 use layerfs_home::disk::paths;
 use layerfs_home::lock::home as lock;
@@ -110,9 +109,6 @@ pub(crate) fn close_on(
 /// (the worker's start closed it, as after a VM or Engine restart). Any
 /// other answer, or none, says it may hold it still.
 fn lost_on_worker(home: &Path, record: &SandboxRecord) -> bool {
-    if direct::forwarded(record) {
-        return matches!(direct::list(home, record), Ok(Err(refusal)) if refusal.code == "NoSuchSandbox");
-    }
     let mut quiet = |_| {};
     let mut events = Events::new(&mut quiet);
     let read = crate::route::machine::send::reach(
@@ -133,6 +129,14 @@ fn no_local(_host: Host, _call: Call) -> Outcome {
     ))
 }
 
+fn no_local_held(
+    host: Host,
+    call: Call,
+    _turn: &layerfs_store::data::project::record::discovery::Guard,
+) -> Outcome {
+    no_local(host, call)
+}
+
 /// Sandbox `name` closed through its machine's worker, forced, once: the
 /// forced `sandbox.remove`, which stops its runtime, ends its Workspaces'
 /// mount intents and removes its records on both sides.
@@ -143,9 +147,11 @@ fn through_worker(home: &Path, name: &str) -> Result<Vec<String>> {
     };
     let mut quiet = |_| {};
     let mut events = Events::new(&mut quiet);
-    Ok(match remove(home, &mut events, &request, no_local)? {
-        Removed::Stopped { left, .. } | Removed::AlreadyGone { left } => left,
-    })
+    Ok(
+        match remove(home, &mut events, &request, no_local, no_local_held)? {
+            Removed::Stopped { left, .. } | Removed::AlreadyGone { left } => left,
+        },
+    )
 }
 
 /// Sandbox `name`, whose runtime ended with its machine's worker: its home
@@ -161,7 +167,7 @@ pub(crate) fn ended(home: &Path, name: &str) -> Result<Vec<String>> {
     let Some(record) = SandboxRecord::read(home, name)? else {
         return Ok(Vec::new());
     };
-    direct::release(home, &record);
+    let _ = crate::lifecycle::registry::forget(&record.dir(home));
     let dir = record.dir(home);
     let left = crate::record::retire_reported(home, &record);
     if let Some(daemon) = record.daemon() {

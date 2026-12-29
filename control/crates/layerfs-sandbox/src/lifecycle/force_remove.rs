@@ -31,7 +31,6 @@ pub fn local_host(home: &Path, sandbox: &str) -> Result<Host, SdkRefusal> {
         }),
         postgresql: None,
         message: Message::Absent,
-        started: None,
         reach_hint: None,
         others: Vec::new(),
     })
@@ -66,12 +65,22 @@ pub fn machine_free(home: &Path, machine: &str) -> Result<(), SdkRefusal> {
 /// A record this build does not read never reaches it: `sandbox.remove`
 /// forgets it first (`crate::record::reopen::unread`).
 pub fn close(host: &Host, held: &[String]) -> Outcome {
-    let id = host.sandbox()?.to_owned();
     let directory = crate::record::discovery::sandbox_dir(host)?;
-    let _guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
-    let value = crate::record::discovery::started(&directory)?
+    let turn = crate::record::discovery::guard(&directory)?;
+    close_held(host, held, &directory, &turn)
+}
+
+/// [`close`] under its caller's Sandbox discovery turn.
+pub(crate) fn close_held(
+    host: &Host,
+    held: &[String],
+    directory: &Path,
+    _turn: &layerfs_store::data::project::record::discovery::Guard,
+) -> Outcome {
+    let id = host.sandbox()?.to_owned();
+    let value = crate::record::discovery::started(directory)?
         .ok_or_else(|| refused("NoSuchSandbox", format!("no Sandbox {id} is recorded")))?;
-    let mut bound = crate::record::discovery::workspaces(&directory)?
+    let mut bound = crate::record::discovery::workspaces(directory)?
         .into_iter()
         .map(|(path, record)| {
             let store = record.store().unwrap_or_default().to_owned();
@@ -91,8 +100,7 @@ pub fn close(host: &Host, held: &[String]) -> Outcome {
     }
     // its running commands are each marked and cancelled first (D-10), so
     // they answer `cancelled`, not the exit of the runtime's kill
-    let unreached = &mut crate::exec::settle::unreached;
-    crate::exec::settle::settle(&directory, &id, None, true, unreached)?;
+    crate::exec::settle::settle(directory, &id, None, true)?;
     crate::record::reopen::recorded(host, &id, &value)?.stop_now()?;
     // The runtime is confirmed stopped from here on: a later failure says so,
     // so the record shows it stopped instead of as it was.
@@ -101,9 +109,9 @@ pub fn close(host: &Host, held: &[String]) -> Outcome {
         refusal
     };
     // each daemon, then the environment, each stopped and deleted once
-    for store in crate::record::discovery::daemon_stores(&directory).map_err(after_stop)? {
+    for store in crate::record::discovery::daemon_stores(directory).map_err(after_stop)? {
         let Some(daemon) =
-            crate::record::discovery::daemon_record(&directory, &store).map_err(after_stop)?
+            crate::record::discovery::daemon_record(directory, &store).map_err(after_stop)?
         else {
             continue;
         };
@@ -138,7 +146,7 @@ pub fn close(host: &Host, held: &[String]) -> Outcome {
         .and_then(|record| crate::record::retire(&host.home, record).err())
         .map(|refusal| crate::lifecycle::serve::not_retired(&id, &refusal.message));
     let mut left = Vec::new();
-    for store in crate::record::discovery::daemon_stores(&directory)
+    for store in crate::record::discovery::daemon_stores(directory)
         .unwrap_or_default()
         .into_iter()
         .chain(bound.iter().map(|(store, _)| store.clone()))
@@ -166,10 +174,10 @@ pub fn close(host: &Host, held: &[String]) -> Outcome {
     crate::lifecycle::registry::ENVIRONMENTS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(&directory);
-    crate::lifecycle::create::unmounted(&directory).map_err(after_stop)?;
-    std::fs::remove_dir_all(&directory).map_err(|error| after_stop(failed(error)))?;
-    layerfs_home::record::generation::moved_above(&directory);
+        .remove(directory);
+    crate::lifecycle::create::unmounted(directory).map_err(after_stop)?;
+    std::fs::remove_dir_all(directory).map_err(|error| after_stop(failed(error)))?;
+    layerfs_home::record::generation::moved_above(directory);
     Ok(SdkValue::map([
         ("kind", SdkValue::text("Closed")),
         ("sandbox", SdkValue::text(id)),

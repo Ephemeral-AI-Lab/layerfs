@@ -78,7 +78,7 @@ fn fixture(tag: &str) -> Fixture {
     write_record(
         &paths::sandbox_record(&home, HOST_ENVIRONMENT),
         &SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", t(HOST_ENVIRONMENT)),
             ("machine", t(HOST_MACHINE)),
             ("id", t(HOST_ENVIRONMENT)),
@@ -191,8 +191,6 @@ fn a_killed_daemon_s_workspace_unmount_closes_it() {
         fixture.host.clone(),
         Call::Unmount {
             path: Some(fixture.point.to_str().unwrap().to_owned()),
-            discard: Some(false),
-            force: Some(false),
         },
     )
     .unwrap();

@@ -187,6 +187,36 @@ fn doctor_on_shop(home: &Path) -> Vec<(String, String, String)> {
 }
 
 #[test]
+fn losing_the_installed_target_before_publication_preserves_the_source() {
+    let (home, guest) = home_with_shop();
+    let mut touched = false;
+    let mut sink = |event: SdkValue| {
+        if event.get("progress").unwrap().get_text("phase") == Some("record") {
+            std::fs::remove_file(shop_file(&guest)).unwrap();
+            touched = true;
+        }
+    };
+    let mut events = layerfs_home::reply::events::Events::new(&mut sink);
+    let result = layerfs_store::admin::with_users::move_to(
+        &home,
+        &mut events,
+        "shop",
+        "box",
+        &layerfs_sandbox::users::STORE,
+    );
+    assert!(touched);
+    assert!(result.is_err(), "{result:?}");
+    assert!(shop_file(&home).exists());
+    assert_eq!(record(&home).get_text("machine"), Some(HOST_MACHINE));
+    assert_eq!(
+        read(&home).unwrap().get_text("text"),
+        Some("the retained bytes\n")
+    );
+    std::fs::remove_dir_all(home).unwrap();
+    let _ = std::fs::remove_dir_all(guest);
+}
+
+#[test]
 fn a_move_stopped_between_install_and_record_is_ready_and_settles_to_last_op() {
     let (home, root) = home_with_shop();
     let bytes = std::fs::read(paths::store_file(&home, "shop")).unwrap();
@@ -194,7 +224,7 @@ fn a_move_stopped_between_install_and_record_is_ready_and_settles_to_last_op() {
 
     // stopped as install starts: nothing is in place yet, certain
     let op = stopped_at(&home, "store.move", &push, "install");
-    assert_eq!(op.get_text("phase"), Some("verify"));
+    assert_eq!(op.get_text("phase"), Some("send"));
     assert_eq!(op.get("uncertain"), Some(&SdkValue::Bool(false)));
     assert!(!paths::store_file(&root, "shop").exists());
     assert_settled_invariants(
@@ -202,7 +232,7 @@ fn a_move_stopped_between_install_and_record_is_ready_and_settles_to_last_op() {
         "shop",
         &SettledExpect {
             call: "store.move",
-            phase: Some("verify"),
+            phase: Some("send"),
             committed: false,
             machine: Some(HOST_MACHINE),
             retired: None,
@@ -272,8 +302,7 @@ fn a_move_stopped_between_install_and_record_is_ready_and_settles_to_last_op() {
     );
 
     // dead op does not mark `store.get` broken unresolved: `home.doctor` reports
-    // an unresolved `home.record` error while leaving `op` intact, and taking
-    // the record settles the dead op into `last_op` without `Unresolved`.
+    // an unresolved `home.record` error. Only explicit recovery settles it.
     let status = call_ok(&home, "store.get", &[("store", t("shop"))]);
     assert_eq!(status.get_text("state"), Some("ready"));
     assert_eq!(status.get_text("reason"), None);
@@ -287,11 +316,14 @@ fn a_move_stopped_between_install_and_record_is_ready_and_settles_to_last_op() {
         "{found:?}"
     );
     assert!(record(&home).get("op").is_some());
+    let pending = record(&home);
     call_ok(&home, "project.list", &[("store", t("shop"))]);
     assert_eq!(
         read(&home).unwrap().get_text("text"),
         Some("the retained bytes\n")
     );
+    assert_eq!(record(&home).get("op"), pending.get("op"));
+    layerfs_store::admin::record::settle::settle_dead(&home, "shop").unwrap();
     let settled = record(&home);
     assert_eq!(settled.get("op"), None);
     assert_eq!(
@@ -1195,11 +1227,14 @@ fn a_successful_move_clears_move_last_op_and_preserves_other_calls_last_op() {
         ("machine", t(layerfs_home::names::HOST_MACHINE)),
     ];
     let op = stopped_at(&home, "store.move", &push, "install");
-    assert_eq!(op.get_text("phase"), Some("verify"));
+    assert_eq!(op.get_text("phase"), Some("send"));
     assert_eq!(
         read(&home).unwrap().get_text("text"),
         Some("the retained bytes\n")
     );
+    assert_eq!(record(&home).get("op"), Some(&op));
+    assert_eq!(record(&home).get("last_op"), Some(&other_last_op));
+    layerfs_store::admin::record::settle::settle_dead(&home, "shop").unwrap();
     assert_eq!(
         record(&home)
             .get("last_op")
@@ -1263,7 +1298,7 @@ fn a_stop_after_the_workers_retire_delete_is_sent_reports_the_copy_retired() {
                 continue;
             };
             let remove = request.get_text("op") == Some("store.file")
-                && request.get("args").and_then(|a| a.get_text("op")) == Some("remove");
+                && request.get("args").and_then(|a| a.get_text("op")) == Some("remove-copy");
             write_frame(&mut upstream, &request).unwrap();
             if remove {
                 raise.store(true, Ordering::SeqCst);
@@ -1441,9 +1476,16 @@ fn old_build_uncertain_move_record_settles_without_manual_call() {
         },
     );
 
-    // Next maintenance call (`store.compact`) cleans leftover copy on `box` without moving bytes.
+    // A legacy intent identifies the machine but carries no copy proof.
+    // Keep the bytes and the diagnostic until the owner resolves it.
     call_ok(&home, "store.compact", &[("store", t("shop"))]);
-    assert!(!paths::store_file(&root, "shop").exists());
+    assert_eq!(
+        std::fs::read(paths::store_file(&root, "shop")).unwrap(),
+        bytes
+    );
+    assert!(
+        matches!(record(&home).get("leftovers"), Some(SdkValue::List(items)) if items.iter().any(|v| v.get_text("on") == Some("box")))
+    );
     assert_settled_invariants(
         &home,
         "shop",
@@ -1462,13 +1504,142 @@ fn old_build_uncertain_move_record_settles_without_manual_call() {
                 expected_text: Some("the retained bytes\n"),
             }),
             mount: MountCheck::NotApplicable("legacy record test compares store.sqlite bytes"),
-            leftovers: Some(LeftoverScope {
-                other_root: Some(&root),
-                doctor: DoctorCheck::All,
-            }),
+            leftovers: None,
         },
     );
 
     std::fs::remove_dir_all(home).unwrap();
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn restarting_cleanup_preserves_a_same_binding_replacement_on_either_machine() {
+    for pull in [false, true] {
+        let (home, guest) = home_with_shop();
+        let push = [("store", t("shop")), ("machine", t("box"))];
+        let back = [("store", t("shop")), ("machine", t(HOST_MACHINE))];
+        if pull {
+            call_ok(&home, "store.move", &push);
+        }
+        stopped_at(
+            &home,
+            "store.move",
+            if pull { &back } else { &push },
+            "retire",
+        );
+        let old = shop_file(if pull { &guest } else { &home });
+        let live = shop_file(if pull { &home } else { &guest });
+        let replacement = old.with_extension("new");
+        std::fs::copy(&old, &replacement).unwrap();
+        std::fs::rename(&replacement, &old).unwrap();
+        let expected = std::fs::read(&old).unwrap();
+        let name = layerfs_home::names::StoreName::parse("shop").unwrap();
+        let result =
+            layerfs_store::backend::sqlite::remove::remove(&home, &name, layerfs_store::LEASES);
+        assert_eq!(result.unwrap_err().code, "Conflict");
+        assert_eq!(std::fs::read(old).unwrap(), expected);
+        assert!(live.exists());
+        assert_eq!(retired(&home), Some(SdkValue::Bool(false)));
+        std::fs::remove_dir_all(home).unwrap();
+        std::fs::remove_dir_all(guest).unwrap();
+    }
+}
+
+#[test]
+fn delayed_delete_cannot_follow_a_store_back_to_the_same_machine() {
+    use layerfs_store::backend::sqlite::step_request::{StepFrame, StoreStep};
+    use layerfs_store::backend::sqlite::step_run;
+    let (home, guest) = home_with_shop();
+    let push = [("store", t("shop")), ("machine", t("box"))];
+    let pull = [("store", t("shop")), ("machine", t(HOST_MACHINE))];
+    call_ok(&home, "store.move", &push);
+    let prepare = StepFrame {
+        store: "shop".to_owned(),
+        store_record: Some(record(&home)),
+        step: StoreStep::PrepareRemove,
+    }
+    .placement("old");
+    step_run::run(&guest, &prepare).unwrap();
+    let late = StepFrame::on("shop", StoreStep::Remove).placement("old");
+    call_ok(&home, "store.move", &pull);
+    call_ok(&home, "store.move", &push);
+    let file = shop_file(&guest);
+    let bytes = std::fs::read(&file).unwrap();
+    assert_eq!(step_run::run(&guest, &late).unwrap_err().code, "Conflict");
+    step_run::run(&guest, &prepare).unwrap();
+    let new = file.with_extension("new");
+    std::fs::copy(&file, &new).unwrap();
+    std::fs::rename(&new, &file).unwrap();
+    assert_eq!(step_run::run(&guest, &late).unwrap_err().code, "Conflict");
+    step_run::run(&guest, &prepare).unwrap();
+    std::fs::remove_file(paths::store_steps_lock(&guest, "shop")).unwrap();
+    assert_eq!(step_run::run(&guest, &late).unwrap_err().code, "Conflict");
+    assert_eq!(std::fs::read(file).unwrap(), bytes);
+    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(guest).unwrap();
+}
+
+#[test]
+fn install_rejects_append_and_replacement_after_verification() {
+    use layerfs_store::backend::sqlite::step_request::{StepFrame, StoreStep};
+    use layerfs_store::backend::sqlite::step_run;
+    use std::io::Write;
+    for replace in [true, false] {
+        let (home, guest) = home_with_shop();
+        let push = [("store", t("shop")), ("machine", t("box"))];
+        let op = stopped_at(&home, "store.move", &push, "install");
+        let id = op.get_text("id").unwrap();
+        let path = shop_incoming(&guest);
+        let offset = path.metadata().unwrap().len();
+        let write = StoreStep::Write {
+            offset,
+            bytes: vec![0],
+        };
+        let delayed = StepFrame::on("shop", write).placement(id);
+        assert_eq!(
+            step_run::run(&guest, &delayed).unwrap_err().code,
+            "Conflict"
+        );
+        assert_eq!(path.metadata().unwrap().len(), offset);
+        if replace {
+            let new = path.with_extension("new");
+            std::fs::copy(&path, &new).unwrap();
+            std::fs::rename(new, &path).unwrap();
+        } else {
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(b"x")
+                .unwrap();
+        }
+        let install = StepFrame::on("shop", StoreStep::Install).placement(id);
+        assert_eq!(
+            step_run::run(&guest, &install).unwrap_err().code,
+            "Conflict"
+        );
+        assert!(shop_file(&home).is_file());
+        assert!(!shop_file(&guest).exists());
+        assert!(path.is_file());
+        std::fs::remove_dir_all(home).unwrap();
+        std::fs::remove_dir_all(guest).unwrap();
+    }
+}
+
+#[test]
+fn a_wal_change_revokes_retirement_even_if_the_database_is_unchanged() {
+    use layerfs_store::backend::sqlite::step_request::{StepFrame, StoreStep};
+    use layerfs_store::backend::sqlite::step_run;
+    let (home, guest) = home_with_shop();
+    let push = [("store", t("shop")), ("machine", t("box"))];
+    let op = stopped_at(&home, "store.move", &push, "retire");
+    let wal = shop_file(&home).with_file_name("store.sqlite-wal");
+    std::fs::write(&wal, b"later WAL").unwrap();
+    let retire = StepFrame::on("shop", StoreStep::Retire).placement(op.get_text("id").unwrap());
+    assert_eq!(step_run::run(&home, &retire).unwrap_err().code, "Conflict");
+    assert_eq!(std::fs::read(&wal).unwrap(), b"later WAL");
+    assert!(shop_file(&home).is_file());
+    assert!(shop_file(&guest).is_file());
+    std::fs::remove_dir_all(home).unwrap();
+    std::fs::remove_dir_all(guest).unwrap();
 }

@@ -1,5 +1,5 @@
 //! Private, permission-authorized Sandbox records on the side that runs a
-//! Sandbox (records layout 4, #536 §5, §6; project records are
+//! Sandbox (records layout 5, #536 §5, §6; project records are
 //! `layerfs-store` `project/discovery.rs`): each Sandbox's folder
 //! `<root>/sandbox/<name>/` holds its record (`record.json`, with what
 //! reopens its environment under `environment`), one folder per daemon
@@ -54,6 +54,9 @@ pub fn sandbox_dir(host: &Host) -> Result<PathBuf> {
     let name = layerfs_home::names::SandboxName::parse(host.sandbox()?)?;
     Ok(paths::sandbox_dir(&home_of(Some(&host.home))?, &name))
 }
+
+pub use super::turn::{guard, guard_soon, turn_path};
+
 /// What reopens the environment of the Sandbox recorded in `directory`
 /// (its record's `environment`), or `None` before its start recorded one.
 /// A record of an earlier layout (3: one project, one daemon) is refused
@@ -427,6 +430,16 @@ pub fn reopen_environment(host: &Host) -> Result<Sandbox> {
 /// the ordinary admission wait for an operation, a read's short bound for
 /// a read.
 pub fn reopen(host: &Host, store: &str, wait: std::time::Duration) -> Result<Arc<SandboxState>> {
+    reopen_with_pool(host, store, Some(wait))
+}
+
+/// Rebuild only the local records for a one-shot recovery call. Its
+/// authenticated Hello checks the incarnation on the operation's socket.
+pub(crate) fn reopen_with_pool(
+    host: &Host,
+    store: &str,
+    wait: Option<std::time::Duration>,
+) -> Result<Arc<SandboxState>> {
     let id = host.sandbox()?;
     let directory = sandbox_dir(host)?;
     let Some(environment) = started(&directory)? else {
@@ -469,22 +482,27 @@ pub fn reopen(host: &Host, store: &str, wait: std::time::Duration) -> Result<Arc
         peer: layerfs_home::secret::keys::key(&keys, "peer")?,
         instance: layerfs_home::secret::keys::key(&keys, "instance")?,
     };
-    // one look at its endpoint first (one-root §3.4a): gone only on a
-    // definitive answer; a daemon that answers but admits no connection yet
-    // is waited for below
-    use crate::route::daemon::channel::pool::{Heard, ANSWER_WAIT};
-    // its connection, when it answered ready, is the pool's first: a
-    // reopen takes one control slot
-    let control = match dial.hello_kept(ANSWER_WAIT.min(wait)) {
-        (Heard::Answered(_), Some(control)) => control,
-        (Heard::Answered(_), None) => dial.open_waiting(wait)?,
-        (Heard::Unreadable, _) => return Err(crate::route::daemon::refusal::unreadable_hello()),
-        (heard, _) => match busy_or_gone(&value, heard) {
-            Heard::Busy(why) => {
-                return Err(crate::route::place::no_answer(&directory, store, &why))
-            }
-            _ => return Err(gone(id, container, true)),
-        },
+    let control = if let Some(wait) = wait {
+        // one look at its endpoint first (one-root §3.4a): gone only on a
+        // definitive answer; a daemon that answers but admits no connection yet
+        // is waited for below
+        use crate::route::daemon::channel::pool::{Heard, ANSWER_WAIT};
+        // its connection, when it answered ready, is the pool's first: a
+        // reopen takes one control slot
+        let control = match dial.hello_kept(ANSWER_WAIT.min(wait)) {
+            (Heard::Answered(_), Some(control)) => control,
+            (Heard::Answered(_), None) => dial.open_waiting(wait)?,
+            (Heard::Unreadable, _) => return Err(crate::route::daemon::refusal::unreadable_hello()),
+            (heard, _) => match busy_or_gone(&value, heard) {
+                Heard::Busy(why) => {
+                    return Err(crate::route::place::no_answer(&directory, store, &why))
+                }
+                _ => return Err(gone(id, container, true)),
+            },
+        };
+        Some(control)
+    } else {
+        None
     };
     let state = Arc::new(SandboxState {
         id: id.to_owned(),
@@ -500,7 +518,9 @@ pub fn reopen(host: &Host, store: &str, wait: std::time::Duration) -> Result<Arc
         controls: crate::route::daemon::channel::pool::Controls::new(control, dial),
         mounts: Default::default(),
     });
-    refresh_within(&state, wait)?;
+    if let Some(wait) = wait {
+        refresh_within(&state, wait)?;
+    }
     Ok(state)
 }
 /// The command identity a Sandbox record names: a native Sandbox's is the
@@ -667,13 +687,25 @@ pub fn workspace_token(
 /// record went; false when the Store's daemon answers, or no record of
 /// that Store names `path`.
 pub fn forget_orphan(host: &Host, path: &str, force: bool) -> Result<bool> {
-    let id = host.sandbox()?;
     let directory = sandbox_dir(host)?;
-    let turn = layerfs_store::data::project::record::discovery::guard(&directory)?;
-    if daemon_runs(&directory, &host.store)? {
+    let turn = guard(&directory)?;
+    forget_orphan_held(host, path, force, &directory, &turn)
+}
+
+/// [`forget_orphan`] under its caller's Sandbox discovery turn.
+#[doc(hidden)]
+pub fn forget_orphan_held(
+    host: &Host,
+    path: &str,
+    force: bool,
+    directory: &Path,
+    _turn: &layerfs_store::data::project::record::discovery::Guard,
+) -> Result<bool> {
+    let id = host.sandbox()?;
+    if daemon_runs(directory, &host.store)? {
         return Ok(false);
     }
-    let records = workspaces(&directory)?;
+    let records = workspaces(directory)?;
     let found = records.iter().find(|(_, record)| {
         record.store() == Some(host.store.as_str())
             && (record.path() == Some(path) || record.name() == Some(path))
@@ -681,33 +713,32 @@ pub fn forget_orphan(host: &Host, path: &str, force: bool) -> Result<bool> {
     let Some((json, record)) = found else {
         return Ok(false);
     };
-    forget_settled((id, &directory), (json, record), force)?;
-    let overlay = overlay_file(&directory, &host.store, record)?;
+    forget_settled((id, directory), (json, record), force)?;
+    let overlay = overlay_file(directory, &host.store, record)?;
     if let Some(point) = record.path().filter(|_| !used_since(&records, record)) {
         let name = record.name().or(record.id()).unwrap_or(point);
-        clear_point(host, (id, &directory), (name, Path::new(point)), force)?;
+        clear_point(host, (id, directory), (name, Path::new(point)), force)?;
     }
-    // its commands' output files, beside the environment's log
     let runtime = crate::lifecycle::registry::environment(host).ok();
-    {
-        let _sandbox = crate::record::lock_in(&directory, id)?;
-        if let (Some(wsid), Some(runtime)) = (record.id(), &runtime) {
-            crate::exec::output::remove(&crate::backend::select::scratch(runtime), wsid)?;
-        }
-        if let Some(overlay) = &overlay {
-            remove_overlay(overlay)?;
-        }
-        forget_records(json)?;
+    if let Some(wsid) = record.id() {
+        cleanup_commands(runtime.as_deref(), wsid)?;
     }
-    drop(turn);
-    // its commands' group is removed after the Sandbox folder's guard and its
-    // record lock are dropped: removing a cgroup waits on the kernel's one
-    // cgroup lock, and held under them every mount, unmount and Exec of the
-    // Sandbox would wait for it (N1)
-    if let (Some(wsid), Some(runtime)) = (record.id(), &runtime) {
-        runtime.forget_workspace(wsid);
+    let _sandbox = crate::record::lock_in(directory, id)?;
+    if let Some(overlay) = &overlay {
+        remove_overlay(overlay)?;
     }
+    forget_records(json)?;
     Ok(true)
+}
+
+/// Finish per-generation resources outside the Sandbox lock. The private
+/// JSON record must remain discoverable until both removals succeed.
+pub(crate) fn cleanup_commands(runtime: Option<&crate::Sandbox>, wsid: &str) -> Result<()> {
+    if let Some(runtime) = runtime {
+        crate::exec::output::remove(&crate::backend::select::scratch(runtime), wsid)?;
+        runtime.forget_workspace(wsid).map_err(failed)?;
+    }
+    Ok(())
 }
 /// The overlay file of Workspace `record` in the run folder of Sandbox
 /// folder `directory`'s daemon of Store `store`, when it is there. The run
@@ -780,8 +811,7 @@ pub(crate) fn forget_settled(
     let Some(wsid) = record.id() else {
         return Ok(());
     };
-    let unreached = &mut crate::exec::settle::unreached;
-    crate::exec::settle::settle(directory, sandbox, Some(wsid), force, unreached)
+    crate::exec::settle::settle(directory, sandbox, Some(wsid), force)
 }
 /// Clears mount point `point` of Workspace `name` of a daemon that no
 /// longer runs in Sandbox `sandbox`'s folder `directory`. A process
@@ -825,7 +855,7 @@ fn clear_point(
         return Err(layerfs_home::reply::outcome::with_fix(
             refusal,
             format!(
-                "layerfs workspace unmount {} --force",
+                "layerfs workspace unmount {}",
                 layerfs_home::reply::outcome::shell_word(&format!("{sandbox}:{name}"))
             ),
         ));
@@ -846,6 +876,7 @@ fn clear_point(
 /// itself, last, so a failure leaves it to be forgotten again. Under the
 /// Sandbox lock, which the caller holds.
 pub(crate) fn forget_records(json: &Path) -> Result<()> {
+    crate::record::unmount_guard::in_flight(&json.with_extension("unmount"))?;
     let gone = |result: std::io::Result<()>| match result {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(failed(error)),
         _ => Ok(()),
@@ -894,7 +925,9 @@ pub(crate) fn used_since(records: &[(PathBuf, WorkspaceRecord)], record: &Worksp
         .any(|(_, other)| other.path() == record.path() && other.created() > record.created())
 }
 /// A Workspace record's token: its id (64 hex digits) and namespace.
-fn token_of(value: &WorkspaceRecord) -> Result<layerfs_protocol::daemon::WorkspaceToken> {
+pub(crate) fn token_of(
+    value: &WorkspaceRecord,
+) -> Result<layerfs_protocol::daemon::WorkspaceToken> {
     let id = layerfs_home::reply::values::required(value.id(), "id")?;
     let bytes: Vec<u8> = (0..id.len())
         .step_by(2)
@@ -912,6 +945,34 @@ fn token_of(value: &WorkspaceRecord) -> Result<layerfs_protocol::daemon::Workspa
             .ok_or_else(|| refused("InvalidInput", "namespace"))?,
     })
 }
+/// Resolve a crashed or unanswered force without borrowing ordinary
+/// capacity. Only a definite Missing answer proves the daemon let go.
+pub fn missing_for_recovery(
+    state: &SandboxState,
+    token: layerfs_protocol::daemon::WorkspaceToken,
+    wait: std::time::Duration,
+) -> Result<bool> {
+    Ok(recovery_status(state, token, wait)?.is_none())
+}
+
+/// One exact-incarnation observation. Missing proves departure; no
+/// timeout or unrelated daemon may stand in for it.
+pub fn recovery_status(
+    state: &SandboxState,
+    token: layerfs_protocol::daemon::WorkspaceToken,
+    wait: std::time::Duration,
+) -> Result<Option<layerfs_protocol::daemon::WorkspaceStatus>> {
+    let result = state
+        .controls
+        .dial()
+        .recovery(wait, |control| workspace(control).status(token))?;
+    match result {
+        Ok(status) => Ok(Some(status)),
+        Err(error) if absent(&error) => Ok(None),
+        Err(error) => Err(crate::route::daemon::refusal::failure(error)),
+    }
+}
+
 fn absent(failure: &crate::OperationFailure) -> bool {
     matches!(&failure.cause, crate::OperationCause::Remote(refusal)
         if refusal.code == layerfs_protocol::daemon::ControlCode::Missing)

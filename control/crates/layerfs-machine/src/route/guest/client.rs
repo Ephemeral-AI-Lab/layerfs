@@ -3,6 +3,7 @@ use super::frame::{frame_bytes, receive, write_frame, MAX_FRAME, MAX_HELLO};
 use super::hello::Hello;
 use super::observation::{ReadCause, ReadFailure};
 use layerfs_home::reply::outcome::{refused, Outcome};
+use layerfs_home::reply::values::take_field;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -63,12 +64,20 @@ impl Read for Until<'_> {
 }
 
 /// How long the caller waits for the worker to answer its secret.
+/// `LAYERFS_TEST_WORKER_HELLO_MS` (hidden, for tests only) shortens it, to
+/// 1 s at least: a start replaces a worker that does not answer in time.
 pub const HELLO_WAIT: Duration = Duration::from_secs(10);
 
 /// How long a ping waits for its answer. Other operations wait for theirs
 /// as long as they run (a command, a move): the worker has answered the
-/// secret by then, so it is serving.
+/// secret by then, so it is serving. `LAYERFS_TEST_WORKER_PING_MS` (hidden,
+/// for tests only) shortens it.
 pub const PING_WAIT: Duration = Duration::from_secs(10);
+
+/// [`HELLO_WAIT`], or what a test shortens it to.
+fn hello_wait() -> Duration {
+    crate::test_wait("LAYERFS_TEST_WORKER_HELLO_MS", HELLO_WAIT).max(Duration::from_secs(1))
+}
 
 /// Runs one host operation `op` in the worker. Events the worker sends
 /// (progress, command output) go to `events`. A request too large is
@@ -136,7 +145,7 @@ pub fn send(
     layerfs_home::log::trace::step("route");
     let waits = Waits {
         connect: CONNECT,
-        hello: HELLO_WAIT,
+        hello: hello_wait(),
         read: answer_within,
         answer: None,
     };
@@ -297,7 +306,7 @@ fn greet(
 /// closes with no request. `Unavailable` when it does not answer, its
 /// refusal (`Denied`) when it refuses the secret.
 pub fn hello(endpoint: &Endpoint) -> Result<Hello, SdkRefusal> {
-    hello_within(endpoint, HELLO_WAIT)
+    hello_within(endpoint, hello_wait())
 }
 
 /// [`hello`], its answer waited for at most `wait`: what a live read asks,
@@ -340,7 +349,7 @@ fn answer(
             stream: &stream,
             end,
         };
-        let frame = match receive(&mut answered, MAX_FRAME) {
+        let mut frame = match receive(&mut answered, MAX_FRAME) {
             Ok(Some(frame)) => frame,
             Ok(None) => {
                 return Err(ReadCause::Lost.failure(lost(op, "the worker closed the connection")))
@@ -351,8 +360,8 @@ fn answer(
                 )
             }
         };
-        if let Some(event) = frame.get("event") {
-            if let Err(refusal) = events(event.clone()) {
+        if let Some(event) = take_field(&mut frame, "event") {
+            if let Err(refusal) = events(event) {
                 let _ = stream.shutdown(std::net::Shutdown::Both);
                 return Err(ReadCause::Refused.failure(refusal));
             }
@@ -363,8 +372,8 @@ fn answer(
         if let Some(steps) = frame.get("steps") {
             layerfs_home::log::trace::steps_from(steps);
         }
-        if let Some(value) = frame.get("value") {
-            return Ok(value.clone());
+        if let Some(value) = take_field(&mut frame, "value") {
+            return Ok(value);
         } else if let Some(refusal) = frame.get("refused") {
             return Err(ReadCause::Refused.failure(refusal_of(refusal)));
         } else {
@@ -400,7 +409,7 @@ pub fn ping(endpoint: &Endpoint) -> Outcome {
         "worker.ping",
         &request,
         &mut |_| Ok(()),
-        Some(PING_WAIT),
+        Some(crate::test_wait("LAYERFS_TEST_WORKER_PING_MS", PING_WAIT)),
     )
     .unwrap_or_else(|Unreached(refusal)| Err(refusal))
 }

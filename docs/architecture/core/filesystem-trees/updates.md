@@ -32,9 +32,9 @@ and logical size, within [Filesystem trees](README.md).
 | --- | --- | --- |
 | `build_filesystem[_timed]` | none | resident `PreparedRows` |
 | `update_filesystem[_timed]` | required | resident `PreparedRows` |
-| `update_filesystem_backed` | required | resident `PreparedRows` plus a caller `IndexedConstructionBacking` for serial state: few rows that may release many entries |
+| `update_filesystem_backed` | required | resident `PreparedRows` plus a caller `IndexedEditBacking` for serial state: few rows that may release many entries |
 | `build_filesystem_streamed[_timed]`, `update_filesystem_streamed[_timed]` | none / required | `PreparedDirectoryStreams` |
-| `build_filesystem_streamed_backed[_timed]`, `update_filesystem_streamed_backed[_timed]` | none / required | streams plus a caller `IndexedConstructionBacking` for serial state |
+| `build_filesystem_streamed_backed[_timed]`, `update_filesystem_streamed_backed[_timed]` | none / required | streams plus a caller `IndexedEditBacking` for serial state |
 
 A build with a base, or an update without one, is `InvalidRecord`. The
 bracketed phases are the scopes recorded through `FilesystemPhases`
@@ -83,6 +83,8 @@ under-declared source is refused
 ([`input/check.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/input/check.rs)).
 A receive path can hold rows in a charged file spool of fixed 32-byte slots
 ([`input/spool.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/input/spool.rs)).
+Each spool cursor tracks its own slot index. One binary search returns both the
+slot and its position in the run, including the rank of a fresh serial.
 On the resident route more than `ordering_bytes / 16` rows is
 `ObjectLimitExceeded`.
 

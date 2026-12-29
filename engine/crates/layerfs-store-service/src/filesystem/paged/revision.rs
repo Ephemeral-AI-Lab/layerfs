@@ -14,7 +14,7 @@ use crate::{
     lookup as args,
 };
 use layerfs_content::{
-    compare::{EntryFacts, TreeTable},
+    filesystem::tree::entries::{EntryFacts, TreeTable},
     filesystem::FilesystemRootId,
 };
 use layerfs_history::{LayerStackId, NodeId};

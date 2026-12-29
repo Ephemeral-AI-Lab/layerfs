@@ -19,6 +19,18 @@ use std::sync::{
     mpsc, Arc,
 };
 use std::time::Duration;
+fn destroy_unknown(client: &mut Control, token: WorkspaceToken) {
+    let Reply::Revoked(closed, ticket) = client.call(Request::RevokeForUnmount(token)).unwrap()
+    else {
+        panic!("expected destructive revocation");
+    };
+    assert_eq!(closed, token);
+    assert_eq!(
+        client.call(Request::DetachRevoked(token, ticket)).unwrap(),
+        Reply::UnmountPending(token, layerfs_protocol::daemon::CommitKnowledge::Unknown)
+    );
+}
+
 fn identity(tag: u8) -> WorkspaceId {
     WorkspaceId::from_authority([tag; 32]).unwrap()
 }
@@ -261,11 +273,9 @@ fn another_control_channel_observes_running_commit_and_refuses_unmount_before_ef
 }
 
 /// An original local uncertainty (the overlay's outcome unknown) keeps the
-/// capture: the Workspace is `Uncertain` and refuses another Commit and a
-/// normal unmount. Before the Publish phase only local uncertainty does
-/// this; a Store unknown there folds back (next test).
+/// capture. Only destructive unmount may take the broken Workspace.
 #[test]
-fn an_original_local_unknown_blocks_another_commit_and_normal_unmount() {
+fn an_original_local_unknown_blocks_another_commit_but_allows_unmount() {
     let f = fixture::Fixture::new("control-unknown");
     let branch = f.host.project.branch.branch.id;
     let service = f.service.clone();
@@ -274,13 +284,14 @@ fn an_original_local_unknown_blocks_another_commit_and_normal_unmount() {
         let original = serve::serve_one(&service, connection, |_, _, _| {
             Err(layerfs_store_service::store::CommitError::Workspace(
                 layerfs_vfs::WorkspaceError::Overlay(layerfs_overlay::OverlayError::Uncertain {
-                    cause: Box::new(layerfs_overlay::OverlayError::Quarantined),
+                    cause: Box::new(layerfs_overlay::OverlayError::Broken),
                     completion: None,
                 }),
             ))
         })
         .unwrap();
-        for _ in 0..3 {
+        // Status, refused Commit, revocation and detach.
+        for _ in 0..4 {
             drop(
                 serve::serve_one(&service, connection, |_, _, _| {
                     unreachable!("unresolved constructor cannot enter")
@@ -300,20 +311,15 @@ fn an_original_local_unknown_blocks_another_commit_and_normal_unmount() {
     assert_eq!(observed.activity, Activity::Uncertain);
     assert_eq!(observed.binding, binding);
     assert!(observed.published.is_none());
-    assert!(observed.local.unwrap().captured.is_some());
+    assert!(observed.local.is_none() && observed.local_failure.is_some());
+    assert!(observed.broken.is_some());
     assert!(
-        matches!(f.service.execute_control(&Request::Commit(layerfs_protocol::daemon::CommitControl { caller: None, token, force: false, message: None, expected: None })),
-        Err(layerfs_daemon::workspace::Failure::Custody(value)) if value.code == ControlCode::Unknown && value.published.is_none())
+        matches!(client.call(Request::Commit(layerfs_protocol::daemon::CommitControl { caller: None, token, force: false, message: None, expected: None })).unwrap(),Reply::Refused(value) if value.code == ControlCode::Failed && value.phase == "workspace:broken")
     );
-    assert!(
-        matches!(client.call(Request::Unmount(layerfs_protocol::daemon::UnmountControl { token, discard: true })).unwrap(),Reply::Refused(value) if value.code==ControlCode::Unknown)
-    );
-    assert!(
-        matches!(client.call(Request::Commit(layerfs_protocol::daemon::CommitControl { caller: None, token, force: false, message: None, expected: None })).unwrap(),Reply::Refused(value) if value.code==ControlCode::Unknown)
-    );
+    destroy_unknown(&mut client, token);
     let retained = worker.join();
     assert!(retained.outcome.is_err());
-    println!("CONTROL_UNKNOWN producer_original_retained=true normal_unmount=Unknown another_commit=Unknown no_reentry=true");
+    println!("CONTROL_UNKNOWN producer_original_retained=true unmount=pending/unknown another_commit=broken no_reentry=true");
     drop(retained);
     f.cleanup();
 }
@@ -384,7 +390,7 @@ fn a_store_unknown_before_publication_folds_back_and_admits_a_commit() {
     f.cleanup();
 }
 #[test]
-fn status_retains_known_publication_when_the_engine_is_unavailable() {
+fn owner_loss_before_dispatch_prevents_publication() {
     let f = fixture::Fixture::new("control-local-failure");
     let branch = f.host.project.branch.branch.id;
     let service = f.service.clone();
@@ -409,6 +415,7 @@ fn status_retains_known_publication_when_the_engine_is_unavailable() {
             .is_some());
         drop(status);
         drop(serve::serve_one(&service, connection, |_, _, _| unreachable!()).unwrap());
+        drop(serve::serve_one(&service, connection, |_, _, _| unreachable!()).unwrap());
         original
     });
     let mut client = Control::new(channel);
@@ -428,26 +435,25 @@ fn status_retains_known_publication_when_the_engine_is_unavailable() {
     f.owner.stop().unwrap();
     send_release.send(()).unwrap();
     let (mut client, reply) = calling.join().unwrap();
-    let publication = match reply.unwrap() {
-        Reply::Refused(value) => value.published.expect("original known history"),
-        other => panic!("{other:?}"),
+    let Reply::Refused(refusal) = reply.unwrap() else {
+        panic!("owner loss must fence publication");
     };
+    assert!(refusal.published.is_none());
+    assert_eq!(refusal.code, ControlCode::Unknown);
     let before = f.installed.opened.diagnostics().unwrap().writer.statements;
     let observed = status(&mut client, token);
-    assert_eq!(observed.activity, Activity::LocalFailure);
+    assert_eq!(observed.activity, Activity::Uncertain);
     assert_eq!(observed.binding, binding);
-    assert_eq!(observed.published, Some(publication));
+    assert!(observed.published.is_none());
     assert!(observed.local.is_none() && observed.local_failure.is_some());
     assert_eq!(
         f.installed.opened.diagnostics().unwrap().writer.statements,
         before
     );
-    assert!(
-        matches!(client.call(Request::Unmount(layerfs_protocol::daemon::UnmountControl { token, discard: true })).unwrap(),Reply::Refused(value) if value.code==ControlCode::Unknown)
-    );
+    destroy_unknown(&mut client, token);
     let original = worker.join();
     assert!(original.outcome.is_err());
-    println!("CONTROL_LOCAL_FAILURE known_publication=retained engine=unavailable Store_SQL_for_status=0 normal_unmount=Unknown");
+    println!("CONTROL_LOCAL_FAILURE publication=fenced engine=unavailable Store_SQL_for_status=0 unmount=pending/unknown");
     drop((original, f.service, f.installed));
     f.host.cleanup();
 }
@@ -663,10 +669,12 @@ fn forced_unmount_refuses_a_workspace_without_a_connection_before_any_effect() {
     }
     // The SDK operation on a live binding carries the same logical success.
     let (live, _binding) = mount(&mut client, last, branch);
-    assert!(layerfs_sandbox::internal::workspace(&mut client)
-        .unmount(live, true)
-        .unwrap()
-        .is_none());
+    assert_eq!(
+        layerfs_sandbox::internal::workspace(&mut client)
+            .unmount(live, true)
+            .unwrap(),
+        layerfs_sandbox::Unmounted::Closed
+    );
     // A last live binding closes normally to end the worker loop.
     let (final_token, _snapshot) = mount(&mut client, last, branch);
     close(&mut client, final_token);
@@ -699,8 +707,7 @@ fn a_definite_commit_failure_whose_capture_is_not_resolved_answers_unknown() {
             Err(CommitError::Storage(layerfs_storage::StorageError::Busy))
         })
         .unwrap();
-        // The status probe and one ForceUnmount per relinquish flag: neither
-        // enters a constructor, and both are refused before any effect.
+        // Status, revoke and detach cannot re-enter the constructor.
         for _ in 0..3 {
             drop(
                 serve::serve_one(&service, connection, |_, _, _| {
@@ -740,25 +747,7 @@ fn a_definite_commit_failure_whose_capture_is_not_resolved_answers_unknown() {
     assert_eq!(observed.activity, Activity::Uncertain);
     assert_eq!(observed.binding, binding);
     assert!(observed.published.is_none());
-    // With no connection Force has no exit either, flag or not (plan D10):
-    // the logical Close cannot carry unknown Commit custody, so both flags
-    // are refused at the custody gate before any effect.
-    for relinquish_unknown in [false, true] {
-        match client
-            .call(Request::ForceUnmount {
-                token,
-                relinquish_unknown,
-            })
-            .unwrap()
-        {
-            Reply::Refused(value) => {
-                assert_eq!(value.code, ControlCode::Unknown, "{value:?}");
-                assert_eq!(value.phase, "force:custody");
-                assert!(value.published.is_none() && value.moved.is_none());
-            }
-            other => panic!("{other:?}"),
-        }
-    }
+    destroy_unknown(&mut client, token);
     let original = worker.join();
     let failed = match &original.outcome {
         Err(Failure::Commit(failed)) => failed,
@@ -772,7 +761,7 @@ fn a_definite_commit_failure_whose_capture_is_not_resolved_answers_unknown() {
     assert!(!failed.locally_settled && failed.published.is_none());
     assert!(failed.capture.is_some() && failed.namespace.is_none());
     println!(
-        "CONTROL_UNRESOLVED original_error={:?} locally_settled={} local_done={} local_error={:?} published=None reply_code={:?} reply_phase={} registry={:?} force_unattached=Unknown/force:custody",
+        "CONTROL_UNRESOLVED original_error={:?} locally_settled={} local_done={} local_error={:?} published=None reply_code={:?} reply_phase={} registry={:?} unmount=pending/unknown",
         failed.error,
         failed.locally_settled,
         failed.locally_settled,

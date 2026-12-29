@@ -229,7 +229,7 @@ fn workspace(listed: &ListedWorkspace) -> SdkValue {
     });
     let state = activity(
         item.get_text("activity").unwrap_or("idle"),
-        item.get_bool("mountStopped"),
+        item.get_bool("broken"),
         &listed.ws,
     );
     state.write(SdkValue::map([

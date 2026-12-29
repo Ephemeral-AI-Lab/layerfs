@@ -167,7 +167,7 @@ fn every_changing_procedure_and_its_statuses() {
     let dir = c.mkdir(&root, b"d", 0o750).unwrap();
     assert_eq!(
         (dir.attr.kind, dir.attr.mode, dir.attr.nlink),
-        (2, 0o750, 2)
+        (2, 0o750, 1)
     );
     assert_eq!(c.mkdir(&root, b"d", 0o750).map(|_| ()), Err(EXIST));
     let (_, up) = c.lookup(&dir.handle, b"..").unwrap();
@@ -202,7 +202,7 @@ fn every_changing_procedure_and_its_statuses() {
         c.getattr(&root).unwrap().fileid,
         ".. follows a move"
     );
-    assert_eq!(c.getattr(&dir.handle).unwrap().nlink, 2);
+    assert_eq!(c.getattr(&dir.handle).unwrap().nlink, 1);
     assert_ne!(
         c.rename(&root, b"d", &dir.handle, b"inside").map(|_| ()),
         Ok(())

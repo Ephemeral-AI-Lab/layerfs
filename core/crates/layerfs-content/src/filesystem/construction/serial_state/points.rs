@@ -1,14 +1,14 @@
 //! Short guarded point transitions; no scope acquisition, release or fallback.
 use super::{codec, DroppedParents};
 use crate::filesystem::construction::input::view::OperationInput;
-use crate::{ConstructionRecordApply, ConstructionRecordChange, IndexedConstructionBacking};
 use crate::{ContentError, ContentResult, ObjectId};
+use crate::{EditRecordApply, EditRecordChange, IndexedEditBacking};
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
 };
 
-type Backing<'a> = RefCell<&'a mut dyn IndexedConstructionBacking>;
+type Backing<'a> = RefCell<&'a mut dyn IndexedEditBacking>;
 pub(crate) struct SerialState<'a> {
     backing: Option<Backing<'a>>,
     parents: RefCell<BTreeMap<u64, bool>>,
@@ -19,7 +19,7 @@ pub(crate) struct SerialState<'a> {
     new_parents: Cell<(u64, u64)>,
 }
 impl<'a> SerialState<'a> {
-    pub fn new(backing: Option<&'a mut dyn IndexedConstructionBacking>) -> Self {
+    pub fn new(backing: Option<&'a mut dyn IndexedEditBacking>) -> Self {
         Self {
             backing: backing.map(RefCell::new),
             parents: RefCell::new(BTreeMap::new()),
@@ -76,7 +76,7 @@ impl<'a> SerialState<'a> {
     /// job. Every key is answered and every value is inside the value window.
     pub(crate) fn read_keys(
         &self,
-        keys: &[crate::ConstructionRecordKey],
+        keys: &[crate::EditRecordKey],
     ) -> ContentResult<Vec<Option<Vec<u8>>>> {
         let backing = self
             .backing
@@ -110,10 +110,10 @@ impl<'a> SerialState<'a> {
             .ok_or(ContentError::InvalidRecord("filesystem backing mode"))?;
         backing.borrow_mut().entries_after(kind, after)
     }
-    pub(crate) fn apply(&self, changes: Vec<ConstructionRecordChange>) -> ContentResult<()> {
+    pub(crate) fn apply(&self, changes: Vec<EditRecordChange>) -> ContentResult<()> {
         let mut bytes = changes
             .capacity()
-            .checked_mul(std::mem::size_of::<ConstructionRecordChange>())
+            .checked_mul(std::mem::size_of::<EditRecordChange>())
             .ok_or(ContentError::LengthOverflow)?;
         let mut previous = None;
         for change in &changes {
@@ -124,8 +124,8 @@ impl<'a> SerialState<'a> {
             }
             previous = Some(change.key);
             let expected = match &change.expected {
-                crate::ConstructionRecordExpected::Missing => 0,
-                crate::ConstructionRecordExpected::ExactBytes(value) => value.capacity(),
+                crate::EditRecordExpected::Missing => 0,
+                crate::EditRecordExpected::ExactBytes(value) => value.capacity(),
             };
             bytes = bytes
                 .checked_add(expected)
@@ -144,8 +144,8 @@ impl<'a> SerialState<'a> {
             .as_ref()
             .ok_or(ContentError::InvalidRecord("filesystem backing mode"))?;
         match backing.borrow_mut().apply(changes)? {
-            ConstructionRecordApply::Applied => Ok(()),
-            ConstructionRecordApply::NotApplied { .. } => Err(ContentError::ProviderFailure {
+            EditRecordApply::Applied => Ok(()),
+            EditRecordApply::NotApplied { .. } => Err(ContentError::ProviderFailure {
                 what: "filesystem backing precondition",
             }),
         }

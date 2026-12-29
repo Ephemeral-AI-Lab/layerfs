@@ -3,8 +3,8 @@ use layerfs_content::ObjectId;
 use layerfs_history::{CommitOutcome, WorkspaceId};
 use layerfs_protocol::{
     daemon::{
-        Answer, Call, CleanupObservation, CommitControl, ControlCode, ControlRefusal, Reply,
-        Request, UnmountControl, WorkspaceToken,
+        Answer, Call, CommitControl, ControlCode, ControlRefusal, Reply, Request, UnmountControl,
+        WorkspaceToken,
     },
     duplex,
     sdk::SdkValue,
@@ -54,17 +54,14 @@ fn observed_reply_keeps_original_exact_token_validation() {
         wrong.namespace += 1;
         let answer = Answer {
             id: call.id,
-            reply: Reply::Cleanup {
-                token: wrong,
-                state: CleanupObservation::Gone,
-            },
+            reply: Reply::Drained(wrong),
         };
         channel.send.send(&answer.encode().unwrap()).unwrap();
     });
     let failed = control
         .call(Request::Observed {
             scope: [7; 32],
-            request: Box::new(Request::Cleanup(token())),
+            request: Box::new(Request::Drain(token())),
             traced: false,
         })
         .unwrap_err();
@@ -237,7 +234,7 @@ fn unmount_force_selects_one_original_request_without_unknown_relinquishment() {
         layerfs_sandbox::internal::workspace(&mut control)
             .unmount(token(), false)
             .unwrap(),
-        None
+        layerfs_sandbox::Unmounted::Closed
     );
     let failure = layerfs_sandbox::internal::workspace(&mut control)
         .unmount(token(), true)

@@ -12,7 +12,7 @@ use super::super::{
 use crate::store::BoundWorkspace;
 use layerfs_fuse::session::{Drained, SessionObserver, Undrained};
 use layerfs_overlay::KernelMount;
-use layerfs_protocol::daemon::{Activity, ForcedFacts, MountPhase, WorkspaceToken};
+use layerfs_protocol::daemon::{ForcedFacts, MountPhase, WorkspaceToken};
 use std::sync::Arc;
 
 /// A retained forced connection taken out of its entry for one more detach.
@@ -33,12 +33,17 @@ impl Service {
     /// One short registry step: takes a retryable custody
     /// ([`Kept::retryable`]) out of its entry, which is `Stopping` and closing
     /// before the lock is released. `None` leaves any other entry unchanged.
-    pub(super) fn take_retryable(&self, token: WorkspaceToken) -> Result<Option<Retry>, Failure> {
+    pub(super) fn take_retryable(
+        &self,
+        token: WorkspaceToken,
+        ticket: Option<u64>,
+    ) -> Result<Option<Retry>, Failure> {
         let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
         let value = bound_mut(&mut entries, token)?;
         if !matches!(&value.kernel, Kernel::Retained(kept) if kept.retryable()) {
             return Ok(None);
         }
+        value.check_detach(ticket)?;
         let Kernel::Retained(kept) = std::mem::replace(&mut value.kernel, Kernel::Attaching) else {
             unreachable!("checked retained custody")
         };
@@ -61,8 +66,7 @@ impl Service {
             observer,
             phase: MountPhase::Stopping,
         }));
-        value.enter(Activity::Closing);
-        value.epoch = value.epoch.saturating_add(1);
+        value.revoke();
         Ok(Some(Retry {
             workspace: value.workspace.clone(),
             undrained,
@@ -115,6 +119,7 @@ impl Service {
         let drained = self.revoke(token, &workspace, mount, &observer, drained, &facts)?;
         // The retried facts go on: a Close failure keeps the original Commit
         // custody instead of recomputing it as Absent (#538).
-        self.close(token, &workspace, Some(drained), Some(facts), true)
+        let commit = facts.commit.clone();
+        self.close(token, &workspace, Some(drained), Some(facts), true, commit)
     }
 }

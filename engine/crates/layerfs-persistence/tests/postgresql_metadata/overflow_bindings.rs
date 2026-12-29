@@ -210,6 +210,24 @@ fn lookup_aids_take_no_store_lane() {
         .unwrap();
     holder.batch_execute("ROLLBACK").unwrap();
     assert_eq!(store.scalar("SELECT count(*) FROM file_digest"), 1024);
+    // An independent digest writer can now hold this row while we hold the
+    // lane. Its idle timeout bounds this test even if our lock timeout fails.
+    {
+        let _lane = catalog.publish_lane().unwrap();
+        holder
+            .batch_execute(
+                "BEGIN; SET LOCAL idle_in_transaction_session_timeout = 3000; \
+                 SELECT 1 FROM file_digest ORDER BY digest, length LIMIT 1 FOR UPDATE",
+            )
+            .unwrap();
+        let result = catalog.record_file_digests(&digests[..1]);
+        assert!(
+            matches!(result, Err(layerfs_history::HistoryError::Busy)),
+            "{result:?}"
+        );
+        holder.batch_execute("ROLLBACK").unwrap();
+        catalog.record_file_digests(&digests[..1]).unwrap();
+    }
     let named = |tag: &str, index: usize| {
         catalog
             .bindings_of(64 + (index % 1024) as u64)
@@ -272,7 +290,7 @@ fn digest_writers_in_reverse_order_do_not_deadlock() {
     let waiting = |admin: &mut postgres::Client| -> i64 {
         admin
             .query_one(
-                "SELECT count(*) FROM pg_stat_activity a WHERE a.wait_event_type = 'Lock' \
+                "SELECT count(*) FROM pg_stat_activity a WHERE a.datname = current_database() AND a.wait_event_type = 'Lock' \
                  AND a.pid <> pg_backend_pid() AND EXISTS (SELECT 1 FROM pg_locks l \
                  WHERE l.pid = a.pid AND l.locktype = 'tuple' \
                  AND l.relation = 'file_digest'::regclass)",
@@ -424,8 +442,8 @@ fn hints_inside_a_held_lane_are_a_nested_write() {
     let ended: i64 = admin
         .query_one(
             "SELECT count(*) FILTER (WHERE pg_terminate_backend(a.pid)) FROM pg_stat_activity a \
-             WHERE a.state = 'idle in transaction' AND a.pid <> pg_backend_pid() \
-             AND EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = a.pid AND l.locktype = 'relation' \
+             WHERE a.datname = current_database() AND a.state = 'idle in transaction' AND a.pid <> pg_backend_pid() \
+             AND EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = a.pid AND l.database = a.datid AND l.locktype = 'relation' \
              AND l.relation = 'store_lane'::regclass)",
             &[],
         )
@@ -436,6 +454,7 @@ fn hints_inside_a_held_lane_are_a_nested_write() {
     while admin
         .query_one(
             "SELECT count(*) FROM pg_locks l WHERE l.locktype = 'relation' \
+             AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
              AND l.relation = 'store_lane'::regclass AND l.pid <> pg_backend_pid()",
             &[],
         )

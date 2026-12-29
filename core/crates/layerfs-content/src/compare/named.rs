@@ -5,7 +5,7 @@
 //! found with work that follows the changed inodes times their depth, not the
 //! tree. An inode is named by the path a breadth-first walk from the root would
 //! reach first: the fewest components, then name order component by component,
-//! which is the order [`locate`](crate::compare::tree::locate) lists in.
+//! which is the order [`locate`](crate::filesystem::tree::entries::locate) lists in.
 //!
 //! The answer is complete only when every inode on the way has as many checked
 //! bindings as its reference count. Otherwise, or past the depth and path
@@ -16,10 +16,10 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
-use crate::compare::tree::TreeTable;
 use crate::compare::BindingHints;
 use crate::error::ContentResult;
 use crate::filesystem::name::path::PathName;
+use crate::filesystem::tree::entries::TreeTable;
 use crate::object::{AuthenticatedObjects, ObjectId};
 use layerfs_telemetry::timer::TimingScope;
 
@@ -161,7 +161,7 @@ impl Climb<'_> {
     }
 }
 
-/// The path [`locate`](crate::compare::tree::locate) would give each wanted
+/// The path [`locate`](crate::filesystem::tree::entries::locate) would give each wanted
 /// inode in `tree`, found from `hints` with work that follows the wanted
 /// inodes times their depth; `None` when one of them cannot be named
 /// completely from `hints` (the caller then uses `locate`). `work` gains what

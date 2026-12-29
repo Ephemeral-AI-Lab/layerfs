@@ -186,8 +186,7 @@ cannot be read or names none; the key's secret is never answered.
 A sqlite Store is under its machine; a PostgreSQL Store lives on no machine
 and is in the top-level `stores`, with `machines` naming the machines
 attached to it (`store attach`); `store get` answers each one's reach. A Sandbox's `workspaces` are listed
-only where the home keeps their records (on the host machine, or a Sandbox reached
-directly); otherwise `workspaces_not_listed` is true, and for a blocked
+only where the home keeps their records (on the Sandbox's own machine); otherwise `workspaces_not_listed` is true, and for a blocked
 Sandbox `workspaces` is null. States come from the records: a recorded
 operation whose process lives is `busy` with `op { name, phase, started_at }`,
 one whose process is gone with its outcome unknown is `broken` `unresolved`;
@@ -384,7 +383,7 @@ entries that records hold (`rewritten`, paths relative to the new home): a
 machine record's `daemon` and `image_archive`, every text in a Sandbox
 record's `daemon` (layout 3) and `environment`, the `directory`, `inner`
 and `labels` of each of its Store daemons' records
-(`sandbox/<n>/daemon/<store>/record.json`, records layout 4), each run
+(`sandbox/<n>/daemon/<store>/record.json`, records layout 5), each run
 folder's `owner` marker. A path into a folder
 that stayed is left as it is. It never copies: a copy would keep the id and
 drive the same machines.

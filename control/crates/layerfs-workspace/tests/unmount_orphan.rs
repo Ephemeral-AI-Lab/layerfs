@@ -2,11 +2,8 @@
 //! environment runs no daemon of that Store, so no daemon can unmount it,
 //! and the records it left are forgotten (the Workspace leaves `workspace
 //! list`), settled as an unmount settles them. A record of another Store is
-//! left alone; a command still running, or a mount point still mounted,
-//! refuses it `Busy`, and `force` cancels the commands first (and forces a
-//! mount off, on macOS here); the overlay the gone daemon left goes with
-//! the records whatever it holds (one-root §3.4a: no `Dirty`, no
-//! `--discard` needed); the unmount record and its lease go with it. A record with no name is
+//! left alone. Unmount cancels commands and discards any remaining
+//! overlay before removing the records. A nameless legacy record is
 //! unmounted by its id (`host:<id>`).
 use layerfs_home::disk::{paths, write_entity};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -38,7 +35,6 @@ fn host(home: &Path) -> Host {
         deploy: None,
         postgresql: None,
         message: Message::Absent,
-        started: None,
         reach_hint: None,
         others: Vec::new(),
     }
@@ -78,7 +74,7 @@ fn home(tag: &str) -> PathBuf {
     layerfs_home::record::file::write_record(
         &directory.join("record.json"),
         &SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", text(SANDBOX)),
             ("daemons", SdkValue::List(Vec::new())),
             ("machine", text(layerfs_home::names::HOST_MACHINE)),
@@ -99,21 +95,10 @@ fn home(tag: &str) -> PathBuf {
 }
 
 fn unmount(home: &Path, path: &str) -> Result<SdkValue, SdkRefusal> {
-    unmount_with(home, path, false, false)
-}
-
-fn unmount_with(
-    home: &Path,
-    path: &str,
-    discard: bool,
-    force: bool,
-) -> Result<SdkValue, SdkRefusal> {
     dispatch::call(
         host(home),
         Call::Unmount {
             path: Some(path.to_owned()),
-            discard: Some(discard),
-            force: Some(force),
         },
     )
 }
@@ -179,7 +164,7 @@ fn an_unmount_never_forgets_another_store_s_workspace() {
     // the Store filter leaves `peer`'s record and folder alone
     let shop = host(&home);
     for named in [peer.to_str().unwrap(), "peer"] {
-        let refused = serve::unmount(&shop, Some(named), false, true).unwrap_err();
+        let refused = serve::unmount(&shop, Some(named), None).unwrap_err();
         assert_eq!(refused.code, "NotMounted", "{refused:?}");
         assert!(!discovery::forget_orphan(&shop, named, true).unwrap());
     }
@@ -212,20 +197,11 @@ fn an_unmount_closes_the_workspace_it_names_of_two_stores_in_one_folder() {
 }
 
 #[test]
-fn a_running_command_refuses_the_forgetting_and_force_cancels_it() {
+fn unmount_cancels_a_running_command_before_forgetting_it() {
     let home = home("busy");
     let folder = home.join("agent");
     let command = running(&home, 1, &folder);
-    let refused = unmount(&home, folder.to_str().unwrap()).unwrap_err();
-    assert_eq!(refused.code, "Busy", "{refused:?}");
-    assert!(
-        refused.message.contains("still runs 1 command"),
-        "{refused:?}"
-    );
-    assert!(command.is_file(), "a refusal removes nothing");
-    assert_eq!(left(&home), ["agent", "peer"]);
-    // forced: the command is cancelled first, then its records go
-    let answer = unmount_with(&home, "agent", false, true).unwrap();
+    let answer = unmount(&home, "agent").unwrap();
     assert_eq!(answer.get_text("kind"), Some("Unmounted"), "{answer:?}");
     assert_eq!(left(&home), ["peer"]);
     assert!(!command.exists());
@@ -249,36 +225,24 @@ fn the_unmount_record_and_its_lease_go_with_the_workspace() {
     )
     .unwrap();
     std::fs::write(&lease, b"").unwrap();
+    std::fs::set_permissions(&lease, std::fs::Permissions::from_mode(0o600)).unwrap();
     let answer = unmount(&home, "agent").unwrap();
     assert_eq!(answer.get_text("kind"), Some("Unmounted"), "{answer:?}");
     assert!(!json.exists() && !unmount_record.exists() && !lease.exists());
 }
 
 #[test]
-fn a_mount_point_still_mounted_refuses_the_forgetting() {
-    let home = home("mounted");
-    // a Workspace record whose mount point is a mount point of this kernel
-    // (`/dev`, devfs on macOS, devtmpfs or tmpfs on Linux): it is never
-    // forced here, only refused
-    let id = layerfs_protocol::sdk::hex(&[3; 32]);
-    let directory = paths::sandbox_dir(&home, SANDBOX);
-    WorkspaceRecord::mounted(
-        id.clone(),
-        Some("held"),
-        ("api", "shop"),
-        ("main", "/dev"),
-        7,
-    )
-    .write(&directory.join("workspace").join(format!("{id}.json")))
-    .unwrap();
-    let refused = unmount(&home, "held").unwrap_err();
-    assert_eq!(refused.code, "Busy", "{refused:?}");
-    assert_eq!(
-        refused.detail.get_text("fix"),
-        Some("layerfs workspace unmount host:held --force"),
-        "{refused:?}"
-    );
-    assert_eq!(left(&home), ["agent", "held", "peer"]);
+fn a_stale_unmount_cannot_target_a_replacement_at_the_same_path() {
+    let home = home("replacement");
+    let point = home.join("agent");
+    let mut shop = host(&home);
+    shop.store = "shop".to_owned();
+    let stale = layerfs_protocol::sdk::hex(&[9; 32]);
+    let command = running(&home, 1, &point);
+    let refused = serve::unmount(&shop, point.to_str(), Some(&stale)).unwrap_err();
+    assert_eq!(refused.code, "NotMounted");
+    assert_eq!(left(&home), ["agent", "peer"]);
+    assert!(command.is_file());
 }
 
 /// The gone daemon's overlay of the Workspace goes with its records,
@@ -380,16 +344,37 @@ fn force_takes_a_still_mounted_point_off() {
     )
     .write(&directory.join("workspace").join(format!("{id}.json")))
     .unwrap();
-    let refused = unmount(&home, "held").unwrap_err();
-    let answer = unmount_with(&home, "held", false, true);
+    let answer = unmount(&home, "held");
     let mounted = layerfs_sandbox::Daemon::mounted(std::slice::from_ref(&point)).unwrap();
     // the image's device stays attached after its volume is forced off
     let _ = std::process::Command::new("hdiutil")
         .args(["detach", &device, "-force"])
         .output();
-    assert_eq!(refused.code, "Busy", "{refused:?}");
     let answer = answer.unwrap();
     assert_eq!(answer.get_text("kind"), Some("Unmounted"), "{answer:?}");
     assert!(mounted.is_empty(), "forced off: {mounted:?}");
     assert_eq!(left(&home), ["agent", "peer"]);
+}
+
+#[test]
+fn a_future_receipt_blocks_orphan_cleanup_before_commands_are_touched() {
+    let home = home("future-receipt");
+    let json = folder_of(&home, 1).with_extension("json");
+    let receipt = json.with_extension("unmount");
+    let command = running(&home, 1, &home.join("agent"));
+    let before = std::fs::read(&command).unwrap();
+    layerfs_store::data::project::record::discovery::save(
+        &receipt,
+        SdkValue::map([
+            ("v", SdkValue::Int(99)),
+            ("state", SdkValue::text("Unmounted")),
+            ("path", SdkValue::text(home.join("agent").to_str().unwrap())),
+        ]),
+    )
+    .unwrap();
+    let prior = std::fs::read(&receipt).unwrap();
+    assert_eq!(unmount(&home, "agent").unwrap_err().code, "Unknown");
+    assert_eq!(std::fs::read(&receipt).unwrap(), prior);
+    assert_eq!(std::fs::read(&command).unwrap(), before);
+    assert!(json.exists());
 }

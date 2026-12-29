@@ -7,8 +7,8 @@ use layerfs_daemon::workspace::{
 };
 use layerfs_history::WorkspaceId;
 use layerfs_protocol::daemon::{
-    AbortDisposition, CleanupObservation, DetachDisposition, ForcedCleanup, MountPhase, Reply,
-    Request, TeardownStage, UnmountControl,
+    AbortDisposition, DetachDisposition, ForcedCleanup, MountPhase, Reply, Request, TeardownStage,
+    UnmountControl,
 };
 use std::{
     fs,
@@ -372,14 +372,6 @@ fn timed_out_helper_when_mount_remains_stays_retained_reaps_zombie_and_forces_cl
         assert_eq!(released.retained, 0);
         assert!(!Path::new(&ready.directory).exists());
         assert!(service.execute_control(&Request::Status(token)).is_err());
-        match service
-            .execute_control(&Request::Cleanup(token))
-            .unwrap()
-            .reply
-        {
-            Reply::Cleanup { state, .. } => assert_eq!(state, CleanupObservation::Gone),
-            other => panic!("expected Cleanup, got {other:?}"),
-        }
 
         drop(service);
         drop(rig);
@@ -472,14 +464,6 @@ fn timed_out_helper_when_mount_already_gone_completes_teardown() {
         assert_eq!(released.retained, 0);
         assert!(!Path::new(&ready.directory).exists());
         assert!(service.execute_control(&Request::Status(token)).is_err());
-        match service
-            .execute_control(&Request::Cleanup(token))
-            .unwrap()
-            .reply
-        {
-            Reply::Cleanup { state, .. } => assert_eq!(state, CleanupObservation::Gone),
-            other => panic!("expected Cleanup, got {other:?}"),
-        }
 
         // The timed-out helper is still reaped in the background without becoming a zombie.
         let pid: u32 = fs::read_to_string(&pidfile)

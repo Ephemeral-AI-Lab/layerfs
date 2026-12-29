@@ -125,6 +125,30 @@ pub const LEND_WAIT: Duration = ADMISSION_WAIT;
 /// period while the daemon stays full.
 pub const RECOVER: Duration = Duration::from_secs(2);
 
+/// Whether a Hello exchange got no readable answer from this build's
+/// protocol.
+fn hello_unreadable(cause: &crate::route::daemon::channel::internal::ControlCause) -> bool {
+    use crate::route::daemon::channel::internal::ControlCause;
+    match cause {
+        ControlCause::Protocol(_) => true,
+        ControlCause::Channel(ChannelError::Io(io)) => {
+            io.kind() == std::io::ErrorKind::UnexpectedEof
+        }
+        _ => false,
+    }
+}
+
+/// A Hello with no readable answer names another build's control protocol.
+fn hello_failed(
+    failure: Box<crate::route::daemon::channel::exchange::ControlFailure>,
+) -> SdkRefusal {
+    if hello_unreadable(&failure.cause) {
+        crate::route::daemon::refusal::unreadable_hello()
+    } else {
+        failed(failure)
+    }
+}
+
 /// The exact refusal for a failed open that never reached the Hello reply,
 /// typed from the channel error rather than from refusal message text (#547
 /// slice 6). Nothing was attempted, so every one is safe to retry; they name
@@ -317,18 +341,32 @@ impl Dial {
                 expected_instance: Some(self.instance),
                 wait_for_store: false,
             }))
-            .map_err(failed)?;
+            .map_err(hello_failed)?;
         match hello {
             Reply::Hello(status)
-                if matches!(
-                    status.phase,
-                    DaemonPhase::ControlReady | DaemonPhase::Recovery
-                ) =>
+                if status.instance == self.instance
+                    && matches!(
+                        status.phase,
+                        DaemonPhase::ControlReady | DaemonPhase::Recovery
+                    ) =>
             {
                 Ok((control, fence))
             }
             _ => Err(refused("StaleSandbox", "saved daemon is not ControlReady")),
         }
+    }
+
+    /// One recovery operation, outside the pool. End an ordinary session
+    /// under the same fence. A reserved peer already closes after the reply.
+    pub fn recovery<T>(
+        &self,
+        within: Duration,
+        call: impl FnOnce(&mut Control) -> T,
+    ) -> Result<T, SdkRefusal> {
+        let (mut control, _fence) = self.open_within(within)?;
+        let result = call(&mut control);
+        end_session(control);
+        Ok(result)
     }
 
     /// One look at whether the daemon answers on its endpoint (one-root
@@ -419,14 +457,7 @@ impl Dial {
             {
                 Heard::Gone("another incarnation than the recorded one answers Hello".to_owned())
             }
-            Err(failure)
-                if matches!(
-                    failure.cause,
-                    crate::route::daemon::channel::internal::ControlCause::Protocol(_)
-                ) =>
-            {
-                Heard::Unreadable
-            }
+            Err(failure) if hello_unreadable(&failure.cause) => Heard::Unreadable,
             // its time ran out, or the connection closed before an answer
             Err(failure) => Heard::Busy(format!("no answer to Hello ({:?})", failure.cause)),
         };
@@ -477,7 +508,7 @@ impl Dial {
                 expected_instance: Some(self.instance),
                 wait_for_store: false,
             }))
-            .map_err(failed)?
+            .map_err(hello_failed)?
         {
             Reply::Hello(status) if status.phase == DaemonPhase::ControlReady => Ok(control),
             Reply::Hello(status) if status.phase == DaemonPhase::Recovery => {
@@ -600,12 +631,14 @@ impl Controls {
         &self.dial
     }
 
-    /// The connections of a Sandbox whose first connection is `first`.
-    pub fn new(first: Control, dial: Dial) -> Self {
+    /// A recovery-only reopen has no pooled connection. A reserved
+    /// connection must never be put into the pool.
+    pub fn new(first: impl Into<Option<Control>>, dial: Dial) -> Self {
+        let first = first.into();
         Self {
             pool: Mutex::new(Pool {
-                idle: vec![first],
-                open: 1,
+                open: usize::from(first.is_some()),
+                idle: first.into_iter().collect(),
                 limit: CONNECTIONS,
                 lowered: None,
             }),

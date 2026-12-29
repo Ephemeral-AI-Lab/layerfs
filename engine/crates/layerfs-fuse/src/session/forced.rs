@@ -74,7 +74,17 @@ impl KernelSession {
             Err(stop) => return Err(self.stopped(stop)),
         };
         if !attempted {
-            match mount::detach(self.mounting, &self.directory) {
+            // The abort fd identifies the old connection, but detach takes a
+            // path. Never issue it against a different visible mount, including
+            // after an explicit retry of a previously busy detach.
+            let visible = mount::mount_entry(&self.directory);
+            let detach = match (self.entry.as_ref(), visible) {
+                (Some(bound), Ok(current)) if same_mount(bound, &current) => {
+                    mount::detach(self.mounting, &self.directory)
+                }
+                _ => Err(nix::errno::Errno::ESTALE),
+            };
+            match detach {
                 Ok(()) => {
                     self.forced_detach = DetachAttempt::Detached;
                     self.detached.store(true, Ordering::Release);
@@ -122,5 +132,36 @@ impl Undrained {
         }
         self.session.forced_detach = DetachAttempt::NotAttempted;
         self.session.force_drain()
+    }
+}
+
+fn same_mount(bound: &mount::MountEntry, current: &mount::MountEntry) -> bool {
+    bound.id == current.id
+        && bound.device == current.device
+        && bound.filesystem == current.filesystem
+        && bound.source == current.source
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forced_detach_rejects_a_replacement_or_bind_mount() {
+        let bound = mount::MountEntry {
+            id: 30,
+            device: (0, 70),
+            filesystem: "fuse".into(),
+            source: "layerfs".into(),
+            options: String::new(),
+            super_options: String::new(),
+        };
+        let mut current = bound.clone();
+        assert!(same_mount(&bound, &current));
+        current.id += 1;
+        assert!(!same_mount(&bound, &current));
+        current.id = bound.id;
+        current.device.1 += 1;
+        assert!(!same_mount(&bound, &current));
     }
 }

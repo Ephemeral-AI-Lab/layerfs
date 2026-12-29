@@ -6,7 +6,7 @@
 //! codes. A daemon control refusal is the Sandbox's
 //! (`layerfs_sandbox::route::daemon::refusal`).
 use layerfs_history::{CommitId, CommitOutcome};
-use layerfs_protocol::daemon::{ConflictReport, ForcedOutcome, WorkspaceStatus};
+use layerfs_protocol::daemon::{CommitKnowledge, ConflictReport, ForcedOutcome, WorkspaceStatus};
 use layerfs_protocol::sdk::{
     commit_value, conflicts, conflicts_truncated, hex, lww, lww_truncated,
 };
@@ -52,13 +52,6 @@ pub fn status(status: &WorkspaceStatus, current_head: Option<Option<CommitId>>) 
     let kernel = status.kernel.as_ref();
     let ready = kernel.and_then(|kernel| kernel.ready.as_ref());
     let writeback = ready.is_some_and(|ready| ready.receipt.writeback());
-    // Only a FUSE mount negotiates a non-zero protocol ABI (`abi_major != 0`);
-    // NFS exports leave `abi_major == 0` and keep serving when `work.retained > 0`.
-    let fuse_mount = ready.is_some_and(|ready| ready.receipt.abi_major != 0);
-    let mount_stopped = fuse_mount
-        && kernel
-            .and_then(|kernel| kernel.work.as_ref())
-            .is_some_and(|work| work.retained > 0);
     SdkValue::map([
         ("kind", SdkValue::text("ok")),
         ("base", head(binding.branch.head_commit)),
@@ -74,7 +67,15 @@ pub fn status(status: &WorkspaceStatus, current_head: Option<Option<CommitId>>) 
             }),
         ),
         ("activity", SdkValue::text(format!("{:?}", status.activity))),
-        ("mountStopped", SdkValue::Bool(mount_stopped)),
+        ("broken", SdkValue::Bool(status.broken.is_some())),
+        ("brokenCause", SdkValue::opt_text(status.broken.clone())),
+        (
+            "published",
+            match &status.published {
+                Some(CommitOutcome::Committed { record, .. }) => head(Some(record.id)),
+                _ => SdkValue::Null,
+            },
+        ),
         ("writeback", SdkValue::Bool(writeback)),
         (
             "overlay",
@@ -125,14 +126,14 @@ fn outcome(
 /// `sandbox.commit`: Committed or UpToDate, with `merged` when the head had
 /// moved; a conflict is the `Conflict` refusal.
 pub fn commit(reply: &CommitReply) -> Result<SdkValue, SdkRefusal> {
-    match reply {
-        CommitReply::Committed(done) => Ok(outcome(
+    let value = match reply {
+        CommitReply::Committed(done) | CommitReply::Folded(done) => Ok(outcome(
             done,
             SdkValue::Null,
             SdkValue::List(Vec::new()),
             false,
         )),
-        CommitReply::Merged(done) => Ok(outcome(
+        CommitReply::Merged(done) | CommitReply::MergeFolded(done) => Ok(outcome(
             &done.outcome,
             SdkValue::map([("from", head(done.from)), ("head", head(done.head))]),
             lww(&done.lww),
@@ -189,7 +190,15 @@ pub fn commit(reply: &CommitReply) -> Result<SdkValue, SdkRefusal> {
                 }),
             ]),
         }),
-    }
+    }?;
+    Ok(match reply {
+        CommitReply::Folded(_) | CommitReply::MergeFolded(_) => layerfs_home::disk::with_field(
+            value,
+            "warning",
+            SdkValue::text("The Workspace kept its previous base and local edits. Check the Branch for the current view."),
+        ),
+        _ => value,
+    })
 }
 
 /// The conflicts of `report` the merge wrote marker blocks into: a text
@@ -211,7 +220,7 @@ fn marked(report: &ConflictReport) -> usize {
 /// which then follows the new head; nothing is published either way.
 pub fn conflict_message(report: &ConflictReport) -> String {
     let count = report.conflicts.len();
-    let redo = "or unmount with --discard and mount again at the head to redo the change there";
+    let redo = "or unmount and create a fresh Workspace at the head to redo the change there";
     if report.markers {
         return format!(
             "{count} file(s) still contain conflict markers from an earlier merge; nothing was \
@@ -234,7 +243,20 @@ pub fn conflict_message(report: &ConflictReport) -> String {
     )
 }
 
-/// `sandbox.unmount` with `force`: what the forced teardown established.
+/// Report only the outcome frozen at admission. A later Branch head
+/// cannot tell the caller whether this particular attempt was published.
+fn commit_notice(commit: &CommitKnowledge) -> SdkValue {
+    match commit {
+        CommitKnowledge::Absent => SdkValue::Null,
+        CommitKnowledge::Unknown => SdkValue::text("unknown"),
+        CommitKnowledge::Published(done) => match done.as_ref() {
+            CommitOutcome::Committed { record, .. } => SdkValue::text(hex(record.id.as_slice())),
+            CommitOutcome::UpToDate { .. } => SdkValue::text("up_to_date"),
+        },
+    }
+}
+
+/// What the forced teardown established.
 pub fn force_unmounted(outcome: &ForcedOutcome) -> SdkValue {
     let text = |value: &dyn std::fmt::Debug| SdkValue::text(format!("{value:?}"));
     SdkValue::map([
@@ -242,6 +264,7 @@ pub fn force_unmounted(outcome: &ForcedOutcome) -> SdkValue {
         ("abort", text(&outcome.facts.abort)),
         ("detach", text(&outcome.facts.detach)),
         ("cleanup", text(&outcome.cleanup)),
+        ("commit", commit_notice(&outcome.facts.commit)),
     ])
 }
 
@@ -278,6 +301,16 @@ pub fn uncommitted(listed: usize, cut: bool) -> String {
 pub fn unmounted(answer: &Unmounted) -> Result<SdkValue, SdkRefusal> {
     match answer {
         Unmounted::Closed => Ok(SdkValue::map([("kind", SdkValue::text("Unmounted"))])),
+        Unmounted::ClosedWithCommit(commit) => Ok(SdkValue::map([
+            ("kind", SdkValue::text("Unmounted")),
+            ("commit", commit_notice(commit)),
+        ])),
+        Unmounted::Pending(commit) => Ok(SdkValue::map([
+            ("kind", SdkValue::text("Unmounted")),
+            ("cleanup", SdkValue::text("Held")),
+            ("commit", commit_notice(commit)),
+        ])),
+        Unmounted::Forced(outcome) => Ok(force_unmounted(outcome)),
         Unmounted::Dirty(report) => Err(SdkRefusal {
             code: "Dirty".to_owned(),
             message: uncommitted(report.paths.len(), report.truncated),

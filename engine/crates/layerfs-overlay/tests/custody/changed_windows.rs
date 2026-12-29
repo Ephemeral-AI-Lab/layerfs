@@ -88,7 +88,6 @@ impl Model {
                 inherited_cutoff: 0,
                 born: 0,
                 entries: 0,
-                subdirs: 0,
             }],
             ..Changes::default()
         };
@@ -286,7 +285,6 @@ fn a_pass_over_the_names_keeps_a_moved_directory_and_no_file() {
         inherited_cutoff: 0,
         born: 0,
         entries: 0,
-        subdirs: 0,
     };
     let moved = Changes {
         directory_entries: vec![bind(1, "moved", 50)],

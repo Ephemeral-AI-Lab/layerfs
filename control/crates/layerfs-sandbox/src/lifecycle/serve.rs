@@ -20,6 +20,7 @@ use layerfs_protocol::provision::daemon_setup::{DaemonLimits, DaemonSetup};
 use layerfs_protocol::provision::manifest::StoreManifest;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_protocol::{DaemonStore, KernelRoute};
+use layerfs_store::data::project::record::discovery::Guard;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -258,35 +259,45 @@ pub fn start(
 /// The only call that starts a Sandbox. Failures are `Failed` or `Unknown`,
 /// never retried.
 pub fn create(host: &Host, named: Option<&str>, place: Option<&(String, String)>) -> Outcome {
+    let directory = crate::record::discovery::sandbox_dir(host)?;
+    let turn = crate::record::discovery::guard(&directory)?;
+    create_held(host, named, place, &directory, &turn)
+}
+
+/// [`create`] when its caller already holds the Sandbox's discovery turn.
+#[doc(hidden)]
+pub fn create_held(
+    host: &Host,
+    named: Option<&str>,
+    place: Option<&(String, String)>,
+    directory: &Path,
+    _turn: &Guard,
+) -> Outcome {
     // the platform is checked against the deployment before any effect (#529)
     let deploy = host
         .deploy()
         .ok_or_else(|| refused("InvalidInput", "missing `deploy`"))?;
     let platform = crate::backend::select::platform(named, deploy)?;
-    let directory = crate::record::discovery::sandbox_dir(host)?;
-    layerfs_home::disk::private_dir(&directory)?;
+    layerfs_home::disk::private_dir(directory)?;
     let id = host.sandbox()?;
     enum CreatedEnv {
         Existing(Box<Started>),
         Fresh(Arc<Sandbox>),
     }
     let made = (|| -> Result<CreatedEnv, SdkRefusal> {
-        let _guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
         {
             // a record of the retired docker backend is forgotten, as `sandbox
             // remove` forgets it, so its name is free again (D-8): nothing it
             // named runs
-            if let Some(outdated) = crate::record::discovery::outdated(&directory)? {
-                let daemon = outdated
-                    .layout_3_daemon()
-                    .unwrap_or_else(|| DaemonRecord::from_record(&SdkValue::Null));
-                if !(outdated.retired() || daemon.retired()) {
+            if let Some(outdated) = crate::record::discovery::outdated(directory)? {
+                let (docker, daemon) = outdated.obsolete_worker();
+                if !docker {
                     return Err(crate::record::reopen::layout_3(id));
                 }
-                discard(&directory, &daemon)?;
+                discard(directory, &daemon)?;
             }
-            if let Some(environment) = crate::record::discovery::started(&directory)? {
-                let recorded = SandboxRecord::read_in(&directory, id)?;
+            if let Some(environment) = crate::record::discovery::started(directory)? {
+                let recorded = SandboxRecord::read_in(directory, id)?;
                 let same_place = place.as_ref().is_some_and(|(machine, generation)| {
                     recorded.as_ref().is_some_and(|record| {
                         record.machine() == machine
@@ -322,20 +333,17 @@ pub fn create(host: &Host, named: Option<&str>, place: Option<&(String, String)>
                     ),
                 ));
             }
-            start((host, &platform, place), &directory).map(CreatedEnv::Fresh)
+            start((host, &platform, place), directory).map(CreatedEnv::Fresh)
         }
     })();
     let runtime = match made {
         Ok(CreatedEnv::Existing(started)) => return Ok(started.encode()),
         Ok(CreatedEnv::Fresh(runtime)) => runtime,
         Err(refusal) => {
-            // a worker's folder held only this call's turn; on `native` the
+            // a worker's folder held only this call's records; on `native` the
             // folder keeps the caller's record, which the caller removes
             if refusal.code == "Failed" || refusal.code == "InvalidInput" {
-                let _ = std::fs::remove_file(
-                    directory.join(layerfs_store::data::project::record::discovery::TURN),
-                );
-                let _ = std::fs::remove_dir(&directory);
+                let _ = std::fs::remove_dir(directory);
             }
             return Err(refusal);
         }
@@ -362,7 +370,7 @@ pub trait WorkspaceDrain {
     /// Drains and unmounts the Workspace at `path` of the Sandbox `host`
     /// names, discarding what it did not commit. Its outcome is not awaited:
     /// a Workspace it cannot drain is reported as unknown by the close.
-    fn drain(&self, host: &Host, path: &str);
+    fn drain(&self, host: &Host, path: &str, turn: &Guard);
 }
 
 /// `sandbox.remove(sandbox, { force })`: stops Sandbox `sandbox` now, under
@@ -388,33 +396,51 @@ pub trait WorkspaceDrain {
 /// go back to the caller in `ending` instead, which ends them
 /// (`crate::lifecycle::mount_intents::end_handed`).
 pub fn close(host: &Host, force: bool, held: &[String], drain: &dyn WorkspaceDrain) -> Outcome {
-    let id = host.sandbox()?.to_owned();
     let directory = crate::record::discovery::sandbox_dir(host)?;
-    if let Some(outdated) = crate::record::discovery::outdated(&directory)? {
-        let daemon = outdated
-            .layout_3_daemon()
-            .unwrap_or_else(|| DaemonRecord::from_record(&SdkValue::Null));
+    let turn = crate::record::discovery::guard(&directory)?;
+    close_held(host, force, held, drain, &directory, &turn)
+}
+
+/// [`close`] when its caller already holds the Sandbox's discovery turn.
+#[doc(hidden)]
+pub fn close_held(
+    host: &Host,
+    force: bool,
+    held: &[String],
+    drain: &dyn WorkspaceDrain,
+    directory: &Path,
+    turn: &Guard,
+) -> Outcome {
+    let id = host.sandbox()?.to_owned();
+    crate::record::unmount_guard::preflight(directory)?;
+    if let Some(outdated) = crate::record::discovery::outdated(directory)? {
+        let (docker, daemon) = outdated.obsolete_worker();
         // a layout 3 daemon record with no runtime is the docker backend's
-        return match outdated.retired() || daemon.retired() {
-            true => forget(&id, &directory, &daemon),
-            false => forget_unread(&id, &directory, &daemon, "records layout 3"),
+        return match docker {
+            true => forget(&id, directory, &daemon),
+            false => forget_unread(&id, directory, &daemon, "an earlier records layout"),
         };
     }
-    let Some(recorded) = crate::record::discovery::started(&directory)? else {
+    let Some(recorded) = crate::record::discovery::started(directory)? else {
         return Err(refused(
             "NoSuchSandbox",
             format!("no Sandbox {id} runs on this machine"),
         ));
     };
     if let Some(why) = crate::record::reopen::unread(&recorded) {
-        return forget_unread(&id, &directory, &recorded, &why);
+        return forget_unread(&id, directory, &recorded, &why);
     }
     if let Err(gone) = crate::lifecycle::registry::environment(host) {
         if !gone.detail.get_bool("containerGone") {
             return Err(gone);
         }
         let container = gone.detail.get_text("container").unwrap_or("").to_owned();
-        let reclaimed = reclaim(host, &container, gone.detail.get_bool("containerStopped"))?;
+        let reclaimed = reclaim_held(
+            host,
+            &container,
+            gone.detail.get_bool("containerStopped"),
+            directory,
+        )?;
         return Err(match reclaimed.get("left") {
             Some(left @ SdkValue::List(items)) if !items.is_empty() => SdkRefusal {
                 detail: layerfs_home::disk::with_field(gone.detail, "left", left.clone()),
@@ -423,13 +449,11 @@ pub fn close(host: &Host, force: bool, held: &[String], drain: &dyn WorkspaceDra
             _ => gone,
         });
     }
-    let guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
     // its running commands (D-10): `Busy`, or with `force` cancelled first
-    let unreached = &mut crate::exec::settle::unreached;
-    crate::exec::settle::settle(&directory, &id, None, force, unreached)?;
+    crate::exec::settle::settle(directory, &id, None, force)?;
     // every live daemon's Workspaces; a daemon found gone (it crashed) lost
     // its Workspaces with it and is only deleted below
-    let stores = crate::record::discovery::daemon_stores(&directory)?;
+    let stores = crate::record::discovery::daemon_stores(directory)?;
     let deadline = std::time::Instant::now() + CLOSE_STATUS_WAIT;
     let mut mounted: Vec<(String, String)> = Vec::new();
     let mut bound = Vec::new();
@@ -475,7 +499,7 @@ pub fn close(host: &Host, force: bool, held: &[String], drain: &dyn WorkspaceDra
         if mounted.iter().any(|(_, known)| known == path) {
             continue;
         }
-        match crate::record::unmount_guard::held(&directory, path)? {
+        match crate::record::unmount_guard::held(directory, path)? {
             crate::record::unmount_guard::Held::Refuse(refusal) => return Err(refusal),
             crate::record::unmount_guard::Held::Terminal => {}
             crate::record::unmount_guard::Held::Dialable
@@ -505,14 +529,13 @@ pub fn close(host: &Host, force: bool, held: &[String], drain: &dyn WorkspaceDra
     // force close drains the Workspaces it is about to kill first. A forced
     // unmount may leave its release queued in the daemon it then stops, so
     // each mount intent still left is ended below once the daemon is gone.
-    drop(guard);
     for (_, path) in &mounted {
-        drain.drain(host, path);
+        drain.drain(host, path, turn);
     }
-    if crate::record::discovery::started(&directory)?.is_none() {
+    if crate::record::discovery::started(directory)?.is_none() {
         return Err(refused("NoSuchSandbox", format!("Sandbox {id} was closed")));
     }
-    stop_all(host, &id, &directory, &recorded)?;
+    stop_all(host, &id, directory, &recorded)?;
     // The runtime is confirmed stopped: write the durable home tombstone
     // before the record (the folder) goes. It is best effort: a missing
     // tombstone is only "no proof of death", so the close goes on, still
@@ -558,10 +581,10 @@ pub fn close(host: &Host, force: bool, held: &[String], drain: &dyn WorkspaceDra
         }
     }
     let left = left.into_iter().chain(unretired).collect();
-    crate::lifecycle::create::unmounted(&directory)?;
-    crate::lifecycle::registry::forget(&directory)?;
-    std::fs::remove_dir_all(&directory).map_err(failed)?;
-    layerfs_home::record::generation::moved_above(&directory);
+    crate::lifecycle::create::unmounted(directory)?;
+    crate::lifecycle::registry::forget(directory)?;
+    std::fs::remove_dir_all(directory).map_err(failed)?;
+    layerfs_home::record::generation::moved_above(directory);
     let mut answer = vec![
         ("kind", SdkValue::text("Closed")),
         ("sandbox", SdkValue::text(&id)),
@@ -661,7 +684,6 @@ fn bound_mounts(
 /// its folder goes and the answer names its container, which is left for
 /// the user to remove (`docker rm -f`); nothing else is touched.
 fn forget(id: &str, directory: &Path, recorded: &DaemonRecord) -> Outcome {
-    let _guard = layerfs_store::data::project::record::discovery::guard(directory)?;
     crate::lifecycle::create::unmounted(directory)?;
     let container = discard(directory, recorded)?;
     std::fs::remove_dir_all(directory).map_err(failed)?;
@@ -684,7 +706,6 @@ fn forget(id: &str, directory: &Path, recorded: &DaemonRecord) -> Outcome {
 /// remain: its daemon or init process and its run folder. No retired
 /// tombstone is written: that process may still run.
 fn forget_unread(id: &str, directory: &Path, recorded: &DaemonRecord, why: &str) -> Outcome {
-    let _guard = layerfs_store::data::project::record::discovery::guard(directory)?;
     crate::lifecycle::create::unmounted(directory)?;
     discard(directory, recorded)?;
     std::fs::remove_dir_all(directory).map_err(failed)?;
@@ -716,14 +737,11 @@ pub fn unread_left(recorded: &DaemonRecord, why: &str) -> String {
 
 /// Removes what folder `directory` holds of a Sandbox the retired docker
 /// backend recorded (`recorded`, its daemon record), under the folder's
-/// guard, whose turn file stays; answers the container's name.
+/// guard; answers the container's name.
 fn discard(directory: &Path, recorded: &DaemonRecord) -> Result<String, SdkRefusal> {
     crate::lifecycle::registry::forget(directory)?;
     for entry in std::fs::read_dir(directory).map_err(failed)? {
         let entry = entry.map_err(failed)?;
-        if entry.file_name() == layerfs_store::data::project::record::discovery::TURN {
-            continue;
-        }
         let path = entry.path();
         match entry.file_type().map_err(failed)?.is_dir() {
             true => std::fs::remove_dir_all(&path),
@@ -746,10 +764,15 @@ const STOP_S: u16 = 5;
 /// before the folder goes; one that was not written is the sentence of its
 /// answer's `left`.
 pub fn reclaim(host: &Host, container: &str, stopped: bool) -> Outcome {
-    let id = host.sandbox()?;
     let directory = crate::record::discovery::sandbox_dir(host)?;
-    let _guard = layerfs_store::data::project::record::discovery::guard(&directory)?;
-    let Some(value) = crate::record::discovery::started(&directory)? else {
+    let _turn = crate::record::discovery::guard(&directory)?;
+    reclaim_held(host, container, stopped, &directory)
+}
+
+/// [`reclaim`] under its caller's Sandbox discovery turn.
+fn reclaim_held(host: &Host, container: &str, stopped: bool, directory: &Path) -> Outcome {
+    let id = host.sandbox()?;
+    let Some(value) = crate::record::discovery::started(directory)? else {
         return Err(refused(
             "NoSuchSandbox",
             format!("no Sandbox {id} runs on this machine"),
@@ -761,8 +784,8 @@ pub fn reclaim(host: &Host, container: &str, stopped: bool) -> Outcome {
             format!("Sandbox {id} was started again while it was reclaimed; nothing was removed"),
         ));
     }
-    for store in crate::record::discovery::daemon_stores(&directory)? {
-        if let Some(daemon) = crate::record::discovery::daemon_record(&directory, &store)? {
+    for store in crate::record::discovery::daemon_stores(directory)? {
+        if let Some(daemon) = crate::record::discovery::daemon_record(directory, &store)? {
             let recorded = || crate::record::reopen::recorded_daemon(host, id, &daemon);
             let mut owner = match recorded()?.for_stop()? {
                 Some(mut live) => {
@@ -783,13 +806,13 @@ pub fn reclaim(host: &Host, container: &str, stopped: bool) -> Outcome {
     // (the close that reclaimed it answers `NoSuchSandbox`, its `left`
     // detail naming a tombstone that was not written)
     let unretired = retired(host, id);
-    crate::lifecycle::create::unmounted(&directory)?;
-    crate::lifecycle::registry::forget(&directory)?;
+    crate::lifecycle::create::unmounted(directory)?;
+    crate::lifecycle::registry::forget(directory)?;
     // a runtime gone without its Delete left its run folder and private
     // root: they go with it, so its name can be created again
-    crate::record::sweep::close_run(&host.home, &directory, &value);
-    std::fs::remove_dir_all(&directory).map_err(failed)?;
-    layerfs_home::record::generation::moved_above(&directory);
+    crate::record::sweep::close_run(&host.home, directory, &value);
+    std::fs::remove_dir_all(directory).map_err(failed)?;
+    layerfs_home::record::generation::moved_above(directory);
     Ok(SdkValue::map([
         ("kind", SdkValue::text("Reclaimed")),
         ("id", SdkValue::text(id)),
@@ -901,8 +924,18 @@ pub fn reclaim_daemon_handed(
     let workspaces = (records.into_iter())
         .filter(|(_, workspace)| workspace.store() == Some(store))
         .collect::<Vec<_>>();
+    for (json, _) in &workspaces {
+        crate::record::unmount_guard::in_flight(&json.with_extension("unmount"))?;
+    }
     // each one's mount intent, ended once its daemon is stopped or proven gone
-    let bound = (workspaces.iter())
+    // Only a readable owner can prove the matching retired generation
+    // stopped. Include its intent, never its path, in reclamation.
+    let retired = if found.is_some() {
+        crate::record::unmount_guard::retired_by(&directory, store)?
+    } else {
+        Vec::new()
+    };
+    let mut bound = (workspaces.iter())
         .filter_map(|(path, workspace)| {
             crate::lifecycle::mount_intents::recorded_bound(workspace).map(|bound| {
                 crate::lifecycle::mount_intents::Bound {
@@ -950,7 +983,11 @@ pub fn reclaim_daemon_handed(
         owner.delete().map_err(refusal::wire)?;
         // its owner is stopped and its folder gone: each mount intent is
         // ended once, as a Sandbox's close ends a drained Workspace's
+        bound.extend(retired.iter().map(|receipt| receipt.intent.clone()));
         handed = crate::lifecycle::mount_intents::end_reclaimed(host, store, &bound);
+        for receipt in retired {
+            receipt.collect()?;
+        }
     }
     // Every record that names a mount this daemon lost goes: the Workspace
     // record and the unmount record beside it, so a path with no daemon left
@@ -958,11 +995,12 @@ pub fn reclaim_daemon_handed(
     // Store (#538). So does each one's group of commands.
     let runtime = crate::lifecycle::registry::environment(host).ok();
     for (path, workspace) in &workspaces {
-        let _ = std::fs::remove_file(path.with_extension("unmount"));
-        let _ = std::fs::remove_file(path);
-        if let (Some(runtime), Some(id)) = (&runtime, workspace.id()) {
-            runtime.forget_workspace(id);
+        if let Some(wsid) = workspace.id() {
+            crate::exec::settle::settle(&directory, id, Some(wsid), true)?;
+            crate::record::discovery::cleanup_commands(runtime.as_deref(), wsid)?;
         }
+        let _sandbox = crate::record::lock_in(&directory, id)?;
+        crate::record::discovery::forget_records(path)?;
     }
     crate::lifecycle::registry::forget_daemon(&directory, store)?;
     crate::record::discovery::forget_daemon(&directory, store)?;

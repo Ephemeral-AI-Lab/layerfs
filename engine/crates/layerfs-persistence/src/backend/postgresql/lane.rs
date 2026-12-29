@@ -2,7 +2,7 @@
 //! connection that holds the Store's lane row `FOR UPDATE`, with
 //! `lock_timeout` bounding the wait. While it is held, this thread's writes
 //! run as ordinary transactions on the session connection, each acknowledged
-//! at its own COMMIT; every other writer, in any process, waits for the row.
+//! at its own COMMIT. Independent lookup writes do not wait for this row.
 //! Never SERIALIZABLE and never retried: a wait that reaches the timeout is
 //! `Busy`. Dropping the hold rolls its transaction back (it wrote nothing).
 //! The lane transaction's id is recorded when it begins, so a nested write
@@ -92,10 +92,11 @@ impl Session {
         }
         // The writes nested in the hold never reopen the writer: a
         // quarantined one reopens here, before the lane is taken.
-        {
+        let writer = {
             let mut state = self.state.lock().map_err(|_| BackendError::Unknown)?;
             self.ready(&mut state, false)?;
-        }
+            state.backend
+        };
         let mut lane = self.lane.lock().map_err(|_| BackendError::Unknown)?;
         if lane.is_none() {
             let started = std::time::Instant::now();
@@ -111,15 +112,28 @@ impl Session {
             Some((branch, _, _)) => self.settings.branch_lane_begin(branch),
             None => self.settings.lane_begin(),
         };
+        // The writer can disappear while the separate lane connection waits.
+        // Its socket may still look open behind a proxy. Check on the server
+        // after the wait, in the existing round trip. A PID alone never
+        // proves ownership: keep the local check and all publication fences.
+        let (pid, start) = writer.unwrap_or((0, None));
+        let same_start = start.map_or_else(String::new, |micros| {
+            format!(" AND (extract(epoch FROM backend_start) * 1000000)::bigint = {micros}")
+        });
         let begin = format!(
-            "{lane_start}; SELECT pg_current_xact_id()::text{}",
+            "{lane_start}; SELECT pg_current_xact_id()::text, \
+             ({pid} = 0 OR EXISTS (SELECT 1 FROM pg_catalog.pg_stat_get_activity({pid}) \
+             WHERE pid = {pid}{same_start})){}",
             probe.map(head_check).unwrap_or_default()
         );
-        let unmoved = match connection.client.simple_query(&begin) {
+        let (unmoved, writer_present) = match connection.client.simple_query(&begin) {
             Ok(messages) => match last_value(&messages, 0) {
                 Some(xid) => {
                     connection.xid = Some(xid);
-                    probe.is_some() && last_value(&messages, 1).as_deref() == Some("t")
+                    (
+                        probe.is_some() && last_value(&messages, 2).as_deref() == Some("t"),
+                        last_value(&messages, 1).as_deref() == Some("t"),
+                    )
                 }
                 None => {
                     // No id came back: the lane cannot be proven later.
@@ -158,7 +172,7 @@ impl Session {
             // here, with nothing sent, keeps a Commit in `Finish` instead of an
             // unknown outcome from its first nested write in `Publish`.
             let mut state = self.state.lock().map_err(|_| BackendError::Unknown)?;
-            if !state.client.alive() {
+            if !writer_present || !state.client.alive() {
                 state.quarantine();
                 drop(state);
                 drop(hold);

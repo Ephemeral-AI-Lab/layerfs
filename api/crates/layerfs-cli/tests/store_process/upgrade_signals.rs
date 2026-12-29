@@ -533,20 +533,20 @@ fn settled(phase: Option<&str>) -> SettledExpect<'_> {
     }
 }
 
-/// Settles the dead upgrade `op` a kill left: `branch list` takes the
-/// Store's lease, which settles it into `last_op` first, then lists the
-/// Branches.
-fn settle_dead_op(home: &Path) {
-    let out = common::run(&mut layerfs(
-        home,
-        &["branch", "list", "fx/lib", "--json", "--detail"],
-    ));
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    let listed = json::parse(text(&out.stdout).trim()).unwrap();
-    assert!(
-        matches!(listed.get("items"), Some(SdkValue::List(items)) if !items.is_empty()),
-        "{listed:?}"
-    );
+/// A hard kill has no stop acknowledgement. The fixture was already
+/// current, so the format check clears the operation without inventing
+/// a stopped phase. A cooperative stop still records `check` above.
+fn assert_killed_at_check(home: &Path, before: &[u8], heads: &[(String, String)]) {
+    assert!(file_bytes(home) == before, "the kill changed the Store");
+    assert!(!heads.is_empty());
+    let path = layerfs_home::disk::paths::store_record(home, "fx");
+    let record = std::fs::read(&path).unwrap();
+    assert_eq!(crate::invariants::branch_heads(home, "fx/lib"), heads);
+    assert_eq!(std::fs::read(path).unwrap(), record);
+    layerfs_store::admin::record::settle::settle_dead(home, "fx").unwrap();
+    let mut expect = settled(None);
+    expect.branch_heads = Some(("fx/lib", heads));
+    assert_settled_invariants(home, "fx", &expect);
 }
 
 #[test]
@@ -558,6 +558,8 @@ fn a_second_signal_exits_at_once_without_answering_and_next_upgrade_converges() 
         if !built(&home) {
             return;
         }
+        let heads = crate::invariants::branch_heads(&home, "fx/lib");
+        let before = file_bytes(&home);
         let (mut child, _gate) = at_failpoint(&home, &format!("second-{tag}"), 1);
         signal(&child, which);
         wait_signals(&mut child);
@@ -568,8 +570,7 @@ fn a_second_signal_exits_at_once_without_answering_and_next_upgrade_converges() 
         assert!(sent.elapsed() < Duration::from_secs(5), "not at once");
         assert_eq!(out.status.code(), Some(3), "{out:?}");
         assert!(text(&out.stderr).trim().is_empty(), "{out:?}");
-        settle_dead_op(&home);
-        assert_settled_invariants(&home, "fx", &settled(Some("check")));
+        assert_killed_at_check(&home, &before, &heads);
         let next = common::run(&mut layerfs(&home, &["store", "upgrade", "fx", "--json"]));
         assert_eq!(
             text(&next.stdout).trim(),
@@ -593,11 +594,12 @@ fn a_killed_command_is_adopted_by_the_next_upgrade() {
     if !built(&home) {
         return;
     }
+    let heads = crate::invariants::branch_heads(&home, "fx/lib");
+    let before = file_bytes(&home);
     let (mut child, _gate) = at_failpoint(&home, "killed", 1);
     child.kill().unwrap();
     common::ended(&mut child);
-    settle_dead_op(&home);
-    assert_settled_invariants(&home, "fx", &settled(Some("check")));
+    assert_killed_at_check(&home, &before, &heads);
     let next = common::run(&mut layerfs(&home, &["store", "upgrade", "fx", "--json"]));
     assert_eq!(
         text(&next.stdout).trim(),

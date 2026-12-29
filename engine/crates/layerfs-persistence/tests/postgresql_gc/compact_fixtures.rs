@@ -1967,7 +1967,8 @@ fn dead_digest_rows_leave_in_key_order_beside_a_writer() {
             .query_one(
                 "SELECT count(DISTINCT pid) FROM pg_locks WHERE locktype='transactionid' AND NOT granted \
                  AND pid IN (SELECT l.pid FROM pg_locks l JOIN pg_class c ON c.oid=l.relation \
-                             JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1)",
+                             JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 \
+                             AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database()))",
                 &[&schema.selection.schema],
             )
             .unwrap()
@@ -1992,6 +1993,8 @@ fn dead_digest_rows_leave_in_key_order_beside_a_writer() {
         })
         .collect();
     std::thread::scope(|scope| {
+        // Drop the blocker before joining the workers if a wait panics.
+        let mut in_flight = in_flight;
         scope.spawn(|| f.handles.compact(&request(0x61)).unwrap());
         await_locks(1);
         scope.spawn(|| schema.open().history.record_file_digests(&written).unwrap());

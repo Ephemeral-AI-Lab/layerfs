@@ -56,6 +56,87 @@ fn code(name: &str, args: SdkValue) -> String {
 }
 
 #[test]
+fn dispatch_rules_match_the_original_call_sets() {
+    const HOST_ROUTE: [&str; 26] = [
+        "file.read",
+        "file.stat",
+        "file.list",
+        "file.glob",
+        "file.grep",
+        "file.history",
+        "file.blame",
+        "file.write",
+        "file.edit",
+        "file.mkdir",
+        "file.rm",
+        "file.cp",
+        "file.mv",
+        "file.apply",
+        "commit.get",
+        "commit.list",
+        "commit.diff",
+        "branch.get",
+        "branch.list",
+        "branch.fork",
+        "branch.remove",
+        "branch.merge",
+        "branch.publish",
+        "project.stats",
+        "project.hide_path",
+        "store.get",
+    ];
+    const STOPPABLE: [&str; 7] = [
+        "store.move",
+        "store.compact",
+        "store.upgrade",
+        "backup.create",
+        "backup.restore",
+        "project.init",
+        "project.export",
+    ];
+
+    const CANCELLABLE: [&str; 10] = [
+        "home.doctor",
+        "machine.doctor",
+        "store.doctor",
+        "sandbox.doctor",
+        "project.doctor",
+        "backup.doctor",
+        "workspace.doctor",
+        "store.verify",
+        "project.verify",
+        "backup.test_write",
+    ];
+
+    let calls = layerfs_api::calls();
+    for expected in HOST_ROUTE.into_iter().chain(STOPPABLE).chain(CANCELLABLE) {
+        assert!(
+            calls.iter().any(|c| c.name() == expected),
+            "missing {expected}"
+        );
+    }
+    for call in calls {
+        let name = call.name();
+        let key = name.as_str();
+        let cooperative = STOPPABLE.contains(&key);
+        let cancellable = CANCELLABLE.contains(&key);
+        assert_eq!(call.host_route(), HOST_ROUTE.contains(&key), "{name}");
+        assert_eq!(call.handles_stop(), cooperative || cancellable, "{name}");
+        assert_eq!(layerfs_api::is_stoppable(key), cooperative, "{name}");
+        assert_eq!(layerfs_api::is_cancellable(key), cancellable, "{name}");
+    }
+    for name in [
+        "missing",
+        "missing.doctor",
+        "file.missing",
+        "store.verify.extra",
+    ] {
+        assert!(!layerfs_api::is_stoppable(name));
+        assert!(!layerfs_api::is_cancellable(name));
+    }
+}
+
+#[test]
 fn each_family_holds_its_own_calls_and_names_are_unique() {
     // which calls exist is the contract test's to say (`tests/contract.rs`
     // compares the table with the frozen spec); no count is pinned here

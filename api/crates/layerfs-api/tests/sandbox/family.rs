@@ -79,7 +79,7 @@ fn named_sandboxes_on_native() {
     write_record(
         &paths::sandbox_record(&home, "onbox"),
         &SdkValue::map([
-            ("layout", SdkValue::Int(4)),
+            ("layout", SdkValue::Int(5)),
             ("name", t("onbox")),
             ("machine", t("box")),
             ("id", t("onbox")),

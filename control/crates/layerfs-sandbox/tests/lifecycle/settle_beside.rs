@@ -56,7 +56,7 @@ fn a_change_beside_a_dead_op_is_kept_and_does_not_refuse_its_settle() {
         .unwrap()
         .unowned();
     let fields = SdkValue::map([
-        ("layout", SdkValue::Int(4)),
+        ("layout", SdkValue::Int(5)),
         ("machine", SdkValue::text("native")),
     ]);
     let record = SandboxRecord::from_record("sb", fields).with_op(&op);
@@ -98,7 +98,7 @@ fn an_op_that_changed_meanwhile_still_refuses_its_settle() {
         .unwrap()
         .unowned();
     let fields = SdkValue::map([
-        ("layout", SdkValue::Int(4)),
+        ("layout", SdkValue::Int(5)),
         ("machine", SdkValue::text("native")),
     ]);
     SandboxRecord::from_record("sb", fields)

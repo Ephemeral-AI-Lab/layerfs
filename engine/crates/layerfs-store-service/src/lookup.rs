@@ -306,7 +306,7 @@ pub fn failed(error: impl std::fmt::Display) -> SdkRefusal {
 /// A merge's record failure (`Store::merge_records`) as a refusal. A spill
 /// refusal has its class as the code (`Capacity`, `Unavailable`,
 /// `Unsupported` or `Failed`, the status's prefix in `merge_records.rs` and
-/// `merge_spill.rs`) and the rest, which names the folder, as the message;
+/// `merge_rows.rs`) and the rest, which names the folder, as the message;
 /// any other is `Failed` with the error's text.
 pub fn merge_failure(error: PersistenceError) -> SdkRefusal {
     match spill_words(&error) {

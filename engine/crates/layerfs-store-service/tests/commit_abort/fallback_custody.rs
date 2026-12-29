@@ -71,7 +71,7 @@ struct Run {
     first: Verdict,
     follow: Verdict,
     follow_in_flight: bool,
-    retained_after_follow: bool,
+    broken_after_follow: bool,
     answered: Vec<CommitId>,
     /// The faulted service writer's reopens by the end of the run.
     reopens: u64,
@@ -131,7 +131,7 @@ fn run(rig: &Rig, name: &str, target: Option<(u64, Fault)>) -> Run {
     if let Verdict::Committed(id) = &follow {
         answered.push(*id);
     }
-    let retained_after_follow = workspace.has_retained();
+    let broken_after_follow = workspace.broken().is_some();
     let reopens = (service.service.opened.session_diagnostics(None))
         .unwrap()
         .unwrap()
@@ -144,7 +144,7 @@ fn run(rig: &Rig, name: &str, target: Option<(u64, Fault)>) -> Run {
         first,
         follow,
         follow_in_flight,
-        retained_after_follow,
+        broken_after_follow,
         answered,
         reopens,
     }
@@ -162,8 +162,8 @@ fn check(rig: &Rig, name: &str, run: &Run) {
     );
     assert!(!run.follow_in_flight, "{label}: follow-up refused InFlight");
     assert!(
-        !run.retained_after_follow,
-        "{label}: a Commit is still retained after the follow-up"
+        !run.broken_after_follow,
+        "{label}: the Workspace is broken after the follow-up"
     );
     assert!(
         !matches!(run.first, Verdict::PublishedThenFailed(_)),

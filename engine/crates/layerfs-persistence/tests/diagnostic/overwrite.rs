@@ -309,6 +309,20 @@ fn cancellation_interrupts_scratch_publication_analysis_and_joins() {
     assert!(!output
         .iter()
         .any(|o| o.id == "store.history.lineage.summary" && o.outcome == Outcome::Pass));
+    // The original stop remains set while a new check reuses this handle.
+    let fresh = AtomicBool::new(false);
+    for flag in [Some(&fresh), None] {
+        handles
+            .diagnose(
+                Options {
+                    quick: true,
+                    cancelled: flag,
+                    ..Options::default()
+                },
+                &mut |o| assert_ne!(o.outcome, Outcome::Fail),
+            )
+            .unwrap();
+    }
 }
 
 /// A deadline that comes while a statement runs in scratch stops it. The graph

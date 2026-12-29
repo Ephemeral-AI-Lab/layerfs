@@ -241,14 +241,14 @@ impl Tree {
             + self.store.length_demands.load(Ordering::Relaxed);
         (self.store.batches.load(Ordering::Relaxed), lengths)
     }
-    /// A stat and child-directory count of `serial` in `view`.
+    /// A stat and entry count of `serial` in `view`.
     fn facts(view: &BaseView, serial: u64) -> (BaseStat, u64) {
         let stat = view.stat(serial).unwrap();
-        let below = match stat.value.kind {
-            InodeKind::Directory => view.subdirs(stat.value).unwrap(),
+        let entries = match stat.value.kind {
+            InodeKind::Directory => view.entries(stat.value).unwrap(),
             _ => 0,
         };
-        (stat, below)
+        (stat, entries)
     }
 }
 

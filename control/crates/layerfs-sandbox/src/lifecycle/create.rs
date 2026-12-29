@@ -1,6 +1,6 @@
 //! `sandbox.create`: the name claimed under the home lock with the create's
 //! `op` intent (#536 §7.1), the Sandbox's environment started on its
-//! machine (records layout 4: bound to no project, no daemon yet), and its
+//! machine (records layout 5: bound to no project, no daemon yet), and its
 //! result recorded with the intent dropped in one write. Its progress is
 //! the image copy's phases when it names an image, then `start`.
 use super::super::record::{self, SandboxRecord};
@@ -80,18 +80,17 @@ pub fn create(
         home,
         events,
         request,
-        crate::route::machine::dispatch::unclosing,
+        crate::route::machine::dispatch::unclosing_held,
     )
 }
 
-/// [`create`], whose start runs through `local` on a machine whose calls
-/// run in this process (`crate::route::machine::dispatch::unclosing` in [`create`]; a test may
-/// stand in for the Sandbox's own side there).
+/// [`create`] with a native start runner that reuses the caller's turn.
+/// Tests can stand in for the Sandbox's own side here.
 pub fn create_on(
     home: &Path,
     events: &mut Events<'_>,
     request: &CreateRequest,
-    local: crate::route::machine::send::Local,
+    local_held: crate::route::machine::send::LocalHeld,
 ) -> Result<Created, SdkRefusal> {
     let name = request.name.as_str();
     layerfs_home::names::SandboxName::parse(name)?;
@@ -108,7 +107,13 @@ pub fn create_on(
              `layerfs workspace mount <project> <branch> --host` mounts in with no create",
         ));
     }
-    started_on(home, events, request, local)
+    started_on(
+        home,
+        events,
+        request,
+        crate::route::machine::dispatch::unclosing,
+        local_held,
+    )
 }
 
 /// The built-in host environment's record and environment, made once on
@@ -140,7 +145,13 @@ pub fn ensure_host(
         name: name.to_owned(),
         ..CreateRequest::default()
     };
-    match started_on(home, events, &request, local) {
+    match started_on(
+        home,
+        events,
+        &request,
+        local,
+        crate::route::machine::dispatch::unclosing_held,
+    ) {
         Err(refusal) if refusal.code == "Exists" => Ok(()),
         started => started.map(drop),
     }
@@ -152,6 +163,7 @@ fn started_on(
     events: &mut Events<'_>,
     request: &CreateRequest,
     local: crate::route::machine::send::Local,
+    local_held: crate::route::machine::send::LocalHeld,
 ) -> Result<Created, SdkRefusal> {
     let home = home.to_path_buf();
     let name = request.name.as_str();
@@ -173,6 +185,7 @@ fn started_on(
     #[cfg(feature = "machine")]
     layerfs_machine::settle_dead(&home, machine)?;
     let dir = paths::sandbox_dir(&home, name);
+    let turn = record::discovery::guard(&dir)?;
     let (record, op, prior) = prepare_claim(&home, &dir, machine, request, local)?;
     // a worker keeps its own record of the Sandbox: it is sent the machine
     // and generation minted here, which the mounts it places then carry
@@ -188,8 +201,16 @@ fn started_on(
         project: None,
         scope: None,
     };
-    let started =
-        on_machine(&home, events, &record, asked, local).map(|value| Started::read(&value));
+    let started = crate::route::machine::send::on_machine_guarded(
+        &home,
+        events,
+        &record,
+        asked,
+        local,
+        Some(local_held),
+        &turn,
+    )
+    .map(|value| Started::read(&value));
     let _lock = layerfs_home::lock::home::take(&home)?;
     let sandbox = record::lock(&home, name)?;
     // read again: on `native` the Sandbox's own side added to the record
@@ -522,7 +543,7 @@ fn doctor_fix(refusal: SdkRefusal, machine: &str) -> SdkRefusal {
 }
 
 /// Whether a daemon of the Store of `target` may run on `machine`, the
-/// machine of the Sandbox a mount names (records layout 4: checked by the
+/// machine of the Sandbox a mount names (records layout 5: checked by the
 /// mount that would start it, before any effect). Where a Sandbox of this
 /// Store's kind may run is the support table's answer, word for word (#535
 /// §7.3); a PostgreSQL Store's daemon runs only on a machine attached to it
