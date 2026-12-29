@@ -322,7 +322,7 @@ flowchart LR
     A --> N[NFSv3 loopback]
     A --> O[Workspace overlay]
   end
-  A --> P[(Existing PostgreSQL Store)]
+  A --> P[(Existing PostgreSQL or local NTFS SQLite Store)]
   K[Windows Client for NFS] --> N
 ```
 
@@ -345,7 +345,7 @@ resources and cannot start the daemon. Keep setup keys and database credentials
 out of arguments, environment variables and logs. The entry refuses terminal
 input and other flags. The library's [Windows startup function](../../../../engine/crates/layerfs-daemon/src/application/startup/windows.rs)
 decodes and checks the record before binding. It refuses idle-exit policy,
-FUSE, SQLite Stores and any control address except `127.0.0.1:0`.
+FUSE, installer mode and any control address except `127.0.0.1:0`.
 
 Supply a new empty folder on local NTFS with access restricted to the
 launcher account and SYSTEM. The setup names `template.sqlite` in it and
@@ -367,8 +367,16 @@ a partial record or a final EOF wait. A WouldBlock advances no bytes.
 Counters include every socket call. The record, nonce and send attempt
 remain the same. Unix keeps blocking streams.
 
-An existing PostgreSQL Store is
-required. The one `LAYERFS_DAEMON_LISTEN` line reports only the bound
+Supply an existing PostgreSQL Store or an installed
+[local NTFS SQLite Store](../store/sqlite.md) with the Normal profile.
+The latter requires the matching manifest, catalog authority and a
+drive-absolute disk path. The service checks the file, sidecars and
+separation from the overlay and mount directories before binding.
+It pins the file through bootstrap. The regular opener retains its
+own handle and checks under the writer lane. A startup error after
+the overlay opens still requires retaining the directory.
+
+The one `LAYERFS_DAEMON_LISTEN` line reports only the bound
 control address. The controller authenticates and checks Hello before
 binding a Workspace. The [process tests](../../../../engine/crates/layerfs-service/tests/windows_service.rs)
 compare the Hello stamp and SHA-256 with the actual service executable.

@@ -20,17 +20,17 @@ fn copy_into(source: &Path, folder: &Path, name: &str) -> PathBuf {
 }
 
 #[test]
-#[ignore = "needs a verified previous native CLI/service pair, two slots and isolated PostgreSQL"]
+#[ignore = "needs a verified previous native CLI/service pair, two slots and isolated test Store"]
 fn mixed_build_refuses_without_takeover() {
     let previous_cli = selected("LAYERFS_TEST_PREVIOUS_CLI");
     let previous_service = selected("LAYERFS_TEST_PREVIOUS_DAEMON");
     let cli = selected("LAYERFS_TEST_CLI");
-    let (url, schema, temp, mut old) = session_with("upgrade", |temp, phase, url, schema| {
+    let (store, temp, mut old) = session_with("upgrade", |temp, phase, store| {
         let dir = temp.join("before");
         fs::create_dir(&dir).unwrap();
         let service = copy_into(&previous_service, &dir, "layerfs-service.exe");
         let driver = copy_into(&previous_cli, &dir, "layerfs.exe");
-        start_pair(temp, phase, url, schema, service, driver)
+        start_pair(temp, phase, store, service, driver)
     });
     let old_view = Offered::open(&old, 200, true);
     old_view.write("original.bin", b"live older data");
@@ -59,7 +59,7 @@ fn mixed_build_refuses_without_takeover() {
     old_view.end(&old);
     old.process.terminate();
 
-    let mut current = start(&temp, "restart", &url, &schema);
+    let mut current = start(&temp, "restart", &store);
     let fresh = Offered::open(&current, 201, false);
     assert_eq!(fresh.head, earlier);
     // A matching stamp cannot vouch for missing or different bytes.

@@ -14,7 +14,7 @@ pub(super) fn example() -> SdkValue {
 use super::{fixture, json};
 use layerfs_home::disk::with_field;
 use layerfs_protocol::daemon::{DaemonPhase, HelloRequest, Reply, Request};
-use layerfs_protocol::{duplex, sdk::hex};
+use layerfs_protocol::{duplex, sdk::hex, DaemonStore};
 use layerfs_sandbox::internal::Control;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -53,24 +53,23 @@ pub(super) struct Daemon {
 
 /// Supply fresh credentials through an anonymous pipe, observe the daemon's
 /// authenticated instance once, then exercise independent CLI processes.
-pub(super) fn start(root: &Path, phase: &str, url: &str, schema: &str) -> Daemon {
+pub(super) fn start(root: &Path, phase: &str, store: &DaemonStore) -> Daemon {
     let exe = PathBuf::from(std::env::var_os("LAYERFS_TEST_DAEMON").unwrap());
     let cli = PathBuf::from(std::env::var_os("LAYERFS_TEST_CLI").unwrap());
-    start_pair(root, phase, url, schema, exe, cli)
+    start_pair(root, phase, store, exe, cli)
 }
 
 pub(super) fn start_pair(
     root: &Path,
     phase: &str,
-    url: &str,
-    schema: &str,
+    store: &DaemonStore,
     exe: PathBuf,
     cli: PathBuf,
 ) -> Daemon {
     let state = root.join(phase);
     std::fs::create_dir(&state).unwrap();
     assert!(exe.is_absolute() && exe.is_file());
-    let (mut setup, client, server) = fixture::setup(url, schema, &state);
+    let (mut setup, client, server) = fixture::setup_store(store.clone(), &state);
     setup.command_uid = ANON;
     setup.command_gid = ANON;
     let mut process = fixture::Process::start(&exe);

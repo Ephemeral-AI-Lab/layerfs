@@ -68,17 +68,30 @@ pub fn check_destination(
     binding: &[u8],
     cursor_key: [u8; 32],
 ) -> Result<(), &'static str> {
-    if !locator.starts_with('/')
-        || locator.len() > 4096
-        || locator.as_bytes().contains(&0)
-        || locator.ends_with('/')
-    {
+    let absolute = locator.starts_with('/') && !locator.ends_with('/');
+    // A Windows controller can also prepare a Unix destination. Only a
+    // Windows receiver can additionally accept a native disk locator.
+    #[cfg(windows)]
+    let absolute = absolute || local_disk(locator);
+    if !absolute || locator.len() > 4096 || locator.as_bytes().contains(&0) {
         return Err("Store locator");
     }
     if binding.is_empty() || binding.len() > 128 || cursor_key == [0; 32] {
         return Err("catalog authority");
     }
     Ok(())
+}
+#[cfg(windows)]
+fn local_disk(locator: &str) -> bool {
+    let bytes = locator.as_bytes();
+    bytes.len() > 3
+        && bytes[0].is_ascii_alphabetic()
+        && &bytes[1..3] == b":\\"
+        && locator[3..].split('\\').all(|part| {
+            !part.is_empty()
+                && !part.ends_with(['.', ' '])
+                && !part.contains(|c: char| c < ' ' || "/<>:\"|?*".contains(c))
+        })
 }
 fn version(value: &str) -> bool {
     !value.is_empty() && value.len() <= 64 && value.bytes().all(|b| b.is_ascii_graphic())

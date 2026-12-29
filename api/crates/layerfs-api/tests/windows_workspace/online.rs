@@ -50,9 +50,9 @@ impl Offered {
 }
 
 #[test]
-#[ignore = "needs Windows Client for NFS, four free loopback slots, isolated PostgreSQL and matching CLI/service"]
+#[ignore = "needs Windows Client for NFS, four free loopback slots, isolated test Store and matching CLI/service"]
 fn two_commits_one_unc() {
-    let (url, schema, temp, mut first) = session("online");
+    let (store, temp, mut first) = session("online");
     let mut view = Offered::open(&first, 176, true);
     let write = "live-proof.bin";
     let path = view.root.join(write);
@@ -165,7 +165,7 @@ fn two_commits_one_unc() {
     assert!(!trace.contains(write) && !trace.contains("later.txt"));
     let pid = first.process.0.id();
     first.process.terminate();
-    let mut next = start(&temp, "restart", &url, &schema);
+    let mut next = start(&temp, "restart", &store);
     assert_ne!(next.process.0.id(), pid);
     let read = Offered::open(&next, 179, false);
     assert_eq!(read.head, two);
@@ -181,12 +181,12 @@ fn two_commits_one_unc() {
 }
 
 #[test]
-#[ignore = "needs Windows Client for NFS, four free loopback slots, isolated PostgreSQL and matching CLI/service"]
+#[ignore = "needs Windows Client for NFS, four free loopback slots, isolated test Store and matching CLI/service"]
 fn peer_io_during_drain() {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    let (url, schema, temp, mut first) = session("during");
+    let (store, temp, mut first) = session("during");
     let left = Offered::open(&first, 180, true);
     let mut right = Offered::open(&first, 181, true);
     assert_ne!(left.ws, right.ws);
@@ -285,7 +285,7 @@ fn peer_io_during_drain() {
     right.end(&first);
     fresh.end(&first);
     first.process.terminate();
-    let mut next = start(&temp, "restart", &url, &schema);
+    let mut next = start(&temp, "restart", &store);
     let read = Offered::open(&next, 183, false);
     assert_eq!(read.head, right.head);
     read.check("left.bin", Some(b"one"));
@@ -299,9 +299,9 @@ fn peer_io_during_drain() {
 
 // Diagnostic. Early failures must not strand other active client sessions.
 #[test]
-#[ignore = "needs Windows Client for NFS, two isolated slots and PostgreSQL"]
+#[ignore = "needs Windows Client for NFS, two isolated slots and isolated test Store"]
 fn client_after_merged_install() {
-    let (_url, _schema, _temp, mut first) = session("visibility");
+    let (_store, _temp, mut first) = session("visibility");
     let mut a = Offered::open(&first, 184, true);
     let mut b = Offered::open(&first, 185, true);
     a.write("from-a.bin", b"peer");
@@ -370,9 +370,9 @@ fn client_after_merged_install() {
 }
 
 #[test]
-#[ignore = "needs Windows Client for NFS, two isolated slots and PostgreSQL"]
+#[ignore = "needs Windows Client for NFS, two isolated slots and isolated test Store"]
 fn merged_nested_directory_and_attributes() {
-    let (_url, _schema, _temp, mut first) = session("nested");
+    let (_store, _temp, mut first) = session("nested");
     let mut a = Offered::open(&first, 186, true);
     let dir = "level/bucket";
     fs::create_dir(a.root.join("level")).unwrap();

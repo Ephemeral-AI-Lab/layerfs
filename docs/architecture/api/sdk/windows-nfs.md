@@ -16,7 +16,8 @@ WSL, drive letter, Sandbox runtime, host worker or WinFsp in this path.
 
 Use a non-elevated process on a trusted test host with Windows Client for NFS
 enabled. Supply a [private home](../../control/home/README.md#windows-record-checks),
-a separate state directory, a PostgreSQL Store and an existing project with
+a separate state directory, a PostgreSQL or installed private NTFS SQLite
+Normal Store and an existing project with
 a task Branch. The controller supplies a fresh authenticated
 [daemon setup](../../engine/daemon/control-calls.md#windows-direct-nfs)
 on a private input pipe to `layerfs-service.exe --windows-nfs-stdin`.
@@ -364,7 +365,11 @@ interrupted receipt of the SDK answer and explicit SDK discard after
 closure. The CLI never discards implicitly.
 
 The [native cases](../../../../api/crates/layerfs-api/tests/windows_workspace/live.rs)
-use a new PostgreSQL fixture per case, an owned daemon and the built-in
+use one new Store per case. Set exactly one of
+`LAYERFS_TEST_POSTGRES_URL` (fresh schema) and
+`LAYERFS_TEST_NTFS_ROOT` (private empty local NTFS folder, explicitly
+Normal). The fixture publishes a known empty project for the test.
+This does not verify end-user provisioning. Each case owns a daemon and uses the built-in
 Windows client. They compare file data with a separate NFSv3 client.
 Two simultaneous mounts use different discovery addresses. Their overlays
 remain independent. Disjoint changes publish in sequence on one Branch.

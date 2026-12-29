@@ -57,6 +57,78 @@ fn setup_size_and_decode_failures_never_announce_readiness() {
     }
 }
 
+#[test]
+fn a_missing_or_uninstalled_store_does_not_acquire_an_overlay() {
+    use layerfs_daemon::application::windows::serve;
+    use layerfs_protocol::{
+        provision::manifest::{check_destination, ProviderKind, StoreManifest, StoreProfile},
+        DaemonStore,
+    };
+    for path in [
+        r"C:relative",
+        r"\\server\share\x",
+        r"\\?\C:\bad",
+        r"C:\a\..\b",
+        r"C:\a\.\b",
+        r"C:\a\\b",
+        r"C:\a\file:ads",
+        r"C:\a.\b",
+        r"C:\a\",
+        r"C:\a \b",
+        r"C:\a/b",
+    ] {
+        assert!(
+            check_destination(path, fixture::BINDING, fixture::CURSOR).is_err(),
+            "{path}"
+        );
+    }
+    let temp = std::env::temp_dir().join(format!("win-refuse-{}", std::process::id()));
+    let state = temp.join("state");
+    fs::create_dir(&temp).unwrap();
+    fs::create_dir(&state).unwrap();
+    let locator = temp
+        .join("missing")
+        .join("store.sqlite")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let mut record = StoreManifest {
+        provider: ProviderKind::Sqlite,
+        locator: locator.clone(),
+        profile: StoreProfile::Normal,
+        binding: fixture::BINDING.to_vec(),
+        cursor_key: fixture::CURSOR,
+        stack: [11; 17],
+        branch: [12; 17],
+        root: [1; 32],
+        bytes: 123,
+        host_sqlite: "3.47.2".into(),
+        daemon_sqlite: None,
+    };
+    let make = |install| {
+        fixture::setup_store(
+            DaemonStore::Sqlite {
+                locator: locator.clone(),
+                install,
+            },
+            &state,
+        )
+        .0
+    };
+    let check = |m, expected| {
+        let bytes = make(m).encode().unwrap();
+        let err = serve(&bytes, |_| panic!("unexpected startup")).unwrap_err();
+        assert_eq!(err, expected);
+        assert_eq!(fs::read_dir(&state).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&temp).unwrap().count(), 1);
+    };
+    check(None, "expected loopback NFS and an existing Store");
+    check(Some(record.clone()), "expected an installed SQLite Store");
+    record.daemon_sqlite = Some(record.host_sqlite.clone());
+    check(Some(record.clone()), "private local NTFS Store");
+    record.locator.push('x');
+    assert!(make(Some(record)).encode().is_err());
+}
 fn refused(args: &[&str], input: Vec<u8>, expected: &str) {
     let mut child = fixture::Process(
         Command::new(process::test_daemon())

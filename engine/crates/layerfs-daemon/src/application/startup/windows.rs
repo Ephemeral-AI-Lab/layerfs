@@ -1,5 +1,6 @@
 //! Checked in-process entry for the Windows NFS executable.
 use super::super::Application;
+use layerfs_os::windows_store::Store;
 use layerfs_protocol::{provision::daemon_setup::DaemonSetup, DaemonStore, KernelRoute};
 use std::{
     fs, io,
@@ -30,25 +31,27 @@ pub fn serve(
         return Err("setup record size");
     }
     let setup = DaemonSetup::decode(record).map_err(|_| "setup fields")?;
-    check(&setup)?;
+    let store = check(&setup)?;
     let listener = TcpListener::bind(&setup.listen).map_err(|_| "control bind")?;
     let addr = listener.local_addr().map_err(|_| "control address")?;
     let application =
         Application::start(setup).map_err(|_| "startup failed, retain overlay directory")?;
+    // An opened SQLite session now owns its own directory and file pins.
+    drop(store);
     ready(addr).map_err(|_| "startup reply")?;
     application
         .serve(listener)
         .map_err(|_| "serve failed, retain overlay directory")
 }
 
-fn check(setup: &DaemonSetup) -> Result<(), &'static str> {
+fn check(setup: &DaemonSetup) -> Result<Option<Store>, &'static str> {
     if setup.listen != "127.0.0.1:0"
         || setup.route != KernelRoute::Nfs
-        || !matches!(setup.store, DaemonStore::Postgres { .. })
+        || !setup.store.opens_existing()
         || setup.idle_exit.is_some()
         || setup.limits.serial_low_water >= layerfs_vfs::SERIAL_REFILL
     {
-        return Err("expected loopback NFS and an existing PostgreSQL Store");
+        return Err("expected loopback NFS and an existing Store");
     }
     // The launcher must supply a new directory on private local disk,
     // accessible only to its user and SYSTEM. No mount home is acquired.
@@ -81,7 +84,27 @@ fn check(setup: &DaemonSetup) -> Result<(), &'static str> {
     {
         return Err("expected a fresh overlay directory");
     }
-    Ok(())
+    match &setup.store {
+        DaemonStore::Postgres { .. } => Ok(None),
+        DaemonStore::Sqlite {
+            locator,
+            install: Some(manifest),
+        } if manifest.daemon_sqlite.is_some() => {
+            // Decode already matched the locator and explicit Normal profile.
+            // Never take a writer lock across the shared bootstrap.
+            let path = Path::new(locator);
+            let store = Store::open(path).map_err(|_| "private local NTFS Store")?;
+            let parent = path.parent().ok_or("Store directory")?;
+            for other in [dir, mounts] {
+                if !separate(parent, other).map_err(|_| "separate Store directory")? {
+                    return Err("separate Store directory");
+                }
+            }
+            store.sidecars().map_err(|_| "NTFS Store sidecars")?;
+            Ok(Some(store))
+        }
+        DaemonStore::Sqlite { .. } => Err("expected an installed SQLite Store"),
+    }
 }
 
 /// Windows accepts case aliases and short names. Resolve only existing

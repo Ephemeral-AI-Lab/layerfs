@@ -17,9 +17,9 @@ impl Offered {
 }
 
 #[test]
-#[ignore = "needs Windows Client for NFS, three free slots and isolated PostgreSQL"]
+#[ignore = "needs Windows Client for NFS, three free slots and isolated test Store"]
 fn published_but_client_still_in_use() {
-    let (_url, _schema, _temp, mut first) = session("clientbusy");
+    let (_store, _temp, mut first) = session("clientbusy");
     let mut a = Offered::open(&first, 188, true);
     let mut b = Offered::open(&first, 189, true);
     a.write("peer.bin", b"peer version");
@@ -55,9 +55,9 @@ fn published_but_client_still_in_use() {
 }
 
 #[test]
-#[ignore = "needs Windows Client for NFS, four free slots and isolated PostgreSQL"]
+#[ignore = "needs Windows Client for NFS, four free slots and isolated test Store"]
 fn conflict_then_resolution() {
-    let (_url, _schema, _temp, mut first) = session("conflict");
+    let (_store, _temp, mut first) = session("conflict");
     let mut a = Offered::open(&first, 191, true);
     let mut b = Offered::open(&first, 192, true);
     let file = "note.txt";
@@ -143,9 +143,9 @@ impl Offered {
 }
 
 #[test]
-#[ignore = "needs Windows Client for NFS, three free slots and isolated PostgreSQL"]
+#[ignore = "needs Windows Client for NFS, three free slots and isolated test Store"]
 fn lost_live_reply_stays_unknown() {
-    let (_url, _schema, _temp, mut first) = session("disconnect");
+    let (_store, _temp, mut first) = session("disconnect");
     let mut a = Offered::open(&first, 195, true);
     let mut b = Offered::open(&first, 196, true);
     a.write("left.bin", b"left");
@@ -224,10 +224,10 @@ fn lost_live_reply_stays_unknown() {
 }
 
 #[test]
-#[ignore = "needs Windows Client for NFS, two free slots and isolated PostgreSQL"]
+#[ignore = "needs Windows Client for NFS, two free slots and isolated test Store"]
 fn explicit_discard_only_after_close() {
     use layerfs_sandbox::route::daemon::workspace::Unmounted;
-    let (_url, _schema, _temp, mut first) = session("discard");
+    let (_store, _temp, mut first) = session("discard");
     let view = Offered::open(&first, 198, true);
     let file = "discard-me.bin";
     view.write(file, b"private");

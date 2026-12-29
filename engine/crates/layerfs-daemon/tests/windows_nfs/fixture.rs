@@ -59,9 +59,16 @@ pub(super) fn seed_named(selection: &PostgresSelection, name: &str) -> BranchId 
     )
     .unwrap();
     let storage = Storage::new(handles.storage.clone()).unwrap();
+    seed_stack(storage, &handles.history, name).0
+}
+
+pub(super) fn seed_stack(
+    storage: Storage,
+    history: &dyn HistoryCatalog,
+    name: &str,
+) -> (BranchId, LayerStackId, ObjectId) {
     let scope = scope_for_seed([11; 32]);
-    let serial = handles
-        .history
+    let serial = history
         .reserve_inodes(&ReserveRequest {
             scope: scope.object(),
             count: 1,
@@ -105,8 +112,7 @@ pub(super) fn seed_named(selection: &PostgresSelection, name: &str) -> BranchId 
         save.accept(object).unwrap();
     }
     save.finish().unwrap();
-    let stack = handles
-        .history
+    let stack = history
         .initialize_layerstack(&StackInitialization {
             stack: LayerStackId::from_authority([12; 16]),
             name: HistoryName::new("windows").unwrap(),
@@ -117,8 +123,7 @@ pub(super) fn seed_named(selection: &PostgresSelection, name: &str) -> BranchId 
         })
         .unwrap();
     let branch = BranchId::from_authority([13; 16]);
-    handles
-        .history
+    history
         .fork(&ForkRequest {
             stack: stack.id,
             branch,
@@ -126,7 +131,7 @@ pub(super) fn seed_named(selection: &PostgresSelection, name: &str) -> BranchId 
             source: ForkSource::Layer(stack.head_layer),
         })
         .unwrap();
-    branch
+    (branch, stack.id, root)
 }
 
 pub(super) struct Process(pub(super) Child);
@@ -182,6 +187,24 @@ pub(super) fn setup(
     schema: &str,
     dir: &Path,
 ) -> (DaemonSetup, duplex::Keypair, [u8; 32]) {
+    setup_store(postgres(url, schema), dir)
+}
+pub(super) fn postgres(url: &str, schema: &str) -> DaemonStore {
+    DaemonStore::Postgres {
+        url: url.to_owned(),
+        schema: schema.to_owned(),
+        synchronous_commit: "off".into(),
+        authority: StoreAuthority {
+            binding: BINDING.to_vec(),
+            cursor_key: CURSOR,
+        },
+    }
+}
+
+pub(super) fn setup_store(
+    store: DaemonStore,
+    dir: &Path,
+) -> (DaemonSetup, duplex::Keypair, [u8; 32]) {
     let server = duplex::generate_keypair().unwrap();
     let client = duplex::generate_keypair().unwrap();
     let value = DaemonSetup {
@@ -203,15 +226,7 @@ pub(super) fn setup(
             pager_kib: 512,
             serial_low_water: 0,
         },
-        store: DaemonStore::Postgres {
-            url: url.to_owned(),
-            schema: schema.to_owned(),
-            synchronous_commit: "off".into(),
-            authority: StoreAuthority {
-                binding: BINDING.to_vec(),
-                cursor_key: CURSOR,
-            },
-        },
+        store,
         idle_exit: None,
     };
     (value, client, server.public)

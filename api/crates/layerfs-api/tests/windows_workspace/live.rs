@@ -1,4 +1,4 @@
-//! Opt-in real driver proof. Each selected case owns one new PostgreSQL
+//! Opt-in real driver proof. Each selected case owns one new
 //! Store, one temporary home and a fresh daemon per phase.
 use super::{
     client,
@@ -6,12 +6,15 @@ use super::{
     directory, fixture,
 };
 use layerfs_home::disk::with_field;
-use layerfs_persistence::PostgresSelection;
+use layerfs_protocol::DaemonStore;
+#[path = "test_store.rs"]
+mod test_store;
 use layerfs_protocol::sdk::SdkValue;
 use std::fs;
 use std::io::Write;
 use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 use std::path::PathBuf;
+use test_store::seed;
 
 #[path = "online.rs"]
 mod online;
@@ -143,7 +146,7 @@ impl Offered {
 }
 
 #[test]
-#[ignore = "needs an ordinary Windows Client for NFS session, TCP/UDP 111, a provisioned CLI and daemon, and a private PostgreSQL Store"]
+#[ignore = "needs an ordinary Windows Client for NFS session, TCP/UDP 111, a provisioned CLI and daemon, and a private test Store"]
 fn cli_unc_commit_restart() {
     commit_restart(|_| {});
 }
@@ -189,11 +192,9 @@ fn commit_restart(check: impl Fn(&Offered)) {
         std::env::var("LAYERFS_TEST_WINDOWS_UNC").as_deref(),
         Ok("default-ids")
     );
-    let url = std::env::var("LAYERFS_TEST_POSTGRES_URL").unwrap();
-    let schema = format!("win_unc_cli_{}", std::process::id());
-    fixture::seed_named(&PostgresSelection::new(&url, &schema), "work");
+    let store = seed("win_unc_cli");
     let temp = directory();
-    let mut first = start(&temp, "writer", &url, &schema);
+    let mut first = start(&temp, "writer", &store);
     let old = first.process.0.id();
     first.run(
         &first.fresh(141),
@@ -235,7 +236,7 @@ fn commit_restart(check: impl Fn(&Offered)) {
     println!("CHECK CLI committed {head}");
     a.end(&first);
     first.process.terminate();
-    let mut next = start(&temp, "reader", &url, &schema);
+    let mut next = start(&temp, "reader", &store);
     assert_ne!(old, next.process.0.id());
     let b = Offered::open(&next, 143, false);
     assert_eq!(b.head, head);
@@ -256,7 +257,7 @@ fn commit_restart(check: impl Fn(&Offered)) {
 }
 
 #[test]
-#[ignore = "needs ordinary Windows NFS, isolated PostgreSQL, loopback 111 and the CLI/daemon build"]
+#[ignore = "needs ordinary Windows NFS, isolated test Store, loopback 111 and the CLI/daemon build"]
 fn cli_unc_rename_restart() {
     rename_restart(false);
 }
@@ -272,11 +273,9 @@ fn rename_restart(alias: bool) {
         std::env::var("LAYERFS_TEST_WINDOWS_UNC").as_deref(),
         Ok("default-ids")
     );
-    let url = std::env::var("LAYERFS_TEST_POSTGRES_URL").unwrap();
-    let schema = format!("win_cli_rename_{}", std::process::id());
-    fixture::seed_named(&PostgresSelection::new(&url, &schema), "work");
+    let store = seed("win_cli_rename");
     let temp = directory();
-    let mut first = start(&temp, "first", &url, &schema);
+    let mut first = start(&temp, "first", &store);
     let a = Offered::open(&first, 144, true);
     let dir = a.root.join("stage");
     println!("CHECK CLI Windows directory create requested");
@@ -470,7 +469,7 @@ fn rename_restart(alias: bool) {
     println!("CHECK CLI committed {saved}");
     a.end(&first);
     first.process.terminate();
-    let mut second = start(&temp, "restart", &url, &schema);
+    let mut second = start(&temp, "restart", &store);
     let b = Offered::open(&second, 145, false);
     assert_eq!(b.head, saved);
     second.run(
@@ -525,23 +524,21 @@ fn rename_restart(alias: bool) {
     );
 }
 
-fn session(label: &str) -> (String, String, PathBuf, Daemon) {
+fn session(label: &str) -> (DaemonStore, PathBuf, Daemon) {
     session_with(label, start)
 }
 
 fn session_with(
     label: &str,
-    serve: impl FnOnce(&std::path::Path, &str, &str, &str) -> Daemon,
-) -> (String, String, PathBuf, Daemon) {
+    serve: impl FnOnce(&std::path::Path, &str, &DaemonStore) -> Daemon,
+) -> (DaemonStore, PathBuf, Daemon) {
     assert_eq!(
         std::env::var("LAYERFS_TEST_WINDOWS_UNC").as_deref(),
         Ok("default-ids")
     );
-    let url = std::env::var("LAYERFS_TEST_POSTGRES_URL").unwrap();
-    let schema = format!("win_cli_{label}_{}", std::process::id());
-    fixture::seed_named(&PostgresSelection::new(&url, &schema), "work");
+    let store = seed(&format!("win_cli_{label}"));
     let temp = directory();
-    let first = serve(&temp, "first", &url, &schema);
+    let first = serve(&temp, "first", &store);
     let caller = std::env::var("LAYERFS_CALLER").unwrap();
     layerfs_api::call(
         Some(&first.home),
@@ -550,7 +547,7 @@ fn session_with(
         &mut |_| {},
     )
     .unwrap();
-    (url, schema, temp, first)
+    (store, temp, first)
 }
 
 impl Offered {
@@ -597,9 +594,9 @@ impl Offered {
 }
 
 #[test]
-#[ignore = "needs isolated PostgreSQL and three free Windows NFS loopback addresses"]
+#[ignore = "needs isolated test Store and three free Windows NFS loopback addresses"]
 fn cli_unc_concurrent() {
-    let (url, schema, temp, mut first) = session("concurrent");
+    let (store, temp, mut first) = session("concurrent");
     let (left, right) = std::thread::scope(|scope| {
         let left = scope.spawn(|| Offered::open(&first, 146, true));
         let right = scope.spawn(|| Offered::open(&first, 147, true));
@@ -638,7 +635,7 @@ fn cli_unc_concurrent() {
     assert_ne!(a, b);
     right.end(&first);
     first.process.terminate();
-    let mut next = start(&temp, "restart", &url, &schema);
+    let mut next = start(&temp, "restart", &store);
     let read = Offered::open(&next, 148, false);
     assert_eq!(read.head, b);
     read.check("left", Some(b"first writer"));
@@ -653,7 +650,7 @@ fn cli_unc_concurrent() {
 #[test]
 #[ignore = "terminates only the private test daemon after one publication and one dirty refusal"]
 fn cli_unc_crash() {
-    let (url, schema, temp, mut first) = session("crash");
+    let (store, temp, mut first) = session("crash");
     let a = Offered::open(&first, 149, true);
     println!("CHECK CLI start first independent lookup");
     a.check("saved", None);
@@ -699,7 +696,7 @@ fn cli_unc_crash() {
         assert!(!image.is_empty());
         println!("CHECK CLI NOT_CLEANED lost overlay");
     }
-    let mut next = start(&temp, "restart", &url, &schema);
+    let mut next = start(&temp, "restart", &store);
     assert_ne!(old, next.process.0.id());
     let view = Offered::open(&next, 151, false);
     assert_eq!(view.head, head);
@@ -719,7 +716,7 @@ fn cli_unc_crash() {
 #[test]
 #[ignore = "kills the private daemon with a dirty Windows client before the late UMNT"]
 fn cli_unc_loss_before_idle_unmount() {
-    let (url, schema, temp, mut first) = session("lost_client");
+    let (store, temp, mut first) = session("lost_client");
     let saved = Offered::open(&first, 153, true);
     saved.write("saved", b"published");
     saved.check("saved", Some(b"published"));
@@ -752,7 +749,7 @@ fn cli_unc_loss_before_idle_unmount() {
     assert!(!original.is_empty());
     println!("CHECK CLI NOT_CLEANED lost overlay");
 
-    let mut next = start(&temp, "restart", &url, &schema);
+    let mut next = start(&temp, "restart", &store);
     assert_ne!(old, next.process.0.id());
     let view = Offered::open(&next, 155, false);
     assert_eq!(view.head, head);
