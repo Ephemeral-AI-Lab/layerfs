@@ -50,6 +50,11 @@ OPERATIONS = {
     19: "AttachWith",
     20: "Drain",
     21: "AttachNamed",
+    27: "ForceUnmount",
+    29: "DetachRevoked",
+    30: "RevokeForUnmount",
+    31: "ReleaseUnattached",
+    32: "ResumeRelease",
 }
 STATEMENT_KINDS = [
     "startup",

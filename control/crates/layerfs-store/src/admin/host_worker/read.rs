@@ -80,21 +80,9 @@ pub(crate) enum Method {
 }
 
 impl Method {
-    pub(crate) fn of(name: &str) -> Option<Self> {
-        match name {
-            "file.read" => Some(Self::Read),
-            "file.stat" => Some(Self::Stat),
-            "file.list" => Some(Self::List),
-            _ => None,
-        }
-    }
-
     // Check only the bounded transport contract. The engine still validates
     // names, paths, snapshot pins and operands exactly as for direct calls.
-    pub(crate) fn accepts(self, args: &SdkValue) -> bool {
-        let SdkValue::Map(fields) = args else {
-            return false;
-        };
+    fn accepts(self, args: &SdkValue, fields: &[(String, SdkValue)]) -> bool {
         if !fields.iter().all(|(name, value)| match name.as_str() {
             "branch" | "path" | "commit" => matches!(value, SdkValue::Text(_)),
             "binary" => matches!(self, Self::Read) && value == &SdkValue::Bool(true),
@@ -232,7 +220,9 @@ pub(crate) enum ReadMethod {
 impl ReadMethod {
     pub(crate) fn of(name: &str) -> Option<Self> {
         match name {
-            "file.read" | "file.stat" | "file.list" => Method::of(name).map(Self::File),
+            "file.read" => Some(Self::File(Method::Read)),
+            "file.stat" => Some(Self::File(Method::Stat)),
+            "file.list" => Some(Self::File(Method::List)),
             "file.glob" => Some(Self::FileGlob),
             "file.grep" => Some(Self::FileGrep),
             "file.history" => Some(Self::FileHistory),
@@ -252,9 +242,6 @@ impl ReadMethod {
     }
 
     pub(crate) fn accepts(self, args: &SdkValue) -> bool {
-        if let Self::File(inner) = self {
-            return inner.accepts(args);
-        }
         let SdkValue::Map(fields) = args else {
             return false;
         };
@@ -262,7 +249,7 @@ impl ReadMethod {
             v.is_none_or(|n| (1..=layerfs_home::reply::cursor::MAX_LIMIT).contains(&n))
         };
         match self {
-            Self::File(_) => unreachable!(),
+            Self::File(inner) => inner.accepts(args, fields),
             Self::FileGlob => {
                 fields.iter().all(|(name, value)| match name.as_str() {
                     "branch" | "path" | "commit" | "pattern" | "exclude" | "include" => {
@@ -435,7 +422,6 @@ pub(crate) fn routed(
         return None;
     }
     let machine = layerfs_machine::in_process()?;
-    let checked = ReadMethod::of(method)?;
     let revision = match &target.store_ref {
         StoreRef::Sqlite { machine: owner, .. } if owner == machine => None,
         StoreRef::Sqlite { .. } => return None,
@@ -446,6 +432,10 @@ pub(crate) fn routed(
                 return None;
             }
         },
+    };
+    let Some(checked) = ReadMethod::of(method) else {
+        record_direct(machine, method, DirectReason::MethodNotAllowlisted);
+        return None;
     };
     let fields = SdkValue::Map(fields.to_vec());
     if !checked.accepts(&fields) {

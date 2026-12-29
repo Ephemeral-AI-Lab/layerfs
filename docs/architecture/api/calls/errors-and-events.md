@@ -217,7 +217,12 @@ over [`Events`](../../../../control/crates/layerfs-home/src/reply/events.rs):
 sends the call surface's event `{ progress: { phase, done, total, … } }`
 (`done` and `total` null where the phase has no count), `event(e)` passes a
 worker's event as it came. Events are sent on
-the call's own thread, before it returns.
+the call's own thread, before it returns. For a local
+`PhaseUpdate::Phase`, the worker waits until the caller has run any phase
+entry callback and delivered progress, so a stop requested there is visible
+before work resumes. The caller suppresses repeated byte counts within the
+same phase. Relayed events pass through unchanged and update heartbeat
+tracking without running the local phase entry callback.
 
 Calls that report progress declare the shared `PROGRESS` option
 (`on_progress`, CLI `--progress`). The CLI's `help --json` and Node's

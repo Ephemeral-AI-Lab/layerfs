@@ -45,19 +45,13 @@ pub(super) fn classified_call(
             format!("no Store method {method}"),
         ));
     }
-    route(home, events, target, method, args())
-}
-
-fn route(
-    home: &Path,
-    events: &mut Events<'_>,
-    target: &Target,
-    method: &str,
-    mut args: Vec<(String, SdkValue)>,
-) -> Outcome {
-    if let Some(outcome) = host_worker::read::routed(home, target, method, &args)
-        .or_else(|| host_worker::write::routed(home, target, method, &mut args))
-    {
+    let mut args = args();
+    let routed = if access == Access::Write {
+        host_worker::write::routed(home, target, method, &mut args)
+    } else {
+        host_worker::read::routed(home, target, method, &args)
+    };
+    if let Some(outcome) = routed {
         return outcome;
     }
     // The lease and record are taken under the Store lock. Keep the lease

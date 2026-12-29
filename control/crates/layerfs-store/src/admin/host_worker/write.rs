@@ -296,7 +296,7 @@ pub(crate) fn routed(
     method: &str,
     args: &mut Vec<(String, SdkValue)>,
 ) -> Option<Outcome> {
-    use crate::admin::host_worker::read::{record_direct, DirectReason, ReadMethod};
+    use crate::admin::host_worker::read::{record_direct, DirectReason};
     use crate::admin::record::store::StoreRef;
     use layerfs_machine::route::HostPaths;
 
@@ -318,9 +318,7 @@ pub(crate) fn routed(
     }
     let allowed = METHODS.contains(&method) || METADATA_METHODS.contains(&method);
     if !allowed {
-        // Read methods already emitted their own direct reason in `read::routed`;
-        // only report unlisted methods once.
-        if ReadMethod::of(method).is_none() && layerfs_machine::in_process().is_some() {
+        if layerfs_machine::in_process().is_some() {
             record_direct(worker, method, DirectReason::MethodNotAllowlisted);
         }
         return direct(args, input);
