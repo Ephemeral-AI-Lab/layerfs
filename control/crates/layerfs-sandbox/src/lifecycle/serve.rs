@@ -10,7 +10,7 @@
 //! layout (3), or one whose name this home does not give, is forgotten by
 //! `sandbox remove`, which removes its records alone. Nothing is retried on
 //! the caller's behalf.
-use crate::record::{DaemonRecord, SandboxRecord};
+use crate::record::DaemonRecord;
 use crate::route::machine::{Deploy, Host, Started};
 use crate::Sandbox;
 use layerfs_home::lock::mutex::lock;
@@ -268,11 +268,7 @@ pub fn create_held(
     let platform = crate::backend::select::platform(named, deploy)?;
     layerfs_home::disk::private_dir(directory)?;
     let id = host.sandbox()?;
-    enum CreatedEnv {
-        Existing(Box<Started>),
-        Fresh(Arc<Sandbox>),
-    }
-    let made = (|| -> Result<CreatedEnv, SdkRefusal> {
+    let made = (|| -> Result<Arc<Sandbox>, SdkRefusal> {
         {
             // a record of the retired docker backend is forgotten, as `sandbox
             // remove` forgets it, so its name is free again (D-8): nothing it
@@ -284,35 +280,7 @@ pub fn create_held(
                 }
                 discard(directory, &daemon)?;
             }
-            if let Some(environment) = crate::record::discovery::started(directory)? {
-                let recorded = SandboxRecord::read_in(directory, id)?;
-                let same_place = place.as_ref().is_some_and(|(machine, generation)| {
-                    recorded.as_ref().is_some_and(|record| {
-                        record.machine() == machine
-                            && record.generation() == Some(generation.as_str())
-                    })
-                });
-                if same_place {
-                    let name = environment
-                        .name()
-                        .map(str::to_owned)
-                        .unwrap_or(sandbox_name(host.deploy(), id)?);
-                    return Ok(CreatedEnv::Existing(Box::new(Started {
-                        sandbox: Some(id.to_owned()),
-                        name: Some(name),
-                        image: environment.image().map(str::to_owned),
-                        platform: environment.platform().map(str::to_owned),
-                        runtime: environment.runtime().map(str::to_owned),
-                        route: recorded.as_ref().and_then(|r| r.route().map(str::to_owned)),
-                        runtime_id: recorded
-                            .as_ref()
-                            .and_then(|r| r.runtime_id().map(str::to_owned))
-                            .or_else(|| environment.container().map(str::to_owned)),
-                        network: environment.network().map(str::to_owned),
-                        control: None,
-                        existing: true,
-                    })));
-                }
+            if crate::record::discovery::started(directory)?.is_some() {
                 return Err(refused(
                     "Exists",
                     format!(
@@ -321,12 +289,11 @@ pub fn create_held(
                     ),
                 ));
             }
-            start((host, &platform, place), directory).map(CreatedEnv::Fresh)
+            start((host, &platform, place), directory)
         }
     })();
     let runtime = match made {
-        Ok(CreatedEnv::Existing(started)) => return Ok(started.encode()),
-        Ok(CreatedEnv::Fresh(runtime)) => runtime,
+        Ok(runtime) => runtime,
         Err(refusal) => {
             // a worker's folder held only this call's records; on `native` the
             // folder keeps the caller's record, which the caller removes
@@ -346,7 +313,6 @@ pub fn create_held(
         runtime_id: Some(runtime.identity().to_string()),
         network: crate::backend::select::network(&runtime),
         control: None,
-        existing: false,
     };
     Ok(started.encode())
 }

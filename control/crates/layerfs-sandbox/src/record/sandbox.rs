@@ -1,14 +1,12 @@
 //! A Sandbox's record, `sandbox/<name>/record.json` (records layout 5,
-//! host mode and Sandbox environments): facts and at most one `op` intent
-//! (#536 §7.1). A Sandbox is an environment bound to no project: a create
-//! claims the name with its machine, the Workspaces each of its daemons
-//! holds at most (`workspaces`, K, when the create names one) and an `op`
-//! (`sandbox.create`); its success records the backend, kernel route,
-//! runtime id, platform, runtime and image and drops the `op` in one write.
+//! host mode and Sandbox environments): facts about an environment bound to
+//! no project. A create claims the name with its machine, the Workspaces
+//! each of its daemons holds at most (`workspaces`, K, when the create names
+//! one), and its generation; success records the backend, kernel route,
+//! runtime id, platform, runtime and image.
 //! Each Store's daemon in it is one entry of `daemons`
 //! ([`super::DaemonEntry`]), written before the mount that starts it is
-//! sent. A remove records its `op` (`sandbox.remove`) before it stops
-//! the runtime. On `native` the side that runs the Sandbox adds what
+//! sent. On `native` the side that runs the Sandbox adds what
 //! reopens its environment (`environment`) to the same file, and each
 //! daemon's record and keys in `daemon/<store>/`. The name is the folder's:
 //! one read finds it. A record of layout 3 (one project and one daemon) is
@@ -29,8 +27,7 @@ use crate::route::machine::Started;
 use layerfs_home::disk::{self, paths, read_record, write_entity};
 use layerfs_home::lock::entity::{self, EntityLock};
 use layerfs_home::record::fields::{self, Fields};
-use layerfs_home::record::intent::{self, Op};
-use layerfs_home::reply::outcome::{failed, refused, shell_word, with_fix, with_next};
+use layerfs_home::reply::outcome::{failed, refused, shell_word, with_fix};
 use layerfs_machine::record::machine::MachineRecord;
 use layerfs_protocol::daemon::MountPlace;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -100,8 +97,6 @@ enum Field {
     Daemons(Vec<DaemonEntry>),
     Created(i64),
     Generation(String),
-    Op(Op),
-    LastOp(SdkValue),
     Id(String),
     Platform(String),
     Runtime(String),
@@ -132,8 +127,6 @@ impl fields::Field for Field {
             }),
             "created" => Self::Created(fields::int(value)?),
             "generation" => Self::Generation(text()?),
-            intent::FIELD => Self::Op(Op::decode(value)?),
-            intent::LAST_OP => Self::LastOp(value.clone()),
             "id" => Self::Id(text()?),
             "platform" => Self::Platform(text()?),
             "runtime" => Self::Runtime(text()?),
@@ -157,8 +150,6 @@ impl fields::Field for Field {
             Self::Daemons(_) => "daemons",
             Self::Created(_) => "created",
             Self::Generation(_) => "generation",
-            Self::Op(_) => intent::FIELD,
-            Self::LastOp(_) => intent::LAST_OP,
             Self::Id(_) => "id",
             Self::Platform(_) => "platform",
             Self::Runtime(_) => "runtime",
@@ -176,8 +167,6 @@ impl fields::Field for Field {
             Self::V(n) | Self::Layout(n) | Self::Workspaces(n) | Self::Created(n) => {
                 SdkValue::Int(*n)
             }
-            Self::Op(op) => op.to_record().clone(),
-            Self::LastOp(last) => last.clone(),
             Self::Daemons(daemons) => {
                 SdkValue::List(daemons.iter().map(DaemonEntry::to_record).collect())
             }
@@ -227,13 +216,12 @@ impl SandboxRecord {
 
     /// The record a create claims the name with in `home`: this layout,
     /// the machine, the Workspaces each daemon holds at most when the
-    /// create names it, now, this create's generation and its intent `op`.
+    /// create names it, now and this create's generation.
     pub fn creating(
         home: &Path,
         name: &str,
         machine: &str,
         workspaces: Option<u32>,
-        op: &Op,
     ) -> Result<Self> {
         let mut known = vec![
             Field::Layout(LAYOUT),
@@ -244,7 +232,6 @@ impl SandboxRecord {
         known.extend([
             Field::Created(disk::now_ms()),
             Field::Generation(generation(home, name, machine)?),
-            Field::Op(op.clone()),
         ]);
         Ok(Self {
             name: name.to_owned(),
@@ -252,15 +239,13 @@ impl SandboxRecord {
         })
     }
 
-    /// The record of a started Sandbox: what its create answered
-    /// (`started`), with its intent dropped.
+    /// The record of a started Sandbox: what its create answered (`started`).
     pub fn started(mut self, started: &Started) -> Self {
         // A remote worker does not update the home's interrupted claim.
         // Only a claim without runtime evidence can adopt the new layout.
         if !self.current() && !self.outdated() {
             self.fields.put("layout", SdkValue::Int(LAYOUT));
         }
-        self.fields.remove(intent::FIELD);
         for (field, value) in [
             ("id", &started.sandbox),
             ("platform", &started.platform),
@@ -310,48 +295,6 @@ impl SandboxRecord {
     pub fn without_place(mut self) -> Self {
         self.fields.remove("machine");
         self.fields.remove("generation");
-        self
-    }
-
-    /// The intent the record holds, if any.
-    pub fn op(&self) -> Option<Op> {
-        self.fields
-            .get(|field| match field {
-                Field::Op(op) => Some(op),
-                _ => None,
-            })
-            .cloned()
-    }
-
-    /// The last settled or cooperatively stopped operation summary, if any.
-    pub fn last_op(&self) -> Option<&SdkValue> {
-        self.fields.get(|field| match field {
-            Field::LastOp(last) => Some(last),
-            _ => None,
-        })
-    }
-
-    /// The record holding intent `op`.
-    pub fn with_op(mut self, op: &Op) -> Self {
-        self.fields.set(Field::Op(op.clone()));
-        self
-    }
-
-    /// The record with no intent.
-    pub fn without_op(mut self) -> Self {
-        self.fields.remove(intent::FIELD);
-        self
-    }
-
-    /// The record with `op` settled into `last_op` and active `op` removed.
-    pub fn with_last_op(mut self, op: &Op, outcome: &str, at_ms: i64) -> Self {
-        self.fields.remove(intent::FIELD);
-        self.fields.set(Field::LastOp(op.last_op(outcome, at_ms)));
-        self
-    }
-
-    pub(crate) fn with_last_op_value(mut self, last: SdkValue) -> Self {
-        self.fields.set(Field::LastOp(last));
         self
     }
 
@@ -473,27 +416,6 @@ impl SandboxRecord {
     pub fn ended(mut self) -> Self {
         self.fields.put("id", SdkValue::Null);
         self
-    }
-
-    /// Refuses a new operation on this Sandbox while a live owner holds it
-    /// (`Busy`), or while an incomplete `sandbox.create` left no runtime
-    /// (`Unavailable` naming create takeover or remove). A dead
-    /// `sandbox.remove` intent never blocks and settles on the next write.
-    pub fn free(&self) -> Result<()> {
-        let Some(op) = self.op() else {
-            return Ok(());
-        };
-        let name = &self.name;
-        if op.owner_alive() {
-            let Err(refusal) = op.blocks("sandbox", name, "sandbox get", "sandbox remove") else {
-                return Ok(());
-            };
-            return Err(with_next(refusal, "op", op.shown()));
-        }
-        if op.name() == "sandbox.create" {
-            return Err(incomplete_create_refusal(name, Some(op.phase())));
-        }
-        Ok(())
     }
 
     /// The Sandbox's folder in the home.
@@ -747,21 +669,14 @@ pub fn sandbox(home: &Path, name: &str) -> Result<Option<SandboxRecord>> {
     SandboxRecord::read(home, name)
 }
 
-/// Refusal returned when a Sandbox has no started runtime (e.g. a dead,
-/// uncertain or cooperatively stopped `sandbox.create`), pointing to takeover
-/// or removal instead of `Unresolved`.
-pub fn incomplete_create_refusal(name: &str, phase: Option<&str>) -> SdkRefusal {
+/// Refusal returned when a Sandbox has no started runtime, pointing to a
+/// fresh create or removal.
+pub fn incomplete_create_refusal(name: &str) -> SdkRefusal {
     let word = shell_word(name);
-    let message = match phase {
-        Some(phase) => format!(
-            "Sandbox {name}'s create stopped in phase {phase}; \
-             `layerfs sandbox create {word}` takes it over or `layerfs sandbox remove {word}` removes it"
-        ),
-        None => format!(
-            "Sandbox {name} has no runtime: `layerfs sandbox create {word}` creates it \
-             or `layerfs sandbox remove {word}` removes it"
-        ),
-    };
+    let message = format!(
+        "Sandbox {name} has no runtime: `layerfs sandbox create {word}` creates it \
+         or `layerfs sandbox remove {word}` removes it"
+    );
     with_fix(
         refused("Unavailable", message),
         format!("layerfs sandbox create {word} # or remove: layerfs sandbox remove {word}"),
