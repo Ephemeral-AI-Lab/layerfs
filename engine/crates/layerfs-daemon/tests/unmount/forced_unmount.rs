@@ -470,6 +470,16 @@ fn held_reference(name: &'static str, label: &str, mode: &str) {
     quiet(&rig, token);
     let before = rig.harness.status(token);
     assert_eq!(before.activity, Activity::Idle);
+    let service = &rig.harness.service;
+    assert!(matches!(
+        service.execute_control(&Request::ReleaseUnattached(token)),
+        Err(Failure::Kernel(error)) if error.code == ControlCode::Busy
+    ));
+    assert!(matches!(
+        service.execute_control(&Request::DetachRevoked(token, 0)),
+        Err(Failure::Rejected(ControlCode::Invalid, _))
+    ));
+    assert_eq!(rig.harness.status(token).epoch, before.epoch);
     let before_row = row(&ready.directory).expect("mount row");
     println!(
         "{name} before: holder_pid={pid} holds={mode} holder_call={served:?} abort_bound={} minor={} own_connection={} phase={:?} epoch={}",
@@ -593,7 +603,6 @@ fn held_reference(name: &'static str, label: &str, mode: &str) {
     // directory are removed. Exercise ticketed and direct recovery.
     let ticketed = mode == "descriptor";
     let recovered = if ticketed {
-        let service = &rig.harness.service;
         for ticket in 3..=4 {
             let ack = service
                 .execute_control(&Request::RevokeForUnmount(token))
@@ -603,6 +612,10 @@ fn held_reference(name: &'static str, label: &str, mode: &str) {
         assert!(matches!(
             service.execute_control(&Request::DetachRevoked(token, 3)),
             Err(Failure::Rejected(ControlCode::Invalid, _))
+        ));
+        assert!(matches!(
+            service.execute_control(&Request::ReleaseUnattached(token)),
+            Err(Failure::Kernel(error)) if error.code == ControlCode::Busy
         ));
         assert_eq!(row(&ready.directory), Some(before_row.clone()));
         service.execute_control(&Request::DetachRevoked(token, 4))

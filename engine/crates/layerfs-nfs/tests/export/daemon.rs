@@ -12,8 +12,8 @@ use layerfs_daemon::workspace::{
 };
 use layerfs_history::WorkspaceId;
 use layerfs_protocol::daemon::{
-    CommitControl, ControlCode, DetachDisposition, MountPhase, ReadyMount, Reply, Request,
-    WorkspaceToken,
+    CommitControl, ControlCode, DetachDisposition, ForcedCleanup, MountPhase, ReadyMount, Reply,
+    Request, WorkspaceToken,
 };
 use std::{
     fs,
@@ -255,7 +255,17 @@ fn workspace_control_over_the_nfs_route() {
 
     // Terminal unmount: client unmount, export stopped, engine mount
     // revoked, directory removed, Workspace closed.
-    unmount(&service, token).unwrap();
+    let closed = service.unmount(token).unwrap();
+    let Reply::ForceUnmounted(done) = closed.reply else {
+        panic!("expected a final detach receipt");
+    };
+    assert_eq!(done.token, token);
+    assert_eq!(done.outcome.facts.detach, DetachDisposition::Detached);
+    assert_ne!(done.outcome.cleanup, ForcedCleanup::Unobserved);
+    assert!(closed.observation_failure.is_none());
+    assert!(closed.kernel.is_none());
+    let work = done.outcome.work;
+    assert_eq!((work.loops_exited, work.loops_joined), (1, 1));
     assert!(!Path::new(&ready.directory).exists());
     assert!(!spill_dir.exists());
     let released = service.export_released(token).unwrap();

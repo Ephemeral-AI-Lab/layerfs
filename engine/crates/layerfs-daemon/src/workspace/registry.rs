@@ -4,7 +4,9 @@ use super::{
     Failure, Success,
 };
 use layerfs_history::{BranchSnapshot, CommitOutcome, WorkspaceId};
-use layerfs_protocol::daemon::{Activity, ControlCode, MountPhase, TeardownStage, WorkspaceToken};
+use layerfs_protocol::daemon::{
+    Activity, CommitKnowledge, ControlCode, MountPhase, TeardownStage, WorkspaceToken,
+};
 use layerfs_store_service::{
     store::{BoundWorkspace, Store},
     Owner, OwnerClient,
@@ -38,7 +40,7 @@ pub(crate) struct Retirement {
     /// Public revocation always has a nonzero ticket, even after detach
     /// consumes the staged knowledge. Internal closes can finish inline.
     pub(crate) ticket: u64,
-    pub(crate) staged: Option<layerfs_protocol::daemon::CommitKnowledge>,
+    pub(crate) staged: Option<CommitKnowledge>,
     pub(crate) detached: Option<Box<layerfs_protocol::daemon::Reply>>,
     pub(crate) failure: Option<String>,
 }
@@ -88,18 +90,25 @@ pub(super) fn broken(cause: String) -> Failure {
 impl Binding {
     /// Checked with the registry lock held through the movement of the
     /// kernel owner and revoke(), which consumes the staged ticket.
-    pub(crate) fn check_detach(
-        &self,
-        ticket: u64,
-    ) -> Result<&layerfs_protocol::daemon::CommitKnowledge, Failure> {
-        self.retirement
+    pub(crate) fn check_detach(&self, ticket: u64) -> Result<CommitKnowledge, Failure> {
+        let staged = self
+            .retirement
             .as_ref()
             .filter(|r| r.ticket == ticket)
             .and_then(|r| r.staged.as_ref())
             .ok_or(Failure::Rejected(
                 ControlCode::Invalid,
                 "stale detach ticket",
-            ))
+            ))?;
+        // The original Commit can report publication while custody is
+        // retained or between exchanges. Only this generation's own
+        // outcome can resolve Unknown, never a later Branch head.
+        Ok(match (staged, &self.published) {
+            (CommitKnowledge::Unknown, Some(done)) => {
+                CommitKnowledge::Published(Box::new(done.clone()))
+            }
+            _ => staged.clone(),
+        })
     }
 
     pub(crate) fn revoke(&mut self) -> &mut Retirement {

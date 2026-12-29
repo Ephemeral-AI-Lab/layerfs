@@ -38,11 +38,11 @@ use super::{
 };
 use crate::workspace::registry::Work;
 use layerfs_nfs::{ExportConfig, Released, Server};
-use layerfs_overlay::{CleanupState, KernelMount};
+use layerfs_overlay::KernelMount;
 use layerfs_protocol::daemon::{
-    AbortDisposition, ControlCode, DetachDisposition, ForceUnmounted, ForcedCleanup, ForcedFacts,
-    ForcedOutcome, MountPhase, MountReceipt, MountStatus, MountWork, ReadyMount, Reply,
-    TeardownStage, WorkspaceToken, MOUNT_DIRECTORY_LIMIT,
+    AbortDisposition, ControlCode, DetachDisposition, ForcedFacts, MountPhase, MountReceipt,
+    MountStatus, MountWork, ReadyMount, Reply, TeardownStage, WorkspaceToken,
+    MOUNT_DIRECTORY_LIMIT,
 };
 use layerfs_store_service::store::BoundWorkspace;
 use std::{
@@ -758,13 +758,10 @@ impl Service {
         inline: bool,
         ticket: u64,
     ) -> Result<Success, Failure> {
-        if let Some(done) = self.close_unattached(token, inline, ticket)? {
-            return Ok(done);
-        }
         let (workspace, exported, commit, fenced) = {
             let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
             let value = bound_mut(&mut entries, token)?;
-            let commit = value.check_detach(ticket)?.clone();
+            let commit = value.check_detach(ticket)?;
             let fenced = match &value.kernel {
                 Kernel::ExportKept(kept) => kept.forced.as_ref().expect("restartable").fenced,
                 _ => 0,
@@ -813,59 +810,11 @@ impl Service {
             }
             facts.detach = DetachDisposition::Detached;
             let exported = export_guard.disarm();
-            let pending = Success::reply(Reply::ForceUnmounted(Box::new(ForceUnmounted {
-                token,
-                outcome: ForcedOutcome {
-                    facts: facts.clone(),
-                    work: work(&exported.server),
-                    cleanup: ForcedCleanup::Held,
-                },
-            })));
+            let pending = Success::detached(token, &facts, work(&exported.server));
             self.after_detach(token, inline, pending, move |service| {
-                let work =
+                let stopped =
                     service.teardown_export(token, &workspace, exported, Some(facts.clone()))?;
-                let kernel = service.closed(
-                    token,
-                    &workspace,
-                    None,
-                    Some(facts.clone()),
-                    true,
-                    &facts.commit,
-                )?;
-                let (cleanup, observation_failure) = match service
-                    .owner
-                    .observe_cleanup(None, token.namespace, token.workspace.to_bytes())
-                    .map_err(Failure::Owner)
-                {
-                    Ok(CleanupState::Held) => (ForcedCleanup::Held, None),
-                    Ok(CleanupState::Queued) => (ForcedCleanup::Queued, None),
-                    Ok(CleanupState::Gone) => (ForcedCleanup::Gone, None),
-                    Ok(CleanupState::Live) => (
-                        ForcedCleanup::Unobserved,
-                        Some(Box::new(Failure::Rejected(
-                            ControlCode::Unknown,
-                            "closed Workspace remains live",
-                        ))),
-                    ),
-                    Err(error) => (ForcedCleanup::Unobserved, Some(Box::new(error))),
-                };
-                service.depart(
-                    token,
-                    Success {
-                        reply: Reply::ForceUnmounted(Box::new(ForceUnmounted {
-                            token,
-                            outcome: ForcedOutcome {
-                                facts,
-                                work,
-                                cleanup,
-                            },
-                        })),
-                        commit: None,
-                        observation_failure,
-                        kernel,
-                    },
-                    true,
-                )
+                service.close_forced(token, &workspace, None, facts, stopped)
             })
         })
     }

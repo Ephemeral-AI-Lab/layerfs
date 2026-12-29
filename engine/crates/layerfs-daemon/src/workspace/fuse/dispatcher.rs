@@ -108,7 +108,7 @@ impl Kept {
             work: facts.as_ref().map(work),
             detail: bounded(&self.detail),
             forced: self.forced.clone(),
-            // What `teardown::forced::guard` and `take_retryable` admit.
+            // The same predicate gates ticket rotation and FUSE custody transfer.
             force_admitted: self.retryable(),
         }
     }

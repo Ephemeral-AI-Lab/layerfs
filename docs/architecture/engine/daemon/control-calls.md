@@ -155,9 +155,15 @@ Public unmount permanently destroys the Workspace and discards unpublished edits
    authorization for this generation. Only after `Revoked(token, ticket)`
    may the caller stop commands. A rejected request leaves commands alone.
 2. `DetachRevoked(token, ticket)` consumes the ticket under the registry lock.
+   For logical and FUSE bindings the same lock acquisition selects Close,
+   initial abort or detach after a confirmed busy refusal. The export owner
+   rechecks the ticket before taking an NFS mount.
    A fresh revocation invalidates an earlier ticket, so a delayed packet
    cannot consume a newer retry. A transaction authorized earlier
-   can still publish. Report unknown outcomes without replaying them.
+   can still publish. At ticket consumption, include any publication the
+   original Commit has reported for this generation, even if it arrived
+   while a refused detach was retained. Report unknown outcomes without
+   replaying them.
 3. An unattached generation with deferred cleanup reports `UnmountPending`.
    For attached instances inspect `ForceUnmounted.cleanup`. The old
    instance stays fenced until the last worker releases its resources.
@@ -172,6 +178,14 @@ Public unmount permanently destroys the Workspace and discards unpublished edits
 Only a staged ticket or confirmed retryable custody permits recovery after a
 lost detach reply. FUSE keeps Closing and a retained NFS export can report
 Uncertain. Unknown Commit knowledge alone never authorizes another detach.
+Control compares the persisted witness before adding elapsed time to an
+abandoned call's diagnostics, including for old records without attempt IDs.
+It checks the witness, Workspace token and daemon instance again under
+the discovery turn after probing. A deleted or superseded witness cannot
+authorize revocation, command settlement or a release. The generation lease
+covers resuming a saved release and completing its local cleanup. For an
+already retired generation, an explicit repeat by ID holds the lease while
+probing and rechecks the saved receipt and daemon before resuming release.
 
 A definite Attach refusal leaves no discovery record. ReleaseUnattached
 checks for an idle logical binding and waits for Close. It cannot detach
@@ -212,12 +226,17 @@ determine whether a later explicit unmount may retry the detach.
 | `commit` | `Absent`, `Published(outcome)`, `Unknown` | Commit custody copied at admission, never settled later |
 | `fenced` | count | Terminal replies the drain made |
 
+FUSE and NFS return `Held` while a Commit or worker owns the pending Close.
+After kernel teardown, both routes close the binding and observe cleanup once.
+The final receipt uses the FUSE drain counters or the NFS counters sampled
+after export shutdown.
+
 | `ForcedCleanup` | Meaning | Source |
 | --- | --- | --- |
 | `Held` | Closed, but a kernel mount, file, reader, lookup, capture, base reader, reply ticket or owner still holds it | [`close.rs`](../../../../engine/crates/layerfs-overlay/src/backing/close.rs) |
 | `Queued` | Closed and ready for checked connection close | same |
 | `Gone` | Connection closed and file deleted by the roster | [`workspaces.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/roster/workspaces.rs) |
-| `Unobserved` | The one observation failed, or reported `Live` after a Close | [`forced.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/forced.rs) |
+| `Unobserved` | The one observation failed, or reported `Live` after a Close | [`close.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/close.rs) |
 
 | Rule | Source |
 | --- | --- |

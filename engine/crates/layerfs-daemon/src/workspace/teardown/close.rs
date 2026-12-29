@@ -5,7 +5,11 @@ use super::super::{
 };
 use crate::store::BoundWorkspace;
 use crate::workspace::registry::Work;
-use layerfs_protocol::daemon::{CommitKnowledge, ForcedFacts, Reply, WorkspaceToken};
+use layerfs_overlay::CleanupState;
+use layerfs_protocol::daemon::{
+    CommitKnowledge, ControlCode, ForceUnmounted, ForcedCleanup, ForcedFacts, ForcedOutcome,
+    MountWork, Reply, WorkspaceToken,
+};
 
 impl Binding {
     /// Copy the original outcome under the admission lock, before Closing
@@ -32,7 +36,70 @@ fn close_phase(detached: bool) -> &'static str {
         "force:close"
     }
 }
+
+impl Success {
+    /// The detach acknowledgement precedes logical Close and cleanup observation.
+    pub(crate) fn detached(token: WorkspaceToken, facts: &ForcedFacts, work: MountWork) -> Self {
+        Self::reply(Reply::ForceUnmounted(Box::new(ForceUnmounted {
+            token,
+            outcome: ForcedOutcome {
+                facts: facts.clone(),
+                work,
+                cleanup: ForcedCleanup::Held,
+            },
+        })))
+    }
+}
+
 impl Service {
+    /// Both kernel routes supply their final counters after teardown. Keep
+    /// the original receipt even when cleanup cannot be observed.
+    pub(crate) fn close_forced(
+        &self,
+        token: WorkspaceToken,
+        workspace: &BoundWorkspace,
+        kernel: Receipt,
+        facts: ForcedFacts,
+        work: MountWork,
+    ) -> Result<Success, Failure> {
+        let forced = Some(facts.clone());
+        let kernel = self.closed(token, workspace, kernel, forced, true, &facts.commit)?;
+        let (cleanup, observation_failure) = match self
+            .owner
+            .observe_cleanup(None, token.namespace, token.workspace.to_bytes())
+            .map_err(Failure::Owner)
+        {
+            Ok(CleanupState::Held) => (ForcedCleanup::Held, None),
+            Ok(CleanupState::Queued) => (ForcedCleanup::Queued, None),
+            Ok(CleanupState::Gone) => (ForcedCleanup::Gone, None),
+            Ok(CleanupState::Live) => (
+                ForcedCleanup::Unobserved,
+                Some(Box::new(Failure::Rejected(
+                    ControlCode::Unknown,
+                    "closed Workspace remains live",
+                ))),
+            ),
+            Err(error) => (ForcedCleanup::Unobserved, Some(Box::new(error))),
+        };
+        self.depart(
+            token,
+            Success {
+                reply: Reply::ForceUnmounted(Box::new(ForceUnmounted {
+                    token,
+                    outcome: ForcedOutcome {
+                        facts,
+                        work,
+                        cleanup,
+                    },
+                })),
+                commit: None,
+                observation_failure,
+                kernel,
+            },
+            true,
+        )
+    }
+
     /// Revokes a kernel mount's references in the Workspace's overlay. A
     /// broken Workspace refuses the job: its references go with its file,
     /// which its Close deletes, so the teardown goes on.
@@ -48,32 +115,19 @@ impl Service {
             revoked => revoked,
         }
     }
-    /// Logical Close and routing removal, after every kernel owner is revoked.
-    pub(crate) fn close(
+    /// A logical binding has no kernel owner or detach evidence.
+    pub(super) fn close_logical(
         &self,
         token: WorkspaceToken,
         workspace: &BoundWorkspace,
-        kernel: Receipt,
-        forced: Option<ForcedFacts>,
-        detached: bool,
         commit: CommitKnowledge,
     ) -> Result<Success, Failure> {
-        let kernel = self.closed(token, workspace, kernel, forced, detached, &commit)?;
-        // A retirement failure still carries this exact original receipt.
+        self.closed(token, workspace, None, None, false, &commit)?;
         let reply = match commit {
             CommitKnowledge::Absent => Reply::Unmounted(token),
             _ => Reply::UnmountedWithCommit(token, commit),
         };
-        self.depart(
-            token,
-            Success {
-                reply,
-                commit: None,
-                observation_failure: None,
-                kernel,
-            },
-            detached,
-        )
+        self.depart(token, Success::reply(reply), false)
     }
     /// The one logical Close. Acknowledged, it hands back its completion with
     /// the receipts it was given; otherwise the entry keeps them.
@@ -248,7 +302,7 @@ impl Service {
             return self.attach_export(&export, token, (name, target));
         }
         Err(Failure::Rejected(
-            layerfs_protocol::daemon::ControlCode::Invalid,
+            ControlCode::Invalid,
             "kernel serving requires Linux",
         ))
     }

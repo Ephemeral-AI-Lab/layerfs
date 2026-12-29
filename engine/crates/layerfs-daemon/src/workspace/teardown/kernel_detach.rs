@@ -12,35 +12,48 @@ use layerfs_protocol::daemon::{
 };
 use std::fmt;
 
-/// Transfer the live session to the sole owner of teardown.
-pub(super) fn take(kernel: &mut Kernel, phase: MountPhase) -> Result<Box<Attached>, Failure> {
-    match kernel {
-        Kernel::Ready(_) => {}
-        Kernel::Leaving(_) => {
+pub(super) enum Drain {
+    Initial(Box<Attached>),
+    Retry(Box<layerfs_fuse::session::Undrained>, ForcedFacts),
+}
+
+/// Keep the same ready record and observer on either path. A refusal
+/// restores the exact owner before leaving the registry.
+pub(super) fn take(kernel: &mut Kernel) -> Result<Drain, Failure> {
+    let (ready, observer, drain) = match std::mem::replace(kernel, Kernel::Attaching) {
+        Kernel::Ready(attached) => (
+            attached.ready.clone(),
+            attached.session.observer(),
+            Drain::Initial(attached),
+        ),
+        Kernel::Retained(kept) if kept.retryable() => {
+            let Kept {
+                ready: Some(ready),
+                observer: Some(observer),
+                evidence: Evidence::Forced(undrained),
+                forced: Some(facts),
+                ..
+            } = *kept
+            else {
+                unreachable!("checked retryable custody")
+            };
+            (ready, observer, Drain::Retry(undrained, facts))
+        }
+        other => {
+            *kernel = other;
             return Err(Failure::kernel(
                 ControlCode::Busy,
                 "unmount:admission",
                 "terminal unmount already admitted",
-            ))
+            ));
         }
-        Kernel::Unattached
-        | Kernel::Attaching
-        | Kernel::Retained(_)
-        | Kernel::Exported(_)
-        | Kernel::ExportLeaving(_)
-        | Kernel::ExportKept(_) => {
-            unreachable!("handled by terminal admission")
-        }
-    }
-    let Kernel::Ready(attached) = std::mem::replace(kernel, Kernel::Attaching) else {
-        unreachable!("checked serving connection")
     };
     *kernel = Kernel::Leaving(Box::new(Leaving {
-        ready: attached.ready.clone(),
-        observer: attached.session.observer(),
-        phase,
+        ready,
+        observer,
+        phase: MountPhase::Stopping,
     }));
-    Ok(attached)
+    Ok(drain)
 }
 /// Retains a live `Attached` kernel session in `Kernel::Retained` if teardown
 /// unwinds before `session.abort()` finishes disposing it.
