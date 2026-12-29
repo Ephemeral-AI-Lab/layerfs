@@ -192,10 +192,10 @@ stands on; on a fresh fork, the publication it was forked at), `base_layer`,
 **Records layout 5.** A Sandbox is bound to no project: the mount names
 it. When the Sandbox runs no daemon of the project's Store, the mount starts
 one there first ([`route/place.rs`](../../../../control/crates/layerfs-sandbox/src/route/place.rs)):
-under the home lock it records the daemon's entry `starting` (so the Store
-is in use from then on), starts the daemon with the Sandbox's K (its
-`--workspaces`, else its machine's, else 16), and records it `started` once
-the daemon answers. A recorded daemon is looked at once by the rule of
+under the home lock it records the daemon's entry (so the Store is in use
+from then on), starts the daemon with the Sandbox's K (its `--workspaces`,
+else its machine's, else 16), and records that K once the daemon answers.
+A recorded daemon is looked at once by the rule of
 [daemon liveness](../../control/sandboxes/README.md) (one-root §3.4a). A gone one is closed first, with its Workspaces,
 whatever their overlays hold (nothing refuses because an overlay holds
 changes: Workspaces are ephemeral): its recorded process is ended if that
