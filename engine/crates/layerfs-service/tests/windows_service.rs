@@ -8,6 +8,8 @@ mod client;
 mod fixture;
 #[path = "windows_service/process.rs"]
 mod process;
+#[path = "../../layerfs-daemon/tests/windows_nfs/test_store.rs"]
+mod test_store;
 
 use client::Client;
 use fixture::seed;

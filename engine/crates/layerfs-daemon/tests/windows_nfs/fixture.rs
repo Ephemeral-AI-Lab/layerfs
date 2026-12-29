@@ -41,7 +41,7 @@ impl FinalizedConsumer for Emitted {
     }
 }
 
-// Seed one empty directory directly. Windows has no host-tree Init yet.
+// Seed one empty directory directly for service-only tests.
 pub(super) fn seed(selection: &PostgresSelection) -> BranchId {
     seed_named(selection, "main")
 }
@@ -253,8 +253,17 @@ pub(super) fn launch_connections<const N: usize>(
     dir: &Path,
     (uid, gid): (u32, u32),
 ) -> (Process, [Connection; N]) {
+    launch_store(exe, postgres(url, schema), dir, (uid, gid))
+}
+
+pub(super) fn launch_store<const N: usize>(
+    exe: &Path,
+    store: DaemonStore,
+    dir: &Path,
+    (uid, gid): (u32, u32),
+) -> (Process, [Connection; N]) {
     fs::create_dir(dir).unwrap();
-    let (mut config, client, public) = setup(url, schema, dir);
+    let (mut config, client, public) = setup_store(store, dir);
     (config.command_uid, config.command_gid) = (uid, gid);
     let mut process = Process::start(exe);
     let stdout = process.0.stdout.take().unwrap();

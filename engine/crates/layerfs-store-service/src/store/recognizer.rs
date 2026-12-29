@@ -10,6 +10,7 @@
 //! a missed claim.
 use layerfs_vfs::Route;
 use layerfs_vfs::{RecognizeWork, WriteRun};
+use std::num::NonZeroU64;
 use std::sync::{Mutex, MutexGuard};
 
 /// Files whose writes are remembered at once.
@@ -65,10 +66,18 @@ impl Recognizer {
     }
     /// Returns a run with the work of its pass. The least recently used
     /// file makes room in a full table.
-    pub fn put(&self, route: Route, serial: u64, run: WriteRun, work: &RecognizeWork) {
+    /// The slot's existing LRU stamp identifies this installation until the
+    /// next take, replacement or eviction. Never issue a saturated stamp.
+    pub fn put(
+        &self,
+        route: Route,
+        serial: u64,
+        run: WriteRun,
+        work: &RecognizeWork,
+    ) -> Option<NonZeroU64> {
         let mut table = self.table();
         table.work.add(work);
-        table.clock += 1;
+        table.clock = table.clock.saturating_add(1);
         let slot = Slot {
             route,
             serial,
@@ -93,6 +102,27 @@ impl Recognizer {
                 table.slots[index] = slot;
             }
             None => table.slots.push(slot),
+        }
+        NonZeroU64::new(table.clock).filter(|stamp| stamp.get() != u64::MAX)
+    }
+    /// Records that the write of `[offset, end)` of one file was published
+    /// as `revision`. A file whose run a request holds, or that has no slot,
+    /// records nothing: its carried chunk is then not completed.
+    pub fn published(
+        &self,
+        route: Route,
+        serial: u64,
+        (offset, end): (u64, u64),
+        stamp: NonZeroU64,
+        revision: i64,
+    ) {
+        let mut table = self.table();
+        if let Some(slot) = table
+            .slots
+            .iter_mut()
+            .find(|slot| slot.used == stamp.get() && slot.serial == serial && slot.route == route)
+        {
+            slot.run.published(offset, end, revision);
         }
     }
     pub fn work(&self) -> RecognizerWork {

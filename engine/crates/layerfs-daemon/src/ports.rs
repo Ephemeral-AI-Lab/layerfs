@@ -284,15 +284,18 @@ impl RequestServices for FilesystemPort {
         if let Err(fenced) = self.fenced(true) {
             return ready(Err(fenced));
         }
-        // Keep the pass's own receipt. A slot may already describe a
-        // different request by the time the owner returns, even at the
-        // same offset and length.
+        // Equal ranges can belong to different writes. Only the pass that
+        // installed the current slot may mark its chunks as published.
         let written = match &request.input {
             KernelInput::Write {
-                position: Position::At(_),
+                position: Position::At(offset),
                 data,
                 cached: false,
-            } => Some(data.receipt()),
+            } => data.carry_token().and_then(|token| {
+                offset
+                    .checked_add(data.len() as u64)
+                    .map(|end| (request.serial, (*offset, end), token))
+            }),
             _ => None,
         };
         let visit = self
@@ -309,9 +312,11 @@ impl RequestServices for FilesystemPort {
             },
             true,
         );
-        if let (Some(receipt), Ok(reply)) = (written, &reply) {
+        if let (Some((serial, range, token)), Ok(reply)) = (written, &reply) {
             if let Ok(JobOutcome::Applied { publication, .. }) = &reply.get().result {
-                receipt.published(publication.revision());
+                let route = self.0.workspace().route();
+                let slots = self.0.recognizer();
+                slots.published(route, serial, range, token, publication.revision());
             }
         }
         ready(reply)
@@ -349,18 +354,16 @@ impl RequestServices for FilesystemPort {
                     }
                 };
             }
+            let carried = matches!(outcome, Recognition::Decided(_)) && run.carries();
+            let stamp = slots.put(route, serial, run, &work);
             let data = match outcome {
-                Recognition::Decided(claims) => {
-                    let data = data.with_receipt(run.receipt());
-                    match claims {
-                        Some(claims) => data.claimed(claims),
-                        None => data,
-                    }
-                }
-                Recognition::NeedsBase => data,
+                Recognition::Decided(Some(claims)) => data.claimed(claims),
+                _ => data,
             };
-            slots.put(route, serial, run, &work);
-            Ok(data)
+            Ok(match stamp.filter(|_| carried) {
+                Some(token) => data.carried(token),
+                None => data,
+            })
         })
     }
     fn forget(

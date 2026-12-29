@@ -515,12 +515,18 @@ observing recovery cleanup. Each case has an external bounded process owner.
 The [cross-chunk regression](../../../../engine/crates/layerfs-service/tests/windows_service/system.rs)
 in `windows_service` uses slot 162 at `127.0.162.162`. Select
 `process::system::carried_write::nfs_write_boundary_survives_commit`
-with the same isolated database, opt-in and job limits. The test sends
+with the same opt-in and job limits. The service and CLI use the
+[same Store fixture](../../../../engine/crates/layerfs-daemon/tests/windows_nfs/test_store.rs).
+Select exactly one private NTFS directory or PostgreSQL schema as above.
+The test sends
 individual NFSv3 writes at the forward and backward boundaries from
 [#1682](https://github.com/Ephemeral-AI-Lab/layerfs/pull/1682). It checks
 the affected file after each request and stops before publishing any mismatch.
 A new service process then checks the exact Commit. Windows Client for NFS
 and a separate NFSv3 client read both files through the read-only export.
+The [daemon port test](../../../../engine/crates/layerfs-daemon/tests/store/port_call.rs)
+separately exercises same-range concurrent writes and delayed publication
+through the shared recognizer from [#1755](https://github.com/Ephemeral-AI-Lab/layerfs/pull/1755).
 
 These calls do not provide a drive mapping, a standalone installation,
 a general machine or Sandbox backend, an OS-wide rename fix or automatic

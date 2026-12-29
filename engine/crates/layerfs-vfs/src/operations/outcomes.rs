@@ -2,33 +2,26 @@
 use crate::ViewStat;
 use layerfs_content::filesystem::{PathName, SymlinkTarget};
 use layerfs_overlay::{OpenFile, Publication, WriteClaims};
-use std::{fmt, ops::Deref, sync::Arc};
+use std::{fmt, num::NonZeroU64, ops::Deref, sync::Arc};
 
 /// Bytes of one write window. Shared, so an operation's owner rounds and its
 /// publication never copy them, and printed by length only. With them, what
-/// the caller established about them: ranges that equal committed content.
-#[derive(Clone)]
+/// the caller established about them: ranges that equal committed content, and
+/// the recognition token when this pass kept a carried chunk.
+#[derive(Clone, Eq, PartialEq)]
 pub struct WriteData(
     pub(crate) Arc<[u8]>,
     pub(crate) Option<Arc<WriteClaims>>,
-    crate::WriteReceipt,
+    Option<NonZeroU64>,
 );
-
-// Request bookkeeping is independent of the bytes and their claims.
-impl PartialEq for WriteData {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0 && self.1 == other.1
-    }
-}
-impl Eq for WriteData {}
 impl From<Vec<u8>> for WriteData {
     fn from(bytes: Vec<u8>) -> Self {
-        Self(bytes.into(), None, crate::WriteReceipt::default())
+        Self(bytes.into(), None, None)
     }
 }
 impl From<&[u8]> for WriteData {
     fn from(bytes: &[u8]) -> Self {
-        Self(bytes.into(), None, crate::WriteReceipt::default())
+        Self(bytes.into(), None, None)
     }
 }
 impl WriteData {
@@ -37,14 +30,13 @@ impl WriteData {
     pub fn claimed(self, claims: WriteClaims) -> Self {
         Self(self.0, Some(Arc::new(claims)), self.2)
     }
-    /// Keep this pass's receipt through all owner visits of the request.
-    pub fn with_receipt(mut self, receipt: crate::WriteReceipt) -> Self {
-        self.2 = receipt;
-        self
+    /// Tags these bytes with the recognition pass that kept a carried chunk.
+    pub fn carried(self, token: NonZeroU64) -> Self {
+        Self(self.0, self.1, Some(token))
     }
-    /// An empty receipt does nothing for a write that carried no chunk.
-    pub fn receipt(&self) -> crate::WriteReceipt {
-        self.2.clone()
+    /// Recognition pass token for a carried chunk kept by this write, if any.
+    pub fn carry_token(&self) -> Option<NonZeroU64> {
+        self.2
     }
 }
 impl Deref for WriteData {

@@ -619,18 +619,21 @@ mod carried_write {
     }
 
     #[test]
-    #[ignore = "private PostgreSQL and Windows Client for NFS on a test host"]
+    #[ignore = "private NTFS or PostgreSQL Store and Windows Client for NFS on a test host"]
     fn nfs_write_boundary_survives_commit() {
         assert!(std::env::var("LAYERFS_TEST_WINDOWS_UNC").is_ok_and(|v| v == "default-ids"));
-        let url = std::env::var("LAYERFS_TEST_POSTGRES_URL").unwrap();
         let pid = std::process::id();
-        let schema = format!("nfs_boundary_{pid}");
-        let branch = seed(&PostgresSelection::new(&url, &schema));
+        let (store, branch) = crate::test_store::seed("nfs_boundary", "main");
+        let start = |dir: &Path| {
+            let (process, [connection]) =
+                fixture::launch_store(&test_daemon(), store.clone(), dir, (ANON, ANON));
+            Running::hello(process, connection)
+        };
         let dir = std::env::temp_dir().join(format!("win-nfs-{pid}-boundary"));
         fs::create_dir(&dir).unwrap();
         let (initial, seq) = data();
         let first = dir.join("first");
-        let mut app = system_client(&url, &schema, &first);
+        let mut app = start(&first);
         let before = app.process.0.id();
         let base = app.bind(branch, 155);
         let (mid, mut c, root) = app.export(base, false);
@@ -703,7 +706,7 @@ mod carried_write {
         app.process.terminate();
         drop(app);
         let second = dir.join("second");
-        let mut app = system_client(&url, &schema, &second);
+        let mut app = start(&second);
         assert_ne!(before, app.process.0.id());
         let y = app.bind(branch, 161);
         assert!(

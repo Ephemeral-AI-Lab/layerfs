@@ -96,7 +96,7 @@ fn rewrite_published(
             panic!("a client with a provider needs no base");
         };
         if published {
-            run.receipt().published(revision);
+            run.published(start as u64, (start + data.len()) as u64, revision);
         }
         let Some(claims) = claims else {
             continue;
@@ -299,7 +299,7 @@ fn a_tail_moved_from_the_end_backward_is_claimed_across_requests() {
             }
             revision += 1;
             if published {
-                run.receipt().published(revision);
+                run.published(start as u64, end as u64, revision);
             }
             end = start;
         }
@@ -347,7 +347,11 @@ fn an_aligned_delete_leaves_no_stored_cell_between_claims() {
         else {
             panic!("a client with a provider needs no base");
         };
-        run.receipt().published(101 + index as i64);
+        run.published(
+            start as u64,
+            (start + data.len()) as u64,
+            101 + index as i64,
+        );
         stored[start / CELL..(start + data.len()).div_ceil(CELL)].fill(true);
         let ranges = claims.map_or(Vec::new(), |claims| claims.ranges);
         for range in &ranges {
@@ -631,7 +635,7 @@ impl<'a> Writer<'a> {
         }
         self.publish(Some((offset, data)), claims.clone());
         if data.len() >= RECOGNIZE_BYTES {
-            self.run.receipt().published(self.revision);
+            self.run.published(offset as u64, end as u64, self.revision);
         }
         claims
     }
@@ -1033,9 +1037,9 @@ fn random_writes_read_back_as_written() {
     );
 }
 
-// Two pending writes have the same offset and length. B publishes first,
-// then A. Notify A first, while the run contains B's carry. The next write
-// completes B's chunk but cannot replace the byte that A changed.
+// Concurrent passes can start with separate runs. B publishes first, then A.
+// Completing B's chunk must not replace the byte that A changed. The daemon's
+// port_call test also checks publication through a reoccupied slot.
 fn simultaneous_writes(backward: bool) {
     let committed = noise(MIB, 61);
     let base = base(committed.clone());
@@ -1067,27 +1071,25 @@ fn simultaneous_writes(backward: bool) {
     let mut writer = Writer::new(&base, label);
     let mut altered = committed[start..end].to_vec();
     altered[change - start] ^= 1;
-    let mut recognize = |data: &[u8]| {
+    let mut recognize = |run: &mut WriteRun, data: &[u8]| {
         let Recognition::Decided(claims) =
-            writer
-                .run
-                .recognize(&base.view, FILE, start as u64, data, &mut writer.work)
+            run.recognize(&base.view, FILE, start as u64, data, &mut writer.work)
         else {
             panic!("the fixture has a provider")
         };
-        let written = layerfs_vfs::WriteData::from(data).with_receipt(writer.run.receipt());
-        (claims, written)
+        claims
     };
-    let (a, a_data) = recognize(&altered);
+    let mut displaced = WriteRun::default();
+    let a = recognize(&mut displaced, &altered);
     let original = &committed[start..end];
-    let (b, b_data) = recognize(original);
+    let b = recognize(&mut writer.run, original);
     writer.publish(Some((start, original)), b);
     let earlier = writer.revision;
     writer.model[change] ^= 1;
     writer.publish(Some((start, &altered)), a);
     assert!(writer.revision > earlier);
-    a_data.receipt().published(writer.revision);
-    b_data.receipt().published(earlier);
+    displaced.published(start as u64, end as u64, writer.revision);
+    writer.run.published(start as u64, end as u64, earlier);
     let Recognition::Decided(claims) = writer.run.recognize(
         &base.view,
         FILE,

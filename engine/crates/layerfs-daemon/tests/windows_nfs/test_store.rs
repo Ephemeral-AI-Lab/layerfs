@@ -1,37 +1,38 @@
 //! Exactly one opt-in Store source for Windows integration tests.
 //! A prepared fixture verifies the service, not platform provisioning.
-use super::{fixture, DaemonStore};
-use layerfs_history::HistoryCatalogConfig;
+use super::fixture;
+use layerfs_history::{BranchId, HistoryCatalogConfig};
 use layerfs_persistence::{
     PersistenceConfig, PostgresSelection, SqliteHandles, SqlitePersistenceProfile,
 };
 use layerfs_protocol::provision::manifest::{ProviderKind, StoreManifest, StoreProfile};
+use layerfs_protocol::DaemonStore;
 use layerfs_storage::{Storage, StoragePolicy};
 use std::{env, fs, path::PathBuf};
 
-pub(super) fn seed(label: &str) -> DaemonStore {
-    let name = format!("{label}_{}", std::process::id());
+pub(super) fn seed(label: &str, name: &str) -> (DaemonStore, BranchId) {
+    let id = format!("{label}_{}", std::process::id());
     match (
         env::var_os("LAYERFS_TEST_POSTGRES_URL"),
         env::var_os("LAYERFS_TEST_NTFS_ROOT"),
     ) {
         (Some(url), None) => {
             let url = url.to_str().expect("UTF-8 test URL");
-            fixture::seed_named(&PostgresSelection::new(url, &name), "work");
-            fixture::postgres(url, &name)
+            let branch = fixture::seed_named(&PostgresSelection::new(url, &id), name);
+            (fixture::postgres(url, &id), branch)
         }
         (None, Some(root)) => {
             let root = PathBuf::from(root);
             assert!(root.is_absolute());
-            let dir = root.join(name);
+            let dir = root.join(id);
             fs::create_dir(&dir).unwrap();
-            sqlite(dir.join("store.sqlite"))
+            sqlite(dir.join("store.sqlite"), name)
         }
         _ => panic!("choose one isolated Store fixture"),
     }
 }
 
-fn sqlite(path: PathBuf) -> DaemonStore {
+fn sqlite(path: PathBuf, name: &str) -> (DaemonStore, BranchId) {
     let catalog = HistoryCatalogConfig {
         binding_key: fixture::BINDING.to_vec(),
         cursor_key: fixture::CURSOR,
@@ -50,7 +51,7 @@ fn sqlite(path: PathBuf) -> DaemonStore {
     let (branch, stack, root) = fixture::seed_stack(
         Storage::new(handles.storage.clone()).unwrap(),
         &handles.history,
-        "work",
+        name,
     );
     let sealed = handles.seal().unwrap();
     assert_eq!(sealed.path, path);
@@ -61,7 +62,7 @@ fn sqlite(path: PathBuf) -> DaemonStore {
         "CHECK private NTFS Store sealed Normal WAL synchronous=1 bytes={}",
         sealed.bytes
     );
-    DaemonStore::Sqlite {
+    let store = DaemonStore::Sqlite {
         install: Some(StoreManifest {
             provider: ProviderKind::Sqlite,
             locator: locator.clone(),
@@ -76,5 +77,6 @@ fn sqlite(path: PathBuf) -> DaemonStore {
             daemon_sqlite: Some(sealed.sqlite_version),
         }),
         locator,
-    }
+    };
+    (store, branch)
 }

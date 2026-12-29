@@ -7,14 +7,13 @@ use super::{
 };
 use layerfs_home::disk::with_field;
 use layerfs_protocol::DaemonStore;
-#[path = "test_store.rs"]
+#[path = "../../../../../engine/crates/layerfs-daemon/tests/windows_nfs/test_store.rs"]
 mod test_store;
 use layerfs_protocol::sdk::SdkValue;
 use std::fs;
 use std::io::Write;
 use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 use std::path::PathBuf;
-use test_store::seed;
 
 #[path = "local_live.rs"]
 mod local_live;
@@ -22,6 +21,10 @@ mod local_live;
 mod online;
 #[path = "upgrade.rs"]
 mod upgrade;
+
+fn seed(label: &str) -> DaemonStore {
+    test_store::seed(label, "work").0
+}
 
 struct Offered {
     receipt: SdkValue,

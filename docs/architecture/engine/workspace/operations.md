@@ -132,19 +132,12 @@ that request's own claim (#1637), under that request's revision. A request
 written from the end backward keeps the end of the chunk it begins in; the
 request that ends where it began completes that chunk, and its claim
 reaches past its own end no further than the keeping request's own bytes,
-under that request's revision. The overlay honours either part only while
-nothing else was published to the file.
-
-Two requests can write different bytes to the same range and complete
-out of order. A pass carrying either end of a chunk creates one
-`WriteReceipt` shared with that request's [write data](../../../../engine/crates/layerfs-vfs/src/operations/outcomes.rs).
-The [daemon](../../../../engine/crates/layerfs-daemon/src/ports.rs)
-records the revision once in that receipt after an applied mutation.
-The next pass uses a carry only if its own receipt already has a revision.
-A delayed reply cannot assign a revision to a newer occupant of the file's
-[recognizer slot](../../../../engine/crates/layerfs-store-service/src/store/recognizer.rs).
-This costs one shared cell per pass with a partial chunk and removes the
-table lookup and lock on publication. No timing comparison is implied.
+under that request's revision. The recognizer reuses the slot's last-use counter
+as a stamp. A write with a pending chunk carries that stamp until publication.
+Only a matching slot, file and byte range can receive the revision. Replacing
+or evicting the slot loses at most a reuse opportunity. At counter saturation
+the recognizer stops issuing stamps. The overlay honours either part only
+while nothing else was published to the file.
 
 | Recognition constant | Value |
 | --- | --- |

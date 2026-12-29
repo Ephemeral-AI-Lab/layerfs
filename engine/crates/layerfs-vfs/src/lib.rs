@@ -53,7 +53,7 @@ pub use layerfs_content::filesystem::{inode_number, inode_serial, InodeNumberRef
 pub use list::ViewListing;
 pub use operation::{Operation, Outcome, Position, Refusal, Time, WriteData};
 pub use operations::file::recognize::{
-    Recognition, RecognizeWork, WriteReceipt, WriteRun, RECOGNIZE_BYTES, UNMATCHED_BYTES,
+    Recognition, RecognizeWork, WriteRun, RECOGNIZE_BYTES, UNMATCHED_BYTES,
 };
 pub use operations::kernel::directory::{
     KernelDirectoryBatch, KernelDirectoryEntry, KernelDirectoryListing, KernelDirectoryRead,
