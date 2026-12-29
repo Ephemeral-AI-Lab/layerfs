@@ -92,6 +92,16 @@ There is no CI: whoever merges runs the default tier first.
 If a loop selection misses something, the final run catches it at the cost of
 one more loop. That is cheaper than a full run after every fix.
 
+### When a test cannot install its listener
+
+If `unmount_stalled` or a thread admission test reports `EBUSY` while
+installing a seccomp filter, check where the test runs. Linux allows one
+notification listener per filter chain. A privileged container can inherit
+one from its host. `Seccomp_filters` in `/proc/self/status` counts filters,
+not listeners. Run the unchanged tests in an isolated Linux VM with a fresh
+kernel and the same mount prerequisites. A failed filter setup leaves the
+operation under test unverified.
+
 ### What holds a merge
 
 (owner, 2026-12-28: stop blocking merges.)

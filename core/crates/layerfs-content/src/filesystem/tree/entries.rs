@@ -4,9 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use crate::error::{ContentError, ContentResult};
 use crate::filesystem::name::path::PathName;
 use crate::filesystem::root::{FilesystemRoot, FilesystemRootId};
-use crate::filesystem::tree::directory::read::{
-    lookup_directories, visit_after, DirectoryReadWork,
-};
+use crate::filesystem::tree::directory::read::{lookup_names, visit_after, DirectoryReadWork};
 use crate::filesystem::tree::inode::read::{lookup_many, visit_many, InodeReadWork, InodeTable};
 use crate::filesystem::tree::pages::DirectoryRoot;
 use crate::object::inode_leaf::{InodeKind, InodeValue};
@@ -124,12 +122,12 @@ impl TreeTable {
         for (index, (parent, name)) in names.iter().enumerate() {
             let value = parents.binary_search(parent).ok().and_then(|at| values[at]);
             if let Some(value) = value.filter(|value| value.kind == InodeKind::Directory) {
-                demands.push((DirectoryRoot(value.content_root), name.clone()));
+                demands.push((DirectoryRoot(value.content_root), name));
                 asked.push(index);
             }
         }
         let mut bound = vec![None; names.len()];
-        let found = lookup_directories(reader, &demands, &mut DirectoryReadWork::default())?;
+        let found = lookup_names(reader, &demands, &mut DirectoryReadWork::default())?;
         for (index, serial) in asked.into_iter().zip(found) {
             bound[index] = serial;
         }

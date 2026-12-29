@@ -8,7 +8,7 @@ use layerfs_content::filesystem::{
     name::{path::PathName, symlink::SymlinkTarget},
     tree::{
         attribute::{read_portable, AttributeReadWork, PortableMetadata},
-        directory::read::{list_after, lookup as lookup_name, lookup_many, DirectoryReadWork},
+        directory::read::{list_after, lookup as lookup_name, DirectoryReadWork, ListingPage},
         pages::DirectoryRoot,
     },
     FilesystemRootId,
@@ -279,7 +279,7 @@ impl Comparison {
         reader: &dyn AuthenticatedObjects,
         prior: InodeValue,
         current: InodeValue,
-        bindings: &[(PathName, u64)],
+        page: &ListingPage,
         mut found: Vec<u64>,
     ) -> Result<Vec<Option<InodeValue>>> {
         // Equal bindings share serials, not inode values. Read the prior
@@ -291,15 +291,13 @@ impl Comparison {
             }
             return Ok(values);
         }
-        let names: Vec<_> = bindings.iter().map(|(name, _)| name.clone()).collect();
-        let serials = lookup_many(
-            reader,
-            DirectoryRoot(prior.content_root),
-            &names,
-            &mut DirectoryReadWork::default(),
-        )
-        .map_err(lookup::content)?;
-        drop(names);
+        let serials = page
+            .lookup_in(
+                reader,
+                DirectoryRoot(prior.content_root),
+                &mut DirectoryReadWork::default(),
+            )
+            .map_err(lookup::content)?;
         found.clear();
         found.extend(serials.iter().flatten().copied());
         let mut values = self
@@ -394,7 +392,6 @@ pub(super) fn stream_snapshot(
             )
             .map_err(lookup::content)?;
             frame.exhausted = page.continuation.is_none();
-            frame.after = page.continuation;
             let serials: Vec<u64> = page.entries.iter().map(|(_, s)| *s).collect();
             let values = pinned
                 .tree
@@ -402,10 +399,11 @@ pub(super) fn stream_snapshot(
                 .map_err(lookup::content)?;
             let prior = match (&pinned.comparison, frame.prior) {
                 (Some(comparison), Some(directory)) => {
-                    comparison.children(&memo, directory, frame.value, &page.entries, serials)?
+                    comparison.children(&memo, directory, frame.value, &page, serials)?
                 }
                 _ => Vec::new(),
             };
+            frame.after = page.continuation;
             let prior = prior.into_iter().chain(std::iter::repeat(None));
             frame.pending = page
                 .entries
