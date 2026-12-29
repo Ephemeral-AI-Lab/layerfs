@@ -1,28 +1,19 @@
 //! Real kernel mounts: FORGET delivered on a live connection with its exact
-//! lookup decrement, and a terminal unmount that stops after effects and keeps
-//! `Retained` custody instead of reporting a guessed success.
+//! lookup decrement.
 #![cfg(target_os = "linux")]
 use crate::fixture;
 use crate::mounted;
 use crate::reclaim::Reclaim;
-use layerfs_daemon::workspace::Failure;
 use layerfs_history::BranchId;
-use layerfs_protocol::daemon::{
-    Activity, MountPhase, Reply, Request, TeardownStage, WorkspaceToken,
-};
-use layerfs_vfs::Route;
+use layerfs_protocol::daemon::{MountPhase, Reply, WorkspaceToken};
 use mounted::{mount_entry, until, Harness};
-use std::{collections::BTreeMap, fs, io::Read, os::unix::fs::MetadataExt, path::Path};
+use std::{collections::BTreeMap, fs, os::unix::fs::MetadataExt, path::Path};
 
 fn harness(label: &str) -> (fixture::Fixture, Harness) {
     let f = fixture::Fixture::labeled(fixture::Shape::Mixed, label);
     let branch = BranchId::from_slice(&f.manifest.branch).unwrap();
     let h = Harness::new(f.opened.store.clone(), &f.directory, branch);
     (f, h)
-}
-/// The public owner route of one bound Workspace, taken while it is usable.
-fn route(h: &Harness, token: WorkspaceToken) -> Route {
-    h.service.operation(token).unwrap().workspace().route()
 }
 /// The kernel and descriptor ownership the engine keeps in memory: kernel
 /// lookup entries, file custody, retained directory parents and open handles.
@@ -129,92 +120,5 @@ fn kernel_forget_arrives_on_a_live_connection_with_its_exact_decrement() {
         Reply::Unmounted(_)
     ));
     h.stop();
-    f.cleanup();
-}
-
-#[test]
-fn an_unmount_of_an_already_revoked_mount_keeps_exact_retained_custody() {
-    let (f, h) = harness("-retained");
-    let ready = h.mount(2);
-    let token = ready.token;
-    let root = Path::new(&ready.directory);
-    let mut file = fs::File::open(root.join("ignored.bin")).unwrap();
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).unwrap();
-    assert_eq!(bytes, fixture::FILES[6].1);
-    // The kernel sends the read's RELEASE after `close` returns. Its arrival
-    // is observed as the descriptor leaving the engine, read through another
-    // namespace.
-    let open = details(&h, token);
-    drop(file);
-    until("the read's RELEASE disposed", || {
-        let work = h.status(token).kernel.unwrap().work.unwrap();
-        details(&h, token) < open && work.active == 0
-    });
-    let route = route(&h, token);
-    // Stage an inconsistent lifecycle through the public owner port, as the
-    // FORGET proof does for lookup counts. The real kernel connection remains
-    // attached; its terminal teardown must retain the original stale Revoke.
-    let mount = h
-        .owner
-        .client()
-        .kernel_retained_mount(route)
-        .unwrap()
-        .unwrap();
-    h.owner.client().kernel_revoke(route, mount).unwrap();
-
-    let custody = match h.try_unmount(token) {
-        Err(Failure::Retained(custody)) => *custody,
-        other => panic!("{other:?}"),
-    };
-    println!("KERNEL_RETAINED custody={custody:?}");
-    assert_eq!(custody.token, token);
-    assert_eq!(custody.stage, TeardownStage::Revoke);
-    assert!(custody.detached, "the kernel detach is known");
-    let work = custody.work.expect("counters at the stopping boundary");
-    assert_eq!(
-        (work.loops_configured, work.loops_joined),
-        (
-            layerfs_fuse::RECEIVE_SLOTS as u16,
-            layerfs_fuse::RECEIVE_SLOTS as u16
-        ),
-        "{work:?}"
-    );
-    assert_eq!((work.active, work.retained), (0, 0));
-    assert!(!custody.detail.is_empty());
-    // Effects that happened stay happened; nothing is reported as unmounted.
-    assert!(mount_entry(&ready.directory).is_none());
-    let status = h.status(token);
-    let kernel = status.kernel.unwrap();
-    assert_eq!(kernel.phase, MountPhase::Retained);
-    assert!(kernel.detached);
-    assert_eq!(kernel.ready.as_ref(), Some(&ready));
-    assert_eq!(status.activity, Activity::Closing);
-    let kept = h.service.retained_kernel(token).unwrap().expect("owner");
-    assert!(
-        kept.contains("Revoke") && kept.contains("Drained"),
-        "{kept}"
-    );
-    // Later operations answer with the same custody and attempt nothing.
-    match h.try_attach(token) {
-        Err(Failure::Retained(again)) => assert_eq!(*again, custody),
-        other => panic!("attach after revoke: {other:?}"),
-    }
-    assert!(h
-        .service
-        .execute_control(&Request::Locate(token.workspace))
-        .is_ok());
-    // The original revoked state remains; retained control custody performs
-    // no guessed replay or additional revocation.
-    assert_eq!(
-        h.owner.client().kernel_state(route, mount).unwrap(),
-        layerfs_overlay::KernelMountState::Revoked
-    );
-    assert_eq!(h.phase(token), MountPhase::Retained);
-    match h.try_unmount(token) {
-        Err(Failure::Retained(again)) => assert_eq!(*again, custody),
-        other => panic!("{other:?}"),
-    }
-    h.stop_retained();
     f.cleanup();
 }

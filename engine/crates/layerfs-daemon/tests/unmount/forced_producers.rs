@@ -680,6 +680,7 @@ fn check_detach(
     assert_eq!(during.activity, Activity::Committing);
     serves(&mount, &readme, "during the hold").unwrap();
     let (outcome, done) = forced(name, &fx.harness, token);
+    assert_eq!(fx.harness.service.workspaces(), Some(1));
     assert!(!hold.expired() && !running.is_finished());
     assert!(completed(&outcome, &done));
     assert_eq!(outcome.cleanup, ForcedCleanup::Held);
@@ -963,29 +964,114 @@ fn publication_between_retry_exchanges_survives_fuse_detach() {
 }
 
 fn published_retry(stage_first: bool) {
-    fusectl::mount();
-    let mut side = None;
-    let fx = Fx::wrapped("late-retry", |handles, _| {
-        let (catalog, hold) = history_gate::gated(handles, Point::BeforeInstall, LIMIT);
-        side = Some(hold);
-        Arc::new(catalog)
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestorePath(String);
+    impl Drop for RestorePath {
+        fn drop(&mut self) {
+            std::env::set_var("PATH", &self.0);
+        }
+    }
+
+    let fixture = Fx::fixture(if stage_first {
+        "late-retry-staged"
+    } else {
+        "late-retry-before"
     });
-    let hold = Hold::History(side.unwrap());
-    let (case, _guard) = Custody::start(fx);
-    let harness = &case.fx.harness;
-    let token = case.token;
-    let holder = fs::File::open(&case.directory).unwrap();
+    let handles = Arc::new(
+        SqliteHandles::open_writable(
+            fixture.config.clone(),
+            installed::BINDING,
+            installed::CURSOR,
+        )
+        .unwrap(),
+    );
+    let writer: Arc<dyn PackPersistence> = handles.storage.clone();
+    let (catalog, hold) = history_gate::gated(handles, Point::BeforeInstall, LIMIT);
+    let history: Arc<dyn HistoryCatalog> = Arc::new(catalog);
+    let reader_config = fixture.config.clone();
+    let factory: layerfs_daemon::store::ReaderFactory = Arc::new(move |_| {
+        let read = SqliteHandles::open_read_only(
+            reader_config.clone(),
+            installed::BINDING,
+            installed::CURSOR,
+        )
+        .unwrap();
+        Ok(StoreReader::new(
+            Storage::new(read.storage).unwrap(),
+            Arc::new(read.history),
+        ))
+    });
+    let control = factory(0).unwrap();
+    let store = Arc::new(
+        Store::new(
+            writer,
+            history,
+            control,
+            factory,
+            2 * 1024 * 1024,
+            ReservationBlocks::default(),
+            16,
+        )
+        .unwrap(),
+    );
+
+    let bin_dir = fixture.directory.join("helper-bin");
+    fs::create_dir(&bin_dir).unwrap();
+    let marker = fixture.directory.join("fail-detach.flag");
+    let helper = bin_dir.join("fusermount3");
+    let script = format!(
+        "#!/bin/sh\nif [ -e \"{}\" ]; then\n  for a in \"$@\"; do\n    if [ \"$a\" = \"-uz\" ] || [ \"$a\" = \"-u\" ]; then\n      echo \"fusermount3: simulated detach failure\" >&2\n      exit 1\n    fi\n  done\nfi\nexec /usr/bin/fusermount3 \"$@\"\n",
+        marker.display()
+    );
+    fs::write(&helper, script).unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let restore_path = RestorePath(std::env::var("PATH").unwrap_or_default());
+    std::env::set_var("PATH", format!("{}:{}", bin_dir.display(), restore_path.0));
+
+    let harness = Harness::with_mounting(
+        store.clone(),
+        &fixture.directory,
+        fixture.branch,
+        (
+            nix::unistd::Uid::effective().as_raw(),
+            nix::unistd::Gid::effective().as_raw(),
+        ),
+        layerfs_fuse::mount::Mounting::User,
+    );
+    let ready = harness.mount(1);
+    let _guard = Mounted(ready.directory.clone());
+    let token = ready.token;
+    fs::write(root(&ready).join("retry-publish.txt"), b"published").unwrap();
+    fs::write(&marker, b"1").unwrap();
+
+    let hold = Hold::History(hold);
     let running = commit(harness.service.clone(), token, None);
     assert!(hold.entered());
-    let Ended::Retained(kept) = force(harness, token) else {
-        panic!("detached despite an open directory");
-    };
-    let facts = kept.forced.unwrap();
-    assert_eq!(facts.abort, AbortDisposition::Written);
-    assert_eq!(facts.detach, DetachDisposition::Busy);
-    assert_eq!(facts.commit, CommitKnowledge::Unknown);
-    drop(holder);
+
     let call = |req| harness.service.execute_control(&req).unwrap().reply;
+    assert_eq!(
+        call(Request::RevokeForUnmount(token)),
+        Reply::Revoked(token, 1)
+    );
+    let first = harness
+        .service
+        .execute_control(&Request::DetachRevoked(token, 1));
+    fs::remove_file(&marker).unwrap();
+    assert!(
+        matches!(
+            &first,
+            Err(Failure::Kernel(k))
+                if k.code == ControlCode::Failed && k.phase == "unmount:still_mounted"
+        ),
+        "expected unmount:still_mounted on first detach, got {first:?}"
+    );
+    assert_eq!(
+        harness.status(token).broken.as_deref(),
+        Some(layerfs_protocol::daemon::DETACH_RETRYABLE)
+    );
+
     let revoke = || {
         assert_eq!(
             call(Request::RevokeForUnmount(token)),
@@ -1007,8 +1093,16 @@ fn published_retry(stage_first: bool) {
     };
     assert_eq!(done.outcome.facts.detach, DetachDisposition::Detached);
     within("retry cleanup", || harness.service.workspaces() == Some(0));
-    departed(harness, &case.directory, &case.connection, token);
-    case.fx.finish(true);
+    assert!(mount_entry(&ready.directory).is_none());
+    assert!(!Path::new(&ready.directory).exists());
+    assert!(matches!(
+        harness.service.execute_control(&Request::Status(token)),
+        Err(Failure::Rejected(ControlCode::Missing, _))
+    ));
+    drop(restore_path);
+    harness.stop();
+    drop(store);
+    fixture.cleanup();
     assert_eq!(
         done.outcome.facts.commit,
         CommitKnowledge::Published(Box::new(published))

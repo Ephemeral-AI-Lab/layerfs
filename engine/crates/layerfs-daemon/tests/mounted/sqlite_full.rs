@@ -6,7 +6,6 @@ use crate::fusectl;
 use crate::installed;
 use layerfs_fuse::{
     attributes::Identity,
-    mount::AbortWrite,
     session::{Detach, KernelSession, SessionConfig},
     MountRequests,
 };
@@ -229,7 +228,7 @@ fn run(forced: bool, device: bool) {
     let mount = done;
     let queue = MountRequests::new(mount);
     let full = Arc::new(AtomicU64::new(0));
-    let mut session = KernelSession::attach(
+    let session = KernelSession::attach(
         SessionConfig {
             directory: fixture.directory.join("mounted"),
             adopted: false,
@@ -313,13 +312,21 @@ assert open('prior.dat','rb').read() == bytes([17])*4096
         .unwrap();
     let until = Instant::now() + Duration::from_secs(8);
     let mut timed_out = false;
+    let mut session = Some(session);
+    let mut forced_on_timeout = None;
     loop {
         if child.try_wait().unwrap().is_some() {
             break;
         }
         if Instant::now() >= until {
             timed_out = true;
-            let _ = session.abort();
+            forced_on_timeout = Some(
+                session
+                    .take()
+                    .unwrap()
+                    .force_unmount()
+                    .map_err(|still| still.to_string()),
+            );
             let _ = child.kill();
             break;
         }
@@ -356,19 +363,24 @@ assert open('prior.dat','rb').read() == bytes([17])*4096
             println!("SQLITE_FULL_KERNEL retained={detail}");
         }
     }
-    let drained = if remaining.retained != 0 || forced || timed_out {
-        if !timed_out {
-            assert_eq!(session.abort().unwrap(), AbortWrite::Written);
-        }
-        session.force_drain()
+    let drained = if let Some(drained) = forced_on_timeout {
+        drained
+    } else if remaining.retained != 0 || forced || timed_out {
+        session
+            .take()
+            .unwrap()
+            .force_unmount()
+            .map_err(|still| still.to_string())
     } else {
+        let mut session = session.take().unwrap();
         assert_eq!(session.detach().unwrap(), Detach::Detached);
-        session.drain()
+        Ok(session.drain_detached())
     };
-    // A red keeps its exact stopped owner until this proof-only container
-    // exits. It is never called a clean drain or released through Drop.
     let clean = match drained {
-        Ok(drained) => {
+        Ok(mut drained) => {
+            if let Some(pending) = drained.pending.take() {
+                pending.finish();
+            }
             println!("SQLITE_FULL_KERNEL drained={drained:?}");
             true
         }

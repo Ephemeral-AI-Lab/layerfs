@@ -10,7 +10,7 @@ use crate::admin::status::get::hex_text;
 use crate::backend::sqlite::step_request::{StepFrame, StoreStep};
 use crate::backend::sqlite::step_run::CHUNK;
 use crate::backup::bucket::record::{remote_error, BucketRecord};
-use crate::backup::bucket::{pieces, Driver, Metadata, RemoteError};
+use crate::backup::bucket::{pieces, Driver, Metadata, RemoteError, Stat};
 use crate::backup::copy as remote;
 use crate::backup::copy::link::{StoreLink, SENDING};
 use layerfs_home::disk;
@@ -193,7 +193,14 @@ pub fn create_with(
         if events.stopped() {
             return Err(stopped(Some("check"), false, Some(&machine)));
         }
-        check(driver.as_ref(), &object, expected, &home_id)?;
+        check(
+            driver.as_ref(),
+            &object,
+            &file,
+            expected,
+            &home_id,
+            &identity.binding,
+        )?;
         if events.stopped() {
             return Err(stopped(Some("check"), false, Some(&machine)));
         }
@@ -230,8 +237,17 @@ pub fn create_with(
         if let Some(heads) = &heads {
             metadata.insert(remote::HEADS.to_owned(), hex(heads));
         }
-        // the bucket may have changed while the snapshot was made
-        check(driver.as_ref(), &object, expected, &home_id)?;
+        // If a prior PUT landed but its reply was lost, the object we
+        // are about to replace is now known. Keep it alongside our new
+        // sending marker in case this request never commits.
+        let mut observed = check(
+            driver.as_ref(),
+            &object,
+            &file,
+            expected,
+            &home_id,
+            &identity.binding,
+        )?;
         // Send and hash are progress only. The next backup owns the
         // fixed staging slots under backup.lock. Record the digest before
         // sending so a lost upload reply still identifies our object.
@@ -242,9 +258,16 @@ pub fn create_with(
                 stop_flag.load(std::sync::atomic::Ordering::SeqCst)
             );
             // Check the digest we will actually record, before any upload.
-            if !local_steps && staged.get_text("sha256") != Some(hex(sha256).as_str()) {
+            if staged.get_text("sha256") != Some(hex(sha256).as_str())
+                || staged.get_int("bytes").and_then(|n| u64::try_from(n).ok()) != Some(bytes)
+            {
                 return Err(RemoteError::Integrity(
-                    "the staged copy is not the snapshot the worker made".to_owned(),
+                    if local_steps {
+                        "the staged copy is not the local snapshot"
+                    } else {
+                        "the staged copy is not the snapshot the worker made"
+                    }
+                    .to_owned(),
                 ));
             }
             // A process killed after the PUT cannot report its result.
@@ -253,7 +276,7 @@ pub fn create_with(
                 &home,
                 store,
                 &uploading,
-                (bucket, &file),
+                (bucket, &file, observed.take()),
                 bytes,
                 sha256,
                 Some(&stop_flag),
@@ -500,29 +523,16 @@ fn unchanged(
     let Some(found) = driver.stat(object).map_err(remote_error)? else {
         return Ok(None);
     };
-    let writer = found
-        .metadata
-        .get(EXPORTED_FROM)
-        .map(|from| from.split_once('/').map_or(from.as_str(), |(id, _)| id));
-    let held = found
-        .metadata
-        .get(pieces::SHA256)
-        .and_then(|s| pieces::parse_hex32(s));
-    if writer != Some(home_id)
-        || held != Some(sha256)
-        || found.metadata.get(remote::HEADS) != Some(&heads)
-        || found.metadata.get(remote::object::BINDING) != record.binding().map(hex).as_ref()
-    {
+    let Some(binding) = record.binding() else {
+        return Ok(None);
+    };
+    let Some(copy) = observed(&found, home_id, binding, driver.limits().max_file) else {
+        return Ok(None);
+    };
+    if copy.sha256 != sha256 || hex(&copy.heads) != heads || link.bytes() != Some(copy.bytes) {
         return Ok(None);
     }
-    // a pieces layout's object is its manifest: the file's size is `BYTES`
-    let size = link.bytes().or_else(|| {
-        found
-            .metadata
-            .get(pieces::BYTES)
-            .and_then(|bytes| bytes.parse().ok())
-    });
-    let size = size.unwrap_or(found.bytes);
+    let size = copy.bytes;
     Ok(Some(SdkValue::map([
         ("file", SdkValue::text(file)),
         ("size", SdkValue::Int(size as i64)),
@@ -536,9 +546,51 @@ fn unchanged(
     ])))
 }
 
+/// One HEAD can identify an object, but cannot verify its contents.
+struct Observed {
+    bytes: u64,
+    sha256: [u8; 32],
+    heads: [u8; 32],
+}
+
+fn observed(found: &Stat, home_id: &str, binding: &[u8], max_file: u64) -> Option<Observed> {
+    let meta = &found.metadata;
+    let (writer, machine) = meta.get(EXPORTED_FROM)?.split_once('/')?;
+    if writer != home_id
+        || machine.is_empty()
+        || binding.is_empty()
+        || meta.get(remote::object::BINDING)? != &hex(binding)
+    {
+        return None;
+    }
+    let bytes = meta.get(pieces::BYTES)?.parse::<u64>().ok()?;
+    if bytes == 0 || bytes > i64::MAX as u64 {
+        return None;
+    }
+    match meta.get(pieces::LAYOUT)?.as_str() {
+        pieces::WHOLE if found.bytes == bytes && bytes <= max_file => {}
+        // The object's physical length is the manifest's, not the Store's.
+        pieces::PIECES if bytes > max_file && (1..=pieces::MAX_MANIFEST).contains(&found.bytes) => {
+        }
+        _ => return None,
+    }
+    Some(Observed {
+        bytes,
+        sha256: pieces::parse_hex32(meta.get(pieces::SHA256)?)?,
+        heads: pieces::parse_hex32(meta.get(remote::HEADS)?)?,
+    })
+}
+
 /// The bucket holds what this home expects at `object`, and no other home
 /// wrote it (`Exists` when its `layerfs-exported-from` names another home).
-fn check(driver: &dyn Driver, object: &str, expected: Expected, home_id: &str) -> Result<()> {
+fn check(
+    driver: &dyn Driver,
+    object: &str,
+    file: &str,
+    expected: Expected,
+    home_id: &str,
+    binding: &[u8],
+) -> Result<Option<StoreLink>> {
     let found = driver.stat(object).map_err(remote_error)?;
     if let Some(from) = found.as_ref().and_then(|m| m.metadata.get(EXPORTED_FROM)) {
         if from.split_once('/').map_or(from.as_str(), |(id, _)| id) != home_id {
@@ -550,23 +602,42 @@ fn check(driver: &dyn Driver, object: &str, expected: Expected, home_id: &str) -
             ));
         }
     }
-    let sha256 = found
-        .as_ref()
-        .and_then(|meta| meta.metadata.get(pieces::SHA256))
-        .and_then(|s| pieces::parse_hex32(s));
-    let ok = match (expected.last, &found) {
-        (remote::Expected::Absent, None) => true,
-        (remote::Expected::Sha256(want), Some(_)) => sha256 == Some(want),
-        _ => false,
-    } || (sha256.is_some() && sha256 == expected.sending);
-    if ok {
-        Ok(())
-    } else {
-        Err(refused(
-            "Conflict",
-            format!(
-                "the bucket's {object} is not the copy this home last moved; nothing was uploaded"
-            ),
-        ))
+    match found {
+        None if expected.last == remote::Expected::Absent => return Ok(None),
+        Some(stat) => {
+            // Older copies can lack heads or logical length. Their known
+            // digest still permits a fresh backup, never an unchanged answer.
+            let digest = stat
+                .metadata
+                .get(pieces::SHA256)
+                .and_then(|v| pieces::parse_hex32(v));
+            if let Some(digest) = digest.filter(|_| {
+                stat.metadata
+                    .get(remote::object::BINDING)
+                    .is_none_or(|v| v == &hex(binding))
+            }) {
+                if matches!(expected.last, remote::Expected::Sha256(last) if digest == last) {
+                    return Ok(None);
+                }
+                if expected.sending == Some(digest) {
+                    // Apply the same replacement rule as for last. Only
+                    // complete evidence carries size and heads forward.
+                    let copy = observed(&stat, home_id, binding, driver.limits().max_file);
+                    return Ok(Some(StoreLink::transfer(
+                        file,
+                        "create",
+                        copy.as_ref().map(|c| c.bytes),
+                        &digest,
+                        copy.as_ref().map(|c| &c.heads),
+                        stat.modified.and_then(|t| i64::try_from(t).ok()),
+                    )));
+                }
+            }
+        }
+        _ => {}
     }
+    Err(refused(
+        "Conflict",
+        format!("the bucket's {object} is not the copy this home last moved; nothing was uploaded"),
+    ))
 }

@@ -12,7 +12,9 @@ mod installed;
 #[path = "support/install/host.rs"]
 mod support;
 
-use layerfs_daemon::workspace::{Failure, KernelConfig, KernelServing, Service};
+use layerfs_daemon::workspace::{Failure, Service};
+#[cfg(target_os = "linux")]
+use layerfs_daemon::workspace::{KernelConfig, KernelServing};
 use layerfs_daemon::{Owner, OwnerConfig, ServiceClass};
 use layerfs_history::records::GcScopeKind;
 use layerfs_history::{BranchId, WorkspaceId};
@@ -211,6 +213,7 @@ fn write_blob(
 
 #[test]
 fn single_broken_workspace_isolates_peers_new_mounts_and_store_file_calls() {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut f = fixture::Fixture::new("broken-isolation");
     let branch = BranchId::from_bytes(f.host.project.manifest.branch).unwrap();
     #[cfg(target_os = "linux")]
@@ -807,7 +810,14 @@ fn unmount_ends_broken_workspace_and_releases_all_resources() {
     assert!(service.operation(token_c).is_err());
     assert_eq!(call(Request::ResumeRelease(token_c)).unwrap(), receipt);
     assert!(call(Request::ResumeRelease(token_c)).is_err());
-    wait_until("release-only retry", || service.workspaces() == Some(0));
+    wait_until("release-only retry", || {
+        service.workspaces() == Some(0)
+            && owner
+                .client()
+                .observe_cleanup(None, token_c.namespace, token_c.workspace.to_bytes())
+                .unwrap()
+                == CleanupState::Gone
+    });
     assert!(opened
         .store
         .history()

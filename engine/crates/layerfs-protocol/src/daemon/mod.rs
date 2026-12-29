@@ -18,9 +18,7 @@ mod mount;
 mod reply;
 pub(crate) mod request;
 
-pub use capacity::{
-    AdmissionModel, CapacityModel, RetainedFailureModel, RetainedModel, OPERATION, RECLAIM,
-};
+pub use capacity::{CapacityModel, OPERATION};
 pub use commit::{
     caller_is_valid, CommitControl, ConflictReport, MergedCommit, MAXIMUM_CALLER_BYTES,
     TEXT_FIELD_LIMIT,

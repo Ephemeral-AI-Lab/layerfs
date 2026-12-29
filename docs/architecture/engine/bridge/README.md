@@ -111,7 +111,7 @@ effect, `Retained(TeardownCustody)`. Source:
 | `TeardownCustody` | token, first `TeardownStage` not established (1–9), `detached`, `MountWork`, detail, `force_admitted` (the daemon admits a later forced unmount of it), optional `ForcedFacts` | [`mount.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/mount.rs) |
 | `ForceUnmounted` | `ForcedFacts { abort, detach, commit, fenced }`, `MountWork`, `ForcedCleanup` (`Held`, `Queued`, `Gone`, `Unobserved`) | [`forced.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/forced.rs) |
 | `ConflictReport`, `MergedCommit` | Text fields carry up to `TEXT_FIELD_LIMIT` (4,096 bytes). The conflict report always fits one control record: it keeps the leading conflicts whose headers fit, then each one's leading hunks, whole, while they fit beside the headers still to come. It sets `truncated` when conflicts or hunks are omitted or a hunk line is clipped. | [`commit.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/commit.rs) |
-| `HelloRequest`, `DaemonStatus` | `expected_instance` (never zero), `wait_for_store`; status = instance, `DaemonPhase` (`InstallPending` 1, `Installing` 2, `Retained` 3, `ControlReady` 4, `Recovery` 5: ready, on the reserved slot), overlay and Store SQLite versions (both required at `ControlReady` and `Recovery`), then one trailing `StoreSession` byte (`Unknown` 0, `NotOpen` 1, `Open` 2, `Quarantined` 3, `Uncertain` 4, `Stale` 5; an answer that ends before it reads `Unknown`, a larger byte is refused; [Daemon](../daemon/README.md#phases-and-hello)) | [`hello.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/hello.rs), [`hello.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/hello.rs) |
+| `HelloRequest`, `DaemonStatus` | `expected_instance` (never zero), `wait_for_store`; status = instance, `DaemonPhase` (`InstallPending` 1, `Installing` 2, `Retained` 3, `ControlReady` 4, `Recovery` 5: ready, on the reserved slot), overlay and Store SQLite versions (both required at `ControlReady` and `Recovery`), then one trailing `StoreSession` byte (`Unknown` 0, `NotOpen` 1, `Open` 2, `Quarantined` 3, `Uncertain` 4, `Stale` 5; an answer that ends before it reads `Unknown`, a larger byte is refused; [Daemon](../daemon/README.md#phases-and-hello)) | [`hello.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/hello.rs) |
 
 ### SDK values
 
@@ -121,7 +121,7 @@ effect, `Retained(TeardownCustody)`. Source:
 | `SdkCall`, `SdkRefusal` | method or refusal code at most `MAXIMUM_NAME_BYTES` 64; a refusal is `code` (decides), `message`, `detail` | [`sdk.rs`](../../../../engine/crates/layerfs-protocol/src/sdk.rs) |
 | History values | Commits and Layers as lowercase hex of their tagged identity; `commit_value`, `layer_value` shared by the daemon and the internal API | [`sdk.rs`](../../../../engine/crates/layerfs-protocol/src/sdk.rs) |
 | Merge diagnostics | conflicts, last-writer-wins decisions and unit reports bounded to a 16 KiB window, with `*_truncated`; omitted detail never changes merge semantics | [`sdk.rs`](../../../../engine/crates/layerfs-protocol/src/sdk.rs) |
-| Capacity read model | `CapacityModel { admission, retained }` answered by `backend.daemon.connection_failures`; `backend.daemon.reclaim { slot, generation }`; a missing field reads as zero so versions can differ | [`capacity.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/capacity.rs) |
+| Capacity read model | `CapacityModel { open, limit }` for ordinary connections, answered by `backend.daemon.connection_failures`; a missing field reads as zero so versions can differ | [`capacity.rs`](../../../../engine/crates/layerfs-protocol/src/daemon/capacity.rs) |
 
 ### Daemon setup
 
@@ -136,10 +136,10 @@ channel and never in env or argv.
 | `overlay` | Overlay template path; Workspace files go beside it |
 | `mounts` | Mount home; each Workspace mount is a new child |
 | `command_uid`, `command_gid` | Identity presented as every inode's owner |
-| `limits.connections` | Ordinary control slots; one more is reserved |
+| `limits.connections` | Maximum simultaneous ordinary control connections. One additional socket serves installation or recovery |
 | `limits.handshake_ms` | I/O wait during authentication and the first record |
-| `limits.idle_ttl_ms` | A slot parked in `receive()` this long is reclaimable under admission pressure |
-| `limits.request_deadline_ms` | A request still running this long is expired: slot freed, socket closed, outcome unknown |
+| `limits.idle_ttl_ms` | Retained for the `LFSD\x09` layout; unused (no idle eviction) |
+| `limits.request_deadline_ms` | Retained for the `LFSD\x09` layout; unused (no request expiry) |
 | `limits.cache_bytes`, `namespaces`, `pager_kib` | Shared immutable cache allowance; admitted Workspaces; overlay pager suggestion |
 | `limits.serial_low_water` | Unconsumed inode serials below which a create reserves early |
 | `store` | `Sqlite { locator, install }` or `Postgres { url, schema, synchronous_commit, authority }` |

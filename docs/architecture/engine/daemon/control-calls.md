@@ -31,7 +31,7 @@ once on its connection's worker thread; a refusal is
 Service.entries: Mutex<BTreeMap<WorkspaceId, Entry>>
   Entry::Binding                 a Mount in progress (Busy to others)
   Entry::Bound(Binding)
-    kernel:    Unattached | Attaching | Ready | Leaving | Retained
+    kernel:    Unattached | Attaching | Ready | Leaving
                | Exported | ExportLeaving | ExportKept      (NFS)
     workspace: Arc<BoundWorkspace>    snapshot: BranchSnapshot
     activity:  Idle | Committing | Closing | Attaching
@@ -47,7 +47,7 @@ Service.entries: Mutex<BTreeMap<WorkspaceId, Entry>>
 | Mount checks, inside the lock, that no entry exists and capacity remains, then inserts `Entry::Binding` | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
 | The registry is the sole authority for which kernel connection an entry owns | [`kernel.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/kernel.rs) |
 | A Commit whose captured reader or operation owner could not be released leaves `LocalFailure`; nothing later is admitted past it | [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs) |
-| An admitted operation (`Commit`, `Attach`, NFS export, `DetachRevoked`) holds a `CustodyGuard`, NFS teardown before `detach` completes holds an `ExportGuard`, and FUSE teardown holds a `SessionGuard` (pre-detach / `abort`) and `DrainedGuard` (`Revoke` / `Close`); `Commit` records any known publication immediately after `run` so unwinding during invalidation or post-run steps transitions `Committing` to `LocalFailure` + `published` instead of `Uncertain`, while unwinding `ExportGuard` or pre-detach `SessionGuard` retains the live export or `KernelSession` (`Evidence::Interrupted`) at `TeardownStage::Detach` (`detached = false`) and other `Leaving`/`ExportLeaving` panics move to retained custody instead of leaving the entry active (`Busy`) | [`registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs), [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs), [`custody.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/custody.rs), [`kernel_detach.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/kernel_detach.rs) |
+| An admitted operation (`Commit`, `Attach`, NFS export, `DetachRevoked`) holds a `CustodyGuard` and NFS teardown before `detach` completes holds an `ExportGuard`; `Commit` records any known publication immediately after `run` so unwinding during invalidation or post-run steps transitions `Committing` to `LocalFailure` + `published` instead of `Uncertain`, while unwinding `ExportGuard` retains the live export at `TeardownStage::Detach` (`detached = false`) and other `Leaving`/`ExportLeaving` panics settle out of active (`Busy`) state | [`registry.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/registry.rs), [`dispatch.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/dispatch.rs), [`custody.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/custody.rs) |
 | A poisoned registry authorizes no further product operation | [`failure.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/failure.rs) |
 
 ## Mount and Attach
@@ -70,7 +70,7 @@ Mount                                  Attach (FUSE, Linux)
 | Ready | `Kernel::Ready`, `Idle` | [`attach.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/fuse/attach.rs) |
 | Failed before any owner remains | Engine mount revoked, `Unattached`, `Idle` | same |
 | Engine mount outcome unknown | `Attaching`, `Uncertain`; never a second attachment | same |
-| Connection or owner not disposable | `Retained`, `Uncertain`; reply `Retained` | same |
+| Attach cleanup cannot establish detach | The daemon reports the failure and preserves uncertain ownership | same |
 
 `ReadyMount` carries the token, the mount directory (a new child of the
 mount home, or an adopted target's canonical path) and the negotiated
@@ -131,14 +131,13 @@ its cause; it marks only that Workspace (#469 steps 3–4).
 Other Workspaces of the daemon, new mounts and Store file calls go on: no
 failure of one Workspace refuses a mount (the former `mount:debt`). A broken
 Workspace's `Uncertain` activity does not make Hello's `store_session`
-`Uncertain` (`store_custody_uncertain`).
+`Uncertain` (`store_custody_uncertain`). Failed FUSE requests remain owned until drain.
 
 ## Export
 
 The NFS route (always on macOS; `route = nfs` on Linux) shares the
 registry, Workspace calls and Store steps with FUSE; only the kernel half
-differs. `Exported`, `ExportLeaving` and `ExportKept` mirror `Ready`,
-`Leaving` and `Retained`.
+differs. NFS can keep a failed client detach in `ExportKept`.
 
 | Step | NFS route | Source |
 | --- | --- | --- |
@@ -152,18 +151,19 @@ differs. `Exported`, `ExportLeaving` and `ExportKept` mirror `Ready`,
 Public unmount permanently destroys the Workspace and discards uncommitted edits.
 
 1. `RevokeForUnmount(token)` closes admission and revokes publication
-   authorization for this generation. Only after `Revoked(token, ticket)`
-   may the caller stop commands. A rejected request leaves commands alone.
-2. `DetachRevoked(token, ticket)` consumes the ticket under the registry lock.
-   For logical and FUSE bindings the same lock acquisition selects Close,
-   initial abort or detach after a confirmed busy refusal. The export owner
-   rechecks the ticket before taking an NFS mount.
-   A fresh revocation invalidates an earlier ticket, so a delayed packet
-   cannot consume a newer retry. A transaction authorized earlier
-   can still publish. At ticket consumption, include any publication the
-   original Commit has reported for this generation, even if it arrived
+   authorization for this generation. A refusal leaves commands alone.
+2. `DetachRevoked(token, ticket)` consumes the single-use ticket under the
+   registry lock. For logical and FUSE bindings the same lock acquisition
+   selects Close or the single-path forced detach (including a retry after
+   `unmount:still_mounted`). The export owner rechecks the ticket before
+   taking an NFS mount. A fresh revocation invalidates an earlier ticket, so
+   a delayed packet cannot consume a newer retry. A transaction authorized
+   earlier can still publish. At ticket consumption, include any publication
+   the original Commit has reported for this generation, even if it arrived
    while a refused detach was retained. Report unknown outcomes without
-   replaying them.
+   replaying them. Only after evidence of a detach attempt does Control
+   settle that generation’s commands. A lost reply alone proves neither
+   detach nor cleanup.
 3. An unattached generation with deferred cleanup reports `UnmountPending`.
    For attached instances inspect `ForceUnmounted.cleanup`. The old
    instance stays fenced until the last worker releases its resources.
@@ -207,23 +207,31 @@ Closing never rechecks the Branch head.
 A failed close keeps that Commit knowledge for the next call. Once closed,
 a namespace retirement error retains the original reply with that knowledge.
 
-For a FUSE mount the daemon binds the abort control at Attach. After
-revocation it attempts one abort write, fences replies, wakes parked
-requests and quiesces the session. It attempts one plain detach and
-retains the owner if the operation stops. After a confirmed detach,
-the daemon revokes kernel references and closes the Workspace when safe.
-A later explicit unmount can retry a confirmed detach refusal, preserving
-the original abort and Commit facts. It never repeats the abort.
+The daemon revokes the original generation under the registry lock. A
+running Commit may finish an already authorized dispatch; its remaining
+publication attempts are fenced.
 
-For NFS the daemon runs the forced client helper once. It retains the
-export when the outcome cannot be established. The helper rules below
-determine whether a later explicit unmount may retry the detach.
+For a FUSE mount the daemon binds the abort control at Attach. After
+revocation, `DetachRevoked` writes the bound abort control at most once,
+stops request service and immediately attempts lazy detach (`MNT_DETACH` or
+`fusermount3 -uz`) before waiting for workers, verifying `/proc/self/mountinfo`.
+A failed detach (`unmount:still_mounted`) keeps the stopped session, target
+reservation and revocation so a later ticketed unmount can retry detach against
+the same token and mount identity. After confirmed detach, a pending FUSE drain
+or running Commit keeps the old generation charged against the namespace limit
+and returns `Held`, joining pending workers before revoking kernel references,
+closing the overlay, reader and Store intent.
+
+For NFS the daemon runs the forced client helper once and verifies the mount
+table even after a zero exit. It retains the export in `ExportKept` when the
+outcome cannot be established. The helper rules below determine whether a later
+explicit unmount may retry the detach.
 
 | `ForcedFacts` field | Values | Meaning |
 | --- | --- | --- |
 | `abort` | `Written`, `Short`, `Failed` | The one abort write |
-| `detach` | `NotAttempted`, `Detached`, `Busy`, `Failed` | The one plain detach; `Busy` means aborted and still mounted |
-| `commit` | `Absent`, `Published(outcome)`, `Unknown` | Commit custody copied at admission, never settled later |
+| `detach` | `NotAttempted`, `Detached`, `Busy`, `Failed` | Kernel detach evidence independent of local cleanup |
+| `commit` | `Absent`, `Published(outcome)`, `Unknown` | Knowledge of this generation’s publication |
 | `fenced` | count | Terminal replies the drain made |
 
 FUSE and NFS return `Held` while a Commit or worker owns the pending Close.
@@ -233,16 +241,17 @@ after export shutdown.
 
 | `ForcedCleanup` | Meaning | Source |
 | --- | --- | --- |
-| `Held` | Closed, but a kernel mount, file, reader, lookup, capture, base reader, reply ticket or owner still holds it | [`close.rs`](../../../../engine/crates/layerfs-overlay/src/backing/close.rs) |
+| `Held` | A worker, reader, capture or other owner still holds the generation. Close can still be pending. | [Registry](#registry) |
 | `Queued` | Closed and ready for checked connection close | same |
 | `Gone` | Connection closed and file deleted by the roster | [`workspaces.rs`](../../../../engine/crates/layerfs-store-service/src/workspace/owner/roster/workspaces.rs) |
 | `Unobserved` | The one observation failed, or reported `Live` after a Close | [`close.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/close.rs) |
 
 | Rule | Source |
 | --- | --- |
-| The abort write uses the connection's own control, bound from the daemon's `fusectl` tree at Attach. A failed bind prevents Ready and starts attach cleanup | [`forced.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/forced.rs), [`startup/serving.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/serving.rs) |
-| NFS uses `umount -f` on macOS and `umount -f -l` on Linux. A failed lazy detach cannot be established from the mount table. Only a retained export with its receipt, a recorded abort and a refused detach whose helper returned its own exit status admits another attempt. A timeout or signal leaves the outcome uncertain. | [NFS](../kernel-routes/nfs.md), [custody.rs](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/custody.rs) |
+| The abort write uses the connection's own control, bound from the daemon's `fusectl` tree at Attach. A failed bind prevents Ready and starts attach cleanup. On detach, FUSE writes the bound control once when available, stops service and attempts lazy detach even if the write failed | [`forced.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/forced.rs), [`startup/serving.rs`](../../../../engine/crates/layerfs-daemon/src/application/startup/serving.rs), [FUSE teardown](../kernel-routes/fuse.md) |
+| NFS uses `umount -f` on macOS and `umount -f -l` on Linux and verifies the mount table even on exit status zero. A failed lazy detach cannot be established from the mount table. Only a retained export with its receipt, a recorded abort and a refused detach whose helper returned its own exit status admits another attempt (`ExportKept::restartable`). A timeout or signal leaves the outcome uncertain | [NFS](../kernel-routes/nfs.md), [custody.rs](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/custody.rs) |
 | A helper past `KILL` and `REAP_WAIT` enters the retained queue, whose one background thread reaps and records its exit (shared with the macOS driver's `umount -f`). Its bound is one thread and 64 recorded exits, not time: a child whose exit never comes keeps that thread polling for as long as the custody lasts, because a deadline would drop the only handle that can reap it. For tests only, `ExportServingConfig` adds `mount_table`, `reap_wait` and `helper_wait`, and `ExportServing::reaped_helpers` reads observed exits | [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs), [`process/retained.rs`](../../../../engine/crates/layerfs-os/src/process/retained.rs) |
+| An uncertain Commit remains unknown unless the original publisher supplies a definite result. Unmount never republishes | [Force](#force) |
 | On the NFS route the force helper is the abort | [`export.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/nfs/export.rs) |
 | Outside Linux without NFS the guard runs and the call is refused (`kernel serving requires Linux`) | [`forced.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/teardown/forced.rs) |
 
@@ -251,8 +260,8 @@ after export shutdown.
 | `Failure` | Wire form | Source |
 | --- | --- | --- |
 | `Rejected(code, detail)` | `ControlRefusal`, phase `admission` | [`failure.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/failure.rs) |
-| `Kernel(KernelFailure)` | Its code and stable phase (`attach:mount`, `force:capability`, `mount:ending` (`Busy`: the daemon decided its idle ending; start another), `workspace:broken` (`Failed`, the detail is the cause; [above](#broken-workspaces)), ...), detail at most 2 048 bytes | [`failure.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/failure.rs), [`receipts.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/receipts.rs) |
-| `Retained(TeardownCustody)` | `Reply::Retained`: first `TeardownStage` not established, `detached`, counters, forced facts, `force_admitted` (a later forced unmount is admitted: `Kept::retryable` or `ExportKept::restartable`) | [`serve.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/route/serve.rs) |
+| `Kernel(KernelFailure)` | Its code and stable phase (`attach:mount`, `unmount:still_mounted`, `mount:ending` (`Busy`: the daemon decided its idle ending; start another), `workspace:broken` (`Failed`, the detail is the cause; [above](#broken-workspaces)), ...), detail at most 2 048 bytes | [`failure.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/failure.rs), [`receipts.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/receipts.rs) |
+| `Retained(TeardownCustody)` | NFS keeps the export, detach evidence and forced facts (`ExportKept::restartable`). The daemon decides whether an explicit retry can proceed (`force_admitted`) | [Export](#export) |
 | `History`, `Commit`, `Bind`, `Owner`, `Workspace` | `Busy`, `HeadMoved` (with `MovedState`), `Missing`, `Capacity`, `Invalid`, `Failed` or `Unknown`; a known publication travels in `published` | [`failure.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/failure.rs) |
 | `Poisoned` | `Unknown`, phase `registry` | same |
 | `After { cause, original }` | The original success is kept beside the later failure | [`receipts.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/receipts.rs) |

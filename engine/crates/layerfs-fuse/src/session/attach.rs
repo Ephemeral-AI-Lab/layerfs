@@ -1,7 +1,6 @@
 //! One attach attempt: direct mount, handshake and all-loop serving evidence.
 use super::state::{
-    AttachFailure, AttachPhase, AttachRemainder, DetachAttempt, KernelSession, SessionConfig,
-    RECEIVE_LOOPS,
+    AttachFailure, AttachPhase, AttachRemainder, KernelSession, SessionConfig, RECEIVE_LOOPS,
 };
 use crate::{
     attributes::Identity,
@@ -80,11 +79,17 @@ impl KernelSession {
                 ))
             }
         };
-        if owned {
+        let owned_directory = if owned {
             if let Err(cause) = mount::create_directory(&config.directory) {
                 return Err(unmounted(AttachPhase::Directory, cause, false, &queue));
             }
-        }
+            match fs::File::open(&config.directory) {
+                Ok(directory) => Some(directory),
+                Err(cause) => return Err(unmounted(AttachPhase::Directory, cause, true, &queue)),
+            }
+        } else {
+            None
+        };
         let device = match config.mounting {
             Mounting::Direct => {
                 let device = match mount::open_device() {
@@ -125,7 +130,7 @@ impl KernelSession {
         let mut session = Self {
             mount: queue.identity(),
             directory: config.directory.clone(),
-            adopted: config.adopted,
+            owned_directory,
             mounting: config.mounting,
             removed: None,
             accounting: filesystem.accounting(),
@@ -135,7 +140,7 @@ impl KernelSession {
             entry: None,
             abort: None,
             aborted: Arc::default(),
-            forced_detach: DetachAttempt::NotAttempted,
+            forced_attempted: false,
             monitor: None,
             owner: None,
             watcher: None,
@@ -162,7 +167,7 @@ impl KernelSession {
         // The session takes the only descriptor: losing it aborts the connection.
         let kernel = match Session::from_fd(filesystem, device, SessionACL::All, options) {
             Ok(kernel) => kernel,
-            Err(cause) => return Err(session.abandon(proof, AttachPhase::Handshake, cause)),
+            Err(cause) => return Err(session.abandon_with(proof, AttachPhase::Handshake, cause)),
         };
         session.negotiation = negotiated.get().copied();
         let invalidator = super::Invalidator::new(kernel.notifier(), identity);
@@ -171,7 +176,7 @@ impl KernelSession {
         // Started before any request is served; it ends with the callbacks.
         if let Err(cause) = deferred.serve(invalidator, format!("layerfs-pages-{owner_id}")) {
             drop(kernel);
-            return Err(session.abandon(proof, AttachPhase::Spawn, cause));
+            return Err(session.abandon_with(proof, AttachPhase::Spawn, cause));
         }
         let runner = kernel.into_runner();
         let monitor = runner.monitor();
@@ -184,7 +189,7 @@ impl KernelSession {
             Err(cause) => {
                 // The unspawned closure dropped the runner and its descriptor.
                 session.monitor = None;
-                return Err(session.abandon(proof, AttachPhase::Spawn, cause));
+                return Err(session.abandon_with(proof, AttachPhase::Spawn, cause));
             }
         }
         let fence = session.queue.clone();
@@ -194,16 +199,16 @@ impl KernelSession {
             .spawn(move || fence_first_exit(watched, fence))
         {
             Ok(watcher) => session.watcher = Some(watcher),
-            Err(cause) => return Err(session.abandon(proof, AttachPhase::Spawn, cause)),
+            Err(cause) => return Err(session.abandon_with(proof, AttachPhase::Spawn, cause)),
         }
         let loops = monitor.wait_ready(config.ready_wait);
         if loops.phase != SessionPhase::Serving || loops.entered != RECEIVE_LOOPS {
             let cause = io::Error::other(format!("receive loops not serving: {loops:?}"));
-            return Err(session.abandon(proof, AttachPhase::Serving, cause));
+            return Err(session.abandon_with(proof, AttachPhase::Serving, cause));
         }
         if session.negotiation.is_none() {
             let cause = io::Error::other("completed handshake recorded no negotiation");
-            return Err(session.abandon(proof, AttachPhase::Receipt, cause));
+            return Err(session.abandon_with(proof, AttachPhase::Receipt, cause));
         }
         let (entry, root) = match mount::entries(&session.directory, Some(&config.control)) {
             Ok(pair) => pair,
@@ -218,7 +223,7 @@ impl KernelSession {
             Ok(None) if require_abort => {
                 let cause =
                     io::Error::new(io::ErrorKind::NotFound, "FUSE abort control unavailable");
-                return Err(session.abandon(
+                return Err(session.abandon_with(
                     mount::Identity::Recorded(entry),
                     AttachPhase::Abort,
                     cause,
@@ -226,7 +231,7 @@ impl KernelSession {
             }
             Ok(abort) => session.abort = abort,
             Err(cause) if require_abort => {
-                return Err(session.abandon(
+                return Err(session.abandon_with(
                     mount::Identity::Recorded(entry),
                     AttachPhase::Abort,
                     cause,
@@ -236,7 +241,7 @@ impl KernelSession {
                 if config.mounting == Mounting::User
                     && cause.kind() == io::ErrorKind::PermissionDenied => {}
             Err(cause) => {
-                return Err(session.abandon(
+                return Err(session.abandon_with(
                     mount::Identity::Recorded(entry),
                     AttachPhase::Receipt,
                     cause,
@@ -249,16 +254,25 @@ impl KernelSession {
     }
 
     fn keep_unverified(self, cause: io::Error) -> Box<AttachFailure> {
+        let _ = self.queue.stop_service();
+        let mounting = self.mounting;
+        let directory = self.directory.clone();
         Box::new(AttachFailure {
             phase: AttachPhase::Receipt,
             cause,
             mounted: true,
-            remainder: AttachRemainder::Retained(self.undrained(super::DrainStage::Detach, None)),
+            remainder: AttachRemainder::StillMounted(Box::new(super::StillMounted {
+                session: self,
+                mounting,
+                directory,
+                detach_error: Some(nix::errno::Errno::ESTALE),
+                forced: None,
+            })),
         })
     }
 
     /// Drop the identity pin before detach so it cannot keep the mount busy.
-    fn abandon(
+    fn abandon_with(
         mut self,
         proof: mount::Identity,
         phase: AttachPhase,
@@ -268,15 +282,15 @@ impl KernelSession {
             .ok()
             .filter(|row| proof.matches(row));
         self.entry = current;
-        let remainder =
-            if self.entry.is_some() && matches!(self.detach(), Ok(super::Detach::Detached)) {
-                match self.drain() {
-                    Ok(drained) => AttachRemainder::Disposed(Some(drained)),
-                    Err(undrained) => AttachRemainder::Retained(undrained),
-                }
-            } else {
-                AttachRemainder::Retained(self.undrained(super::DrainStage::Detach, None))
-            };
+        self.abandon(phase, cause)
+    }
+
+    /// The mount exists: abort, lazy detach, and bounded local cleanup.
+    pub fn abandon(self, phase: AttachPhase, cause: io::Error) -> Box<AttachFailure> {
+        let remainder = match self.force_unmount() {
+            Ok(drained) => AttachRemainder::Disposed(Some(drained)),
+            Err(still_mounted) => AttachRemainder::StillMounted(still_mounted),
+        };
         Box::new(AttachFailure {
             phase,
             cause,

@@ -209,7 +209,6 @@ pub(crate) fn settle(home: &Path, record: &StoreRecord, op: &Op, reach: Reach) -
         Ok(Decision::Before(Settled {
             record,
             left: Vec::new(),
-            projects: None,
         }))
     };
     let cannot = |why: &str| Ok(Decision::CannotTell(settle::busy(store, op, why)));

@@ -862,13 +862,32 @@ pub fn save_workspace(
     name: Option<&str>,
     caller: Option<&str>,
 ) -> Result<()> {
-    let token = mount.bound.token;
+    save_binding(
+        state,
+        mount.bound.token,
+        (project, branch),
+        &mount.ready.directory,
+        name,
+        caller,
+    )
+}
+
+/// Preserve the exact generation for explicit cleanup, even when a failed
+/// attach left a stopped mount without a Ready receipt.
+pub fn save_binding(
+    state: &SandboxState,
+    token: layerfs_protocol::daemon::WorkspaceToken,
+    (project, branch): (&str, &str),
+    path: &str,
+    name: Option<&str>,
+    caller: Option<&str>,
+) -> Result<()> {
     let id = layerfs_protocol::sdk::hex(&token.workspace.to_bytes());
     let record = WorkspaceRecord::mounted_by(
         id,
         name,
         (project, &state.store),
-        (branch, &mount.ready.directory),
+        (branch, path),
         token.namespace,
         caller,
     );

@@ -292,7 +292,7 @@ fn an_unlinked_open_file_keeps_its_pieces_until_its_last_owner() {
     for round in 0..6_u64 {
         assert!(held(&db, &file, open, size) == expect, "round {round}");
         // A claimed write through the descriptor lands in the orphan's own
-        // layer, above whatever has migrated into it so far.
+        // domain, above the retained lower layer.
         let at = (30 + round) * CELL;
         let data = part(&content, (300 + round) * CELL, CELL);
         expect[at as usize..(at + CELL) as usize].copy_from_slice(data);
@@ -321,10 +321,9 @@ fn an_unlinked_open_file_keeps_its_pieces_until_its_last_owner() {
         source = db.acquire_base_source(2 + round).unwrap();
     }
     assert!(held(&db, &file, open, size) == expect);
-    // Every lower layer has migrated: the pieces are the orphan's own rows.
-    // The six claimed cells are one run and took three of the scattered
-    // pieces: 17 of those, the run and the long piece.
-    assert_eq!(rows(&db, ()).0, 19);
+    // The unlinked layer keeps its pieces in place; the descriptor's writes
+    // add their own pieces in the orphan domain.
+    assert_eq!(rows(&db, ()).0, 22);
     kernel_close_open_file(&db, open).unwrap();
     maintain(&db, || {});
     assert_eq!(rows(&db, ()), (0, 0));
