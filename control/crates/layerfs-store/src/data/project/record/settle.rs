@@ -609,7 +609,8 @@ pub fn settle_in_worker(root: &Path, args: &SdkValue) -> Outcome {
 
 /// Discards the Init's copy `frame.staged` on this worker, answering
 /// `(discarded, held)`: a copy its Init still reads is held and left. A
-/// discard that failed is neither, and the host records the copy.
+/// discard that failed is neither, and the host records the copy. A copy that
+/// was removed is a line of this worker root's `log/sweep.jsonl`.
 fn discard_staged(root: &Path, frame: &SettleFrame) -> (bool, bool) {
     let Some(copy) = frame.staged.as_deref() else {
         return (false, false);
@@ -622,7 +623,11 @@ fn discard_staged(root: &Path, frame: &SettleFrame) -> (bool, bool) {
     };
     match staged::run(root, &discard) {
         Ok(reply) => {
-            let held = sdk_bool(reply.get("held")) && !sdk_bool(reply.get("discarded"));
+            let removed = sdk_bool(reply.get("discarded"));
+            if removed {
+                disk::log_swept(root, "init_copy", &staged::folder(root, copy), &Ok(None));
+            }
+            let held = sdk_bool(reply.get("held")) && !removed;
             (!held, held)
         }
         Err(_) => (false, false),
