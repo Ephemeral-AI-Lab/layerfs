@@ -500,9 +500,9 @@ role that can read its own backends' starts (the default) never meets it.
 | `Snapshot` | `REPEATABLE READ` + `synchronous_commit` + `jit` off | no | the garbage-collection mark: reads history, locators and packs from one snapshot and writes only `kept_node` |
 | `Immutable` | none; autocommit statements (and `typed_flight` read-only flights) | no | locates, pack reads, inode values, combined `node_roots` |
 | `Statement` | none; exactly one autocommit statement (`typed_flight` refused) | no | Init's acquisition reads (owner joined), the signature ring, `branch_snapshot`, a Branch by id or name, a Branch page (`branches_from`), a Commit or Layer by id, a LayerStack by id or name, a project's `project.remove_file` markers (alone or with a node's serial), a read call's context (`read_context_*`), `digest_roots` (up to `FILE_DIGEST_WINDOW` = 1,024 contents) |
-| `Admit` | as `Publish`: `READ COMMITTED` + `synchronous_commit` + `lock_timeout` | never | a mount's GC registration ([GC admission](#gc-admission)) |
+| `Admit` | as `Publish`: `READ COMMITTED` + `synchronous_commit` + `lock_timeout` | never | a mount's GC registration ([GC admission](#gc-admission)), binding hints and file digests ([Commit round trips](#commit-round-trips)) |
 | `Bare` | none; exactly one autocommit statement that may write, sent as written | no | the GC session keys and the owner's release; each carries its own generation check ([GC admission](#gc-admission)) |
-| Alone | as `Publish`, or as `Write` with the lane row for the inode reservation; one statement, sent in one pipelined message with the generation fence, a per-attempt token and the `COMMIT` | as its `BEGIN` | a Save's block allocation, the return of ordinals it did not use when it publishes nothing else, the inode reservation ([below](#a-transaction-of-one-statement)) |
+| Alone | as `Publish`, or as `Write` with the lane row for the inode reservation; one statement, sent in one pipelined message with the generation fence, a per-attempt token and the `COMMIT` | as its `BEGIN` | a Save's block allocation, the return of ordinals it did not use when it publishes nothing else, an overflow binding batch, the inode reservation ([below](#a-transaction-of-one-statement)) |
 | Fused | as `Publish`, sent in one pipelined message with the generation fence and a per-attempt token | Store advisory key shared + per-Branch advisory key (`pg_advisory_xact_lock_shared` / `pg_advisory_xact_lock`) after lock-free Packs/Hints and before Rows; never `store_lane FOR UPDATE` (#389) | a Workspace Commit over its bound head ([Fused Commit](#fused-commit)) |
 
 Source: [`transaction.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/transaction.rs),
@@ -863,6 +863,27 @@ held, the thread's writes run on the session connection as nested
 transactions. Dropping `LaneHold` rolls the lane transaction back (it wrote
 nothing) and releases the turn
 ([`lane.rs`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/lane.rs)).
+Once the row is held, `hold_lane_unmoved` looks at the writer's connection
+with no round trip
+([`Driver::alive`](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/session/driver.rs)):
+a writer the server closed while the lane connection waited for the row (a
+terminated backend, a dropped route) can serve no nested write, and a nested
+write never reopens, so the session is quarantined, the hold is released and
+`Unknown` is answered with nothing sent. A Commit then fails in phase
+`Finish`, where nothing was published, and its next Commit reopens the writer
+([Writer reopen](#writer-reopen)); on its first nested write it would fail in
+`Publish` and leave the outcome unknown
+([`lane_kill.rs`](../../../../engine/crates/layerfs-store-service/tests/commit_race/lane_kill.rs)).
+
+After the lane connection acquires its locks, the same request checks
+whether the writer backend still exists. It compares the PID and, when
+available, the recorded backend start time. This catches a server-side
+disconnect even when a proxy has yet to close the local socket. A writer
+lost after that check can still leave an unknown publication outcome.
+
+Nested writes set the configured lock timeout in their BEGIN batch. An
+independent digest writer can hold a conflicting row while another caller
+holds the lane. A timeout returns Busy without retrying.
 
 ### Lane barrier
 
@@ -1681,6 +1702,20 @@ measured with `log_statement=all` on the private test server, and pinned):
   54 before) and an UpToDate Commit at 2 (its head read, now that
   statement's first use on the session; 1 before).
 
+File digests and binding hints written outside the Commit's one transaction
+(`record_file_digests`, `record_bindings`, an overflow batch's flight) take
+no lane row: each is an `Admit` transaction, or a nested write when the
+calling thread holds the lane. None needs the lane: a hint block takes its
+number from `binding_hint_seq`, and a digest row is replaced by
+`ON CONFLICT DO UPDATE`. Writers meet on rows instead, so all of them take
+those rows in one order: a digest call is ordered by `(digest, length)` over
+all of its rows before it is cut into statements, its statement orders its
+rows the same way, and a compaction's digest delete batches lock their rows
+in that order too. A moved generation still refuses each of them
+`StaleStore`. Hint writers that run at once commit in no order of their
+`binding_hint_seq` numbers, as the fused Commit's have since #389: a hint
+is a lead, and its reader checks it against the tree it asks about.
+
 Checked and not done:
 
 - *Reservation off the lane.* Allocation serializes on the `store_policy`
@@ -1689,9 +1724,6 @@ Checked and not done:
   Store's `synchronous_commit`. As one simple-query batch (`BEGIN`, settings,
   a fenced `UPDATE … RETURNING`, `COMMIT`) it would save 2 round trips; left
   for a separate change.
-- *Binding hints off the lane.* A hint block's `seq` is `max(seq) + 1` in its
-  group under `PRIMARY KEY (grp, seq)`: two Commits naming new entries under
-  the same directory would collide without the lane. It stays a lane write.
 - *Merging the barrier lock and unlock.* They are already in one batch: no
   round trip to save.
 - *The serial with the Commit insert, the parent line with the lineage
@@ -1826,10 +1858,10 @@ non-captured Save. A publication then costs one round trip instead of
 10k: 8 publications, 36 round trips fewer).
 
 After the tail acknowledges, each eligible overflow binding batch can send
-its existing sorted block append in one fenced write flight. The continuation
-waits for each batch's outcome before advancing and sends final history
-publication separately. The ordinary binding encoder and sequence allocation
-serve both paths.
+its existing sorted block append in one fenced write flight that takes no
+lane row. The continuation waits for each batch's outcome before advancing
+and sends final history publication separately. The ordinary binding encoder
+and sequence allocation serve both paths.
 
 [Captured Save flight](../../../../engine/crates/layerfs-persistence/src/backend/postgresql/objects/publish_flight.rs)
 
