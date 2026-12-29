@@ -229,21 +229,14 @@ pub(crate) fn upgrade(
         .spawn({
             let done = Arc::clone(&done);
             move || {
-                // A thread of its own that nobody joins: its dial has no time
-                // limit of ours, and the answer follows the reply, never the
-                // cancel. A stop asked during `convert` must reach the server
-                // even when it lands before the server starts the statement:
-                // PostgreSQL ignores a cancel for a session that runs no
-                // statement, so one request can be spent with no effect and
-                // the call then goes on as upgraded or Busy (#1712). Repeat
-                // the request while a stop is asked and the conversion has not
-                // answered; the reply to message 2 is the only signal that it
-                // no longer needs one. A request that arrives after COMMIT
-                // finds no running statement and is ignored, so it can neither
-                // redo nor undo the conversion.
+                // PostgreSQL may accept a cancel before it sees the query.
+                // Keep signalling only after a successful send. A transport
+                // error ends the worker; the SQL reply determines the outcome.
                 if signalled.recv().is_ok() {
                     while !done.load(Ordering::SeqCst) {
-                        let _ = cancelling.cancel(&token);
+                        if cancelling.cancel(&token).is_err() {
+                            break;
+                        }
                         std::thread::sleep(Duration::from_millis(CANCEL_RETRY_MS));
                     }
                 }
@@ -283,6 +276,10 @@ pub(crate) fn upgrade(
         let _stop = Stop(&done);
         #[cfg(feature = "store-fault")]
         crate::backend::fault::hit(crate::backend::fault::FaultPoint::PostgresUpgrade);
+        // A stop observed before dispatch must not depend on server timing.
+        if request.cancel.load(Ordering::SeqCst) {
+            return Err(UpgradeError::Stopped);
+        }
         work.round_trips += 1;
         client.batch_execute(&text).map_err(|e| outcome(&e))
     });

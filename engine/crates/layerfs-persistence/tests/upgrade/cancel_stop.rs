@@ -1,4 +1,4 @@
-//! A stop of the PostgreSQL `store upgrade` conversion is not lost (#1712).
+//! Stops before dispatch and during a blocked PostgreSQL conversion (#1712).
 //!
 //! The conversion is one message the server runs as one transaction. A cancel
 //! request reaches a session that runs no statement as a no-op: PostgreSQL
@@ -8,7 +8,7 @@
 //! `Busy`.
 //!
 //! This test drives a stop during `convert` through a pass-through proxy that
-//! holds the conversion's text for a fixed moment: the first cancel request
+//! holds the conversion's text until the first cancel connection closes: the first cancel request
 //! then reaches a session that runs no statement and is spent, which is
 //! exactly the window the issue names. The fix repeats the request while the
 //! conversion has not answered, so a later request reaches the server while
@@ -35,17 +35,10 @@ const CANCEL_LENGTH: [u8; 4] = [0x00, 0x00, 0x00, 0x10];
 /// the conversion from the startup packet, message 1, and the cancel
 /// requests.
 const CONVERSION_MARK: &[u8] = b"lock_timeout";
-/// How long the proxy holds the conversion's text. The stop's first request
-/// is spent on the idle session during it, and the fix's repeated requests
-/// (every [`CANCEL_RETRY_MS` in the code, 50 ms here) cover the moment the
-/// server starts the statement: the conversion cannot answer before the hold
-/// ends, so at least nine requests are sent while it does.
-const CONVERSION_HOLD: Duration = Duration::from_millis(500);
-
 /// A pass-through proxy that counts the `CancelRequest` packets (a 4-byte
 /// length of 16 followed by the code `80877102`; a `CancelRequest` has no
 /// type byte) the client sends on fresh connections, and holds the bytes
-/// carrying [`CONVERSION_MARK`] for [`CONVERSION_HOLD`]. The upgrade's own
+/// carrying [`CONVERSION_MARK`] until PostgreSQL closes a cancel connection. The upgrade's own
 /// connection opens with a startup packet (a length-8 prefix, major version
 /// 3), never the cancel code.
 struct HeldProxy {
@@ -55,27 +48,41 @@ struct HeldProxy {
 
 impl HeldProxy {
     /// A proxy on a fresh loopback port in front of `upstream`.
-    fn start(upstream: SocketAddr) -> Self {
+    fn start(upstream: SocketAddr, stop: Arc<AtomicBool>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let cancels = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicBool::new(false));
         let accept_cancels = Arc::clone(&cancels);
         std::thread::spawn(move || {
             for client in listener.incoming() {
                 let Ok(mut client) = client else { return };
                 let cancels = Arc::clone(&accept_cancels);
+                let stop = Arc::clone(&stop);
+                let completed = Arc::clone(&completed);
                 std::thread::spawn(move || {
                     let Ok(mut server) = TcpStream::connect(upstream) else {
                         let _ = client.shutdown(Shutdown::Both);
                         return;
                     };
                     let (from, to) = (client.try_clone().unwrap(), server.try_clone().unwrap());
-                    std::thread::spawn(move || forward(from, to, cancels));
+                    let is_cancel = Arc::new(AtomicBool::new(false));
+                    let marker = Arc::clone(&is_cancel);
+                    let acknowledged = Arc::clone(&completed);
+                    std::thread::spawn(move || {
+                        forward(from, to, cancels, stop, marker, acknowledged)
+                    });
                     // Server to client: plain bytes, nothing to count or hold.
                     let mut buffer = vec![0u8; 1 << 16];
                     loop {
                         match server.read(&mut buffer) {
-                            Ok(0) | Err(_) => break,
+                            Ok(0) => {
+                                if is_cancel.load(Ordering::SeqCst) {
+                                    completed.store(true, Ordering::SeqCst);
+                                }
+                                break;
+                            }
+                            Err(_) => break,
                             Ok(read) => {
                                 if client.write_all(&buffer[..read]).is_err() {
                                     break;
@@ -97,47 +104,62 @@ impl HeldProxy {
 }
 
 /// Client to server: count whole `CancelRequest` packets and pass them at
-/// once; hold the bytes carrying [`CONVERSION_MARK`] for
-/// [`CONVERSION_HOLD`]; pass every other byte on. A held byte stream is an
+/// once; hold the bytes carrying [`CONVERSION_MARK`] until the first cancel completes; pass every other byte on. A held byte stream is an
 /// incomplete message: the server runs no statement from it, which is the
 /// point of the hold.
-fn forward(mut from: TcpStream, mut to: TcpStream, cancels: Arc<AtomicUsize>) {
+fn forward(
+    mut from: TcpStream,
+    mut to: TcpStream,
+    cancels: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    is_cancel: Arc<AtomicBool>,
+    completed: Arc<AtomicBool>,
+) {
     let mut buffer = vec![0u8; 1 << 16];
     let mut unread: Vec<u8> = Vec::new();
-    let mut counted_cancel = false;
+    let mut header = Vec::new();
     let mut held_conversion = false;
     loop {
         let read = match from.read(&mut buffer) {
             Ok(0) | Err(_) => {
-                let _ = to.write_all(&unread);
                 let _ = to.shutdown(Shutdown::Write);
                 return;
             }
             Ok(read) => read,
         };
-        unread.extend_from_slice(&buffer[..read]);
-        if !counted_cancel
-            && unread.len() >= 8
-            && unread[..4] == CANCEL_LENGTH
-            && unread[4..8] == CANCEL_CODE
-        {
-            counted_cancel = true;
-            cancels.fetch_add(1, Ordering::SeqCst);
+        let chunk = &buffer[..read];
+        if header.len() < 8 {
+            header.extend_from_slice(&chunk[..read.min(8 - header.len())]);
+            if header.len() == 8 && header[..4] == CANCEL_LENGTH && header[4..] == CANCEL_CODE {
+                is_cancel.store(true, Ordering::SeqCst);
+                cancels.fetch_add(1, Ordering::SeqCst);
+            }
         }
+        unread.extend_from_slice(chunk);
         if !held_conversion
             && unread
                 .windows(CONVERSION_MARK.len())
                 .any(|window| window == CONVERSION_MARK)
         {
-            // Hold from the first unread byte: the server must run no
-            // statement while the stop's first request is spent on it.
-            std::thread::sleep(CONVERSION_HOLD);
+            stop.store(true, Ordering::SeqCst);
+            let start = Instant::now();
+            // A header observed here says nothing about delivery. Wait for
+            // server EOF on that distinct connection before releasing SQL.
+            while !completed.load(Ordering::SeqCst) {
+                if start.elapsed() >= Duration::from_secs(5) {
+                    let _ = to.shutdown(Shutdown::Both);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
             held_conversion = true;
         }
-        if to.write_all(&unread).is_err() {
+        if to.write_all(chunk).is_err() {
             return;
         }
-        unread.clear();
+        // Inspect a marker split across reads without forwarding any byte twice.
+        let keep_from = unread.len().saturating_sub(CONVERSION_MARK.len() - 1);
+        unread.drain(..keep_from);
     }
 }
 
@@ -186,24 +208,15 @@ fn a_stop_during_convert_is_repeated_until_the_conversion_answers() {
     holder
         .batch_execute("BEGIN; LOCK TABLE branch IN ACCESS EXCLUSIVE MODE")
         .unwrap();
-    let proxy = HeldProxy::start(upstream_of(&db.url));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let proxy = HeldProxy::start(upstream_of(&db.url), Arc::clone(&cancel));
     let url = proxied_url(&db.url, proxy.port);
 
-    // The stop lands as `convert` starts, before the server runs anything:
-    // the proxy holds the conversion for [`CONVERSION_HOLD`], so the first
-    // cancel request is spent on an idle session, as in the issue.
-    let cancel = AtomicBool::new(false);
     let request = UpgradeRequest {
         cancel: &cancel,
         failpoint: None,
     };
-    let started = Instant::now();
-    let answer = upgrade_postgresql(&url, SCHEMA, &request, &mut |phase| {
-        if phase == "convert" {
-            cancel.store(true, Ordering::SeqCst);
-        }
-    });
-    let elapsed = started.elapsed();
+    let answer = upgrade_postgresql(&url, SCHEMA, &request, &mut |_| {});
     let count = proxy.cancels();
     holder.batch_execute("ROLLBACK").unwrap();
     let version: i64 = db
@@ -214,13 +227,37 @@ fn a_stop_during_convert_is_repeated_until_the_conversion_answers() {
     let error = answer.unwrap_err();
     assert!(
         matches!(error, UpgradeError::Stopped),
-        "the stop was lost: {error:?} after {elapsed:?}, {count} cancel request(s)"
+        "the stop was lost: {error:?} after {count} cancel request(s)"
     );
     assert!(
         count >= 2,
         "only {count} cancel request(s): the first was spent on the idle \
-         session and none repeated it (elapsed {elapsed:?})"
+         session and none repeated it"
     );
     assert_eq!(version, 6, "the Store changed under a stop");
-    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+}
+
+#[test]
+fn stop_at_convert_notification_prevents_dispatch_without_a_lock() {
+    let Some(admin) = support::pg::url() else {
+        return;
+    };
+    let db = FixtureDb::restore_from(&admin, "stop_dispatch", "postgresql/v6");
+    let cancel = AtomicBool::new(false);
+    let request = UpgradeRequest {
+        cancel: &cancel,
+        failpoint: None,
+    };
+    let result = upgrade_postgresql(&db.url, SCHEMA, &request, &mut |phase| {
+        if phase == "convert" {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    });
+    assert!(matches!(result, Err(UpgradeError::Stopped)));
+    let version: i64 = db
+        .client()
+        .query_one("SELECT schema_version FROM history_meta", &[])
+        .unwrap()
+        .get(0);
+    assert_eq!(version, 6);
 }

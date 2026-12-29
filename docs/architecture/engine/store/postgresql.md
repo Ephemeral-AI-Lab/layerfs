@@ -2337,12 +2337,11 @@ stopped the text and rolled back, and the client closes instead of sending
 SQLSTATE, or no reply, is `Unknown`. Before message 2 goes out two threads
 are admitted: a watcher that reads the cancel flag, and a cancel thread that
 waits on a one-shot channel and, once signalled, sends the client's cancel
-token again every 50 ms until the conversion answers (#1712: PostgreSQL
-ignores a cancel for a session that runs no statement, so a stop landing
-before the statement starts would otherwise be spent with no effect; the
-reply to message 2 is the only signal that the request is no longer needed,
-and one that arrives after `COMMIT` finds no running statement and is
-ignored). Nobody joins the cancel thread; its dial is not waited for. A thread
+token every 50 ms until the conversion answers or a cancel send fails.
+PostgreSQL can accept a cancel while idle, before the statement arrives
+(#1712). A final flag check prevents dispatch when a stop is already visible.
+After dispatch, cancellation is best effort. A short conversion can commit
+between signals and its SQL reply remains authoritative. Nobody joins the cancel thread; its dial is not waited for. A thread
 the OS refused to start is `Failed` naming it ("…; the conversion was not
 sent"): the client is closed and nothing was sent. A `Drop` guard sets
 `done` if message 2 panics, so the watcher and the cancel thread always stop.
