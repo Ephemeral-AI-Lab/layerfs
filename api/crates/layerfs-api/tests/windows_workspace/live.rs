@@ -19,6 +19,8 @@ use std::path::PathBuf;
 mod local_live;
 #[path = "online.rs"]
 mod online;
+#[path = "session_loss.rs"]
+mod session_loss;
 #[path = "upgrade.rs"]
 mod upgrade;
 

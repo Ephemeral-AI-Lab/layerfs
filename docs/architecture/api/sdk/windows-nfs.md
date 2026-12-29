@@ -314,6 +314,18 @@ Commit or establish the state of a previous one. Dropping the guard
 cancels and joins the worker. No operation reattaches the lost Workspace,
 publishes pending writes, removes its overlay or proves a client flush.
 
+The opt-in [two-Workspace test](../../../../api/crates/layerfs-api/tests/windows_workspace/session_loss.rs)
+uses a private NTFS Store and three reserved loopback addresses. A
+[test-only PowerShell actor](../../../../api/crates/layerfs-api/tests/windows_workspace/session_loss.ps1)
+pins the test and sibling service processes and checks their images,
+start order and login session. The test controller verifies both live
+Workspaces over authenticated channels before authorizing the interruption
+through its private pipe. The SDK retains its original process handle.
+The test checks both GC registrations after loss, the
+surviving registration after one release and the empty set after both.
+It verifies the committed bytes after restart and retains both old overlays.
+PowerShell is needed only for this test.
+
 ## Renaming through Windows
 
 On a writable UNC, use the full returned root for ordinary filesystem
