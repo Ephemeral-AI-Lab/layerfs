@@ -184,16 +184,20 @@ impl Plan<'_, '_> {
         here: Option<EntryFacts>,
     ) -> ContentResult<u64> {
         let source = like.serial;
-        let stored = if self.assigned.may_hold(source) {
-            self.spill.get(ASSIGNED, single(source))?
-        } else {
-            None
-        };
-        let given = stored.as_deref().unwrap_or_default();
-        if let Some(serial) = assigned_serial(given, |held, _| same_value(held, &value))? {
-            return Ok(serial);
+        let mut stored = None;
+        if self.assigned.may_hold(source) {
+            let found = self.spill.read(ASSIGNED, single(source), |bytes| {
+                let serial = assigned_serial(&bytes, |held, _| same_value(held, &value))?;
+                if serial.is_none() {
+                    stored = Some(bytes.into_owned());
+                }
+                Ok(serial)
+            })?;
+            if let Some(serial) = found.flatten() {
+                return Ok(serial);
+            }
         }
-        let first = given.is_empty();
+        let first = stored.as_deref().unwrap_or_default().is_empty();
         let serial = match resolver.value(into, source)? {
             _ if !first => None,
             // `from` binds the file at other names too, which keep its own
@@ -238,9 +242,10 @@ impl Plan<'_, '_> {
         if !self.assigned.may_hold(serial) {
             return Ok(false);
         }
-        let given = self.spill.get(ASSIGNED, single(serial))?;
-        let bytes = given.as_deref().unwrap_or_default();
-        Ok(assigned_serial(bytes, |_, held| held == serial)?.is_some())
+        let given = self.spill.read(ASSIGNED, single(serial), |bytes| {
+            assigned_serial(&bytes, |_, held| held == serial)
+        })?;
+        Ok(given.flatten().is_some())
     }
 
     /// True when the plan holds a final value for `serial`.
@@ -250,8 +255,8 @@ impl Plan<'_, '_> {
 
     /// The final value the plan holds for `serial`.
     pub(crate) fn planned(&self, serial: u64) -> ContentResult<Option<InodeValue>> {
-        let bytes = self.spill.get(VALUE, single(serial))?;
-        bytes.map(|bytes| decode_inode_value(&bytes)).transpose()
+        self.spill
+            .read(VALUE, single(serial), |bytes| decode_inode_value(&bytes))
     }
 
     /// Adds one assignment to a source serial's record.

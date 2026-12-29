@@ -478,7 +478,22 @@ fn a_lost_page_refuses_the_walk_that_reads_ahead_to_it() {
     }
     let after = trees.page(&plan, Some("/s040"), Some("/s041"), 100, true);
     assert_eq!(after.unwrap().len(), 1);
-    // A new plan checks every recorded name, that one too.
+    // Merge stops at the first missing hint. A later lost listing may only
+    // refuse the merge plan when all the earlier files had their hints.
+    let merge = |hints| Plan::make(&Memo::new(&trees.reader), hints, &trees.left, &trees.right);
+    let mut missing = trees.hints.clone();
+    missing.0.remove(&trees.files[39].0).unwrap();
+    assert!(matches!(merge(&missing), Ok(None)));
+    assert!(matches!(
+        merge(&trees.hints),
+        Err(ContentError::MissingObject)
+    ));
+
+    // Diff checks a level together, including the lost listing even
+    // when the previous file had no hint.
+    let memo = Memo::new(&trees.reader);
+    let made = Plan::together(&memo, &missing, &trees.left, &trees.right);
+    assert!(matches!(made, Err(ContentError::MissingObject)));
     let memo = Memo::new(&trees.reader);
     let made = Plan::together(&memo, &trees.hints, &trees.left, &trees.right);
     assert!(matches!(made, Err(ContentError::MissingObject)));

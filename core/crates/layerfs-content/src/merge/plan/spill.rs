@@ -2,13 +2,14 @@
 //! a spilled stack and points, all in the caller's indexed records.
 //!
 //! The serials a merge defers are written as one run of chunks of at most
-//! [`CHUNK_BYTES`], read once in order. Chunks and points stay in memory up
-//! to [`HELD_BYTES`]; past it they go to the records, and a chunk read once
-//! is released at once. So a small merge writes none of its own state to the
-//! Store and a large one holds the same memory as any other. A merge without
+//! [`CHUNK_BYTES`], read once in order. New chunks and points stay in memory
+//! when they fit within [`HELD_BYTES`]. Others go to the records. Reading a
+//! chunk releases it. Replacing a held assignment can still grow the charge
+//! past the admission limit as hard links diverge. A merge without
 //! records (the in-lane step, bounded by its caller) uses [`Resident`]
 //! records instead.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 
@@ -119,7 +120,7 @@ pub(crate) struct Spill<'r> {
     held: RefCell<Held>,
 }
 
-/// The merge's own records kept in memory, within [`HELD_BYTES`].
+/// The merge's own records admitted to memory under [`HELD_BYTES`].
 #[derive(Default)]
 struct Held {
     rows: BTreeMap<EditRecordKey, HeldValue>,
@@ -161,20 +162,34 @@ impl<'r> Spill<'r> {
     }
 
     pub(crate) fn get(&self, kind: u32, key: [u8; 32]) -> ContentResult<Option<Vec<u8>>> {
+        self.read(kind, key, |bytes| Ok(bytes.into_owned()))
+    }
+
+    /// Decode a point in place. A held point borrows the map for the decode
+    /// only; the decoder must not write to it. A backing read already owns
+    /// its bytes, which a caller preparing a guarded change can keep.
+    pub(super) fn read<T>(
+        &self,
+        kind: u32,
+        key: [u8; 32],
+        decode: impl FnOnce(Cow<'_, [u8]>) -> ContentResult<T>,
+    ) -> ContentResult<Option<T>> {
         let kind = kind + self.offset;
         let key = EditRecordKey { kind, key };
         let held = self.held.borrow();
         if let Some(value) = held.rows.get(&key) {
-            return Ok(Some(match value {
-                HeldValue::Bytes(bytes) => bytes.clone(),
-                HeldValue::Rank(rank) => rank.to_vec(),
-            }));
+            let bytes: &[u8] = match value {
+                HeldValue::Bytes(bytes) => bytes,
+                HeldValue::Rank(rank) => rank,
+            };
+            return decode(Cow::Borrowed(bytes)).map(Some);
         }
         if !held.spilled.contains(&kind) {
             return Ok(None);
         }
         drop(held);
-        self.records.borrow_mut().get(key)
+        let bytes = self.records.borrow_mut().get(key)?;
+        bytes.map(|bytes| decode(Cow::Owned(bytes))).transpose()
     }
 
     /// Reads a record and releases it from memory: a chunk read once. A

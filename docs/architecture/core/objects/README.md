@@ -225,7 +225,7 @@ records the depths; only Physical storage runs a delta codec.
 | Bytes that do not hash to the ID | `IdentityMismatch` | [`decode.rs`](../../../../core/crates/layerfs-content/src/verify/decode.rs) |
 | Unknown role or kind code, broken summary | `InvalidRecord(label)` | [`output.rs`](../../../../core/crates/layerfs-content/src/object/output.rs), [`inode_leaf.rs`](../../../../core/crates/layerfs-content/src/object/inode_leaf.rs) |
 | Unsupported grammar version | `UnsupportedMappingVersion { version }` | [`inode_leaf.rs`](../../../../core/crates/layerfs-content/src/object/inode_leaf.rs) |
-| Provider returns the wrong count | `BatchCardinality` | [`access.rs`](../../../../core/crates/layerfs-content/src/object/access.rs) |
+| Provider returns the wrong count | `BatchCardinality`. Point defaults and one-ID verification windows unpack exactly one reply. Tree, mapping, attribute and edit readers check the full shared batch before pairing replies with pages. | [`access.rs`](../../../../core/crates/layerfs-content/src/object/access.rs) |
 | A default verified read's answer | `ObjectLimitExceeded` (past 16 MiB, before any hash) or `IdentityMismatch`, from `VerifiedObject::verify` | [`verified.rs`](../../../../core/crates/layerfs-content/src/object/verified.rs) |
 
 Nothing malformed is repaired, converted or re-read.

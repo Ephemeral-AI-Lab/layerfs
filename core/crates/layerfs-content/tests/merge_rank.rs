@@ -9,6 +9,40 @@ use layerfs_content::{
 mod spill;
 
 #[test]
+fn point_decoders_borrow_held_bytes_and_own_backing_reads() -> ContentResult<()> {
+    use spill::{single, Resident, Spill, ASSIGNED, HELD_BYTES, VALUE};
+    use std::borrow::Cow;
+
+    let mut records = Resident::default();
+    let spill = Spill::attempt(&mut records, 1);
+    let held = vec![4; 810 * 81];
+    let address = held.as_ptr();
+    let free = HELD_BYTES - held.len() - 2 * 64;
+    spill.insert(ASSIGNED, single(1), held)?;
+    spill.insert(VALUE, single(2), vec![0; free])?;
+    spill.insert(ASSIGNED, single(3), vec![5; 81])?;
+
+    let length = spill.read(ASSIGNED, single(1), |bytes| {
+        assert!(matches!(bytes, Cow::Borrowed(_)));
+        assert_eq!(bytes.as_ptr(), address);
+        Ok(bytes.len())
+    })?;
+    assert_eq!(length, Some(65_610));
+    let backed = spill.read(ASSIGNED, single(3), |bytes| {
+        assert!(matches!(bytes, Cow::Owned(_)));
+        Ok(bytes.into_owned())
+    })?;
+    assert_eq!(backed, Some(vec![5; 81]));
+    assert_eq!(
+        spill.read::<()>(ASSIGNED, single(4), |_| panic!("absent record"))?,
+        None
+    );
+    drop(spill);
+    assert_eq!(records.keys_after(ASSIGNED + 256, None)?, [single(3)]);
+    Ok(())
+}
+
+#[test]
 fn ranking_keeps_room_for_the_last_point() -> ContentResult<()> {
     use spill::{single, Resident, Spill, FRESH, HELD_BYTES, VALUE};
 

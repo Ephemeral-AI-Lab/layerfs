@@ -229,6 +229,11 @@ files::commit(service, project, branch, changes, message)
 | `rm`, `cp`, `mv` | `path` / `from`, `to` | Recursive remove; recursive copy keeping hard links; one rename. Overlap and an existing `to` are refused. | [`change/recursive.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/recursive.rs) |
 | `cp` | `from`, `to`, `at?`, `overwrite?` | `at` (a Branch, `main`, or a Commit id or prefix) reads `from` in that Commit's tree instead of the overlay; `overwrite` replaces an existing `to`: a file onto a file is refilled in place, as a write compares and rewrites its pieces, anything else is removed recursively first. | [`change/copy_at.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/copy_at.rs) |
 
+When copying a committed directory, the walker checks the binding before
+excluding a hidden entry. It keeps its own path for descent through visible
+folders. Copy reuses the returned path for the destination by replacing
+only the source prefix, keeping the slash before the first child.
+
 An ambiguous edit reports up to eight distinct start lines. Counting
 LF through each match end and subtracting the pattern's LF count gives
 the starting line even when a match crosses windows.

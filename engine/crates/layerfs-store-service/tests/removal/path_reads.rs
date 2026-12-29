@@ -231,6 +231,38 @@ fn grep_omits_hidden_hits_and_refuses_a_hidden_target() {
 }
 
 #[test]
+fn grep_resume_filters_a_hidden_folder_and_an_exact_file_across_the_index_threshold() {
+    let fixture = Fixture::new("grep-hidden-resume", |source| {
+        for (dir, count) in [("d/a", 5), ("d/b", 4)] {
+            fs::create_dir_all(source.join(dir)).unwrap();
+            for i in 0..count {
+                fs::write(source.join(format!("{dir}/{i}")), "hit\n").unwrap();
+            }
+        }
+        12
+    });
+    remove(&fixture, "/d/a");
+    remove(&fixture, "/d/b/2");
+
+    // Counting /d first, the exact marker is question 9, 8 or 7 depending
+    // on how many files the cursor passed inside the hidden folder.
+    for after in [None, Some("/d/a/0"), Some("/d/a/1")] {
+        let mut args = vec![
+            ("branch", text("main")),
+            ("path", text("/d")),
+            ("pattern", text("hit")),
+        ];
+        if let Some(path) = after {
+            args.push(("afterPath", text(path)));
+            args.push(("afterDone", SdkValue::Bool(true)));
+        }
+        let page = fixture.call("file.grep", args);
+        assert_eq!(paths(&page), ["/d/b/0", "/d/b/1", "/d/b/3"], "{after:?}");
+    }
+    fixture.cleanup();
+}
+
+#[test]
 fn one_shot_edit_and_cp_from_a_hidden_path_refuse_removed() {
     let fixture = Fixture::new("t56-one-shot", |source| {
         fs::write(source.join("a"), "a\n").unwrap();
