@@ -343,6 +343,8 @@ fn arrivals_cannot_reopen_a_store_in_the_close_acknowledgment_gap() {
     fs::write(home.join("ack"), b"").unwrap();
     wait_for(&home.join("removed"));
     assert!(!paths::store_record(home, STORE).exists());
+    assert_eq!(lease::hold(home, STORE).err().unwrap().code, "NoSuchStore");
+    assert!(!paths::store_dir(home, STORE).exists());
 }
 
 #[test]
