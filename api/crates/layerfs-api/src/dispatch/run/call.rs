@@ -528,13 +528,23 @@ fn scoped(
     let home = home(home_path)?;
     crate::dispatch::guard::platform_policy::check(&home, spec.policy, &args)?;
     if spec.opens {
-        let id = layerfs_home::disk::open(&home)?.id;
-        // the host machine's folder and `machine/docker/` exist from the
-        // first call; checked once per process for each home (R6)
+        // An incompatible Windows controller can be refused at Hello.
+        // The original owner must still be able to open its home afterward.
+        #[cfg(windows)]
+        let file = if spec.family == "workspace" {
+            layerfs_home::disk::layout::open_controller(&home)?
+        } else {
+            layerfs_home::disk::open(&home)?
+        };
+        #[cfg(not(windows))]
+        let file = layerfs_home::disk::open(&home)?;
+        // Keep the per-home built-in check (R6) off legacy controller homes.
         #[cfg(feature = "machine")]
-        layerfs_machine::ensure_built_ins(&home, &id)?;
+        if !cfg!(windows) || file.layout == layerfs_home::disk::LAYOUT_VERSION {
+            layerfs_machine::ensure_built_ins(&home, &file.id)?;
+        }
         #[cfg(not(feature = "machine"))]
-        let _ = id;
+        let _ = file;
     }
     if let Some(scope) = scope {
         scope.owns(&home, spec, &args)?;

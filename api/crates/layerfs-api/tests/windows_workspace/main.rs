@@ -108,6 +108,87 @@ fn refuse_malformed_foreign_or_stale_inputs_before_connecting() {
 }
 
 #[test]
+fn controller_calls_leave_an_older_owners_home_layout_intact() {
+    use layerfs_home::disk::{self, layout, HomeFile};
+    for version in [3, 4] {
+        let root = directory();
+        let home = root.join("home");
+        disk::private_dir(&home).unwrap();
+        let old = HomeFile {
+            layout: version,
+            id: "89".repeat(16),
+        };
+        layout::write(&home, &old).unwrap();
+        let marker = home.join("layerfs.json");
+        let original = std::fs::read(&marker).unwrap();
+        for operation in ["mount", "status", "rename", "commit", "unmount"] {
+            // Dispatch sees a complete call. The controller rejects the
+            // empty envelope before opening a network connection.
+            let mut fields = vec![
+                ("caller".into(), SdkValue::text("controller-test")),
+                ("controller".into(), SdkValue::text("{}")),
+            ];
+            if operation == "mount" {
+                fields.extend([
+                    ("host".into(), SdkValue::Bool(true)),
+                    ("project".into(), SdkValue::text("store/windows")),
+                    ("branch".into(), SdkValue::text("work")),
+                ]);
+            } else {
+                fields.push((
+                    "workspace".into(),
+                    SdkValue::text(format!("host:{}", "09".repeat(32))),
+                ));
+            }
+            if operation == "rename" {
+                fields.extend([
+                    ("relative".into(), SdkValue::text("original")),
+                    ("new_name".into(), SdkValue::text("renamed")),
+                ]);
+            }
+            let method = format!("workspace.{operation}");
+            let err = call(Some(&root), &method, SdkValue::Map(fields), &mut |_| {}).unwrap_err();
+            assert_eq!(err.code, "InvalidInput", "{method}: {err:?}");
+            assert_eq!(std::fs::read(&marker).unwrap(), original, "{method}");
+            assert_eq!(disk::opened(&home).unwrap(), old);
+            assert_eq!(disk::guest::current_id().as_ref(), Some(&old.id));
+            assert!(!home.join("machine").try_exists().unwrap());
+        }
+        let updated = disk::open(&home).unwrap();
+        assert_eq!(updated.id, old.id);
+        assert_eq!(updated.layout, disk::LAYOUT_VERSION);
+        assert_eq!(disk::opened(&home).unwrap(), updated);
+    }
+}
+
+#[test]
+fn controller_keeps_a_foreign_home_untouched() {
+    use layerfs_home::disk::{self, layout, HomeFile};
+    let root = directory();
+    let home = root.join("home");
+    disk::private_dir(&home).unwrap();
+    let unknown = HomeFile {
+        layout: disk::LAYOUT_VERSION + 1,
+        id: "19".repeat(16),
+    };
+    layout::write(&home, &unknown).unwrap();
+    let marker = home.join("layerfs.json");
+    let original = std::fs::read(&marker).unwrap();
+    let args = SdkValue::map([
+        ("caller", SdkValue::text("controller-test")),
+        ("controller", SdkValue::text("{}")),
+        (
+            "workspace",
+            SdkValue::text(format!("host:{}", "09".repeat(32))),
+        ),
+    ]);
+    let err = call(Some(&root), "workspace.status", args, &mut |_| {}).unwrap_err();
+    assert_eq!(err.code, "Unsupported");
+    assert_eq!(std::fs::read(&marker).unwrap(), original);
+    assert_eq!(std::fs::read_dir(&home).unwrap().count(), 1);
+}
+
+#[test]
 fn require_an_explicit_host_and_the_controller_store() {
     let root = directory();
     for (name, host, branch) in [

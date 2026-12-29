@@ -163,6 +163,19 @@ are closed. Start a new service with a fresh state directory and credentials
 and reopen the compatible Store with a fresh Workspace. Check its committed
 head and bytes. A changed controller never forces an upgrade of a live offer.
 
+The five Windows Workspace calls can be refused before the service
+confirms its build. During dispatch they validate a recognized earlier
+[Home layout](../../control/home/README.md#opening-a-home) and keep its
+marker and id. They skip built-in machine creation for that earlier
+layout. The redacted call log still records the outcome. A new empty
+home is initialized as usual. A foreign marker is still refused.
+
+Only use the original installation for other calls while its service is
+active. An ordinary Home open can adopt an earlier compatible layout,
+which the older owner may then refuse. Close all Workspaces and finish
+that owner before using the newer installation for ordinary calls.
+No request is sent a second time with an older protocol.
+
 ## One write and Commit
 
 The following fragments show the CLI words under `layerfs workspace`.

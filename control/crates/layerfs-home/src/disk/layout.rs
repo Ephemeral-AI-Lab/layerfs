@@ -401,9 +401,13 @@ fn parse(value: &SdkValue, layout: i64) -> Option<HomeFile> {
 /// is refused ([`foreign`], or for a machine's worker root [`worker_root`],
 /// or for a home that lost its marker [`data_without_marker`]).
 pub fn ensure(home: &Path) -> Result<HomeFile, SdkRefusal> {
+    ensure_layout::<true>(home)
+}
+
+fn ensure_layout<const ADOPT: bool>(home: &Path) -> Result<HomeFile, SdkRefusal> {
     let initial = detect(home)?;
     let expected = match initial {
-        Layout::Current(file) if file.layout == LAYOUT_VERSION => return Ok(file),
+        Layout::Current(file) if !ADOPT || file.layout == LAYOUT_VERSION => return Ok(file),
         Layout::Current(file) => Some(file.id),
         Layout::Foreign => return Err(foreign(home)),
         Layout::Container => return Err(container(home)),
@@ -414,7 +418,7 @@ pub fn ensure(home: &Path) -> Result<HomeFile, SdkRefusal> {
     let _lock = crate::lock::home::take(home)?;
     match detect(home)? {
         Layout::Current(mut file) if expected.as_ref().is_none_or(|id| id == &file.id) => {
-            if file.layout != LAYOUT_VERSION {
+            if ADOPT && file.layout != LAYOUT_VERSION {
                 file.layout = LAYOUT_VERSION;
                 write(home, &file)?;
             }
@@ -439,10 +443,22 @@ pub fn ensure(home: &Path) -> Result<HomeFile, SdkRefusal> {
 /// A worker's root this process serves is not a home either: it answers
 /// the id its caller sent, and nothing is written.
 pub fn open(home: &Path) -> Result<HomeFile, SdkRefusal> {
+    open_layout::<true>(home)
+}
+
+/// A Windows controller may be talking to an older, live owner. Keep its
+/// recognized layout through both reads, including a concurrent first open.
+/// An empty home still gets a current marker for the ordinary call log.
+#[cfg(windows)]
+pub fn open_controller(home: &Path) -> Result<HomeFile, SdkRefusal> {
+    open_layout::<false>(home)
+}
+
+fn open_layout<const ADOPT: bool>(home: &Path) -> Result<HomeFile, SdkRefusal> {
     if crate::disk::guest::is_root(home) {
         return crate::disk::guest::file(home);
     }
-    let file = ensure(home)?;
+    let file = ensure_layout::<ADOPT>(home)?;
     crate::disk::guest::opened(&file.id);
     Ok(file)
 }
