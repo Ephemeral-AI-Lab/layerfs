@@ -1717,6 +1717,41 @@ fn a_trigger_mid_folder_stops_the_walk_there() {
 // Cases the review lists as walk-independent today.
 
 #[test]
+fn hard_link_replacement_splits_distinct_merges_and_reuses_equal_ones() {
+    let pool = Pool::default();
+    let mut base = Model::new();
+    for path in ["/a", "/b", "/c"] {
+        base.write(path, "x\ny\nz\n");
+    }
+    let mut ours = base.fork(10_000, 3_000_000);
+    ours.rm("/a")
+        .rm("/b")
+        .rm("/c")
+        .write("/a", "ours\ny\nz\n")
+        .link("/a", "/b")
+        .link("/a", "/c");
+    let mut theirs = base.fork(20_000, 2_000_000);
+    theirs
+        .write("/a", "x\ny\na\n")
+        .write("/b", "x\ny\nb\n")
+        .write("/c", "x\ny\na\n");
+    let roots = roots(&pool, &base, &ours, &theirs);
+    for side in [WalkSide::Ours, WalkSide::Theirs] {
+        let walked = merge(&pool, roots, side, RulesFrom::Ours).unwrap();
+        assert!(walked.outcome.conflicts.is_empty());
+        let lines = dump(&pool, walked.outcome.root);
+        for (path, suffix) in [
+            ("/a ", r#""ours\ny\na\n" link=/a"#),
+            ("/b ", r#""ours\ny\nb\n""#),
+            ("/c ", r#""ours\ny\na\n" link=/a"#),
+        ] {
+            let line = lines.iter().find(|line| line.starts_with(path)).unwrap();
+            assert!(line.ends_with(suffix), "{lines:?}");
+        }
+    }
+}
+
+#[test]
 fn hard_links() {
     check(
         "a link added against an edit",

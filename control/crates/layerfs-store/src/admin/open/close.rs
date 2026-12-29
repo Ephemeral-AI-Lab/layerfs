@@ -2,10 +2,8 @@
 //! the idle close, an explicit close and the close report.
 use super::cache::*;
 use super::checkpoint::wal_remaining;
-use crate::admin::open::args::OpenArgs;
-use crate::admin::open::lease::{self, Lease};
+use crate::admin::open::lease::Lease;
 use crate::admin::open::service::{self as direct, Completion, Route, Slot};
-use layerfs_home::disk::paths;
 use layerfs_home::reply::outcome::{refused, with_next};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::io::{self, Write};
@@ -150,13 +148,13 @@ pub(super) fn finish_close(
 ) -> Result<CloseReport, SdkRefusal> {
     direct::transition(
         || {
-            let closed = direct::release(&entry.args, owner);
-            let released = release_lease(entry.lease, owner, &entry.args);
+            let closed = direct::release(path, owner);
+            let released = release_lease(entry.lease, owner, path);
             closed.and(released)?;
             Ok(CloseReport {
                 closed: true,
-                checkpoint: entry.checkpoint,
-                wal_remaining: if entry.args.postgresql.is_none() {
+                checkpoint: entry.checkpoint.expect("no checkpoint during close"),
+                wal_remaining: if entry.sqlite {
                     wal_remaining(path)
                 } else {
                     None
@@ -174,7 +172,7 @@ pub(super) fn finish_close(
 pub(super) fn release_lease(
     lease: Option<Lease>,
     owner: Route,
-    args: &OpenArgs,
+    path: &Path,
 ) -> Result<(), SdkRefusal> {
     match owner {
         Route::Direct => {
@@ -182,13 +180,10 @@ pub(super) fn release_lease(
             Ok(())
         }
         Route::Host => {
-            lease
-                .ok_or_else(|| refused("Failed", "the host Store entry lost its lease"))?
-                .release()?;
-            let home = args.home.as_deref().expect("host lease home");
-            let store = args.store.as_deref().expect("host lease Store");
-            if lease::held_here(home, store) {
-                return Err(in_use(&paths::store_file(home, store), "leased"));
+            let mut lease =
+                lease.ok_or_else(|| refused("Failed", "the host Store entry lost its lease"))?;
+            if !lease.release_file()? {
+                return Err(in_use(path, "leased"));
             }
             Ok(())
         }
@@ -266,7 +261,7 @@ pub(super) fn close_if_idle(
         let mut open = cache();
         match &open.get(path)?.state {
             Slot::Ready(entry) if is_idle(entry, idle) => {
-                if entry.settling > 0 {
+                if entry.checkpoint.is_none() {
                     wait_changed(open);
                 } else {
                     let closing = start_close(&mut open, path);
@@ -306,7 +301,7 @@ pub fn close_report(path: &Path) -> Result<CloseReport, SdkRefusal> {
             None => return Ok(CloseReport::absent()),
             Some(Slot::Opening(_)) => return Err(in_use(path, "opening")),
             Some(Slot::Ready(entry)) if entry.calls > 0 => return Err(in_use(path, "active")),
-            Some(Slot::Ready(entry)) if entry.settling > 0 => wait_changed(open),
+            Some(Slot::Ready(entry)) if entry.checkpoint.is_none() => wait_changed(open),
             Some(Slot::Closing(pending)) => {
                 let pending = pending.clone();
                 drop(open);

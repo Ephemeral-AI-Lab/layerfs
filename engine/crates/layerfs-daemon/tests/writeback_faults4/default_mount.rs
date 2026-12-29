@@ -62,12 +62,12 @@ fn default_install_failure_then_discard() {
     }
     let status = rig.harness.status(a.token);
     assert!(status.broken.is_some() && status.published.is_some());
-    let normal = bounded_unmount(&rig, a.token, false, "s10 normal");
-    assert!(matches!(normal, Err(Failure::Kernel(k)) if k.phase == "workspace:broken"));
     let later = bounded_commit(&rig, a.token, "s10 later");
     assert!(matches!(later, Err(Failure::Kernel(k)) if k.phase == "workspace:broken"));
     assert_eq!(rig.harness.status(a.token).epoch, status.epoch);
-    let discard = bounded_unmount(&rig, a.token, true, "s10 discard").unwrap();
-    assert!(matches!(discard.reply, layerfs_protocol::daemon::Reply::Unmounted(t) if t == a.token));
+    let discard = bounded_unmount(&rig, a.token, "s10 discard").unwrap();
+    assert!(
+        matches!(discard.reply, layerfs_protocol::daemon::Reply::ForceUnmounted(done) if done.token == a.token)
+    );
     rig.finish();
 }

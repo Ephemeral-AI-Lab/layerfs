@@ -6,17 +6,18 @@ use super::{
         registry::{attachable, bound_mut, CustodyGuard},
         Failure, Service, Success,
     },
-    dispatcher::{ready, stage, Attached, Evidence, Kept, KernelServing},
+    dispatcher::{ready, Attached, KernelServing},
 };
+use crate::workspace::registry::Work;
 use layerfs_fuse::{
     attributes::Identity,
     mount::Mounting,
-    session::{AttachRemainder, KernelSession, SessionConfig},
+    session::{AttachPhase, AttachRemainder, KernelSession, SessionConfig},
     DispatchError,
 };
 use layerfs_overlay::KernelMount;
 use layerfs_protocol::daemon::{
-    Activity, ControlCode, Reply, TeardownStage, WorkspaceToken, MOUNT_DIRECTORY_LIMIT,
+    CommitKnowledge, ControlCode, Reply, WorkspaceToken, MOUNT_DIRECTORY_LIMIT,
 };
 use layerfs_store_service::store::BoundWorkspace;
 use std::sync::Arc;
@@ -25,14 +26,16 @@ use std::sync::Arc;
 enum Stop {
     /// No engine, request, kernel or directory owner of this attempt remains.
     Unattached(Failure),
-    /// The engine mount outcome is unknown: never a second attachment.
+    /// The engine mount or detach outcome is unknown: never a second attachment.
     Unknown(Failure),
-    /// A connection or engine owner could not be disposed and is kept.
-    Retained(Box<Kept>),
+    /// The kernel connection survived a refused attach.
+    Mounted(Box<KernelSession>, String),
+    /// Detached, with the registry owning the last worker and logical Close.
+    Retiring(Failure),
 }
 impl Service {
     /// Ready is acknowledged only after the kernel mount exists, the handshake
-    /// completed, every receive loop entered and the registry records it.
+    /// completed, all loops entered, the abort control bound and the registry recorded it.
     /// `name` names its mount home folder (#846); `None` keeps the
     /// namespace number. `target` replaces the mount home's folder with an
     /// adopted empty directory ([`MountPoint`]). `allow_other` (#1207) is
@@ -86,12 +89,16 @@ impl Service {
             )
         }) {
             Ok(attached) => {
-                let reply = Reply::Ready(Box::new(attached.ready.clone()));
-                self.settle(token, Kernel::Ready(Box::new(attached)), Activity::Idle);
+                let ready = attached
+                    .ready
+                    .clone()
+                    .expect("successful attach has receipt");
+                let reply = Reply::Ready(Box::new(ready));
+                self.settle(token, Kernel::Ready(Box::new(attached)), Work::Idle);
                 Ok(Success::reply(reply))
             }
             Err(Stop::Unattached(failure)) => {
-                self.settle(token, Kernel::Unattached, Activity::Idle);
+                self.settle(token, Kernel::Unattached, Work::Idle);
                 // A kernel that does not offer the writeback cache: nothing
                 // of this attempt remains, and there is no fallback.
                 if matches!(&failure, Failure::Kernel(kernel) if kernel.phase == "attach:writeback")
@@ -105,14 +112,26 @@ impl Service {
                 }
                 Err(failure)
             }
-            Err(Stop::Unknown(failure)) => {
-                self.settle(token, Kernel::Attaching, Activity::Uncertain);
-                Err(failure)
+            Err(Stop::Retiring(failure)) => Err(failure),
+            Err(Stop::Mounted(session, detail)) => {
+                let mut entries = self.entries.lock().map_err(|_| Failure::Poisoned)?;
+                let value = bound_mut(&mut entries, token)?;
+                value.revoke();
+                value.retirement.as_mut().expect("revoked").retry = Some(CommitKnowledge::Absent);
+                value.kernel = Kernel::Ready(Box::new(Attached {
+                    session: *session,
+                    ready: None,
+                }));
+                Err(Failure::Kernel(Box::new(KernelFailure {
+                    code: ControlCode::Unknown,
+                    phase: "unmount:still_mounted",
+                    detail,
+                    evidence: None,
+                })))
             }
-            Err(Stop::Retained(kept)) => {
-                let custody_reply = kept.custody(token);
-                self.settle(token, Kernel::Retained(kept), Activity::Uncertain);
-                Err(Failure::Retained(Box::new(custody_reply)))
+            Err(Stop::Unknown(failure)) => {
+                self.settle(token, Kernel::Attaching, Work::Broken { local: false });
+                Err(failure)
             }
         };
         custody.disarm();
@@ -128,7 +147,7 @@ impl Service {
         attachable(token, value)?;
         value.kernel = Kernel::Attaching;
         value.writeback = writeback;
-        value.enter(Activity::Attaching);
+        value.enter(Work::Mount);
         value.epoch = value.epoch.saturating_add(1);
         Ok(value.workspace.clone())
     }
@@ -224,7 +243,7 @@ impl Service {
             }
         };
         let config = &serving.config;
-        let attached = KernelSession::attach(
+        let attached = KernelSession::attach_with_abort(
             SessionConfig {
                 directory: point.path,
                 adopted: point.adopted,
@@ -245,46 +264,64 @@ impl Service {
                 gid: config.command_gid,
             },
         );
-        let failure = match attached {
+        let mut failure = match attached {
             Ok(session) => {
-                return match ready(token, text, &session) {
-                    Some(ready) => Ok(Attached { session, ready }),
-                    // A serving session always recorded both receipts; keep the
-                    // owner rather than guess if that invariant is ever broken.
-                    None => Err(Stop::Retained(Box::new(Kept {
-                        ready: None,
-                        stage: TeardownStage::Detach,
-                        detail: "serving session without negotiation receipt".into(),
-                        observer: Some(session.observer()),
-                        evidence: Evidence::Other(Box::new(session)),
-                        forced: None,
-                    }))),
-                };
+                #[cfg(feature = "daemon-fault")]
+                if super::super::fault::take(super::super::fault::FaultPoint::AttachStillMounted) {
+                    return Err(Stop::Mounted(Box::new(session), "injected refusal".into()));
+                }
+                if let Some(receipt) = ready(token, text, &session) {
+                    return Ok(Attached {
+                        session,
+                        ready: Some(receipt),
+                    });
+                }
+                session.abandon(
+                    layerfs_fuse::session::AttachPhase::Receipt,
+                    std::io::Error::other("serving session without negotiation receipt"),
+                )
             }
             Err(failure) => failure,
         };
         let detail = failure.to_string();
-        let kept = match &failure.remainder {
-            AttachRemainder::Retained(undrained) => {
-                Some((stage(undrained.stage), Some(undrained.session.observer())))
+        if let AttachRemainder::Disposed(Some(drained)) = &mut failure.remainder {
+            if let Some(pending) = drained.pending.take() {
+                self.defer_drain(token).map_err(Stop::Unknown)?;
+                let workspace = workspace.clone();
+                let commit = CommitKnowledge::Absent;
+                let held = Success::reply(Reply::UnmountPending(token, commit.clone()));
+                self.after_detach(token, false, held, move |service| {
+                    pending.finish();
+                    service.revoke_kernel(&workspace, mount)?;
+                    service.closed(token, &workspace, None, None, true, &commit)?;
+                    service.depart(token, Success::reply(Reply::Unmounted(token)), true)
+                })
+                .map_err(Stop::Retiring)?;
+                return Err(Stop::Retiring(Failure::Kernel(Box::new(failed(
+                    ControlCode::Unknown,
+                    "attach:draining",
+                    detail,
+                )))));
             }
-            AttachRemainder::Unmounted { lane: Some(_), .. } => Some((TeardownStage::Lane, None)),
-            // A mount the helper may have left: kept, never guessed gone.
-            AttachRemainder::Helper { .. } => Some((TeardownStage::Detach, None)),
-            AttachRemainder::Unmounted { lane: None, .. } | AttachRemainder::Disposed(_) => None,
-        };
-        if let Some((stage, observer)) = kept {
-            return Err(Stop::Retained(Box::new(Kept {
-                ready: None,
-                stage,
-                detail,
-                observer,
-                evidence: Evidence::Other(Box::new((failure, mount))),
-                forced: None,
-            })));
+        }
+        match failure.remainder {
+            AttachRemainder::StillMounted(still) => {
+                let detail = format!("{detail}; {still}");
+                return Err(Stop::Mounted(Box::new(still.session), detail));
+            }
+            AttachRemainder::Helper { .. } | AttachRemainder::Unmounted { lane: Some(_), .. } => {
+                return Err(Stop::Unknown(Failure::Kernel(Box::new(failed(
+                    ControlCode::Failed,
+                    "attach:mount",
+                    detail,
+                )))));
+            }
+            AttachRemainder::Unmounted { lane: None, .. } | AttachRemainder::Disposed(_) => {}
         }
         let phase = if writeback && layerfs_fuse::mount::writeback_absent(&failure.cause) {
             "attach:writeback"
+        } else if failure.phase == AttachPhase::Abort {
+            "attach:abort"
         } else if failure.mounted {
             "attach:session"
         } else {
@@ -295,7 +332,7 @@ impl Service {
         Err(self.unwind(workspace, mount, refusal))
     }
     /// No connection or request owner of this attempt remains: release its engine owner
-    /// so the entry returns to Unattached. An unacknowledged release is kept.
+    /// so the entry returns to Unattached. An unacknowledged release stays Unknown.
     fn unwind(
         &self,
         workspace: &BoundWorkspace,
@@ -304,14 +341,7 @@ impl Service {
     ) -> Stop {
         match self.revoke_kernel(workspace, mount) {
             Ok(()) => Stop::Unattached(Failure::Kernel(Box::new(failure))),
-            other => Stop::Retained(Box::new(Kept {
-                ready: None,
-                stage: TeardownStage::Revoke,
-                detail: failure.detail.clone(),
-                observer: None,
-                evidence: Evidence::Other(Box::new((failure, mount, other))),
-                forced: None,
-            })),
+            Err(_) => Stop::Unknown(Failure::Kernel(Box::new(failure))),
         }
     }
 }

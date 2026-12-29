@@ -64,6 +64,26 @@ impl Line {
 
 /// True when node `a` is in the ancestry of node `d` (same stack).
 fn contains(tx: &Transaction<'_>, a: &Line, d: &Line) -> HistoryResult<bool> {
+    contains_with(tx, a, d, |commit, descendant, absorbed| {
+        // Regions absorbed below this height lie in Layers that do not hold a.
+        let below = [absorbed, descendant.newest + 1];
+        records::explore(tx, descendant, &below, |segment| {
+            Ok(
+                segment.run == commit.run
+                    && segment.lo < commit.depth
+                    && commit.depth <= segment.hi,
+            )
+        })
+    })
+}
+
+/// Check the common lineage shortcuts before choosing how far to walk.
+fn contains_with(
+    tx: &Transaction<'_>,
+    a: &Line,
+    d: &Line,
+    walk: impl FnOnce(&CommitLine, &CommitLine, i64) -> HistoryResult<bool>,
+) -> HistoryResult<bool> {
     let Line::Commit(commit) = a else {
         return Ok(a.newest() <= d.newest());
     };
@@ -81,11 +101,30 @@ fn contains(tx: &Transaction<'_>, a: &Line, d: &Line) -> HistoryResult<bool> {
     let Line::Commit(descendant) = d else {
         return Ok(false);
     };
-    // Regions absorbed below `absorbed` lie in Layers that do not hold `a`.
-    // At the second height [`merge_base`] explores `d`, when both are asked.
-    let below = [absorbed, descendant.newest + 1];
-    records::explore(tx, descendant, &below, |segment| {
-        Ok(segment.run == commit.run && segment.lo < commit.depth && commit.depth <= segment.hi)
+    walk(commit, descendant, absorbed)
+}
+
+/// A fork can prove ancestry through Layers and first parents in the writer.
+/// A miss with a Commit head still needs a full walk outside the writer.
+pub(crate) fn fork_contains(
+    tx: &Transaction<'_>,
+    commit: CommitId,
+    source: &layerfs_history::records::BranchRecord,
+) -> HistoryResult<bool> {
+    let target = Line::read(tx, NodeId::Commit(commit))?;
+    let Some(head) = source.head_commit else {
+        return contains(
+            tx,
+            &target,
+            &Line::read(tx, NodeId::Layer(source.base_layer))?,
+        );
+    };
+    if head == commit {
+        return Ok(true);
+    }
+    let from = Line::read(tx, NodeId::Commit(head))?;
+    contains_with(tx, &target, &from, |target, from, _| {
+        super::super::graph::commit::first_parent_contains(tx, commit, target, from)
     })
 }
 

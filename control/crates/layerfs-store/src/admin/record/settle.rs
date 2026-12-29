@@ -1,14 +1,11 @@
-//! Settle for Store operations. A dead Store `op` settles through the one
-//! settle core ([`layerfs_home::record::settle`]): this module is the
-//! Store's `Entity` (its record, its lock, the decision of each operation
-//! from record, compaction status or local file truth) and the leftovers a
-//! decision records; [`super::leftovers::clean`] deletes them.
+//! Explicit Store maintenance recovery. Each operation decides from its
+//! own evidence outside locks. Only a matching record may publish the
+//! result. A worker close is checked under the Store lock, never replayed.
 use crate::admin::record::intent;
 use crate::admin::record::store::{self, StoreRecord};
-use crate::backup::jobs::restore_settle::Rebuild;
 use layerfs_home::disk;
 use layerfs_home::record::intent::Op;
-use layerfs_home::record::settle::{self as core, Decision, Hold, Reach};
+use layerfs_home::record::settle::{self as core, Decision, Reach};
 use layerfs_home::reply::outcome::refused;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use std::path::Path;
@@ -93,16 +90,13 @@ impl Leftover {
 
 /// What a decision on a dead Store `op` writes besides `last_op`: the
 /// record (its `op` re-phased when the truth names a later phase), the
-/// leftovers the operation left, and any project records it completes.
+/// leftovers the operation left.
 #[doc(hidden)]
 pub struct Settled {
     /// Updated Store record to persist.
     pub record: StoreRecord,
     /// Leftover residue entries to record.
     pub left: Vec<Leftover>,
-    /// A restore's projects, whose entries the write reads and rebuilds
-    /// under the home lock alongside the Store record.
-    pub(crate) projects: Option<Rebuild>,
 }
 
 impl Settled {
@@ -111,7 +105,6 @@ impl Settled {
         Self {
             record: record.clone(),
             left: Vec::new(),
-            projects: None,
         }
     }
 }
@@ -126,6 +119,16 @@ pub use super::leftovers::{leftovers, visible, VisibleLeftover};
 use super::leftovers::{raw_leftovers, with_raw_leftovers};
 
 pub(crate) fn add_leftover(record: StoreRecord, item: Leftover) -> StoreRecord {
+    // Migrate a duplicate partial hint in the same write as the proven
+    // move residue. Never turn an uncorroborated hint into copy authority.
+    let record = if item.kind == Kind::Partial
+        && !item.by.is_empty()
+        && record.text("incoming_on") == Some(item.on.as_str())
+    {
+        record.without("incoming_on")
+    } else {
+        record
+    };
     let mut items = raw_leftovers(&record);
     let kind = item.kind.as_str();
     if !items.iter().any(|existing| {
@@ -138,10 +141,16 @@ pub(crate) fn add_leftover(record: StoreRecord, item: Leftover) -> StoreRecord {
     with_raw_leftovers(record, items)
 }
 
-pub(crate) fn remove_leftover(record: StoreRecord, by: &str) -> StoreRecord {
+pub(crate) fn is_source_copy(item: &SdkValue, from: &str, by: &str) -> bool {
+    item.get_text("by") == Some(by)
+        && item.get_text("on") == Some(from)
+        && item.get_text("kind") == Some(Kind::StoreCopy.as_str())
+}
+
+pub(crate) fn remove_leftover(record: StoreRecord, from: &str, by: &str) -> StoreRecord {
     let mut items = raw_leftovers(&record);
     let before = items.len();
-    items.retain(|item| item.get_text("by") != Some(by));
+    items.retain(|item| !is_source_copy(item, from, by));
     if items.len() == before {
         record
     } else {
@@ -161,133 +170,115 @@ pub(crate) fn remove_kind(record: StoreRecord, kind: Kind) -> StoreRecord {
     }
 }
 
-/// Store `name` of `home`, as the settle core ([`layerfs_home::record::settle`]) sees it.
-struct Store<'a> {
-    home: &'a Path,
-    name: &'a str,
-    /// `decide` found a dead upgrade's run done (B4): `apply` ends its `op`
-    /// as the run's success would, never as `stopped`.
-    done: std::cell::Cell<bool>,
-    /// `apply` refused because a dead restore's project entries wait for a
-    /// live project operation ([`Rebuild::refuse_live`], B5): a lease or
-    /// mount then goes on ([`settle_dead`], #373 review F7).
-    waits: std::cell::Cell<bool>,
-}
-
-impl<'a> Store<'a> {
-    fn new(home: &'a Path, name: &'a str) -> Self {
-        Store {
-            home,
-            name,
-            done: std::cell::Cell::new(false),
-            waits: std::cell::Cell::new(false),
-        }
+fn decide(home: &Path, record: &StoreRecord, op: &Op, reach: Reach) -> Decided {
+    if op.phase() == intent::WORKER_CLOSE {
+        // The exact worker lease must be checked at publication.
+        return Ok(Decision::Before(Settled::kept(record)));
+    }
+    match op.name() {
+        name if intent::is_move(name) => crate::backend::sqlite::move_leftover::settle(record, op),
+        intent::REMOVE => Ok(Decision::Before(removed(record, op))),
+        intent::COMPACT => crate::admin::maintenance::compact::settle(home, record, op, reach),
+        intent::UPGRADE => crate::admin::maintenance::upgrade::settle(home, record, op, reach),
+        intent::CREATE => Ok(Decision::Before(Settled::kept(record))),
+        _ => Ok(Decision::CannotTell(busy(
+            record.name(),
+            op,
+            "this version does not recognize the operation",
+        ))),
     }
 }
 
-impl core::Entity for Store<'_> {
-    type Record = StoreRecord;
-    type Change = Settled;
-
-    fn home(&self) -> &Path {
-        self.home
+/// Called only for explicit maintenance. The lease and mount paths never
+/// make a decision for an earlier caller. A records-only probe may defer
+/// missing evidence, but cannot turn an unknown operation into a failure.
+fn recover(
+    home: &Path,
+    name: &str,
+    reach: Reach,
+    stop: Option<&AtomicBool>,
+) -> Result<Option<StoreRecord>> {
+    let Some(read) = StoreRecord::read(home, name)? else {
+        return Ok(None);
+    };
+    if reach == Reach::Calls && read.store_ref().is_ok() {
+        read.admit_machine(home)?;
     }
-
-    fn read(&self) -> Result<Option<StoreRecord>> {
-        StoreRecord::read(self.home, self.name)
+    let op = match read.maintenance_op() {
+        Ok(Some(op)) => op,
+        Ok(None) => return Ok(Some(read)),
+        Err(_) if reach == Reach::Records => return Ok(Some(read)),
+        Err(error) => return Err(error),
+    };
+    let close = op.phase() == intent::WORKER_CLOSE;
+    if op.owner_alive() {
+        if close && reach == Reach::Calls {
+            read.unheld()?;
+        }
+        return Ok(Some(read));
     }
-
-    fn op(&self, record: &StoreRecord) -> Option<Op> {
-        record.op()
+    if !close && matches!(op.name(), intent::BACKUP | intent::RESTORE) {
+        return crate::backup::jobs::restore_settle::recover(home, read, &op, reach, stop);
     }
-
-    fn same(&self, decided: &StoreRecord, now: &StoreRecord) -> bool {
-        decided.to_record() == now.to_record()
+    let decision = decide(home, &read, &op, reach)?;
+    let upgraded = op.name() == intent::UPGRADE && matches!(decision, Decision::After(_));
+    let change = match decision {
+        Decision::CannotTell(_) if reach == Reach::Records => return Ok(Some(read)),
+        Decision::CannotTell(error) | Decision::Live(error) => return Err(error),
+        Decision::Before(change) | Decision::After(change) => change,
+    };
+    let _store = store::lock_stoppable(home, name, stop)?;
+    let Some(now) = StoreRecord::read(home, name)? else {
+        return Ok(None);
+    };
+    if now.op().is_none_or(|other| other.id() != op.id()) {
+        return Ok(Some(now));
     }
-
-    /// A restore's settlement may write its project records, which the home
-    /// lock guards: the home lock, then the Store's.
-    fn hold(&self, op: &Op) -> Hold {
-        match op.name() {
-            intent::RESTORE => Hold::HomeThenEntity,
-            _ => Hold::Entity,
+    if read.to_record() != now.to_record() {
+        return Err(refused(
+            "Conflict",
+            format!(
+                "the record changed while its ended {} ({}) was being settled; nothing was settled",
+                op.name(),
+                op.id()
+            ),
+        ));
+    }
+    if close {
+        now.admit_machine(home)?;
+        if let Some(error) = crate::admin::host_worker::handoff::close_released(home, name, &op)? {
+            return match reach {
+                Reach::Records => Ok(Some(now)),
+                Reach::Calls => Err(error),
+            };
         }
     }
-
-    fn lock(&self, stop: Option<&AtomicBool>) -> Result<layerfs_home::lock::entity::EntityLock> {
-        store::lock_stoppable(self.home, self.name, stop)
+    let mut record = if upgraded {
+        change.record.finish_op(op.name())
+    } else {
+        let ended = change.record.op().filter(|held| held.id() == op.id());
+        change
+            .record
+            .settle_op_as(ended.as_ref().unwrap_or(&op), "stopped", disk::now_ms())
+    };
+    for item in change.left {
+        record = add_leftover(record, item);
     }
-
-    fn decide(&self, record: &StoreRecord, op: &Op, reach: Reach) -> Decided {
-        if op.phase() == intent::WORKER_CLOSE {
-            return Ok(
-                match crate::admin::host_worker::handoff::worker_released(self.home, self.name, op)?
-                {
-                    true => Decision::Before(Settled::kept(record)),
-                    false => Decision::CannotTell(refused(
-                        "InUse",
-                        format!("Store {} has a pending host worker close fence", self.name),
-                    )),
-                },
-            );
-        }
-        match op.name() {
-            name if intent::is_move(name) => {
-                crate::backend::sqlite::move_leftover::settle(record, op)
-            }
-            intent::REMOVE => Ok(Decision::Before(removed(record, op))),
-            intent::BACKUP => crate::backup::jobs::ended::settle(record, op),
-            intent::RESTORE => crate::backup::jobs::restore_settle::settle(self.home, record, op),
-            intent::COMPACT => {
-                crate::admin::maintenance::compact::settle(self.home, record, op, reach)
-            }
-            intent::UPGRADE => {
-                let decided =
-                    crate::admin::maintenance::upgrade::settle(self.home, record, op, reach)?;
-                self.done.set(matches!(decided, Decision::After(_)));
-                Ok(decided)
-            }
-            intent::CREATE => Ok(Decision::Before(Settled::kept(record))),
-            _ => Ok(Decision::CannotTell(busy(
-                self.name,
-                op,
-                "this version does not recognize the operation",
-            ))),
-        }
-    }
-
-    fn apply(&self, _now: StoreRecord, op: &Op, settled: Settled) -> Result<StoreRecord> {
-        if let Some(projects) = settled.projects {
-            let live = projects.refuse_live(self.home, op);
-            // only a live operation in the way is a wait; a listing that
-            // fails stays a failure on every path
-            self.waits
-                .set(matches!(&live, Err(refusal) if refusal.code == "Busy"));
-            live?;
-            projects.write(self.home)?;
-        }
-        let ended = (settled.record.op())
-            .filter(|held| held.id() == op.id())
-            .unwrap_or_else(|| op.clone());
-        let mut record = match self.done.get() {
-            true => settled.record.finish_op(ended.name()),
-            false => (settled.record).settle_op_as(&ended, "stopped", disk::now_ms()),
-        };
-        for item in settled.left {
-            record = add_leftover(record, item);
-        }
-        record.write(self.home)?;
-        Ok(record)
-    }
+    record.write(home)?;
+    Op::clear_ended_in_process(op.id());
+    Ok(Some(record))
 }
 
-/// A dead `store.remove` (A3): every copy its `op.args` names besides the
-/// record's own machine (`leftover`, and `leftovers` when there were
-/// several) may still be there, so each becomes a `store_copy` leftover the
-/// next remove deletes before it removes the record.
+/// Legacy removes duplicated machine names in their arguments. Retain an
+/// otherwise unrecorded address as a hint. A remove ID cannot identify a
+/// previous move's copy or turn a partial into an installed Store.
 fn removed(record: &StoreRecord, op: &Op) -> Settled {
     let machine = record.machine().ok();
     let args = op.args();
+    if args.get("leftover").is_none() && args.get("leftovers").is_none() {
+        return Settled::kept(record);
+    }
+    let pending = super::leftovers::pending_cleanups(record);
     let listed = match args.get("leftovers") {
         Some(SdkValue::List(items)) => (items.iter())
             .filter_map(|on| match on {
@@ -309,14 +300,18 @@ fn removed(record: &StoreRecord, op: &Op) -> Settled {
         record: record.clone(),
         left: (on.into_iter())
             .filter(|on| Some(*on) != machine.as_deref())
+            .filter(|on| {
+                !pending.iter().any(|item| {
+                    item.on == *on && matches!(item.kind, Kind::StoreCopy | Kind::Partial)
+                })
+            })
             .map(|on| Leftover {
                 kind: Kind::StoreCopy,
                 on: on.to_owned(),
-                by: op.id().to_owned(),
+                by: String::new(),
                 at,
             })
             .collect(),
-        projects: None,
     }
 }
 
@@ -327,18 +322,14 @@ fn removed(record: &StoreRecord, op: &Op) -> Settled {
 /// written, the `op` stays, and the record as it is now is answered
 /// (#373 review F7); a write call's settle ([`touch`]) refuses `Busy`.
 pub fn settle_dead(home: &Path, store: &str) -> Result<Option<StoreRecord>> {
-    let entity = Store::new(home, store);
-    match core::settle(&entity, Reach::Records, None) {
-        Err(_) if entity.waits.get() => StoreRecord::read(home, store),
-        settled => settled,
-    }
+    recover(home, store, Reach::Records, None)
 }
 
 /// Settles a dead Store `op` before a write or maintenance call runs:
 /// answers the record afterwards; an `op` whose owner may still run, or
 /// whose truth cannot be read, keeps the Store and refuses (S3).
 pub(crate) fn touch(home: &Path, store: &str, stop: Option<&AtomicBool>) -> Result<StoreRecord> {
-    match core::settle(&Store::new(home, store), Reach::Calls, stop)? {
+    match recover(home, store, Reach::Calls, stop)? {
         Some(record) => Ok(record),
         None => StoreRecord::of(home, store),
     }

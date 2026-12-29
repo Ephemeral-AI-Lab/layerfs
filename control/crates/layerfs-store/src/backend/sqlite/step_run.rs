@@ -9,6 +9,7 @@
 //! `InUse`.
 use super::copy::{self, fingerprint, require};
 use super::step_request::{StepFrame, StoreStep};
+use crate::admin::open::lease::{self, Access};
 use crate::admin::status::get::hex_text;
 use crate::backup::bucket::pieces;
 use crate::backup::copy::heads::heads;
@@ -158,17 +159,11 @@ pub fn run_observed_stoppable(
             | StoreStep::Read { staged: false, .. }
     ) {
         crate::admin::open::close::close(&file)?;
-        let users = crate::admin::open::lease::users_lock(root, store, true)?;
-        // Older workers publish only PID leases. Check those before a
-        // destructive step or snapshot, outside the piece transfer loop.
-        if !matches!(frame.step, StoreStep::Read { .. })
-            && !crate::admin::open::lease::read_holders(root, store)?
-                .0
-                .is_empty()
-        {
-            return Err(refused("InUse", format!("Store {store} has live users")));
-        }
-        Some(users)
+        let access = match frame.step {
+            StoreStep::Read { .. } => Access::Piece,
+            _ => Access::File,
+        };
+        Some(lease::exclusive(root, store, access)?)
     } else {
         None
     };

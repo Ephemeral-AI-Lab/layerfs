@@ -8,6 +8,27 @@ use std::fs;
 use std::path::PathBuf;
 
 #[test]
+fn sending_recognizes_only_its_target_with_or_without_legacy_fields() {
+    use layerfs_protocol::sdk::SdkValue;
+    use layerfs_store::backup::copy::link::StoreLink;
+
+    let last = StoreLink::new("old", "create", 12, &[1; 32], None);
+    let compact = StoreLink::with_sending(Some(last), "new", 42, &[2; 32]);
+    let mut legacy = compact.to_record().clone();
+    let marker = legacy.get("sending").unwrap().clone();
+    let marker = layerfs_home::disk::with_field(marker, "at", SdkValue::Int(17));
+    let marker = layerfs_home::disk::with_field(marker, "bytes", SdkValue::Int(42));
+    legacy = layerfs_home::disk::with_field(legacy, "sending", marker);
+    for link in [compact, StoreLink::from_record(legacy)] {
+        assert_eq!(link.sending("new"), Some([2; 32]));
+        assert_eq!(link.sending("old"), None);
+        assert_eq!(link.file(), Some("old"));
+        assert_eq!(link.bytes(), Some(12));
+        assert_eq!(link.sha256(), Some([1; 32]));
+    }
+}
+
+#[test]
 fn list_store_copies() {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("remote-copies-{}", std::process::id()));

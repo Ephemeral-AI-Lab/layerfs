@@ -36,7 +36,7 @@ const READ: &str = "gc_epoch_read";
 const SHARE: &str = "gc_epoch_share";
 
 /// The epoch one writer observed when its write transaction opened.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) struct Fence {
     stack: LayerStackId,
     epoch: i64,

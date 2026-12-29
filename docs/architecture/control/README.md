@@ -109,7 +109,7 @@ macOS and Linux, none on Windows) is where a sqlite Store goes when
 `store create` names no machine, one end of every `store move`, and the
 machine a `backup restore` installs on; on a host with none those refuse
 `Unsupported`. This computer is never a machine: see
-[Platforms](machines/platforms.md#host-platformshost).
+[Platforms](machines/platforms.md#host-platformhost).
 
 `plan` reads no worker record and dials nothing; the first worker call
 dials `machine/<m>/worker.json` and a worker not recorded or not answering

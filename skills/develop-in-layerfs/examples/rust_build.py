@@ -5,7 +5,7 @@ Only `layerfs` calls. Pass the caller in LAYERFS_CALLER. <build> is <build-store
   setup  <build> --source <store>/<name> --image I [--toolchain 1.96.0] [--cargo-config F] [--env K=V]...
                           [--build 'test --locked --workspace --tests --no-run ...'] [--check 'clippy ...']
                           once per project: record the settings, build `main` cold, save it. --limit S: a test program is stopped
-                          after S seconds (600). --replace: the same with other settings, all given again, in place of the old
+                          after S seconds (120 by default). --replace: the same with other settings, all given again, in place of the old
   keep   <build>          stay and keep the saved build current: whenever `main` moved, build and check it, save it, and run
                           every test program on it, reporting failures that are new. One per project; end it with kill <pid>
   main   <build>          the same build and save once, without the tests; nothing to do = exit 0
@@ -39,6 +39,7 @@ import subprocess
 import sys
 import time
 
+DEFAULT_LIMIT = 120
 LFS = os.environ.get("LAYERFS", "layerfs")
 SRC, TGT = "build-src", "build-target"
 ROOT, HOME = "/layerfs/workspaces", "/layerfs/home"
@@ -940,7 +941,7 @@ fi
 echo "RAN $b"
 sed -nE "s#^test result: .*[.] ([0-9]+) passed; ([0-9]+) failed; ([0-9]+) ignored.*#RESULT \1 \2 \3#p" ~/test.$b.log
 """
-        limit = conf.get("limit") or 600
+        limit = conf.get("limit") or DEFAULT_LIMIT
         must(ws, "cat > ~/runner; chmod 755 ~/runner", stdin=runner.replace("LIMIT", str(limit)))
         must(ws, "cat > ~/selected", stdin="\n".join(files) + "\n")
         words = words.replace("--no-run", "") + ' --config \'target."cfg(all())".runner="%s/runner"\' -- %s' % (
@@ -1206,7 +1207,7 @@ def main():
     p.add_argument("--no-tests", action="store_true")
     p.add_argument("--all", action="store_true")
     p.add_argument("--replace", action="store_true")
-    p.add_argument("--limit", type=int, default=600)
+    p.add_argument("--limit", type=int, default=DEFAULT_LIMIT)
     argv = sys.argv[1:]
     cut = argv.index("--") if "--" in argv else len(argv)
     a = p.parse_intermixed_args(argv[:cut])

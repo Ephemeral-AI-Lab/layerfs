@@ -11,9 +11,7 @@ mod fixture;
 mod forget_underflow;
 mod fork_reference;
 #[cfg(target_os = "linux")]
-#[allow(dead_code)]
-#[path = "../support/kernel/fusectl.rs"]
-mod fusectl;
+use mounted::fusectl;
 #[allow(dead_code)]
 #[path = "../support/installed_store.rs"]
 mod installed;

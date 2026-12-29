@@ -51,7 +51,7 @@ impl Overlay {
         let created = changes.created == Some(serial);
         // A descriptor's row names the mount and the kernel request that
         // receives it.
-        let (kernel, key) = (Some(mount.owner), i64::from_be_bytes(request));
+        let (kernel, key) = (mount.owner, i64::from_be_bytes(request));
         let file = match (created, open) {
             (true, Some(writable)) => {
                 // Read first: a borrow in the condition would last through
@@ -145,7 +145,7 @@ impl Overlay {
                 }
                 let key = i64::from_be_bytes(request);
                 self.insert_kernel_lookup(mount, serial, 1)?;
-                self.retain_file(Some(mount.owner), key, serial, writable)?;
+                self.retain_file(mount.owner, key, serial, writable)?;
             }
         }
         Ok(())

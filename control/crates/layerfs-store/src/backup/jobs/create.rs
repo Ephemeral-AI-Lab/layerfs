@@ -10,7 +10,7 @@ use crate::admin::status::get::hex_text;
 use crate::backend::sqlite::step_request::{StepFrame, StoreStep};
 use crate::backend::sqlite::step_run::CHUNK;
 use crate::backup::bucket::record::{remote_error, BucketRecord};
-use crate::backup::bucket::{pieces, Driver, Metadata, RemoteError};
+use crate::backup::bucket::{pieces, Driver, Metadata, RemoteError, Stat};
 use crate::backup::copy as remote;
 use crate::backup::copy::link::{StoreLink, SENDING};
 use layerfs_home::disk;
@@ -106,12 +106,11 @@ pub fn create_with(
     let driver = bucket_record.driver(&home)?;
     let machine = store_ref.machine()?.to_owned();
     let stop_flag = events.stop().share();
-    let executor = executor::plan(&home, store_ref)?;
+    let mut executor = executor::plan(&home, store_ref)?;
     let identity = crate::admin::record::identity::identity_in(&record)?;
     let home_id = disk::ensure(&home)?.id;
     let object = remote::store_object(&file).map_err(|why| refused("InvalidInput", why))?;
     let local_steps = matches!(executor, Executor::Local);
-    let executor = std::cell::RefCell::new(executor);
     // A move or replacement may have won while the executor was planned.
     // Never stage or clean up on the strength of that earlier record alone.
     stage!("backup.create", "BeforeLease", events.stopped());
@@ -122,6 +121,8 @@ pub fn create_with(
             format!("Store {store} moved or was replaced before backup admission"),
         ));
     }
+    drop(admitted);
+    drop(record);
     let _creating = Creating::take(&home, store)?;
     // a machine whose calls run here stages beside the Store; a worker's
     // copy comes here
@@ -144,10 +145,7 @@ pub fn create_with(
         ..leftovers::Caller::before(related)
     };
     leftovers::clean(&home, store, caller, Some(&stop_flag))
-        .and_then(|()| {
-            let mut exec = executor.borrow_mut();
-            leftovers::unstage_backup(&home, store, &machine, Some(&mut exec))
-        })
+        .and_then(|()| leftovers::unstage_backup(&home, store, &machine, Some(&mut executor)))
         .and_then(|()| leftovers::remove_backup_staged(&home, store, &machine))
         .map_err(|refusal| stop_as(&machine, "check", false, refusal))?;
     let record = StoreRecord::of(&home, store)
@@ -161,7 +159,7 @@ pub fn create_with(
         (bucket, &file, &object),
         driver.as_ref(),
         &home_id,
-        &mut executor.borrow_mut(),
+        &mut executor,
     )?;
     if let Some(answer) = same {
         return Ok(answer);
@@ -169,7 +167,6 @@ pub fn create_with(
     let args = SdkValue::map([
         ("bucket", SdkValue::text(bucket)),
         ("file", SdkValue::text(&file)),
-        ("staged_on", SdkValue::text(&machine)),
     ]);
     let mut op = intent::begin_stop(
         &home,
@@ -182,20 +179,28 @@ pub fn create_with(
     .map_err(|refusal| stop_as(&machine, "check", false, refusal))?;
     let mut shown = Shown::new();
     shown.phase(events, "check");
-    let step = |step: StoreStep| {
-        let frame = StepFrame {
-            store: store.to_owned(),
-            store_record: Some(record.to_record().clone()),
-            step,
-        };
-        crate::backend::sqlite::family::step(&home, &mut executor.borrow_mut(), &frame)
+    // Keep one admitted record for staging, every piece and cleanup.
+    let mut frame = StepFrame {
+        store: store.to_owned(),
+        store_record: Some(record.into_record()),
+        step: StoreStep::Stage,
     };
-    let mut staged_any = false;
+    let mut step = |step| {
+        frame.step = step;
+        crate::backend::sqlite::family::step(&home, &mut executor, &frame)
+    };
     let result = (|| {
         if events.stopped() {
             return Err(stopped(Some("check"), false, Some(&machine)));
         }
-        check(driver.as_ref(), &object, expected, &home_id)?;
+        check(
+            driver.as_ref(),
+            &object,
+            &file,
+            expected,
+            &home_id,
+            &identity.binding,
+        )?;
         if events.stopped() {
             return Err(stopped(Some("check"), false, Some(&machine)));
         }
@@ -203,19 +208,7 @@ pub fn create_with(
         intent::advance_stop(&home, store, &mut op, "snapshot", Some(&stop_flag))
             .map_err(|refusal| stop_as(&machine, op.phase(), false, refusal))?;
         shown.phase(events, "snapshot");
-        staged_any = true;
-        let staged = {
-            let mut exec_guard = executor.borrow_mut();
-            let exec: &mut crate::admin::route::executor::Executor = &mut exec_guard;
-            let frame = StepFrame {
-                store: store.to_owned(),
-                store_record: Some(record.to_record().clone()),
-                step: StoreStep::Stage,
-            };
-            events.run_alive("snapshot", || {
-                crate::backend::sqlite::family::step(&home, exec, &frame)
-            })??
-        };
+        let staged = events.run_alive("snapshot", || step(StoreStep::Stage))??;
         stage!("backup.create", "AfterSnapshot", events.stopped());
         if events.stopped() {
             return Err(stopped(Some("snapshot"), false, Some(&machine)));
@@ -224,23 +217,9 @@ pub fn create_with(
             let total = staged.get_int("bytes").map(|n| n as u64);
             shown.bytes(events, "send", 0, total);
             let stop = events.stop().clone();
-            fetch_staged(&step, &local, &machine, &stop, &mut |done| {
+            fetch_staged(&mut step, &local, &machine, &stop, &mut |done| {
                 shown.bytes(events, "send", done, total)
             })?;
-            let (_, sha256) = pieces::sha256_file_stoppable(&local, None, Some(events.stop_flag()))
-                .map_err(|err| {
-                    if matches!(err, RemoteError::Stopped) {
-                        stopped(Some("send"), false, Some(&machine))
-                    } else {
-                        remote_error(err)
-                    }
-                })?;
-            if Some(hex(&sha256).as_str()) != staged.get_text("sha256") {
-                return Err(refused(
-                    "Failed",
-                    "the staged copy is not the snapshot the worker made",
-                ));
-            }
             stage!("backup.create", "AfterSend", events.stopped());
             if events.stopped() {
                 return Err(stopped(Some("send"), false, Some(&machine)));
@@ -258,25 +237,46 @@ pub fn create_with(
         if let Some(heads) = &heads {
             metadata.insert(remote::HEADS.to_owned(), hex(heads));
         }
-        // the bucket may have changed while the snapshot was made
-        check(driver.as_ref(), &object, expected, &home_id)?;
-        // Send and hash are progress only. The snapshot record names the
-        // staging machine until the upload and its digest are recorded.
-        // the link names the copy before any request: a create killed after
-        // the upload replaced the bucket's copy leaves that copy known
-        let sent = std::sync::atomic::AtomicBool::new(false);
+        // If a prior PUT landed but its reply was lost, the object we
+        // are about to replace is now known. Keep it alongside our new
+        // sending marker in case this request never commits.
+        let mut observed = check(
+            driver.as_ref(),
+            &object,
+            &file,
+            expected,
+            &home_id,
+            &identity.binding,
+        )?;
+        // Send and hash are progress only. The next backup owns the
+        // fixed staging slots under backup.lock. Record the digest before
+        // sending so a lost upload reply still identifies our object.
         let mut announce = |bytes: u64, sha256: &[u8; 32]| {
             stage!(
                 "backup.create",
                 "AfterHash",
                 stop_flag.load(std::sync::atomic::Ordering::SeqCst)
             );
-            let uploading = op.clone().at("upload");
+            // Check the digest we will actually record, before any upload.
+            if staged.get_text("sha256") != Some(hex(sha256).as_str())
+                || staged.get_int("bytes").and_then(|n| u64::try_from(n).ok()) != Some(bytes)
+            {
+                return Err(RemoteError::Integrity(
+                    if local_steps {
+                        "the staged copy is not the local snapshot"
+                    } else {
+                        "the staged copy is not the snapshot the worker made"
+                    }
+                    .to_owned(),
+                ));
+            }
+            // A process killed after the PUT cannot report its result.
+            let uploading = op.clone().at("upload").as_uncertain();
             super::ended::sending_stoppable(
                 &home,
                 store,
                 &uploading,
-                (bucket, &file),
+                (bucket, &file, observed.take()),
                 bytes,
                 sha256,
                 Some(&stop_flag),
@@ -289,7 +289,6 @@ pub fn create_with(
                 }
             })?;
             op = uploading;
-            sent.store(true, std::sync::atomic::Ordering::Release);
             stage!(
                 "backup.create",
                 "AfterAnnounce",
@@ -306,49 +305,47 @@ pub fn create_with(
             })?
             // a panic: `Uncertain` once `sending` was recorded, else `Local`
             .map_err(|panic| {
-                if sent.load(std::sync::atomic::Ordering::Acquire) {
+                if op.phase() == "upload" {
                     RemoteError::Uncertain(panic.0)
                 } else {
                     RemoteError::Local(panic.0)
                 }
             })
             .and_then(|outcome| outcome)
-            .map_err(|err| {
-                if matches!(err, RemoteError::Stopped) {
-                    stopped(
-                        Some(shown.current_phase().unwrap_or("upload")),
-                        false,
-                        Some(&machine),
-                    )
-                } else {
-                    remote_error(err)
-                }
+            .map_err(|err| match err {
+                RemoteError::Stopped => stopped(
+                    Some(shown.current_phase().unwrap_or("upload")),
+                    false,
+                    Some(&machine),
+                ),
+                RemoteError::Integrity(why) if op.phase() != "upload" => refused("Failed", why),
+                other => remote_error(other),
             })?;
         Ok((moved, heads))
     })();
-    let mut staged_left = false;
     if !local_steps {
         if let Err(error) = std::fs::remove_file(&local) {
             if error.kind() != std::io::ErrorKind::NotFound {
-                staged_left = true;
+                disk::log_swept(&home, "backup_staging", &local, &Err(error.to_string()));
             }
         }
     }
-    if staged_any && step(StoreStep::Unstage).is_err() {
-        staged_left = true;
+    // The snapshot intent precedes staging, even if the worker lost its answer.
+    if matches!(op.phase(), "snapshot" | "upload") {
+        if let Err(error) = step(StoreStep::Unstage) {
+            disk::log_swept(
+                &home,
+                "backup_staging",
+                Path::new(&machine),
+                &Err(error.message),
+            );
+        }
     }
     let (moved, heads) = match result {
         Ok(done) => done,
         Err(refusal) => {
-            let ended = super::ended::create_failed(
-                &home,
-                store,
-                &op,
-                (bucket, &file),
-                &machine,
-                staged_left,
-                &refusal,
-            );
+            let ended =
+                super::ended::failed(&home, store, &op, (bucket, &file, "create"), &refusal);
             return Err(intent::with_settle(refusal, ended));
         }
     };
@@ -359,15 +356,8 @@ pub fn create_with(
     {
         if refusal.code == "Stopped" {
             let stop_refusal = stopped(Some(op.phase()), true, Some(&machine));
-            let ended = super::ended::create_failed(
-                &home,
-                store,
-                &op,
-                (bucket, &file),
-                &machine,
-                staged_left,
-                &stop_refusal,
-            );
+            let ended =
+                super::ended::failed(&home, store, &op, (bucket, &file, "create"), &stop_refusal);
             return Err(intent::with_settle(stop_refusal, ended));
         }
         return Err(super::ended::uploaded(refusal, bucket, &file, &object));
@@ -402,14 +392,18 @@ fn stop_as(machine: &str, phase: &str, committed: bool, refusal: SdkRefusal) -> 
 
 /// What a killed create left of Store `store` in this process's home (on
 /// the machine whose calls run here), removed by a
-/// restore that replaces it (spec v20): its two staged snapshots in the
+/// move or a restore that replaces it: its two staged snapshots in the
 /// home, under the create lock taken without waiting. The caller holds the
 /// Store's lease. A create that runs keeps them; nothing here fails the
 /// restore, and each removal is a line of `log/sweep.jsonl`.
 pub(crate) fn stale_here(home: &Path, store: &str) {
-    let Ok(_creating) = Creating::take(home, store) else {
-        return;
-    };
+    let _ = clear_staging(home, store);
+}
+
+/// Before moving, keep the source authoritative if its staging bytes
+/// cannot be retired. A restore in place may defer cleanup to the next backup.
+pub(crate) fn clear_staging(home: &Path, store: &str) -> Result<()> {
+    let _creating = Creating::take(home, store)?;
     let mut file = paths::store_file(home, store).into_os_string();
     file.push(".backup");
     let dir = paths::store_dir(home, store);
@@ -417,9 +411,13 @@ pub(crate) fn stale_here(home: &Path, store: &str) {
         match std::fs::remove_file(&path) {
             Ok(()) => disk::log_swept(home, "backup_staging", &path, &Ok(None)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => disk::log_swept(home, "backup_staging", &path, &Err(error.to_string())),
+            Err(error) => {
+                disk::log_swept(home, "backup_staging", &path, &Err(error.to_string()));
+                return Err(failed(error));
+            }
         }
     }
+    Ok(())
 }
 
 /// One create of a Store at a time in a home, since each stages its snapshot
@@ -457,13 +455,10 @@ impl Drop for Creating {
     }
 }
 
-/// One `store.file` step on the Store's machine.
-type Step<'a> = dyn Fn(StoreStep) -> Outcome + 'a;
-
 /// Copies the snapshot a worker staged to `local`, in pieces of [`CHUNK`],
 /// telling `sent` the bytes copied after each.
 fn fetch_staged(
-    step: &Step<'_>,
+    step: &mut impl FnMut(StoreStep) -> Outcome,
     local: &Path,
     machine: &str,
     stop: &Stop,
@@ -528,29 +523,16 @@ fn unchanged(
     let Some(found) = driver.stat(object).map_err(remote_error)? else {
         return Ok(None);
     };
-    let writer = found
-        .metadata
-        .get(EXPORTED_FROM)
-        .map(|from| from.split_once('/').map_or(from.as_str(), |(id, _)| id));
-    let held = found
-        .metadata
-        .get(pieces::SHA256)
-        .and_then(|s| pieces::parse_hex32(s));
-    if writer != Some(home_id)
-        || held != Some(sha256)
-        || found.metadata.get(remote::HEADS) != Some(&heads)
-        || found.metadata.get(remote::object::BINDING) != record.binding().map(hex).as_ref()
-    {
+    let Some(binding) = record.binding() else {
+        return Ok(None);
+    };
+    let Some(copy) = observed(&found, home_id, binding, driver.limits().max_file) else {
+        return Ok(None);
+    };
+    if copy.sha256 != sha256 || hex(&copy.heads) != heads || link.bytes() != Some(copy.bytes) {
         return Ok(None);
     }
-    // a pieces layout's object is its manifest: the file's size is `BYTES`
-    let size = link.bytes().or_else(|| {
-        found
-            .metadata
-            .get(pieces::BYTES)
-            .and_then(|bytes| bytes.parse().ok())
-    });
-    let size = size.unwrap_or(found.bytes);
+    let size = copy.bytes;
     Ok(Some(SdkValue::map([
         ("file", SdkValue::text(file)),
         ("size", SdkValue::Int(size as i64)),
@@ -564,9 +546,51 @@ fn unchanged(
     ])))
 }
 
+/// One HEAD can identify an object, but cannot verify its contents.
+struct Observed {
+    bytes: u64,
+    sha256: [u8; 32],
+    heads: [u8; 32],
+}
+
+fn observed(found: &Stat, home_id: &str, binding: &[u8], max_file: u64) -> Option<Observed> {
+    let meta = &found.metadata;
+    let (writer, machine) = meta.get(EXPORTED_FROM)?.split_once('/')?;
+    if writer != home_id
+        || machine.is_empty()
+        || binding.is_empty()
+        || meta.get(remote::object::BINDING)? != &hex(binding)
+    {
+        return None;
+    }
+    let bytes = meta.get(pieces::BYTES)?.parse::<u64>().ok()?;
+    if bytes == 0 || bytes > i64::MAX as u64 {
+        return None;
+    }
+    match meta.get(pieces::LAYOUT)?.as_str() {
+        pieces::WHOLE if found.bytes == bytes && bytes <= max_file => {}
+        // The object's physical length is the manifest's, not the Store's.
+        pieces::PIECES if bytes > max_file && (1..=pieces::MAX_MANIFEST).contains(&found.bytes) => {
+        }
+        _ => return None,
+    }
+    Some(Observed {
+        bytes,
+        sha256: pieces::parse_hex32(meta.get(pieces::SHA256)?)?,
+        heads: pieces::parse_hex32(meta.get(remote::HEADS)?)?,
+    })
+}
+
 /// The bucket holds what this home expects at `object`, and no other home
 /// wrote it (`Exists` when its `layerfs-exported-from` names another home).
-fn check(driver: &dyn Driver, object: &str, expected: Expected, home_id: &str) -> Result<()> {
+fn check(
+    driver: &dyn Driver,
+    object: &str,
+    file: &str,
+    expected: Expected,
+    home_id: &str,
+    binding: &[u8],
+) -> Result<Option<StoreLink>> {
     let found = driver.stat(object).map_err(remote_error)?;
     if let Some(from) = found.as_ref().and_then(|m| m.metadata.get(EXPORTED_FROM)) {
         if from.split_once('/').map_or(from.as_str(), |(id, _)| id) != home_id {
@@ -578,23 +602,42 @@ fn check(driver: &dyn Driver, object: &str, expected: Expected, home_id: &str) -
             ));
         }
     }
-    let sha256 = found
-        .as_ref()
-        .and_then(|meta| meta.metadata.get(pieces::SHA256))
-        .and_then(|s| pieces::parse_hex32(s));
-    let ok = match (expected.last, &found) {
-        (remote::Expected::Absent, None) => true,
-        (remote::Expected::Sha256(want), Some(_)) => sha256 == Some(want),
-        _ => false,
-    } || (sha256.is_some() && sha256 == expected.sending);
-    if ok {
-        Ok(())
-    } else {
-        Err(refused(
-            "Conflict",
-            format!(
-                "the bucket's {object} is not the copy this home last moved; nothing was uploaded"
-            ),
-        ))
+    match found {
+        None if expected.last == remote::Expected::Absent => return Ok(None),
+        Some(stat) => {
+            // Older copies can lack heads or logical length. Their known
+            // digest still permits a fresh backup, never an unchanged answer.
+            let digest = stat
+                .metadata
+                .get(pieces::SHA256)
+                .and_then(|v| pieces::parse_hex32(v));
+            if let Some(digest) = digest.filter(|_| {
+                stat.metadata
+                    .get(remote::object::BINDING)
+                    .is_none_or(|v| v == &hex(binding))
+            }) {
+                if matches!(expected.last, remote::Expected::Sha256(last) if digest == last) {
+                    return Ok(None);
+                }
+                if expected.sending == Some(digest) {
+                    // Apply the same replacement rule as for last. Only
+                    // complete evidence carries size and heads forward.
+                    let copy = observed(&stat, home_id, binding, driver.limits().max_file);
+                    return Ok(Some(StoreLink::transfer(
+                        file,
+                        "create",
+                        copy.as_ref().map(|c| c.bytes),
+                        &digest,
+                        copy.as_ref().map(|c| &c.heads),
+                        stat.modified.and_then(|t| i64::try_from(t).ok()),
+                    )));
+                }
+            }
+        }
+        _ => {}
     }
+    Err(refused(
+        "Conflict",
+        format!("the bucket's {object} is not the copy this home last moved; nothing was uploaded"),
+    ))
 }

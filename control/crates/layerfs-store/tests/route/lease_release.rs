@@ -58,6 +58,67 @@ fn a_shared_use_keeps_the_lease_until_it_ends_too() {
 }
 
 #[test]
+fn a_worker_joining_a_local_holder_keeps_the_guard_until_final_release() {
+    use layerfs_home::lock::entity;
+
+    let home = Home::new();
+    let local = lease::hold(&home.0, "shop").unwrap();
+    let path = home.0.join("store/.shop.users.lock");
+    let exclusive = || entity::try_current(&path, true).unwrap();
+    let busy = exclusive().unwrap();
+    assert!(matches!(lease::hold_worker(&home.0, "shop"), Err(e) if e.code == "InUse"));
+    assert!(home.lease_file().is_file());
+    drop(busy);
+
+    let worker = lease::hold_worker(&home.0, "shop").unwrap();
+    let joined = lease::hold_worker(&home.0, "shop").unwrap();
+    let shared = worker.share();
+    worker.release().unwrap();
+    joined.release().unwrap();
+    shared.release().unwrap();
+    assert!(exclusive().is_none());
+    assert!(home.lease_file().is_file());
+    local.release().unwrap();
+    assert!(exclusive().is_some());
+    assert!(!home.lease_file().exists());
+}
+
+#[test]
+fn concurrent_releases_leave_no_process_holder() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let home = Home::new();
+    let original = lease::hold_worker(&home.0, "shop").unwrap();
+    let (done, completed) = mpsc::channel();
+    let mut starts = Vec::new();
+    for _ in 0..8 {
+        let (start, ready) = mpsc::channel();
+        starts.push(start);
+        let lease = original.share();
+        let done = done.clone();
+        std::thread::spawn(move || {
+            ready.recv_timeout(Duration::from_secs(10)).unwrap();
+            done.send(lease.release()).unwrap();
+        });
+    }
+    drop(done);
+    drop(original);
+    assert!(home.lease_file().is_file());
+    for start in starts {
+        start.send(()).unwrap();
+    }
+    for _ in 0..8 {
+        completed
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+    }
+    assert!(!lease::held_here(&home.0, "shop"));
+    assert!(!home.lease_file().exists());
+}
+
+#[test]
 fn explicit_release_reports_a_failed_unlink() {
     let home = Home::new();
     let lease = lease::hold(&home.0, "shop").unwrap();

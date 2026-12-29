@@ -123,6 +123,25 @@ fn removal(stack: LayerStackId, body: u8) -> GcIntent {
     .named(Some("proj"), None)
 }
 
+#[test]
+fn a_swapped_index_cannot_mark_another_live_stack() {
+    let temp = Temp::new("swapped-index");
+    let history = catalog(&temp);
+    let (id, _) = project(&history);
+    let stale = removal(id, 1).named(Some("other"), None);
+    assert!(matches!(
+        history.gc_delete_stack(id, 1_000, &stale),
+        Err(HistoryError::Conflict(_))
+    ));
+    assert_eq!(history.stack_deleted_ms(id).unwrap(), None);
+    assert_eq!(epoch(&temp.join("store.sqlite"), id), 0);
+    let unnamed = removal(id, 2).named(None, None);
+    assert_eq!(
+        history.gc_delete_stack(id, 2_000, &unnamed).unwrap(),
+        GcDeletion::Marked { deleted_ms: 2_000 }
+    );
+}
+
 fn epoch(path: &std::path::Path, stack: LayerStackId) -> i64 {
     let connection = rusqlite::Connection::open(path).unwrap();
     connection

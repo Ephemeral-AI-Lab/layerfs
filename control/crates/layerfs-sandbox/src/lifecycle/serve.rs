@@ -43,20 +43,8 @@ pub const WORKSPACES: u32 = 16;
 /// The most Workspaces `--workspaces` gives one daemon.
 pub const MAX_WORKSPACES: u32 = 256;
 
-/// Control connections a Sandbox's daemon admits: [`crate::route::daemon::channel::pool::CONNECTIONS`]
-/// for this process and the rest for others (#352 F-017).
-pub const DAEMON_CONNECTIONS: u16 = 8;
-
-/// A control connection parked in `receive()` this long is reclaimable when
-/// admission is refused (#547 slice 4): long enough that an idle pool
-/// connection is likely abandoned, short enough that recovery stays bounded.
-pub const IDLE_TTL_MS: u32 = 60_000;
-
-/// A decoded request still in flight this long is expired (#547 slice 5):
-/// one hour, so a Commit of a large target (tens of GiB, minutes in the
-/// publish phase) answers its caller rather than an unknown outcome (#1144),
-/// and a fence/Store/diagnostic wait still cannot hold a pool slot forever.
-pub const REQUEST_DEADLINE_MS: u32 = 3_600_000;
+/// Control connections a Sandbox's daemon admits at once.
+pub const DAEMON_CONNECTIONS: u16 = 32;
 
 pub fn setup(
     private: [u8; 32],
@@ -76,8 +64,9 @@ pub fn setup(
         limits: DaemonLimits {
             connections: DAEMON_CONNECTIONS,
             handshake_ms: 2000,
-            idle_ttl_ms: IDLE_TTL_MS,
-            request_deadline_ms: REQUEST_DEADLINE_MS,
+            // Retained for the `LFSD\x09` layout; ignored by the daemon.
+            idle_ttl_ms: 60_000,
+            request_deadline_ms: 3_600_000,
             // The daemon's shared immutable-object cache: a fixed bound, the
             // daemon's own default. 64 KiB held too few directory and inode
             // pages for lookups in a large directory to stay resident
@@ -460,7 +449,7 @@ pub fn close_held(
         return Err(SdkRefusal { detail, ..gone });
     }
     // its running commands (D-10): `Busy`, or with `force` cancelled first
-    crate::exec::settle::settle(directory, &id, None, force)?;
+    crate::exec::settle::settle(directory, &id, force)?;
     // Every recorded daemon is accounted for by its exact process. A proven-
     // gone process needs no control connection; a live one must disclose its
     // Workspace bindings for a non-force close. A forced close explicitly
@@ -577,13 +566,8 @@ pub fn close_held(
         if mounted.iter().any(|(_, known)| known == path) {
             continue;
         }
-        match crate::record::unmount_guard::held(directory, path)? {
-            crate::record::unmount_guard::Held::Refuse(refusal) => return Err(refusal),
-            crate::record::unmount_guard::Held::Terminal => {}
-            crate::record::unmount_guard::Held::Dialable
-            | crate::record::unmount_guard::Held::Mounted => {
-                mounted.push((String::new(), path.to_owned()));
-            }
+        if crate::record::unmount_guard::held(directory, path)? {
+            mounted.push((String::new(), path.to_owned()));
         }
     }
     if !mounted.is_empty() && !force {
@@ -791,13 +775,7 @@ fn recorded_bindings(
     Ok(crate::record::discovery::workspaces(directory)?
         .into_iter()
         .filter(|(_, record)| record.store() == Some(store))
-        .map(|(path, record)| crate::lifecycle::mount_intents::Bound {
-            path: record
-                .path()
-                .map(str::to_owned)
-                .unwrap_or_else(|| path.display().to_string()),
-            bound: crate::lifecycle::mount_intents::recorded_bound(&record),
-        })
+        .map(|(file, record)| crate::lifecycle::mount_intents::Bound::from_record(&file, &record))
         .collect())
 }
 
@@ -1068,15 +1046,8 @@ pub fn reclaim_daemon_handed(
         Vec::new()
     };
     let mut bound = (workspaces.iter())
-        .filter_map(|(path, workspace)| {
-            crate::lifecycle::mount_intents::recorded_bound(workspace).map(|bound| {
-                crate::lifecycle::mount_intents::Bound {
-                    path: (workspace.path().map(str::to_owned))
-                        .unwrap_or_else(|| path.display().to_string()),
-                    bound: Some(bound),
-                }
-            })
-        })
+        .map(|(file, record)| crate::lifecycle::mount_intents::Bound::from_record(file, record))
+        .filter(|workspace| workspace.bound.is_some())
         .collect::<Vec<_>>();
     // its mounts first (the engine no longer clears the shared mount home
     // when a daemon starts): a failure keeps every record that names them;
@@ -1128,7 +1099,7 @@ pub fn reclaim_daemon_handed(
     let runtime = crate::lifecycle::registry::environment(host).ok();
     for (path, workspace) in &workspaces {
         if let Some(wsid) = workspace.id() {
-            crate::exec::settle::settle(&directory, id, Some(wsid), true)?;
+            crate::exec::settle::cancel_all(&directory, id, Some(wsid))?;
             crate::record::discovery::cleanup_commands(runtime.as_deref(), wsid)?;
         }
         let _sandbox = crate::record::lock_in(&directory, id)?;

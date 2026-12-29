@@ -18,9 +18,12 @@ pub enum FaultPoint {
     AttachMount = 2,
     /// Inside `unmount` / `force_unmount` while `Activity::Closing`.
     TeardownClose = 3,
+    /// Refuse a real FUSE mount before publishing Ready, keeping its session.
+    AttachStillMounted = 4,
 }
 
-static ARMED: [AtomicBool; 4] = [
+static ARMED: [AtomicBool; 5] = [
+    AtomicBool::new(false),
     AtomicBool::new(false),
     AtomicBool::new(false),
     AtomicBool::new(false),
@@ -46,7 +49,11 @@ pub fn arm(point: FaultPoint) -> FaultGuard {
 
 /// Panics once if `point` is armed.
 pub(crate) fn hit(point: FaultPoint) {
-    if ARMED[point as usize].swap(false, Ordering::AcqRel) {
+    if take(point) {
         panic!("daemon-fault: {point:?}");
     }
+}
+
+pub(crate) fn take(point: FaultPoint) -> bool {
+    ARMED[point as usize].swap(false, Ordering::AcqRel)
 }

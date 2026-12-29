@@ -135,7 +135,7 @@ fn a_detached_exec_record_is_cancelled_settled_and_reaped_when_descendant_ends()
     assert_eq!(exec::running(&dir).unwrap().len(), 1);
 
     // Without force, settle refuses Busy while the detached descendant still runs.
-    let busy = settle(&dir, "s1", Some(WORKSPACE), false).unwrap_err();
+    let busy = settle(&dir, "s1", false).unwrap_err();
     assert_eq!(busy.code, "Busy");
 
     // Cancel ends the background descendant and removes the detached record.
@@ -170,7 +170,7 @@ fn a_detached_exec_record_is_cancelled_settled_and_reaped_when_descendant_ends()
     assert!(exec::read(&file2).unwrap().unwrap().detached);
     assert!(exec::running(&dir).unwrap().is_empty());
 
-    settle(&dir, "s1", Some(WORKSPACE), false).unwrap();
+    settle(&dir, "s1", false).unwrap();
     assert!(exec::read(&file2).unwrap().is_none());
 
     std::fs::remove_dir_all(dir).unwrap();
@@ -221,7 +221,7 @@ fn a_claimed_detached_record_blocks_reuse_and_preserves_cas_across_concurrent_ca
         .err()
         .expect("reuse must be refused Exists");
     assert_eq!(reuse.code, "Exists");
-    let busy = settle(&dir, "s1", Some(WORKSPACE), false).unwrap_err();
+    let busy = settle(&dir, "s1", false).unwrap_err();
     assert_eq!(busy.code, "Busy");
 
     // Simulate the canceller crashing while holding the claim.
@@ -229,7 +229,7 @@ fn a_claimed_detached_record_blocks_reuse_and_preserves_cas_across_concurrent_ca
     crashed.owner = dead_owner();
     layerfs_home::disk::write_entity(&file, &crashed.encode()).unwrap();
     assert!(!crashed.owned());
-    settle(&dir, "s1", Some(WORKSPACE), false).unwrap();
+    settle(&dir, "s1", false).unwrap();
     assert!(exec::read(&file).unwrap().is_none());
     let restarted = Running::start(&dir, "s1", &made).unwrap();
     assert!(!restarted.end().unwrap());
@@ -284,7 +284,7 @@ fn settle_recheck_does_not_treat_newly_detached_record_as_stale() {
     // unlocked in listed(), then waits on lock_in() while we flip it to detached: true.
     let guard = lock_in(&dir, "s1").unwrap();
     let dir_bg = dir.clone();
-    let handle = std::thread::spawn(move || settle(&dir_bg, "s1", Some(WORKSPACE), false));
+    let handle = std::thread::spawn(move || settle(&dir_bg, "s1", false));
     std::thread::sleep(Duration::from_millis(50));
     record.detached = true;
     layerfs_home::disk::write_entity(&file, &record.encode()).unwrap();

@@ -14,10 +14,10 @@ The FUSE route of [Kernel routes](README.md): one Workspace over one `/dev/fuse`
 owns one `KernelSession` per attached Workspace; dependencies run daemon ->
 fuse -> workspace, never back.
 
-## Session startup (`session/startup.rs`, `mount/profile.rs`)
+## Session startup (`session/attach.rs`, `mount.rs`)
 
 ```text
- KernelSession::attach(config, queue, services, identity)
+ KernelSession::attach_with_abort(config, queue, services, identity)
    Filesystem  KernelFilesystem::new (root serial must match the mount)
    Directory   mkdir <mounts>/<new>, 0755; an existing path fails
                (skipped for an adopted explicit target)
@@ -33,14 +33,15 @@ fuse -> workspace, never back.
    Spawn       "layerfs-mount-<id>" runs SessionRunner::run
                "layerfs-fence-<id>" waits for the first loop exit
    Serving     monitor.wait_ready: phase Serving, entered == loops
-   Receipt     negotiation; /proc/self/mountinfo row; abort control
+   Receipt     negotiation and /proc/self/mountinfo row
+   Abort       bind the abort control for this connection
  Ok(KernelSession)      any failure -> AttachFailure{phase, remainder}
 ```
 
 | `AttachPhase` | On failure | Source |
 | --- | --- | --- |
 | `Filesystem`, `Directory`, `Device`, `Mount` | Remove the directory it made, stop the request owner | [`attach.rs`](../../../../engine/crates/layerfs-fuse/src/session/attach.rs) |
-| `Handshake`, `Spawn`, `Serving`, `Receipt` | One plain detach, then the normal drain: `Disposed(Some(Drained))` or `Retained(Undrained)` | [`attach.rs`](../../../../engine/crates/layerfs-fuse/src/session/attach.rs) |
+| `Handshake`, `Spawn`, `Serving`, `Receipt`, `Abort` | If mount identity capture or receipt verification fails (`keep_unverified`), stop service and return `StillMounted` without attempting a path-based detach; otherwise (`abandon_with`) drop the identity pin, verify mount ownership, and run single-path `force_unmount()` (abort if bound + stop service + lazy detach): `Disposed(Some(Drained))` or `StillMounted(StillMounted)` | [`attach.rs`](../../../../engine/crates/layerfs-fuse/src/session/attach.rs) |
 
 | Negotiated value | Value | Source |
 | --- | --- | --- |
@@ -53,38 +54,26 @@ fuse -> workspace, never back.
 Serving is returned only after the mount exists, INIT completed and every
 receive loop entered; a spawn or a probe of the mount is not that evidence.
 
-## Drain, force and invalidation (`session/drain.rs`, `force.rs`, `invalidate.rs`)
+## Drain, force and invalidation
 
-```text
- Serving --detach(): umount2(dir, 0)--> EBUSY: Busy (service continues)
-    | ok, stop_receive                 abort(): one write "1" to the abort
-    v                                  control; Written -> stop_service
- drain(): quiesce (no active request,     (fence stopped, parked woken)
-   loops Joined, owner and watcher         |
-   joined) ------------------->         force_drain(): quiesce, then one
-   release: queue.finish(), rmdir        plain detach if none yet
-    v                         \            |
- Drained (receipt)      Undrained{stage}  <+  (owner kept)
-```
+Daemon teardown uses one path (`RevokeForUnmount` then ticketed `DetachRevoked`):
+`force_unmount()` writes the bound abort control once when available, stops
+request service and immediately attempts `MNT_DETACH` or `fusermount3 -uz`,
+then verifies `/proc/self/mountinfo` against the mount identity captured at
+attach (rejecting stacked mounts and unreadable tables). A failed detach
+(`StillMounted`) keeps the revoked generation available for an explicit
+ticketed retry. Standalone callers of `KernelSession::attach` can still use
+plain `detach` (where `EBUSY` preserves service).
 
-| Call | One attempt of | Refused before effect when | Source |
-| --- | --- | --- | --- |
-| `detach` | `umount2(dir, 0)`; no `MNT_DETACH` or `MNT_FORCE` | already detached, or abort written | [`drain.rs`](../../../../engine/crates/layerfs-fuse/src/session/drain.rs) |
-| `drain` | join and quiesce, then release | not detached (`DrainStage::Detach`) | [`drain.rs`](../../../../engine/crates/layerfs-fuse/src/session/drain.rs) |
-| `abort` | one `write(2)` of one byte on the bound control | detached, aborted, or no control (`ForceRefusal`) | [`forced.rs`](../../../../engine/crates/layerfs-fuse/src/session/forced.rs) |
-| `force_drain` | quiesce, then one plain detach | abort not `Written`, or a recorded failed detach | [`forced.rs`](../../../../engine/crates/layerfs-fuse/src/session/forced.rs) |
-| `Undrained::end_stalled` | `abort_detached`, then `force_drain` | stage is not `Join` | [`forced.rs`](../../../../engine/crates/layerfs-fuse/src/session/forced.rs) |
-| `Undrained::retry_detach` | for a later terminal call: clears the recorded failed detach, then `force_drain` (local drain, one plain detach); the abort is not written again | stage is not `Detach`, or no recorded failed detach | [`forced.rs`](../../../../engine/crates/layerfs-fuse/src/session/forced.rs) |
-| `Invalidator::inode(serial)` | one `inval_inode(inode, 0, 0)`: attributes and cached pages or listing | uncached target: `ENOENT`, reported as success | [`invalidate.rs`](../../../../engine/crates/layerfs-fuse/src/session/invalidate.rs) |
-| `Invalidator::entry(parent, name)` | one `inval_entry` | same | [`invalidate.rs`](../../../../engine/crates/layerfs-fuse/src/session/invalidate.rs) |
-| `Deferred::pages(serial)` | queues one `Invalidator::inode(serial)` for the mount's page thread (`layerfs-pages-<owner>`, started before serving, ended with the callbacks) | page thread not started: nothing was replied | [`invalidate.rs`](../../../../engine/crates/layerfs-fuse/src/session/invalidate.rs) |
+The session removes a private directory only while its identity still
+matches. It leaves adopted directories untouched. Worker cleanup never
+revisits the path. After the bounded drain a pending session stays
+charged until the last user exits. The daemon keeps Store protection
+throughout the drain.
 
-`DrainStage` is `Detach`, `Join`, `Owner`, `Requests` or `Lane`
-([`state.rs`](../../../../engine/crates/layerfs-fuse/src/session/state.rs)).
-`end_stalled` covers a detach that succeeded while another mount of the same
-superblock kept the connection alive. Dropping a `KernelSession` performs no
-detach, abort, join or revocation; `Drained` is necessary for terminal
-unmount, not sufficient. The daemon uses the `Invalidator` only after a Commit
+Dropping a `KernelSession` performs no detach, abort, join or revocation;
+`Drained` is necessary for terminal unmount, not sufficient. The daemon uses
+the `Invalidator` only after a Commit
 installed a root other than the one shown, for each `Stale::Inode` or
 `Stale::Entry` that `stale_after_install` returns
 ([`invalidate.rs`](../../../../engine/crates/layerfs-daemon/src/workspace/fuse/invalidate.rs)).
@@ -112,7 +101,7 @@ caller; a mount nobody uses after the failure gets no line. The doctor
 reports the same cause as [`workspace.activity`](../../control/doctor/checks.md), and the stopped
 mount makes the Workspace broken (`Binding::broken`, from `Kernel::stopped_by`): `workspace status`
 (from `WorkspaceStatus.broken`) and `sandbox get` (from the list's `broken`) read it as `broken`,
-`reason: failed`, `fix: layerfs workspace unmount <ws>` (#1426, #469,
+`reason: failed`, `fix: layerfs workspace unmount <ws> --discard --force` (#1426, #469,
 [Control calls](../daemon/control-calls.md#broken-workspaces), [`workspace.status`](../../api/sdk/workspace.md#workspacestatus), [`sandbox.get`](../../api/sdk/sandbox.md#sandboxget)). Both take only
 the innermost cause: the outer errors print the request, which can hold file
 bytes.
@@ -210,9 +199,10 @@ READ/WRITE frames ([`accounting.rs`](../../../../engine/crates/layerfs-fuse/src/
 | `open_device` | `open("/dev/fuse", O_RDWR)` | The session takes the only descriptor |
 | `attach` | `mount` type `fuse`, source `layerfs` | The daemon is mount owner; commands enter through `allow_other` |
 | `attach_user` | `fusermount3` (setuid helper on `PATH`) | `Mounting::User` (the `fuse-user` route): no `allow_other` by default, so only the owner's identity, which the commands share, enters; with `SessionConfig::allow_other` (a host mount's `--allow-other`, below) it is added and any identity enters under `default_permissions`; type `fuse`, source `layerfs` as for `attach` |
-| `detach` | `umount2(dir, 0)`; `fusermount3 -u -- dir` for `Mounting::User` | Exactly one plain attempt; never `-z` or another lazy unmount. The helper's words are mapped back to the errno they describe (`EBUSY` stays the reversible answer), else `EIO` with a `LAYERFS_FUSERMOUNT_UNMOUNT` stderr line; a helper past `HELPER_WAIT` is killed and answers `ETIMEDOUT` |
-| `mount_entry` | read `/proc/self/mountinfo` | Topmost row at exactly this path; sends nothing to the mount |
-| `abort_control`, `control_root` | open `<control>/<minor>/abort`; mount `fusectl` | Only a major-0 `fuse`/`layerfs` row; `/sys/fs/fuse/connections`, else a private 0700 copy (in a Sandbox, `/layerfs/daemon/fusectl`). An ordinary user cannot mount the copy: forced unmount is then unavailable (`abort_bound: false`), as is a refused open of the control on the user route; the kernel gives a connection's control files to its mount owner |
+| `detach` | `umount2(dir, 0)`; `fusermount3 -u -- dir` for `Mounting::User` | Standalone plain detach: one attempt; `EBUSY` keeps the mount serving; a helper past `HELPER_WAIT` is killed and answers `ETIMEDOUT` |
+| `detach_lazy` | `umount2(dir, MNT_DETACH)`; `fusermount3 -uz -- dir` for `Mounting::User` | Forced teardown: detaches the mount from the namespace immediately even while external processes hold descriptors or working directories there; bounded by `HELPER_WAIT` on `Mounting::User` |
+| `is_mount_point`, `mount_entry`, `entries`, `mounted_at` | read `/proc/self/mountinfo` | Rejects same-device bind targets and stacked rows at the target or control path; collects target and control in one table scan; sends nothing to the mount. Used after `detach_lazy` to verify the mount left the table before completing forced teardown |
+| `abort_control`, `control_root` | open `<control>/<minor>/abort`; mount `fusectl` | Only a major-0 `fuse`/`layerfs` row; `/sys/fs/fuse/connections`, else a private 0700 copy (in a Sandbox, `/layerfs/daemon/fusectl`). The daemon requires a writable control on both routes: if missing or denied, Attach unwinds the mount and reports `attach:abort` after disposal (or `unmount:still_mounted` if disposal cannot confirm detach). Standalone callers of `KernelSession::attach` can still use plain detach without an abort control |
 | `abort` | `write(control, "1")` | One write: `Written`, `Short(n)` or `Failed(errno)` |
 
 All in [`mount.rs`](../../../../engine/crates/layerfs-fuse/src/mount.rs).
@@ -266,12 +256,13 @@ The daemon never edits `/etc/fuse.conf`.
 
 A refusal whose run left nothing (`Refused::settled`) is an ordinary failed
 attach: the entry returns to Unattached. Otherwise a mount may remain at the
-directory: the attach fails with `AttachRemainder::Helper`, the daemon keeps
-the custody (`Retained`, stage `Detach`), the directory and its target hold,
-and nothing is retried. `fusermount3 -u` is bounded the same way; a helper
-past its deadline answers `ETIMEDOUT`. Known gap, a documented follow-up: no
-test reaches the kept-custody branch (`AttachRemainder::Helper`, reported
-with `mounted: false`); the two fake-helper tests cover the settled ones.
+directory: the attach fails with `AttachRemainder::Helper`, the daemon fails
+at `attach:mount` (leaving the entry `Kernel::Attaching` and
+`Activity::Uncertain`, with the directory kept) and nothing is retried. `fusermount3 -u` and `-uz`
+are bounded the same way; a helper past its deadline answers `ETIMEDOUT`. Known
+gap, a documented follow-up: no test reaches the `AttachRemainder::Helper`
+branch (reported with `mounted: false`); the two fake-helper tests cover the
+settled ones.
 
 fuser 0.18's own `Session::new` can mount through the helper, but it first
 tries mount(2) and falls back on `EPERM`, and it unmounts when the session
@@ -361,12 +352,12 @@ that call fails when the file holds a write-out error this descriptor has not
 seen, also one left over from an earlier write-out. So a successful `fsync`
 means every write-out of the file has been answered, and a failed one does
 not. The drain records the serial as a write-out failure, does not try that
-file again by any name, drains the other files and then fails: a status or
-unmount drain refuses `Failed` (at `drain` or `unmount:drain`), and a Commit
+file again by any name, drains the other files and then fails. A status
+drain refuses `Failed` at `drain`, and a Commit
 refuses `Failed` at `commit:writeback` and publishes nothing. The drain a
 Commit makes before resolving retained custody does not refuse for it: the
 resolution publishes nothing, and the Commit's own drain then refuses.
-Because the record holds the serial, the error a status or unmount drain consumed still
+Because the record holds the serial, the error a status drain consumed still
 refuses the next Commit. The next Commit's `fsync` waits for the write-outs
 unless a newer one has failed, so once the failing write-outs are over a
 Commit proceeds.
@@ -379,27 +370,15 @@ record, since no Commit can publish it. A file that still has a name is
 always reported again. A refusal marks the files it names that are still
 open for writing and whose `fsync` did not succeed in that drain, since only
 their write-outs can be running. A mark ends once a drain's `fsync` of the
-file succeeds (a status's or an unmount's too), or once a later Commit has
+file succeeds (including a status drain), or once a later Commit has
 read the record and the file has no writable handle left (an unlinked file
 still held open keeps it). A write refused after that is reported like any
 other, also for a file removed since.
 
-A normal unmount does not end the record unseen. After its drain and dirty
-check (a dirty view answers `Dirty` first), a recorded failure the next
-Commit would report refuses it `Failed` at `unmount:writeback`, naming the
-files; nothing is unmounted and the record stays, so asking again refuses
-again. A Commit reports it once (`commit:writeback`, publishing nothing) and
-clears it, and the unmount can then follow; a discarding or forced unmount
-drops it. The machine's unmount record does not keep these refusals, made
-before any teardown effect: this one, the `unmount:drain` one, and a refusal
-for retained Commit custody (`admission`, or `force:custody` for a forced
-unmount)
-([`unmount_guard.rs`](../../../../control/crates/layerfs-sandbox/src/record/unmount_guard.rs)),
-so the next call reaches the daemon. The check is an observation before
-terminal admission, like the dirty check: a write-out refused between it and
-the detach ends with the mount. A view can be clean although a write-out
-was refused: the file was removed, or the overlay was too full to store its
-new times as well.
+Unmount discards the writeback error record with the Workspace.
+A clean view can still have a recorded write failure, for example after
+a file was removed. Commit before unmount to check for failures and
+preserve the changes.
 
 Not covered: an error the kernel raised by itself, with no refused WRITE in
 the record, that a writer's own `fsync`, `msync` or `close` consumed before
@@ -420,9 +399,9 @@ a file under a renamed directory, and data not yet written out in a file that
 is not renamed or linked, whether written after the drain's `fsync` or in a
 file created or truncated after the listing and kept open.
 
-The daemon drains before a Commit, for `Request::Drain` (sent by the control
-route before a status) and before a normal unmount's dirty check; a
-discarding or forced unmount does not. The drain opens every linked file the
+The daemon drains before a Commit and for `Request::Drain`, which the
+control route sends before status. Unmount skips this writeback step.
+The drain opens every linked file the
 mount holds open through a writable handle by a name the kernel itself gave
 it, checks it, `fsync`s and closes it. A writeback mount records, for each
 regular file the kernel references, every `(parent, name)` it received the
@@ -464,14 +443,14 @@ check names it, its components kept as raw bytes, and walked the same way
 directory the Workspace renamed takes its base path, the directory's old
 name, so its walk fails and the drain refuses).
 An unlinked file is skipped: it is not committed. A file that no name
-reaches refuses `Busy` (`commit:drain`, `drain`, `unmount:drain`) naming
+reaches refuses `Busy` (`commit:drain`, `drain`) naming
 what is known (a failed `fsync` is not that case: it refuses `Failed`, as
 above, and no other name is tried). Dirty pages exist only while a file is open, since its
 release writes them out; RELEASE follows `close` asynchronously, so a drain
 right after a close can still open that file once, which is harmless. A
 drain lasts as long as the kernel takes to write the dirty bytes out: each
 `fsync` waits for that file's write-out, so a large unwritten file makes the
-Commit, status (`Drain`) or unmount that drains wait for it; the reserved
+Commit or status (`Drain`) wait for it. The reserved
 recovery slot serves `Drain` for status all the same.
 
 The files are opened and `fsync`ed, one after the other, on a thread that lives
@@ -502,8 +481,8 @@ there to a regular file (a symlink, directory or special file is never
 refused; a writeback mount records a name for exactly the regular files the
 kernel references, so the job knows the kind without a read) refuses the
 install. After the publication that is `LiveConflict` with the Commit
-published and the Workspace not advanced (`LocalFailure`); its next Commit,
-or a normal unmount of the writeback mount, resolves it once, after a drain
+published and the Workspace not advanced (`LocalFailure`). Its next Commit
+resolves it once, after a drain
 (so a still-open late descriptor's dirty pages are rows it sees) and with the
 same release first. If only kernel references still block it, the install waits:
 the request is refused with that `LiveConflict` again (`Busy`, publication
@@ -517,7 +496,7 @@ publication already holds the capture's changes, so only the rows written
 since and what the head gained since are merged, and another Workspace's
 later delete or revert of the capture's change is kept. An overlap becomes
 the usual content `Conflict` (both sides kept) or a `LiveConflict` while
-referenced, and no byte is dropped. A discarding unmount of a writeback
+referenced, and no byte is dropped. Unmount of a writeback
 mount needs no resolution: it ends the Workspace and the publication stays
 in the Branch.
 Proofs:

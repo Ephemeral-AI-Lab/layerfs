@@ -63,7 +63,7 @@ impl Service {
                 let (state, mounted, broken) = match entry {
                     Entry::Binding => ("binding", false, None),
                     Entry::Bound(binding) => (
-                        activity(binding.activity),
+                        activity(binding.activity()),
                         binding.kernel.block().phase == layerfs_protocol::daemon::MountPhase::Ready,
                         binding.broken(),
                     ),
@@ -116,7 +116,7 @@ impl Service {
         let entries = self.entries.lock().ok()?;
         Some(entries.values().any(|entry| match entry {
             Entry::Bound(binding) => {
-                binding.activity == Activity::Uncertain
+                binding.activity() == Activity::Uncertain
                     && !matches!(
                         binding.kernel.block().phase,
                         MountPhase::Attaching | MountPhase::Retained

@@ -736,10 +736,6 @@ struct FootprintSampler {
 
 impl FootprintSampler {
     fn start(store: &Path) -> Self {
-        let name = store
-            .file_name()
-            .map(|file| file.to_string_lossy().into_owned())
-            .unwrap_or_default();
         let directory = store
             .parent()
             .map(Path::to_path_buf)
@@ -763,13 +759,7 @@ impl FootprintSampler {
                     if let Ok(entries) = std::fs::read_dir(&directory) {
                         for entry in entries.flatten() {
                             let file = entry.file_name().to_string_lossy().into_owned();
-                            let Some(suffix) = file.strip_prefix(&name) else {
-                                continue;
-                            };
-                            let Some(suffix) = suffix.strip_prefix('.') else {
-                                continue;
-                            };
-                            let Some(rebuild) = suffix.strip_prefix("lfs-rebuild-") else {
+                            let Some(rebuild) = file.strip_prefix(".lfs-rebuild-") else {
                                 continue;
                             };
                             let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);

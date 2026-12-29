@@ -264,3 +264,30 @@ cases! {
     pull_after_record: Pull, "AfterRecord", "retire", Stopped("retire"), true => sigkill sigint;
     pull_after_retire: Pull, "AfterRetire", "retire", Finishes, true => sigkill sigint;
 }
+
+#[test]
+fn an_unmarked_compaction_cannot_clear_another_runs_history() {
+    use layerfs_api::home::{paths, read_record, with_field, write_record};
+    use layerfs_home::record::intent::Op;
+
+    let h = home("competing-compact", Way::Pull);
+    let mut parked = park(
+        &h.home,
+        &["store", "compact", "s"],
+        "store.compact",
+        "BeforeMarker",
+    );
+    let path = paths::store_record(&h.home, "s");
+    let record = read_record(&path).unwrap().unwrap();
+    let other = Op::begin("store.compact", "mark", SdkValue::Null).unwrap();
+    let history = other.last_op("stopped", 42);
+    let record = with_field(record, "last_op", history.clone());
+    let record = with_field(record, "op", other.to_record().clone());
+    write_record(&path, &record).unwrap();
+    parked.go();
+    let ended = parked.ended();
+    assert!(ended.status.success(), "{ended:?}");
+    let after = read_record(&path).unwrap().unwrap();
+    assert_eq!(after.get("op"), Some(other.to_record()));
+    assert_eq!(after.get("last_op"), Some(&history));
+}

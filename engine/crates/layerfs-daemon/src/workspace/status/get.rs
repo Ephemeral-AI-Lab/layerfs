@@ -64,14 +64,14 @@ impl Service {
             (
                 value.workspace.clone(),
                 value.snapshot.clone(),
-                value.activity,
+                value.activity(),
                 value.epoch,
                 value.published.clone(),
                 // Copied with the control fields: maintained counters only.
                 (self.kernel.is_some() || self.export.is_some()).then(|| value.kernel.block()),
                 value
                     .broken()
-                    .or_else(|| match value.activity {
+                    .or_else(|| match value.activity() {
                         layerfs_protocol::daemon::Activity::LocalFailure => {
                             Some("Commit could not be installed safely".into())
                         }

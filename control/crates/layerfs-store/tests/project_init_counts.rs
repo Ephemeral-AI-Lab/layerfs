@@ -75,6 +75,7 @@ fn a_copy_that_does_not_match_is_refused_and_removed_before_anything_is_added() 
         store: StoreName::parse("shop").unwrap(),
         name: Some("p".to_owned()),
         staged: id.to_owned(),
+        stack: None,
         timeout_ms: Some(1000),
         store_record: None,
         // the caller says two files; the copy holds one
@@ -101,6 +102,7 @@ fn a_frame_without_counts_is_an_older_caller_and_is_not_checked() {
         store: StoreName::parse("shop").unwrap(),
         name: None,
         staged: "0123456789abcdef".to_owned(),
+        stack: None,
         timeout_ms: None,
         store_record: None,
         counts: None,

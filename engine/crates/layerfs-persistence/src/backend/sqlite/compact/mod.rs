@@ -5,18 +5,13 @@
 //! intent, runs the T7.2 mark in the same exclusive window, seals the file
 //! (checkpoint, checked close, sidecar check and `(size, mtime, change
 //! counter)` capture), and then either stops on the §3 `none` path or builds a
-//! per-run `<store>.lfs-rebuild-<catalog>-<op>-<nonce>.db` beside it, verifies
+//! per-run `.lfs-rebuild-<scope>-<op>-<nonce>.db` beside it, verifies
 //! it through an `immutable=1` URI, and renames it into place at `G → G+1`.
-//! `<store>.compact-op` keeps the v1 record with invariant `phase=compact`: one
-//! write at admission before any scratch (`returned=false`, no report) and one
-//! after verification before the rename carrying tuple, digest and
-//! `InstalledReport` (a conditional `returned` rewrite on unwind or failed
-//! settle aside). External status and live-owner `BusyOp` report that `compact`
-//! phase as coarse `mark` (an admitted run with no saved step), while legacy
-//! records read their recorded phase verbatim; legacy fixed scratch suffixes
-//! serve only legacy settlement and the unrecorded-stray refusal. A record
-//! whose owner is provably live is not a leftover: the next call refuses `Busy`
-//! and a settle removes the record only while it still names this operation.
+//! Publish a locked v1 marker at admission and replace it with a locked
+//! copy carrying the report after verification. A live worker holds the
+//! lock across settlement. Unwinding and process death both release it.
+//! Progress stays in callbacks. New markers project as coarse `mark`,
+//! while legacy phases and owner evidence still read as written.
 //!
 //! The T7.2 mark already resolves every logical reference and delta base, so
 //! the bytes of packs that hold no reached object are the refined dead bytes:

@@ -516,6 +516,31 @@ fn parallel_reader_connection_limit_keeps_the_busy_refusal() {
     assert_eq!(result, Err(layerfs_storage::port::PersistenceError::Busy));
 }
 
+#[path = "../support/digests.rs"]
+mod digests;
+
+#[test]
+fn digest_failures_follow_hint_order_and_stop_at_cancellation() {
+    let Some(mut f) = crate::pg_doctor::Fixture::new("digest_order") else {
+        eprintln!("NOT_RUN: LAYERFS_TEST_POSTGRES_URL is unset");
+        return;
+    };
+    let storage = Storage::new(f.writer.as_ref().unwrap().storage.clone()).unwrap();
+    let save = storage.begin_save().unwrap();
+    save.accept(digests::file()).unwrap();
+    save.finish().unwrap();
+    let rows = digests::rows(|n| format!("decode(repeat('{n:02x}',32),'hex')"));
+    let mut tx = f.admin.transaction().unwrap();
+    tx.batch_execute(&format!(
+        "SET LOCAL search_path={}; SET LOCAL session_replication_role=replica;
+         ALTER TABLE object_location DROP CONSTRAINT object_location_role_check; {rows}",
+        f.selection.schema
+    ))
+    .unwrap();
+    tx.commit().unwrap();
+    digests::check(|options, emit| f.reader().diagnose(options, emit));
+}
+
 #[test]
 fn diagnostic_reports_a_duplicate_locator_whose_pack_is_missing() {
     let Some(mut f) = crate::pg_doctor::Fixture::new("orphan_locator") else {

@@ -145,11 +145,8 @@ pub struct CompactRequest {
     pub owner_pid_start: Option<u64>,
     /// The owner's kernel boot id (the lease's third field).
     pub owner_pid_boot: Option<u128>,
-    /// How this call proves a recorded owner is still live: the engine reads
-    /// the owner a `<store>.compact-op` leftover names and asks this before
-    /// adopting it (§9), so a run that released the writer lane but has not
-    /// settled keeps its state. `None` keeps the dead-owner adoption path for
-    /// a caller that records no owner facts.
+    /// Process evidence for legacy records. For new SQLite records the
+    /// engine checks the marker lock even when a caller supplies no PID.
     pub owner_live: Option<OwnerLiveness>,
     /// A test-only stop point; production callers leave it `None`.
     pub failpoint: Option<CompactFailpoint>,

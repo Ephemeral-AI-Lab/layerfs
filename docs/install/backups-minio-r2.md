@@ -147,17 +147,34 @@ copy as `{"items":[{"bucket":"lab","file":"shop","size":<bytes>,"store":"shop"}]
 
 ## 6. Restore and inspect
 
-Restore under a new name, or into a fresh home to prove the bucket alone is
-enough (that is what was tested):
+To check that the bucket alone is enough, restore into a fresh home.
+Run the drill in a subshell so that the rollback and disconnect examples
+below still address the original home, even if the drill fails. Use the
+same bucket URL and key as in step 5.
+
+On Linux, the [Store installer](../../control/crates/layerfs-store/src/backup/copy/load.rs)
+requires the daemons' user (UID 0). Run the drill in a shell for that user
+with the CLI on its path and `LAYERFS_CALLER` set. A successful backup as
+an ordinary user does not prove that user can restore it.
 
 ```bash
-export LAYERFS_ROOT="$HOME/.layerfs-restore"      # empty
-printf '%s' '<secret-key>' |
-  layerfs backup connect lab <same URL> --access-key <access-key> --key-stdin
-layerfs backup restore lab shop shop --progress    # <bucket> <file> <store>
-layerfs branch list shop/api
-layerfs file read shop/api dev /README.md
+(
+  set -e
+  LAYERFS_ROOT=$(mktemp -d "$HOME/layerfs-restore.XXXXXXXX")
+  export LAYERFS_ROOT
+  echo "Restore home: $LAYERFS_ROOT"
+  printf '%s' '<secret-key>' |
+    layerfs backup connect lab '<same URL>' --access-key '<access-key>' --key-stdin
+  layerfs backup restore lab shop shop --progress    # <bucket> <file> <store>
+  layerfs branch list shop/api
+  layerfs file read shop/api dev /README.md
+  layerfs backup disconnect lab
+)
 ```
+
+Check for `edited on dev`. The restored Store stays in the printed directory.
+If the drill stops after connecting, disconnect in that home before discarding
+it: `LAYERFS_ROOT='<printed directory>' layerfs backup disconnect lab`.
 
 `restore` answers `{"projects":["api"]}`; its long form is `ok`, `projects`,
 `projects_count` (null unless more than 20), `outcome` (`created` or

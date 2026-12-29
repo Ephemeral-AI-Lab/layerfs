@@ -78,14 +78,18 @@ pub fn in_worker(root: &Path, frame: &InitFrame) -> Outcome {
             }
         }
         let _lease = crate::admin::open::lease::hold_worker(root, &frame.store)?;
-        crate::data::project::init::sqlite::add_project(&ProjectAdd {
+        let add = ProjectAdd {
             home: root.to_path_buf(),
             store: frame.store.clone(),
             name: required(frame.name.as_deref(), "name")?.to_owned(),
             source: staged.clone(),
             timeout_ms: frame.timeout_ms,
             store_record: frame.store_record.clone(),
-        })
+        };
+        match frame.stack {
+            Some(stack) => super::sqlite::install(&add, None, stack, None),
+            None => super::sqlite::add_project(&add),
+        }
     };
     let added = add();
     if let Err(why) = super::staged::remove(&staged) {

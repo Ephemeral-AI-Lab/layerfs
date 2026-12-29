@@ -13,8 +13,8 @@
 //!
 //! Every arm reopens the Store through the CLI and asserts the §9 crash state:
 //! wholly old at `G` or wholly new at `G + 1`, the exact artifact set, the
-//! sidecars a killed session leaves, `store get --with live` (`broken`
-//! `unresolved`, its fix the next compaction), the next `store.compact` settling the leftover
+//! sidecars a killed session leaves, the read-only `store get --with live`
+//! reporting `ready`, and the next `store.compact` settling the leftover
 //! (an installed `G + 1` answers the recorded `Rebuild` report, F41-1), the
 //! retained layer still readable, and a clean `store doctor`. The `G` baseline
 //! is the §3 `none` run before the dead pack exists, so the crash arms start
@@ -58,9 +58,8 @@ fn gate_socket() -> PathBuf {
     ))
 }
 
-/// One crash point: the failpoint, whether the rebuild is already installed
-/// at `G + 1` (the marker phase is coarse `mark` at every one), and which staged
-/// artifacts the kill leaves beside the Store.
+/// A crash point, whether the rebuild was installed at `G + 1`, and the
+/// scratch and sidecars the kill leaves beside the Store.
 #[derive(Clone, Copy, Debug)]
 struct Arm {
     failpoint: &'static str,
@@ -161,7 +160,7 @@ fn crash_and_kill(home: &Path, failpoint: &'static str) -> u32 {
     assert_eq!(ready[0], b'R', "the child stopped at the crash gate");
 
     // The real §9 crash: SIGKILL the process that performs the compaction.
-    let child_pid = child.id();
+    let pid = child.id();
     child.kill().expect("SIGKILL the store.compact process");
     let status = child.wait().expect("the killed process exits");
     assert_eq!(
@@ -171,26 +170,23 @@ fn crash_and_kill(home: &Path, failpoint: &'static str) -> u32 {
     );
     drop(stream);
     let _ = std::fs::remove_file(&gate);
-    child_pid
+    pid
 }
 
-/// Every `<store>.lfs-rebuild-` entry beside the Store file (main scratch and sidecars), sorted.
+/// This fixture has one Store. Include all its scratch, even SQLite sidecars.
 fn rebuild_entries(store: &Path) -> Vec<PathBuf> {
-    let name = store
-        .file_name()
-        .expect("store file name")
-        .to_string_lossy();
-    let prefix = format!("{name}.lfs-rebuild-");
-    let mut found = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(store.parent().expect("store parent")) {
-        for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().starts_with(&prefix) {
-                found.push(entry.path());
-            }
-        }
-    }
-    found.sort();
-    found
+    let mut scratch: Vec<_> = std::fs::read_dir(store.parent().unwrap())
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|e| {
+            e.file_name()
+                .as_encoded_bytes()
+                .starts_with(b".lfs-rebuild-")
+        })
+        .map(|e| e.path())
+        .collect();
+    scratch.sort();
+    scratch
 }
 
 /// The fixture: a Store, one project, a Branch whose commit writes a large
@@ -235,68 +231,32 @@ fn exercise(arm: Arm) {
     let store = home.join("store/s/store.sqlite");
     assert!(store.is_file(), "{}", store.display());
 
-    let child_pid = crash_and_kill(&home, arm.failpoint);
+    let pid = crash_and_kill(&home, arm.failpoint);
 
-    // §9 crash state, read before any handle opens the Store: the exact
-    // per-run `.lfs-rebuild-*` set beside the live file, raw `phase=compact`
-    // marker naming this owner, and the sidecars the kill leaves.
-    let rebuilds = rebuild_entries(&store);
-    let targets: Vec<&PathBuf> = rebuilds
-        .iter()
-        .filter(|p| p.file_name().unwrap().to_string_lossy().ends_with(".db"))
-        .collect();
-    let visits: Vec<&PathBuf> = rebuilds
-        .iter()
-        .filter(|p| {
-            p.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .ends_with(".visited")
-        })
-        .collect();
-    assert_eq!(
-        targets.len(),
-        usize::from(arm.target),
-        "staged .db target count at {}: {rebuilds:?}",
-        arm.failpoint
-    );
-    assert_eq!(
-        visits.len(),
-        usize::from(arm.visited),
-        "visited .visited count at {}: {rebuilds:?}",
-        arm.failpoint
-    );
-    assert_eq!(
-        rebuilds.len(),
-        targets.len() + visits.len(),
-        "no stray sidecars on scratch at {}",
-        arm.failpoint
-    );
-    assert!(
-        !with_suffix(&store, ".compact").exists(),
-        "legacy .compact never written at {}",
-        arm.failpoint
-    );
-    assert!(
-        with_suffix(&store, ".compact-op").exists(),
-        "op record at {}",
-        arm.failpoint
-    );
-    {
-        let marker = std::fs::read_to_string(with_suffix(&store, ".compact-op")).unwrap();
-        let phases: Vec<&str> = marker.lines().filter(|l| l.starts_with("phase=")).collect();
-        assert_eq!(phases, vec!["phase=compact"], "raw marker phase: {marker}");
-        assert!(
-            marker
-                .lines()
-                .any(|l| l == format!("owner_pid={child_pid}")),
-            "marker owner {child_pid}: {marker}"
-        );
-        assert!(
-            marker.lines().any(|l| l == "returned=0"),
-            "killed before returned write: {marker}"
-        );
+    // Inspect the marker and exact scratch set before opening the Store.
+    let op_path = with_suffix(&store, ".compact-op");
+    let marker = std::fs::read_to_string(&op_path).unwrap();
+    let field = |key: &str| marker.lines().find_map(|line| line.strip_prefix(key));
+    assert_eq!(field("phase="), Some("compact"));
+    assert_eq!(field("owner_pid="), Some(pid.to_string().as_str()));
+    assert_eq!(field("returned="), None);
+    let op = field("op_id=").unwrap();
+    let scratch = rebuild_entries(&store);
+    let mut expected = Vec::new();
+    if arm.target || arm.visited {
+        let first = scratch.first().expect("per-run scratch");
+        let stem = first.file_stem().unwrap().to_str().unwrap();
+        assert!(stem.contains(&format!("-{op}-")), "{stem} for {op}");
+        if arm.target {
+            expected.push(first.with_extension("db"));
+        }
+        if arm.visited {
+            expected.push(first.with_extension("visited"));
+        }
     }
+    assert_eq!(scratch, expected, "scratch at {arm:?}");
+    assert!(!with_suffix(&store, ".compact").exists());
+    assert!(!with_suffix(&store, ".compact-visited").exists());
     if arm.live_sidecars {
         assert!(
             with_suffix(&store, "-wal").exists(),
@@ -318,14 +278,6 @@ fn exercise(arm: Arm) {
             "sidecar {suffix} beside the Store at {}",
             arm.failpoint
         );
-        for target in &targets {
-            assert!(
-                !with_suffix(target, suffix).exists(),
-                "sidecar {suffix} beside staged {} at {}",
-                target.display(),
-                arm.failpoint
-            );
-        }
     }
 
     // `store get --with live` (§11) reads the recorded run: a dead compaction
@@ -335,6 +287,8 @@ fn exercise(arm: Arm) {
     assert_eq!(observed.get_text("state"), Some("ready"), "{observed:?}");
     assert_eq!(observed.get_text("reason"), None, "{observed:?}");
     assert_eq!(observed.get_text("fix"), None, "{observed:?}");
+    assert_eq!(std::fs::read_to_string(&op_path).unwrap(), marker);
+    assert_eq!(rebuild_entries(&store), scratch);
     assert_settled_invariants(
         &home,
         "s",
@@ -390,12 +344,8 @@ fn exercise(arm: Arm) {
         "{recovered:?}"
     );
 
-    // Nothing is left beside the Store (old or new scratch), and the marker is settled.
-    assert!(
-        rebuild_entries(&store).is_empty(),
-        "no .lfs-rebuild-* left at {}",
-        arm.failpoint
-    );
+    // Nothing is left beside the Store, and the op record is settled.
+    assert!(rebuild_entries(&store).is_empty(), "scratch at {arm:?}");
     for path in [
         with_suffix(&store, ".compact"),
         with_suffix(&store, ".compact-visited"),
@@ -504,8 +454,7 @@ sigkill_at!(
     true,
     false
 );
-// Installed at `G + 1`: after the rename, and partway through the cleanup
-// settle (the phase §11 records for it).
+// Installed at `G + 1`: after the rename and partway through settlement.
 sigkill_at!(
     sigkill_after_install,
     "AfterInstall",

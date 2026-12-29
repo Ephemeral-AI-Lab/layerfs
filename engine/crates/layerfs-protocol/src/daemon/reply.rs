@@ -100,10 +100,6 @@ impl Answer {
                 out.byte(4)?;
                 put_token(&mut out, *token)?;
             }
-            Reply::Dirty(value) => {
-                out.byte(22)?;
-                crate::daemon::unmount::put_dirty(&mut out, value)?;
-            }
             Reply::Refused(value) => {
                 out.byte(7)?;
                 put_refusal(&mut out, value)?;
@@ -179,7 +175,6 @@ impl Answer {
             28 => Reply::UnmountPending(token(&mut input)?, knowledge(&mut input)?),
             25 => Reply::UnmountedWithCommit(token(&mut input)?, knowledge(&mut input)?),
             24 => Reply::Drained(token(&mut input)?),
-            22 => Reply::Dirty(Box::new(crate::daemon::unmount::dirty(&mut input)?)),
             7 => Reply::Refused(refusal(&mut input)?),
             10 => Reply::Ready(Box::new(ready(&mut input)?)),
             11 => {

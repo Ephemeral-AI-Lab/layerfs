@@ -74,9 +74,10 @@ impl OpenArgs {
     /// key dialled with its saved login
     /// ([`selection`](crate::backend::postgresql::connect::selection)).
     pub fn of_record(home: &Path, store: &str, record: &StoreRecord) -> Result<Self> {
-        let fields = Some(record.to_record().clone());
         match record.store_ref()? {
-            StoreRef::Sqlite { .. } => Ok(Self::in_root(home, store, fields)),
+            StoreRef::Sqlite { .. } => {
+                Ok(Self::in_root(home, store, Some(record.to_record().clone())))
+            }
             StoreRef::Postgres { .. } => {
                 let postgresql = crate::backend::postgresql::connect::selection(record)?;
                 Ok(Self::dialled(home, store, record, postgresql))

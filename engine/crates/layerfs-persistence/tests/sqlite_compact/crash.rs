@@ -327,13 +327,7 @@ fn assert_no_sidecars(store: &Path, case: Case) {
 
 /// Asserts the operation record and the artifact set the failpoint leaves
 /// beside the live Store, before any handle reopens it.
-fn assert_crash_state(
-    case: Case,
-    store: &Path,
-    before: u64,
-    op: [u8; 16],
-    returned_expected: bool,
-) {
+fn assert_crash_state(case: Case, store: &Path, before: u64, op: [u8; 16]) {
     // `store.status` (T10.1) projects the recorded operation as coarse `mark`
     // for invariant `phase=compact`; legacy phases never appear on new runs.
     let op_hex = artifacts::hex(&op);
@@ -352,29 +346,22 @@ fn assert_crash_state(
     );
     assert_eq!(
         artifacts::op_field(&text, "returned"),
-        Some(if returned_expected { "1" } else { "0" }),
-        "raw returned flag at {case:?}"
+        None,
+        "new runs never persist a returned flag at {case:?}"
     );
     let status = compact_op_status(store).expect("the op record remains");
     assert_eq!(status.op_id, op);
     assert_eq!(status.generation, i64::try_from(before).unwrap());
     assert_eq!(status.phase, case.phase, "coarse phase at {case:?}");
-    assert_eq!(
-        status.returned, returned_expected,
-        "returned projection at {case:?}"
-    );
+    assert!(status.returned, "the marker lock is free at {case:?}");
     assert!(
         status.uncertain,
         "an unfinished run is uncertain at {case:?}"
     );
     assert_eq!(
         status.status(true).state,
-        if returned_expected {
-            "unresolved"
-        } else {
-            "busy"
-        },
-        "live-owner status projection at {case:?}"
+        "unresolved",
+        "unlocked marker is a leftover even with a live PID at {case:?}"
     );
 
     // Exact per-run `.lfs-rebuild-*` scratch set beside the Store, and never a
@@ -390,14 +377,17 @@ fn assert_crash_state(
         usize::from(case.visited),
         "visited scratch count at {case:?}"
     );
-    let cat_hex = artifacts::hex(catalog_id().as_slice());
+    let scope = artifacts::scope(store, catalog_id().as_slice());
     for path in targets.iter().chain(visits.iter()) {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         assert!(
             name.contains(&format!("-{op_hex}-")),
             "scratch names op: {name}"
         );
-        assert!(name.contains(&cat_hex), "scratch names catalog: {name}");
+        assert!(
+            name.starts_with(&format!(".lfs-rebuild-{scope}-")),
+            "scratch names scope: {name}"
+        );
     }
     assert!(
         !compact_path(store).exists(),
@@ -519,13 +509,13 @@ fn assert_recovery(recovery: Recovery<'_>) {
     // scratch orphans (and sidecars whose `.db` is already gone) of this
     // catalog. Recovery removes them all before running.
     if case.failpoint == CompactFailpoint::DuringSettle {
-        let cat_hex = artifacts::hex(catalog_id().as_slice());
+        let scope = artifacts::scope(store, catalog_id().as_slice());
         let old_op = artifacts::hex(&[99u8; 16]);
         let orphan_visit =
-            artifacts::scratch_name(store, &cat_hex, &old_op, &"ab".repeat(16), "visited");
+            artifacts::scratch_name(store, &scope, &old_op, &"ab".repeat(16), "visited");
         std::fs::write(&orphan_visit, b"partial settle visited").unwrap();
         let orphan_journal = with_suffix(
-            &artifacts::scratch_name(store, &cat_hex, &old_op, &"cd".repeat(16), "db"),
+            &artifacts::scratch_name(store, &scope, &old_op, &"cd".repeat(16), "db"),
             "-journal",
         );
         std::fs::write(&orphan_journal, b"partial settle journal").unwrap();
@@ -632,7 +622,7 @@ fn exercise(case: Case) {
         "{error:?}"
     );
 
-    assert_crash_state(case, &path, before, op, true);
+    assert_crash_state(case, &path, before, op);
     assert_recovery(Recovery {
         case,
         store: &path,
@@ -947,7 +937,7 @@ mod real_process {
         drop(gate_stream);
         let _ = std::fs::remove_file(&gate);
 
-        assert_crash_state(case, &path, before, OP, false);
+        assert_crash_state(case, &path, before, OP);
         assert_recovery(Recovery {
             case,
             store: &path,

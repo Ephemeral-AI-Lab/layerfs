@@ -398,20 +398,10 @@ impl Running {
         };
         let lock = lock_in(dir, sandbox)?;
         if let Some(found) = read(&path)? {
-            if found.detached {
-                if found.active() {
-                    return Err(exists("already runs a command with"));
-                }
-                if let Some(handle) = &found.stop {
-                    crate::runtime::stop::release(handle);
-                }
-                remove(&path)?;
-            } else {
-                if found.owned() {
-                    return Err(exists("already runs a command with"));
-                }
-                super::super::exec::settle::stale(dir, &path, &found)?;
+            if found.active() {
+                return Err(exists("already runs a command with"));
             }
+            crate::exec::settle::reap_inactive(dir, &path, &found)?;
         }
         let mut record = record.clone();
         record.cancel = crate::exec::pending::consume(&path)?.or(record.cancel);

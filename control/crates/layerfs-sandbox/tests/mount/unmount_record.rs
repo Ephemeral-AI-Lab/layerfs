@@ -3,7 +3,7 @@
 use layerfs_history::WorkspaceId;
 use layerfs_protocol::daemon::{
     AbortDisposition, CommitKnowledge, ControlCode, ControlRefusal, DetachDisposition, ForcedFacts,
-    Request, TeardownCustody, TeardownStage, UnmountControl, WorkspaceToken,
+    Request, TeardownCustody, TeardownStage, WorkspaceToken,
 };
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_sandbox::record::unmount_guard::{
@@ -103,7 +103,7 @@ fn a_busy_force_keeps_the_record_it_replaced() {
         discovery::load(&file).unwrap().get_text("state"),
         Some("Unmounting")
     );
-    finish(&attempt, "/w", &Err(refused("Busy")), false, false).unwrap();
+    finish(&attempt, "/w", &Err(refused("Busy")), false).unwrap();
     assert_restored(&file, &prior);
     drop(attempt);
     std::fs::remove_dir_all(dir).unwrap();
@@ -116,7 +116,7 @@ fn a_dirty_force_keeps_the_record_it_replaced() {
     let prior = completed();
     discovery::save(&file, prior.clone()).unwrap();
     let attempt = begin_at(file.clone(), "/w", true).unwrap();
-    finish(&attempt, "/w", &Err(refused("Dirty")), false, false).unwrap();
+    finish(&attempt, "/w", &Err(refused("Dirty")), false).unwrap();
     assert_restored(&file, &prior);
     drop(attempt);
     std::fs::remove_dir_all(dir).unwrap();
@@ -140,7 +140,7 @@ fn a_first_attempt_that_does_not_run_leaves_no_record() {
     let dir = fixture("first");
     let file = record_file(&dir);
     let attempt = begin_at(file.clone(), "/w", false).unwrap();
-    finish(&attempt, "/w", &Err(refused("Busy")), false, false).unwrap();
+    finish(&attempt, "/w", &Err(refused("Busy")), false).unwrap();
     assert!(!file.exists());
     drop(attempt);
     std::fs::remove_dir_all(dir).unwrap();
@@ -179,10 +179,7 @@ fn a_retained_answer_carries_its_stage_into_the_record() {
     };
     let failure = |stage: TeardownStage| {
         Box::new(OperationFailure {
-            request: Request::Unmount(UnmountControl {
-                token,
-                discard: true,
-            }),
+            request: Request::DetachRevoked(token, 1),
             cause: OperationCause::Retained(Box::new(TeardownCustody {
                 token,
                 stage,
@@ -205,7 +202,7 @@ fn a_retained_answer_carries_its_stage_into_the_record() {
         let dir = fixture(&format!("stage-{stage}"));
         let file = record_file(&dir);
         let attempt = begin_at(file.clone(), "/w", false).unwrap();
-        finish(&attempt, "/w", &Err(refusal_at(stage)), false, false).unwrap();
+        finish(&attempt, "/w", &Err(refusal_at(stage)), false).unwrap();
         let kept = discovery::load(&file).unwrap();
         assert_eq!(kept.get_text("stage"), Some(stage));
         assert_eq!(forceable(&kept), forceable_stage, "{stage}: {kept:?}");
@@ -227,10 +224,7 @@ fn a_forced_detach_refused_busy_is_sent_again() {
     };
     let failure = |stage: TeardownStage, detach: Option<DetachDisposition>| {
         Box::new(OperationFailure {
-            request: Request::ForceUnmount {
-                token,
-                relinquish_unknown: false,
-            },
+            request: Request::DetachRevoked(token, 1),
             cause: OperationCause::Retained(Box::new(TeardownCustody {
                 token,
                 stage,
@@ -277,13 +271,12 @@ fn a_forced_detach_refused_busy_is_sent_again() {
         let dir = fixture(&format!("retry-{label}"));
         let file = record_file(&dir);
         let attempt = begin_at(file.clone(), "/w", true).unwrap();
-        finish(&attempt, "/w", &Err(refusal), false, false).unwrap();
+        finish(&attempt, "/w", &Err(refusal), false).unwrap();
         let kept = discovery::load(&file).unwrap();
         assert_eq!(retryable(&kept), expected, "{label}: {kept:?}");
-        assert_eq!(admits(&kept, false), expected, "{label}: {kept:?}");
         // Already forced: no second force replaces it, only the retry.
         assert!(!forceable(&kept), "{label}: {kept:?}");
-        assert_eq!(admits(&kept, true), expected, "{label}: {kept:?}");
+        assert_eq!(admits(&kept), expected, "{label}: {kept:?}");
         drop(attempt);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -301,10 +294,7 @@ fn the_advice_names_a_later_force_only_when_the_daemon_admits_one() {
     };
     let message = |stage: TeardownStage, detach: Option<DetachDisposition>, admitted: bool| {
         layerfs_sandbox::route::daemon::refusal::failure(Box::new(OperationFailure {
-            request: Request::ForceUnmount {
-                token,
-                relinquish_unknown: false,
-            },
+            request: Request::DetachRevoked(token, 1),
             cause: OperationCause::Retained(Box::new(TeardownCustody {
                 token,
                 stage,
@@ -395,7 +385,7 @@ fn a_current_record_answers_every_version_zero_field() {
     let dir = fixture("version-one");
     let file = record_file(&dir);
     let attempt = begin_at(file.clone(), "/w", false).unwrap();
-    finish(&attempt, "/w", &Err(refusal_at("Detach")), false, false).unwrap();
+    finish(&attempt, "/w", &Err(refusal_at("Detach")), false).unwrap();
     let value = discovery::load(&file).unwrap();
     assert_eq!(value.get_int("v"), Some(1));
 
@@ -454,10 +444,7 @@ fn a_refusal_before_any_effect_keeps_no_record() {
     for phase in ["unmount:drain", "unmount:flush", "unmount:writeback"] {
         let refusal =
             layerfs_sandbox::route::daemon::refusal::failure(Box::new(OperationFailure {
-                request: Request::Unmount(UnmountControl {
-                    token,
-                    discard: false,
-                }),
+                request: Request::RevokeForUnmount(token),
                 cause: OperationCause::Remote(ControlRefusal {
                     code: ControlCode::Failed,
                     phase: phase.into(),
@@ -470,13 +457,13 @@ fn a_refusal_before_any_effect_keeps_no_record() {
         let dir = fixture(&format!("before-{}", phase.replace(':', "-")));
         let file = record_file(&dir);
         let attempt = begin_at(file.clone(), "/w", false).unwrap();
-        finish(&attempt, "/w", &Err(refusal.clone()), false, false).unwrap();
+        finish(&attempt, "/w", &Err(refusal.clone()), false).unwrap();
         assert!(!file.exists(), "{phase}");
         drop(attempt);
         let prior = completed();
         discovery::save(&file, prior.clone()).unwrap();
         let attempt = begin_at(file.clone(), "/w", true).unwrap();
-        finish(&attempt, "/w", &Err(refusal), false, false).unwrap();
+        finish(&attempt, "/w", &Err(refusal), false).unwrap();
         assert_restored(&file, &prior);
         drop(attempt);
         std::fs::remove_dir_all(dir).unwrap();
@@ -496,7 +483,7 @@ fn repeat_preserves_unknown_and_held_during_cleanup_and_after_failure() {
         ("cleanup", SdkValue::text("Held")),
         ("commit", SdkValue::text("unknown")),
     ]);
-    finish(&attempt, "/w", &Ok(receipt.clone()), false, false).unwrap();
+    finish(&attempt, "/w", &Ok(receipt.clone()), false).unwrap();
     let repeated = || repeat(&find_in(&dir, "/w").unwrap().unwrap()).unwrap();
     let during = repeated();
     assert!(during.get_bool("cleanupPending"));

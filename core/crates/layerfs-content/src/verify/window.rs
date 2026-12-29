@@ -2,8 +2,8 @@
 
 use layerfs_telemetry::timer::{Active, TimingScope};
 
-use crate::error::{ContentError, ContentResult};
-use crate::object::{AuthenticatedObjects, ObjectId};
+use crate::error::ContentResult;
+use crate::object::{single_reply, AuthenticatedObjects, ObjectId};
 
 pub(super) struct Reader<'a, 'b> {
     provider: &'a dyn AuthenticatedObjects,
@@ -23,20 +23,11 @@ impl AuthenticatedObjects for Reader<'_, '_> {
     fn read_canonical_batch(&self, ids: &[ObjectId]) -> ContentResult<Vec<Vec<u8>>> {
         let mut result = Vec::with_capacity(ids.len());
         for id in ids {
-            let mut values = self.provider.read_canonical_batch_scoped(
+            let values = self.provider.read_canonical_batch_scoped(
                 std::slice::from_ref(id),
                 self.scope.child("content.context.read"),
             )?;
-            if values.len() != 1 {
-                return Err(ContentError::BatchCardinality {
-                    requested: 1,
-                    returned: values.len(),
-                });
-            }
-            result.push(values.pop().ok_or(ContentError::BatchCardinality {
-                requested: 1,
-                returned: 0,
-            })?);
+            result.push(single_reply(values)?);
         }
         Ok(result)
     }

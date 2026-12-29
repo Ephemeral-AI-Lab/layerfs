@@ -37,7 +37,7 @@ use layerfs_home::record::settle::{Decision, Reach};
 use layerfs_home::reply::events::{Events, PhaseUpdate, Stop};
 use layerfs_home::reply::outcome::{refused, stopped, Outcome};
 use layerfs_persistence::upgrade::{
-    postgresql_format, sqlite_format, upgrade_postgresql, upgrade_sqlite, FormatStatus,
+    postgresql_format, sqlite_format, upgrade_postgresql, upgrade_sqlite_bound, FormatStatus,
     UpgradeError, UpgradeReport, UpgradeRequest,
 };
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
@@ -51,7 +51,7 @@ type Result<T> = std::result::Result<T, SdkRefusal>;
 
 /// The worker op that upgrades a sqlite Store on that machine:
 /// `{ store, store_record, op }`; its phases go out as events.
-pub const WORKER_OP: &str = "store.upgrade";
+pub const WORKER_OP: &str = "store.upgrade_fenced";
 /// The worker op that cancels a running upgrade there: `{ op }`.
 pub const CANCEL_OP: &str = "store.cancel";
 /// The worker op that reads a sqlite Store's format there: `{ store }`.
@@ -105,14 +105,10 @@ pub fn upgrade_with(
         return Err(stopped(Some("check"), false, where_machine.as_deref()));
     }
     let stop_flag = events.stop().share();
-    let initial_where = crate::admin::record::store::sqlite_machine(home, store);
-    // read before the locks only to refuse early with nothing written: a
-    // stopped machine is `Unavailable`, naming its start
-    handoff::recover_stoppable(home, store, intent::UPGRADE, None, Some(&stop_flag))
-        .map_err(|r| stop_as(initial_where.as_deref(), r))?;
-    let seen = StoreRecord::of(home, store)?;
-    let postgres = matches!(seen.store_ref()?, StoreRef::Postgres { .. });
-    if let Executor::Worker(mut worker) = executor::plan(home, seen.store_ref()?)? {
+    let planned = StoreRecord::of(home, store)?;
+    planned.admit_machine(home)?;
+    let postgres = matches!(planned.store_ref()?, StoreRef::Postgres { .. });
+    if let Executor::Worker(mut worker) = executor::plan(home, planned.store_ref()?)? {
         worker.ready()?;
     }
     // a staged Init copy goes after the run, on the upgraded Store
@@ -121,13 +117,20 @@ pub fn upgrade_with(
         ..Caller::before(related)
     };
     leftovers::clean(home, store, caller, Some(&stop_flag))
-        .map_err(|r| stop_as(seen.sqlite_machine(), r))?;
+        .map_err(|r| stop_as(planned.sqlite_machine(), r))?;
     let seen = StoreRecord::of(home, store)?;
     let where_machine = seen.sqlite_machine().map(str::to_owned);
+    crate::admin::stage::stage!("store.upgrade", "BeforeAdmission", events.stopped());
     let op = Op::begin(intent::UPGRADE, "check", SdkValue::Null)?;
     // the record as re-read under the locks decides everything after:
     // where the run goes, the URL and schema, the session closed
-    let check = |record: &StoreRecord| record.unheld().map(|()| record.clone());
+    let check = |record: &StoreRecord| {
+        record.require_settled()?;
+        if record.kind()? != planned.kind()? || record.binding() != planned.binding() {
+            return Err(refused("Conflict", "Store changed before upgrade"));
+        }
+        Ok(record.clone())
+    };
     let (record, worker) = if postgres {
         (
             crate::backend::postgresql::family::begin(home, store, &op, related, check)?,
@@ -146,13 +149,14 @@ pub fn upgrade_with(
         )
         .map_err(|r| stop_as(where_machine.as_deref(), r))?
     };
+    drop(planned);
+    drop(seen);
     handoff::finish_stoppable(
         home,
         store,
         &op,
         worker.as_ref(),
         Some(related),
-        None,
         Some(&stop_flag),
     )
     .map_err(|r| stop_as(where_machine.as_deref(), r))?;
@@ -160,8 +164,7 @@ pub fn upgrade_with(
         home,
         store,
         op,
-        dispatched: false,
-        settled: false,
+        state: Dispatch::Preparing,
     };
     let outcome = (|| {
         let store_ref = record.store_ref()?;
@@ -205,8 +208,11 @@ pub fn upgrade_with(
                     cancel: &stop_flag,
                     failpoint: crash_failpoint(),
                 };
+                let binding = record
+                    .binding()
+                    .ok_or_else(|| refused("InvalidInput", "Store record binding"))?;
                 run.in_process(events, record.sqlite_machine(), |phase| {
-                    upgrade_sqlite(&path, &request, phase)
+                    upgrade_sqlite_bound(&path, binding, &request, phase)
                 })
             }
             (StoreRef::Sqlite { .. }, Executor::Worker(worker)) => {
@@ -260,16 +266,21 @@ struct Run<'a> {
     home: &'a Path,
     store: &'a str,
     op: Op,
-    dispatched: bool,
-    settled: bool,
+    state: Dispatch,
+}
+
+enum Dispatch {
+    Preparing,
+    Sent,
+    Ended,
 }
 
 impl Drop for Run<'_> {
     fn drop(&mut self) {
-        if self.settled {
+        if matches!(self.state, Dispatch::Ended) {
             return;
         }
-        if self.dispatched {
+        if matches!(self.state, Dispatch::Sent) {
             // a panic has no answer to carry it: `leave` logged a record it
             // could not write to log/uncertain.jsonl beside the op
             let _logged = intent::leave(
@@ -296,7 +307,7 @@ impl Run<'_> {
     /// unknown outcome keeps the recovery point for a format check. An
     /// unwritten end accompanies the answer or refusal.
     fn end(&mut self, outcome: Outcome) -> Outcome {
-        self.settled = true;
+        self.state = Dispatch::Ended;
         match outcome {
             Ok(answer) => match intent::finish(self.home, self.store, &self.op) {
                 Ok(()) => Ok(answer),
@@ -310,7 +321,6 @@ impl Run<'_> {
                     &self.op,
                     &refusal,
                     unknown,
-                    None,
                     |record, _| record,
                 );
                 Err(intent::with_settle(refusal, ended))
@@ -325,7 +335,7 @@ impl Run<'_> {
         upgrade: impl FnOnce(&mut dyn FnMut(&'static str)) -> std::result::Result<UpgradeReport, UpgradeError>
             + Send,
     ) -> Outcome {
-        self.dispatched = true;
+        self.state = Dispatch::Sent;
         let mut reached = String::from("check");
         let report = events.run_phased_with(
             None,
@@ -361,7 +371,7 @@ impl Run<'_> {
         ]);
         #[cfg(feature = "store-fault")]
         crate::admin::fault::hit(crate::admin::fault::FaultPoint::WorkerUpgrade);
-        self.dispatched = true;
+        self.state = Dispatch::Sent;
         call_stoppable(
             &mut worker,
             (WORKER_OP, request),
@@ -668,24 +678,7 @@ pub fn in_worker(
         ));
     }
     crate::admin::open::close::close(&file)?;
-    let users = lease::users_lock(root, store, true)?;
-    // Persist admission before conversion. A free lock alone cannot tell a
-    // completed request from one still waiting to enter this worker.
-    users.remember(&upgrade_receipt(op))?;
-    let holders = lease::holders(root, store)?;
-    if !holders.is_empty() || lease::held_here(root, store) {
-        let mut pids: Vec<String> = holders.iter().map(u32::to_string).collect();
-        if pids.is_empty() {
-            pids.push(std::process::id().to_string());
-        }
-        return Err(refused(
-            "InUse",
-            format!(
-                "Store {store} is open on that machine in process(es) {}",
-                pids.join(", ")
-            ),
-        ));
-    }
+    let _users = lease::exclusive(root, store, lease::Access::Upgrade(upgrade_receipt(op)))?;
     crate::admin::maintenance::compact::refuse_while_running(&file, store)?;
     let _lease = lease::hold_locked(root, store)?;
     let running = Running::register(op)?;
@@ -699,7 +692,6 @@ pub fn in_worker(
     };
     let (report, current_phase) = events.run_phased(None, |tx| {
         let mut current_phase = String::from("check");
-        use layerfs_persistence::upgrade::upgrade_sqlite_bound;
         let report = upgrade_sqlite_bound(&file, binding, &request, &mut |phase| {
             current_phase.clear();
             current_phase.push_str(phase);

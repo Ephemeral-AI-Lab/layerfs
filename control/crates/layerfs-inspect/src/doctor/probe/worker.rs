@@ -13,6 +13,12 @@
 //! - `worker.retained` (notice): the host worker keeps write outcomes a
 //!   caller may not know (§8.5), read from the home.
 //!
+//! Neither error carries a fix (D6). On a worker machine `machine start`
+//! replaces a worker that does not answer or is of another build and closes
+//! the Sandboxes on the machine (`REPLACE`); on the host it leaves a running
+//! worker as it is, and one of another build waits for its idle exit
+//! (`HOST_REPLACE`).
+//!
 //! The host machine's worker (`macos-host`, `linux-host`) is probed as
 //! `machine get --with live` probes it (`layerfs_machine::status::worker`):
 //! its startup and lifetime locks are each tried once, never waited on,
@@ -35,11 +41,23 @@ pub const RETAINED: &str = "worker.retained";
 /// The longest the hello and the ping may take together.
 pub const WAIT: Duration = Duration::from_secs(5);
 
-/// Why no call replaces a worker.
-const REPLACE: &str = "no proven remedy (D6): a worker that does not answer is replaced by `machine stop` then `machine start`, one of another build by `machine start`, which keeps its Sandboxes; no proof test covers either here yet";
+/// Why no call replaces a worker machine's worker: `machine start` replaces
+/// it and closes the Sandboxes on the machine (`lifecycle/boot.rs`).
+const REPLACE: &str = "no proven remedy (D6): `machine start` replaces a worker that does not answer or is of another build, and closes the Sandboxes on the machine; no proof test covers it here yet";
 
+/// An error of a worker machine's worker, with no remedy ([`REPLACE`]).
 fn error(check: &'static str, message: impl Into<String>, evidence: SdkValue) -> Verdict {
-    (Verdict::found(Status::Error, check, message).evidence(evidence)).no_fix(REPLACE)
+    failed(check, message, evidence, REPLACE)
+}
+
+/// An error of `check` with no remedy, for `reason`.
+fn failed(
+    check: &'static str,
+    message: impl Into<String>,
+    evidence: SdkValue,
+    reason: &str,
+) -> Verdict {
+    (Verdict::found(Status::Error, check, message).evidence(evidence)).no_fix(reason)
 }
 
 /// The probe.
@@ -194,13 +212,24 @@ fn code_of(name: &str, refusal: &SdkRefusal) -> SdkValue {
 /// The host machine's worker.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod host {
-    use super::{error, Probe, ANSWER, BUILD, RETAINED};
+    use super::{failed, Probe, ANSWER, BUILD, RETAINED};
     use crate::doctor::verdict::{Reason, Status, Verdict};
     use layerfs_home::disk::with_field;
     use layerfs_machine::route::{start_failure, HostObservation, LAUNCH_MACHINE_START};
     use layerfs_machine::status::worker::{evidence, observe, TIMEOUT};
     use layerfs_protocol::sdk::SdkValue;
     use std::path::Path;
+
+    /// Why no call replaces the host worker: `machine start` leaves a
+    /// running one as it is (`lifecycle/host.rs`), and one of another build
+    /// is refused until it exits idle (`route/host/hello.rs`).
+    const HOST_REPLACE: &str = "no proven remedy (D6): `machine start` does not replace a running host worker; one of another build is refused until its idle exit; no proof test covers it here yet";
+
+    /// An error of the host worker, with no remedy: `machine start` does
+    /// not replace it.
+    fn error(check: &'static str, message: impl Into<String>, evidence: SdkValue) -> Verdict {
+        failed(check, message, evidence, HOST_REPLACE)
+    }
 
     /// One bounded observation of the host worker, then its retained
     /// write records.

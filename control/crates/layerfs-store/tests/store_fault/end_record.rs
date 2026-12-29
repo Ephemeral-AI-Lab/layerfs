@@ -34,7 +34,7 @@ fn dead_upgrade(home: &Path, store: &str, phase: &str) {
         ("name", t("store.upgrade")),
         ("phase", t(phase)),
         ("args", SdkValue::Null),
-        ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+        ("owner", SdkValue::map([("pid", SdkValue::Int(99_999_999))])),
         ("started", SdkValue::Int(1)),
         ("updated", SdkValue::Int(1)),
         ("uncertain", SdkValue::Bool(false)),
@@ -261,7 +261,7 @@ fn an_upgrade_whose_end_is_not_written_says_so_among_its_warnings() {
         home,
         Some("shop"),
         Box::new(|op: &str, stream: &mut TcpStream| {
-            if op == "store.upgrade" {
+            if op == "store.upgrade_fenced" {
                 phase_frame(stream, "commit");
                 let answer = SdkValue::map([
                     ("outcome", t("upgraded")),
@@ -315,7 +315,7 @@ fn an_upgrade_refusal_whose_end_is_not_written_carries_detail_settle() {
         home,
         Some("shop"),
         Box::new(|op: &str, stream: &mut TcpStream| {
-            if op == "store.upgrade" {
+            if op == "store.upgrade_fenced" {
                 phase_frame(stream, "check");
                 refused_frame(stream, "Failed", "the conversion failed", SdkValue::Null);
             }
@@ -382,7 +382,7 @@ fn a_lost_upgrade_reply_cannot_downgrade_the_recovery_point() {
         home,
         Some("shop"),
         Box::new(|op: &str, stream: &mut TcpStream| {
-            if op == "store.upgrade" {
+            if op == "store.upgrade_fenced" {
                 phase_frame(stream, "verify");
             }
         }),
@@ -412,7 +412,7 @@ fn an_unknown_upgrade_is_left_at_the_phase_it_reached() {
         home,
         Some("shop"),
         Box::new(|op: &str, stream: &mut TcpStream| {
-            if op == "store.upgrade" {
+            if op == "store.upgrade_fenced" {
                 phase_frame(stream, "verify");
                 phase_frame(stream, "commit");
                 // the connection closes with no answer: `Unknown`
@@ -456,7 +456,7 @@ fn a_stop_is_not_held_up_by_a_phase_write_before_the_commit_point() {
         home,
         Some("shop"),
         Box::new(|op: &str, stream: &mut TcpStream| {
-            if op == "store.upgrade" {
+            if op == "store.upgrade_fenced" {
                 phase_frame(stream, "convert");
                 phase_frame(stream, "verify");
                 let detail =
@@ -510,7 +510,7 @@ fn upgrade_progress_does_not_rewrite_the_recovery_point() {
         home,
         Some("shop"),
         Box::new(|op: &str, stream: &mut TcpStream| {
-            if op == "store.upgrade" {
+            if op == "store.upgrade_fenced" {
                 phase_frame(stream, "verify");
                 phase_frame(stream, "commit");
                 let answer = SdkValue::map([
@@ -761,6 +761,15 @@ fn a_backup_whose_end_is_not_written_carries_detail_settle() {
 /// `detail.cleanup`.
 #[test]
 fn an_install_that_cannot_remove_what_it_made_says_so() {
+    rollback_failure(false);
+}
+
+#[test]
+fn rollback_reports_project_cleanup_failure_and_keeps_the_staging_witness() {
+    rollback_failure(true);
+}
+
+fn rollback_failure(projects: bool) {
     let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let Some(temp) = TempHome::new("n4") else {
         return;
@@ -781,6 +790,9 @@ fn an_install_that_cannot_remove_what_it_made_says_so() {
         let (mut stream, _) = listener.accept().unwrap();
         let mut line = [0u8; 64];
         let _ = stream.read(&mut line);
+        if projects {
+            std::fs::create_dir(locked.join("project")).unwrap();
+        }
         // the record cannot be written, nor the link removed
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
         let _ = stream.write_all(b"g");
@@ -808,10 +820,12 @@ fn an_install_that_cannot_remove_what_it_made_says_so() {
         "{refusal:?}"
     );
     let cleanup = refusal.detail.get("cleanup").expect("detail.cleanup");
+    let residue = if projects { "project" } else { "store.sqlite" };
+    assert!(staged.is_file());
     assert!(
         cleanup
             .get_text("message")
-            .is_some_and(|m| m.contains("store.sqlite")),
+            .is_some_and(|m| m.contains(residue)),
         "{refusal:?}"
     );
 }

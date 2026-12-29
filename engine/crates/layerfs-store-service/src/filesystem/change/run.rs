@@ -95,6 +95,7 @@ pub enum Change<'a> {
 }
 
 pub struct WriteOptions<'a> {
+    pub attempt: Option<layerfs_history::CommitAttempt>,
     pub message: Option<&'a str>,
     pub caller: Option<&'a str>,
     pub expected: Option<&'a str>,
@@ -149,7 +150,7 @@ pub fn commit(
             return Err(unpublished(error));
         }
     };
-    let outcome = workspace.commit_captured_via(
+    let outcome = workspace.commit_captured_identified(
         &crate::store::CommitOptions {
             force: false,
             message: Some(
@@ -163,6 +164,7 @@ pub fn commit(
             writeback: false,
         },
         CommitVia::Files,
+        options.attempt,
     );
     let outcome = match outcome {
         Ok(outcome) => outcome,

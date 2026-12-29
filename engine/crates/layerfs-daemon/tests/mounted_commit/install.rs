@@ -389,7 +389,7 @@ fn stored(rig: &Rig, tag: u8, root: ObjectId) -> Flat {
     let flat = model::canonical(operation.client(), root);
     assert!(operation.ports().failure().unwrap().is_none());
     drop(operation);
-    let closed = rig.harness.try_unmount(token).unwrap();
+    let closed = rig.harness.release(token).unwrap();
     assert_eq!(closed.reply, Reply::Unmounted(token));
     flat
 }
@@ -806,7 +806,7 @@ fn wait_logged(mount: &Path, least: usize) -> io::Result<usize> {
     }
 }
 /// The live mount stopped answering. Prints what the daemon reports about
-/// it, reaps the writer, makes the one normal unmount attempt for its
+/// it, reaps the writer, makes the one unmount attempt for its
 /// receipt, and fails the test. Nothing here is retried or settled.
 fn stopped(
     rig: &Rig,
@@ -832,10 +832,6 @@ fn stopped(
             done.reply, done.kernel
         ),
         Err(failure) => println!("MOUNT STOPPED unmount refused: {failure:?}"),
-    }
-    match rig.harness.service.retained_kernel(ready.token) {
-        Ok(kept) => println!("MOUNT STOPPED retained owner: {kept:?}"),
-        Err(failure) => println!("MOUNT STOPPED retained owner unavailable: {failure:?}"),
     }
     panic!("{when}: the live mount stopped serving: {error}");
 }

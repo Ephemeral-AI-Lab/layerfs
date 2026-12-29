@@ -37,22 +37,28 @@ pub fn assert_raw_phase_compact(store: &Path) {
     assert_eq!(phases, vec!["phase=compact"], "raw marker phase: {text}");
 }
 
-/// Every directory entry beside the Store whose name starts with
-/// `<store name>.lfs-rebuild-` (main files, sidecars, planted entries), sorted.
+/// The scope is specific to the raw basename and catalog, including for
+/// copies of one catalog stored beside each other under different names.
+pub fn scope(store: &Path, catalog: &[u8]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(catalog);
+    hasher.update(store.file_name().unwrap().as_encoded_bytes());
+    hex(&hasher.finalize().as_bytes()[..16])
+}
+
+/// Every scratch-shaped entry in this fixture, including malformed and
+/// foreign names. Filtering to this Store would hide unintended deletions.
 pub fn rebuild_entries(store: &Path) -> Vec<PathBuf> {
-    let name = store
-        .file_name()
-        .expect("store file name")
-        .to_string_lossy();
-    let prefix = format!("{name}.lfs-rebuild-");
-    let mut found = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(store.parent().expect("store parent")) {
-        for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().starts_with(&prefix) {
-                found.push(entry.path());
-            }
-        }
-    }
+    let mut found: Vec<_> = std::fs::read_dir(store.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .as_encoded_bytes()
+                .starts_with(b".lfs-rebuild-")
+        })
+        .collect();
     found.sort();
     found
 }
@@ -107,15 +113,12 @@ pub fn nonce_of(path: &Path) -> String {
 
 pub fn scratch_name(
     store: &Path,
-    catalog_hex: &str,
+    scope: &str,
     op_hex: &str,
     nonce_hex: &str,
     ext: &str,
 ) -> PathBuf {
-    with_suffix(
-        store,
-        &format!(".lfs-rebuild-{catalog_hex}-{op_hex}-{nonce_hex}.{ext}"),
-    )
+    store.with_file_name(format!(".lfs-rebuild-{scope}-{op_hex}-{nonce_hex}.{ext}"))
 }
 
 /// A complete legacy v1 `<store>.compact-op` text with the given phase and no

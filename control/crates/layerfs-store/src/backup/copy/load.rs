@@ -111,7 +111,7 @@ pub fn load(
     destination: &Path,
     cursor_key: [u8; 32],
 ) -> Result<Loaded, PullFailure> {
-    fetch(driver, file, destination, cursor_key).map(|(loaded, _)| loaded)
+    fetch(driver, file, destination, cursor_key, true).map(|(loaded, _)| loaded)
 }
 
 /// Runs the format chain on the private download at `path`, which no one
@@ -166,12 +166,14 @@ fn remote_binding(metadata: &crate::backup::bucket::Metadata) -> Result<Option<V
         .ok_or_else(|| format!("the remote Store's {BINDING} is malformed"))
 }
 
-/// Downloads, verifies, opens and installs a new Store.
+/// Downloads, verifies, opens and installs a new Store. A replacement
+/// reports install itself, once it can identify the verified download.
 pub(crate) fn fetch(
     driver: &dyn Driver,
     name: &str,
     destination: &Path,
     cursor_key: [u8; 32],
+    report_install: bool,
 ) -> Result<(Loaded, fs::File), PullFailure> {
     let mut left = None;
     let result = (|| -> Result<_, Cause> {
@@ -260,7 +262,9 @@ pub(crate) fn fetch(
             }
         }
         let verified = pin()?;
-        progress::begin("install", None);
+        if report_install {
+            progress::begin("install", None);
+        }
         if progress::stopped() {
             return Err(Cause::stop("stopped"));
         }

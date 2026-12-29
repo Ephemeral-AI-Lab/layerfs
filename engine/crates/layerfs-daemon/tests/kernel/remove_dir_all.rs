@@ -227,14 +227,8 @@ fn concurrent_remove_dir_all_of_a_hardlink_tree_keeps_the_mount_serving() {
         harness.engine_resources(token).open
     );
     if !failures.is_empty() || work.retained != 0 || stopped.is_some() {
-        // The failure's own evidence, then the custody a teardown keeps.
         if let Err(failure) = harness.try_unmount(token) {
             println!("#1426 unmount: {}", brief(&failure, 700));
-        }
-        match harness.service.retained_kernel(token) {
-            Ok(Some(kept)) => println!("#1426 retained={}", brief(&kept, 2400)),
-            Ok(None) => println!("#1426 retained=None"),
-            Err(error) => println!("#1426 retained read failed: {}", brief(&error, 700)),
         }
         harness.stop_retained();
         drop(store);

@@ -1,9 +1,7 @@
 //! A3: the daemon's control Service with NFS serving (the native route's
-//! mount entry). Every step is a control request through `execute_control`,
-//! the function the daemon's control connection answers with: Mount (bind),
-//! Attach (export + client mount helper), Status, Commit (client flush, then
-//! the unchanged product Commit), Unmount (dirty refusal, reversible busy,
-//! terminal) and ForceUnmount. The client mount itself is a recording helper
+//! mount entry). The test binds and attaches an export, checks status,
+//! commits after the client flush and unmounts through the service.
+//! A recording helper stands in for the client mount
 //! here (this host's kernel has no NFSv3 client); the protocol client of the
 //! tests plays the kernel. The kernel-client run is in the A3 VM scripts.
 use crate::client;
@@ -14,8 +12,8 @@ use layerfs_daemon::workspace::{
 };
 use layerfs_history::WorkspaceId;
 use layerfs_protocol::daemon::{
-    CommitControl, ControlCode, MountPhase, ReadyMount, Reply, Request, UnmountControl,
-    WorkspaceToken,
+    CommitControl, ControlCode, DetachDisposition, ForcedCleanup, MountPhase, ReadyMount, Reply,
+    Request, WorkspaceToken,
 };
 use std::{
     fs,
@@ -101,10 +99,15 @@ fn commit(service: &Service, token: WorkspaceToken) -> Reply {
         .unwrap()
         .reply
 }
-fn unmount(service: &Service, token: WorkspaceToken, discard: bool) -> Result<Reply, Failure> {
-    service
-        .execute_control(&Request::Unmount(UnmountControl { token, discard }))
-        .map(|success| success.reply)
+fn unmount(service: &Service, token: WorkspaceToken) -> Result<(), Failure> {
+    match service.unmount(token)?.reply {
+        Reply::ForceUnmounted(done) => {
+            assert_eq!(done.token, token);
+            assert_eq!(done.outcome.facts.detach, DetachDisposition::Detached);
+            Ok(())
+        }
+        other => panic!("{other:?}"),
+    }
 }
 fn connect(ready: &ReadyMount) -> Client {
     let port = u16::try_from(ready.receipt.mount_id).unwrap();
@@ -130,8 +133,7 @@ fn workspace_control_over_the_nfs_route() {
     let rig = rig::Rig::new(&source, &work, Duration::from_secs(60));
     let mounter = Mounter {
         mount: recording("mount", &log, None),
-        unmount: recording("unmount", &log, Some(&busy)),
-        force: recording("force", &log, None),
+        force: recording("force", &log, Some(&busy)),
         flush: Some(recording("flush", &log, None)),
     };
     let export = Arc::new(ExportServing::start(ExportServingConfig::new(
@@ -195,13 +197,6 @@ fn workspace_control_over_the_nfs_route() {
         }
         other => panic!("{other:?}"),
     }
-    // Unmount refuses uncommitted changes, naming them; nothing closes.
-    match unmount(&service, token, false).unwrap() {
-        Reply::Dirty(report) => {
-            assert!(report.paths.iter().any(|p| p == "/made.txt"), "{report:?}")
-        }
-        other => panic!("{other:?}"),
-    }
     assert_eq!(phase(&service, token), MountPhase::Ready);
 
     // Commit: the flush helper ran first, then the product Commit.
@@ -245,22 +240,32 @@ fn workspace_control_over_the_nfs_route() {
     drop(reader);
     viewer.stop();
     rig.close_view(view);
-
-    // A busy client mount is the reversible answer: still Ready, serving.
+    let held = service.export_held(token).unwrap();
+    // A busy helper retains the export. Only a later explicit force can finish.
     fs::write(&busy, b"").unwrap();
-    let refused = unmount(&service, token, true).unwrap_err();
-    assert!(format!("{refused:?}").contains("busy"), "{refused:?}");
-    assert_eq!(phase(&service, token), MountPhase::Ready);
-    assert_eq!(nfs.read_all(&made.handle, 4096), b"made over nfs\n");
+    let Failure::Retained(custody) = unmount(&service, token).unwrap_err() else {
+        panic!("busy export was not retained");
+    };
+    assert_eq!(custody.forced.unwrap().detach, DetachDisposition::Busy);
+    assert!(custody.force_admitted);
+    assert_eq!(phase(&service, token), MountPhase::Retained);
+    // A refused detach keeps the owner, but revocation fences the old handle.
+    assert_eq!(nfs.read(&made.handle, 0, 4096), Err(5)); // NFS3ERR_IO
     fs::remove_file(&busy).unwrap();
 
     // Terminal unmount: client unmount, export stopped, engine mount
     // revoked, directory removed, Workspace closed.
-    let held = service.export_held(token).unwrap();
-    assert_eq!(
-        unmount(&service, token, true).unwrap(),
-        Reply::Unmounted(token)
-    );
+    let closed = service.unmount(token).unwrap();
+    let Reply::ForceUnmounted(done) = closed.reply else {
+        panic!("expected a final detach receipt");
+    };
+    assert_eq!(done.token, token);
+    assert_eq!(done.outcome.facts.detach, DetachDisposition::Detached);
+    assert_ne!(done.outcome.cleanup, ForcedCleanup::Unobserved);
+    assert!(closed.observation_failure.is_none());
+    assert!(closed.kernel.is_none());
+    let work = done.outcome.work;
+    assert_eq!((work.loops_exited, work.loops_joined), (1, 1));
     assert!(!Path::new(&ready.directory).exists());
     assert!(!spill_dir.exists());
     let released = service.export_released(token).unwrap();
@@ -269,23 +274,13 @@ fn workspace_control_over_the_nfs_route() {
     drop(nfs);
     assert!(service.execute_control(&Request::Status(token)).is_err());
 
-    // ForceUnmount of a second Workspace with uncommitted changes.
+    // Unmount a second Workspace with uncommitted changes.
     let second = bind(&service, 32, rig.branch);
     let ready2 = attach(&service, second);
     let mut nfs = connect(&ready2);
     let root = nfs.mnt(&mounted_path(&log, &ready2));
     nfs.touch(&root, b"lost.txt", 0o644).unwrap();
-    match service
-        .execute_control(&Request::ForceUnmount {
-            token: second,
-            relinquish_unknown: false,
-        })
-        .unwrap()
-        .reply
-    {
-        Reply::ForceUnmounted(done) => assert_eq!(done.token, second),
-        other => panic!("{other:?}"),
-    }
+    unmount(&service, second).unwrap();
     assert!(!Path::new(&ready2.directory).exists());
     drop(nfs);
     let logged = fs::read_to_string(&log).unwrap();
@@ -295,12 +290,8 @@ fn workspace_control_over_the_nfs_route() {
         2
     );
     assert_eq!(
-        logged.lines().filter(|l| l.starts_with("unmount ")).count(),
-        1
-    );
-    assert_eq!(
         logged.lines().filter(|l| l.starts_with("force ")).count(),
-        1
+        2
     );
 
     drop(service);
@@ -332,7 +323,6 @@ fn an_export_is_mounted_by_its_own_path_alone() {
     let rig = rig::Rig::new(&source, &work, Duration::from_secs(60));
     let mounter = Mounter {
         mount: recording("mount", &log, None),
-        unmount: recording("unmount", &log, None),
         force: recording("force", &log, None),
         flush: None,
     };
@@ -371,10 +361,7 @@ fn an_export_is_mounted_by_its_own_path_alone() {
         assert!(!format!("{ready:?} {status:?}").contains(drawn));
     }
     for token in tokens {
-        assert_eq!(
-            unmount(&service, token, true).unwrap(),
-            Reply::Unmounted(token)
-        );
+        unmount(&service, token).unwrap();
     }
     drop(service);
     drop(rig);
@@ -423,7 +410,6 @@ fn a_refused_mount_does_not_tell_the_path() {
                 "-c".into(),
                 format!("echo {{export}} > {}; {says}; exit 1", told.display()),
             ]),
-            unmount: Helper::words("true").unwrap(),
             force: Helper::words("true").unwrap(),
             flush: None,
         };
@@ -479,7 +465,6 @@ fn startup_reclaim_clears_only_its_own_spill_and_leaves_the_shared_home() {
         GID,
         Mounter {
             mount: recording("mount", &log, None),
-            unmount: recording("unmount", &log, None),
             force: recording("force", &log, None),
             flush: None,
         },
@@ -535,7 +520,6 @@ fn an_explicit_target_is_adopted_and_kept() {
     let rig = rig::Rig::new(&source, &work, Duration::from_secs(60));
     let mounter = Mounter {
         mount: recording("mount", &log, None),
-        unmount: recording("unmount", &log, None),
         force: recording("force", &log, None),
         flush: Some(recording("flush", &log, None)),
     };
@@ -570,10 +554,7 @@ fn an_explicit_target_is_adopted_and_kept() {
     let canonical = fs::canonicalize(places.join("empty")).unwrap();
     assert_eq!(Path::new(&ready.directory), canonical);
     assert_eq!(fs::read_dir(&mounts).unwrap().count(), 0);
-    match unmount(&service, token, true).unwrap() {
-        Reply::Unmounted(_) => {}
-        other => panic!("{other:?}"),
-    }
+    unmount(&service, token).unwrap();
     assert!(canonical.is_dir(), "an adopted target is kept");
     let helpers = fs::read_to_string(&log).unwrap();
     assert!(
@@ -584,7 +565,7 @@ fn an_explicit_target_is_adopted_and_kept() {
         )),
         "{helpers}"
     );
-    assert!(helpers.contains("unmount "), "{helpers}");
+    assert!(helpers.contains("force "), "{helpers}");
     drop(service);
     drop(rig);
     for path in [&source, &work, &mounts, &places] {
@@ -617,7 +598,6 @@ fn an_explicit_target_is_held_by_one_workspace() {
     let rig = rig::Rig::new(&source, &work, Duration::from_secs(60));
     let mounter = Mounter {
         mount: recording("mount", &log, None),
-        unmount: recording("unmount", &log, None),
         force: recording("force", &log, None),
         flush: Some(recording("flush", &log, None)),
     };
@@ -664,19 +644,13 @@ fn an_explicit_target_is_held_by_one_workspace() {
     );
     assert_eq!(phase(&service, second), MountPhase::Unattached);
     assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), mounted);
-    assert!(matches!(
-        unmount(&service, first, true).unwrap(),
-        Reply::Unmounted(_)
-    ));
+    unmount(&service, first).unwrap();
     // Released at the detach: the other Workspace takes it now.
     assert!(matches!(
         attach_at(second, &places.join("one")).unwrap().reply,
         Reply::Ready(_)
     ));
-    assert!(matches!(
-        unmount(&service, second, true).unwrap(),
-        Reply::Unmounted(_)
-    ));
+    unmount(&service, second).unwrap();
     // Concurrent: two attaches race for one target; exactly one holds it.
     let tokens = [
         bind(&service, 83, rig.branch),
@@ -711,10 +685,7 @@ fn an_explicit_target_is_held_by_one_workspace() {
         })
         .collect();
     assert_eq!(won.len(), 1, "exactly one attach holds the target");
-    assert!(matches!(
-        unmount(&service, won[0], true).unwrap(),
-        Reply::Unmounted(_)
-    ));
+    unmount(&service, won[0]).unwrap();
     drop(service);
     drop(rig);
     for path in [&source, &work, &mounts, &places] {

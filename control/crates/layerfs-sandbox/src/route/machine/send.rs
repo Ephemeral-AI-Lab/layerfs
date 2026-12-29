@@ -560,45 +560,22 @@ fn host_op(
                     RunRoot::Made,
                 )?
             };
-            // the host code reads the project's Branches through its open
-            // Store, which this process leases. A PostgreSQL Store opens no
-            // Store service (#65): the lease covers this call, and a read
-            // (a status's head) runs on the
-            // process's one held read session, opened when one is needed;
-            // a mount, exec, Commit, unmount and close open nothing. A create runs
-            // on no Store. A sqlite Store of an older format, which this
-            // build does not open, does not stop an unmount ([`opened_for`]):
-            // the lease alone covers it then. A close here keeps the
-            // refusal, with its forced fix (a worker's close goes on). A
-            // mount keeps a use of the lease until its daemon is recorded:
-            // the open Store counts no running call for it, so a machine
-            // stop in this process may close that and its lease meanwhile.
+            // Unmount needs the lease but must reach the daemon even when
+            // a SQLite writer holds the Store lock. Reclaim opens on demand.
+            // Mount keeps its own lease until the daemon is recorded.
             let (_lease, opened) = match &target {
                 None => (None, None),
                 Some(target) => {
                     let lease = layerfs_store::admin::open::lease::hold(&home, &target.store)?;
-                    match target.store_ref.kind() == StoreKind::Postgresql {
+                    match target.store_ref.kind() == StoreKind::Postgresql || op == Op::Unmount {
                         true => (Some(lease), None),
                         false => {
                             let kept = (op == Op::Mount).then(|| lease.share());
                             let held = layerfs_store::admin::open::cache::hold(
                                 &host.open_args(),
                                 Some(lease),
-                            );
-                            let opened = match op {
-                                Op::Unmount => opened_for(op, held)?,
-                                _ => Some(held?),
-                            };
-                            match opened {
-                                Some(path) => (kept, Some(path)),
-                                None => (
-                                    Some(layerfs_store::admin::open::lease::hold(
-                                        &home,
-                                        &target.store,
-                                    )?),
-                                    None,
-                                ),
-                            }
+                            )?;
+                            (kept, Some(held))
                         }
                     }
                 }
@@ -836,7 +813,7 @@ pub fn in_worker(
         ));
     }
     let postgresql = postgresql.filter(|_| pg);
-    let held = pg || !named;
+    let held = pg || !named || op == Op::Unmount;
     let host = Host {
         reach_hint,
         others: selections,
@@ -889,8 +866,8 @@ fn touched(side: &Side<'_>, choice: &deploy::Choice, out: &SdkValue) {
 /// `left`; an unmount asks only the Workspace's daemon, and one whose
 /// daemon is gone is forgotten from records alone
 /// (`discovery::forget_orphan`), so `store upgrade` is not needed first.
-/// Every other call keeps the refusal. The home side asks this for an
-/// unmount alone: a close there keeps `OldStore`, with its forced fix.
+/// Every other call keeps the refusal. Unmount skips opening on both paths.
+/// A home-side close keeps `OldStore`, with its forced fix.
 pub fn opened_for(op: Op, held: Result<PathBuf>) -> Result<Option<PathBuf>> {
     match held {
         Ok(path) => Ok(Some(path)),

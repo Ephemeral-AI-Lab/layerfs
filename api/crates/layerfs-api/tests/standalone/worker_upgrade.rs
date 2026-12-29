@@ -336,17 +336,32 @@ fn the_worker_refuses_an_upgrade_of_a_store_another_process_holds() {
     let lease = paths::lease_dir(&fixture.root, "shop").join(holder.id().to_string());
     std::fs::write(&lease, "1\n").unwrap();
     use layerfs_store::backend::sqlite::step_request::{StepFrame, StoreStep};
-    let frame = StepFrame::on("shop", StoreStep::Remove);
-    let result = layerfs_store::backend::sqlite::step_run::run(&fixture.root, &frame);
-    assert_eq!(result.unwrap_err().code, "InUse");
+    for step in [
+        StoreStep::Snapshot,
+        StoreStep::Install,
+        StoreStep::Retire,
+        StoreStep::PrepareRemove,
+        StoreStep::Remove,
+    ] {
+        let frame = StepFrame::on("shop", step);
+        let result = layerfs_store::backend::sqlite::step_run::run(&fixture.root, &frame);
+        assert_eq!(result.unwrap_err().code, "InUse");
+        assert_eq!(file_state(&fixture.root), before);
+    }
     // the worker op alone
     let args = SdkValue::map([
         ("store", t("shop")),
         ("store_record", store_record(&fixture.home)),
         ("op", t("op-lease-1")),
     ]);
-    let refusal = route::call(&fixture.endpoint, WORKER_OP, args, &mut |_| {}).unwrap_err();
-    assert_eq!(refusal.code, "InUse", "{refusal:?}");
+    // A PID-only opener predates the shared guard. Both generations of
+    // caller must be refused by the current worker.
+    assert_ne!(WORKER_OP, "store.upgrade");
+    for op in ["store.upgrade", WORKER_OP] {
+        let refusal = route::call(&fixture.endpoint, op, args.clone(), &mut |_| {}).unwrap_err();
+        assert_eq!(refusal.code, "InUse", "{refusal:?}");
+        assert_eq!(file_state(&fixture.root), before);
+    }
     // and through the home
     let (outcome, events) = upgrade(&fixture.home);
     let _ = holder.kill();
@@ -377,39 +392,70 @@ fn killed_worker_releases_file_protection_without_lease_cleanup() {
         return;
     }
 
-    let fixture = placed("kill-worker-guard", |_, _| {});
-    let root = &fixture.root;
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "killed_worker_releases_file_protection_without_lease_cleanup",
-            "--nocapture",
-        ])
-        .env(ROOT, root)
-        .stdout(Stdio::piped())
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let ready = BufReader::new(child.stdout.take().unwrap())
-        .lines()
-        .any(|line| line.unwrap().contains("GUARD_READY"));
-    assert!(ready);
-    let lease = paths::lease_dir(root, "shop").join(child.id().to_string());
-    let snapshot = StepFrame {
-        store: "shop".to_owned(),
-        store_record: Some(store_record(&fixture.home)),
-        step: StoreStep::Snapshot,
+    for worker_first in [true, false] {
+        let fixture = placed("kill-worker-guard", |_, _| {});
+        let root = &fixture.root;
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "killed_worker_releases_file_protection_without_lease_cleanup",
+                "--nocapture",
+            ])
+            .env(ROOT, root)
+            .stdout(Stdio::piped())
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (send, ready) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let announced = BufReader::new(stdout)
+                .lines()
+                .any(|line| line.unwrap().contains("GUARD_READY"));
+            let _ = send.send(announced);
+        });
+        assert!(ready
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap());
+        let lease = paths::lease_dir(root, "shop").join(child.id().to_string());
+        let snapshot = StepFrame {
+            store: "shop".to_owned(),
+            store_record: Some(store_record(&fixture.home)),
+            step: StoreStep::Snapshot,
+        }
+        .placement("snapshot");
+        let second = hold_worker(root, "shop").unwrap();
+        drop(second);
+        assert_eq!(step_run::run(root, &snapshot).unwrap_err().code, "InUse");
+        let mut legacy = other_process();
+        let old = paths::lease_dir(root, "shop").join(legacy.id().to_string());
+        std::fs::write(&old, "1\n").unwrap();
+        let before = file_state(root);
+        let kill = |process: &mut std::process::Child| {
+            process.kill().unwrap();
+            process.wait().unwrap();
+        };
+        if worker_first {
+            kill(&mut child);
+            // Only the live PID-only holder still excludes file operations.
+            assert_eq!(step_run::run(root, &snapshot).unwrap_err().code, "InUse");
+            assert_eq!(file_state(root), before);
+            kill(&mut legacy);
+        } else {
+            kill(&mut legacy);
+            // The users lock alone must exclude even if the PID file is lost.
+            std::fs::remove_file(&lease).unwrap();
+            assert_eq!(step_run::run(root, &snapshot).unwrap_err().code, "InUse");
+            assert_eq!(file_state(root), before);
+            kill(&mut child);
+        }
+        assert_eq!(lease.is_file(), worker_first);
+        assert!(old.is_file());
+        step_run::run(root, &snapshot).unwrap();
+        assert_eq!(lease.is_file(), worker_first);
+        assert!(old.is_file());
+        fixture.remove();
     }
-    .placement("snapshot");
-    let second = hold_worker(root, "shop").unwrap();
-    drop(second);
-    assert_eq!(step_run::run(root, &snapshot).unwrap_err().code, "InUse");
-    child.kill().unwrap();
-    child.wait().unwrap();
-    assert!(lease.is_file());
-    step_run::run(root, &snapshot).unwrap();
-    assert!(lease.is_file());
-    fixture.remove();
 }
 
 #[test]

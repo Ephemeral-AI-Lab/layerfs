@@ -354,3 +354,24 @@ fn a_live_read_shows_the_sidecar_phase_and_state_and_remembers_a_leftover() {
     assert_eq!(recorded(&home).get_text("state"), Some("ready"));
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn settling_a_returned_rebuild_preserves_the_sidecar_without_copying_it_into_home() {
+    use layerfs_store::admin::record::{intent, settle};
+
+    let home = store_home();
+    let op = intent::mark(&home, "s", intent::COMPACT, "mark", SdkValue::Null)
+        .unwrap()
+        .unwrap();
+    intent::leave(&home, "s", &op, "lost answer").unwrap();
+    let path = sidecar_with(&home, "install", std::process::id(), true);
+    let before = std::fs::read(&path).unwrap();
+    let record = settle::settle_dead(&home, "s").unwrap().unwrap();
+    assert!(record.op().is_none());
+    let last = record.field("last_op").unwrap();
+    assert_eq!(last.get_text("phase"), Some("install"));
+    assert!(record.leftovers().is_empty());
+    assert_eq!(std::fs::read(path).unwrap(), before);
+    assert_eq!(live(&home).get_text("state"), Some("ready"));
+    std::fs::remove_dir_all(home).unwrap();
+}

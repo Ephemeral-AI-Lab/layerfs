@@ -271,10 +271,10 @@ fn other_login(directory: &std::path::Path, store: &str, serving: &[String]) -> 
         "Unavailable",
         format!(
             "{daemon} was started with another address or login of the Store than this mount's \
-             (`store connect` changed them), and it holds {held}: unmount what it holds and \
-             mount again, which starts a new daemon, or mount in another Sandbox. Where the \
-             earlier address or login no longer works, that unmount fails too: `--force` on this \
-             mount then ends the daemon with what it holds, and changes not committed are lost"
+             (`store connect` changed them), and it holds {held}. Mount in another Sandbox or \
+             commit changes before unmounting these Workspaces and mounting again. If the old \
+             login no longer works, restore access first. Unmount loses uncommitted changes, \
+             as does replacing the daemon with `workspace mount --force`."
         ),
     );
     let listed = serving.iter().map(SdkValue::text).collect();

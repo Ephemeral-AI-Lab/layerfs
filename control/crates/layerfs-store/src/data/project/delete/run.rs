@@ -4,7 +4,7 @@
 //! The marker is the commit point. The caller first writes the durable intent
 //! `store/<store>/delete/<project>.json` with
 //! `{store, project, stack_id, deleted_ms, attempt_ms, state, op_id?}`, then marks the
-//! Stack, then removes only its own home entry and unlinks the intent. A
+//! Stack, releases admission, removes its home entry and unlinks the intent. A
 //! retry reads the intent by the recorded Stack id, reuses its `deleted_ms`
 //! and finishes the entry: `Marked` means this attempt marked a live Stack,
 //! `Retired` means the marker was already there (including a hidden Store
@@ -55,9 +55,9 @@
 //! failed call leaves no admission row behind.
 use crate::admin::open::args::OpenArgs;
 use crate::admin::open::{lease, service};
-use crate::admin::record::store::StoreRecord;
+use crate::admin::record::store::{StoreRecord, StoreRef};
 use crate::admin::route::executor::{self, Executor};
-use crate::data::project::record::intent::DELETE;
+use crate::data::project::record::intent::{Pin, DELETE};
 use crate::data::project::record::project::ProjectRecord;
 use layerfs_history::{GcScopeKind, HistoryError, LayerStackId};
 use layerfs_home::disk::{now_ms, paths};
@@ -125,7 +125,7 @@ pub struct Intent {
     /// The `deleted_ms` the marker holds, or is asked to hold. A retry reuses
     /// this value; a `Retired` marker may replace it with its stored value.
     pub deleted_ms: i64,
-    /// When the last attempt started, in milliseconds.
+    /// When this receipt was last written, in milliseconds.
     pub attempt_ms: i64,
     /// Where the attempt got to.
     pub state: IntentState,
@@ -171,13 +171,13 @@ impl Intent {
             .get_text("state")
             .and_then(IntentState::parse)
             .ok_or_else(malformed)?;
-        let op = match value.get_text("op_id") {
-            Some(text) => {
+        let op = match value.get("op_id") {
+            Some(SdkValue::Text(text)) => {
                 let bytes = unhex(text).ok_or_else(malformed)?;
-                let body: [u8; 16] = bytes.as_slice().try_into().map_err(|_| malformed())?;
-                Some(body)
+                Some(bytes.try_into().map_err(|_| malformed())?)
             }
             None => None,
+            Some(_) => return Err(malformed()),
         };
         Ok(Some(Self {
             store: store.to_owned(),
@@ -194,6 +194,11 @@ impl Intent {
     /// then the directory's fsync. A reader sees the old intent or the new
     /// one, never a part of either.
     pub fn write(home: &Path, intent: &Self) -> Result<()> {
+        // Old homes may still need local cleanup. Never publish another
+        // terminal receipt or overwrite an existing marker with one.
+        if intent.state == IntentState::Done {
+            return Err(refused("InvalidInput", "legacy done receipt is read-only"));
+        }
         let path = Self::path(home, &intent.store, &intent.project);
         let parent = path
             .parent()
@@ -304,6 +309,7 @@ pub trait Effects {
     /// unknown Store outcome. A provider without admission releases nothing.
     fn release(&mut self, admission: Admission) -> Result<()>;
 
+    /// Returns the marker outcome and whether worker cleanup is outstanding.
     /// Marks (or reclassifies) `admission`'s Stack, reusing the admission's
     /// operation identity. A retry passes the intent's `deleted_ms`.
     /// `pending_retry` is true when the caller is retrying a sidecar written
@@ -314,7 +320,7 @@ pub trait Effects {
         admission: Admission,
         deleted_ms: i64,
         pending_retry: bool,
-    ) -> Result<Deletion>;
+    ) -> Result<(Deletion, bool)>;
 
     /// Removes the Store-side home entry a `marked` sidecar still names: the
     /// worker's own entry when the Store runs there, nothing on the local
@@ -341,74 +347,56 @@ fn removed(store: &str, project: &str, deleted_ms: i64, home_entry_removed: bool
     ])
 }
 
-/// The mutating part of `delete_with` after the sidecar is durable: the marker
-/// and the entry removal (spec §4). The sidecar names the admission, so the
-/// retry that redoes this marker reuses the same operation identity.
-fn mark_and_finish(
+// A successful marker and release leave only local cleanup. A crash before
+// unlink still has the exact admission identity. A retry classifies the
+// recorded Stack in the Store, including when its home entry is gone.
+fn finish_entry(
     home: &Path,
-    mut current: Intent,
-    pending_retry: bool,
-    admission: Admission,
+    saved: &Intent,
+    deleted_ms: i64,
+    deferred: bool,
+    pin: Option<&Pin>,
     effects: &mut dyn Effects,
 ) -> Outcome {
-    let (store, project) = (current.store.as_str(), current.project.as_str());
-    let deletion = effects.mark(admission, current.deleted_ms, pending_retry)?;
-    if !pending_retry && !matches!(deletion, Deletion::Marked { .. }) {
-        // The call had no sidecar, so it had to find a live project, and the
-        // Store says this Stack is already retired (or was never there). A
-        // stale entry is not a project: `NoSuchProject`, with the sidecar
-        // this call wrote removed and the entry left in place (spec §4).
-        Intent::unlink(home, store, project)?;
-        return Err(refused(
-            "NoSuchProject",
-            format!("no project {store}/{project}"),
-        ));
-    }
-    let deleted_ms = deletion.deleted_ms(current.deleted_ms);
-    current.deleted_ms = deleted_ms;
-    current.state = IntentState::Marked;
-    current.attempt_ms = now_ms();
-    Intent::write(home, &current)?;
-
-    // A retry of a sidecar written before the admission, whose marker was
-    // just written over a live row and no marker existed yet, settles only:
-    // the marker is now confirmed and the sidecar is `marked`, so the next
-    // call finishes the entry. The home and worker entries stay for that
-    // call; the normal delete path and a retry whose marker was already
-    // there (§ `Retired`) remove the entry now.
-    if pending_retry && matches!(deletion, Deletion::Marked { .. }) {
+    let (store, project) = (saved.store.as_str(), saved.project.as_str());
+    // Publication and release have already been confirmed. A home lock
+    // failure leaves the original receipt for the next explicit retry.
+    let Ok(_lock) = layerfs_home::lock::home::take(home) else {
+        return Ok(removed(store, project, deleted_ms, false));
+    };
+    if Intent::read(home, store, project).ok().flatten().as_ref() != Some(saved) {
         return Ok(removed(store, project, deleted_ms, false));
     }
-
-    finish_entry(home, &current, effects)
-}
-
-// A marked receipt is sufficient through unlink. A crash can repeat entry
-// cleanup for the same Stack, so a second durable completion write adds no
-// information. Keep the receipt on failure, including legacy done receipts.
-fn finish_entry(home: &Path, saved: &Intent, effects: &mut dyn Effects) -> Outcome {
-    let (store, project) = (saved.store.as_str(), saved.project.as_str());
-    // A worker round trip may have outlived this incarnation. Recheck
-    // under the same lock that claims new entries, after all Store calls.
-    let _lock = layerfs_home::lock::home::take(home)?;
-    let cleared = (|| -> Result<()> {
-        if Intent::read(home, store, project)?.as_ref() != Some(saved) {
-            return Err(refused("Unresolved", "project delete receipt changed"));
-        }
-        if let Some(entry) = ProjectRecord::read(home, store, project)? {
-            let changed = entry.stack_id().is_some_and(|stack| stack != saved.stack);
-            let claimed = entry.op().is_some_and(|op| op.name() != DELETE);
-            if changed || claimed {
-                return Err(refused("Unresolved", "project entry changed during delete"));
+    // A malformed entry is a cleanup failure, never a failed Store marker.
+    let clearable = match ProjectRecord::read(home, store, project) {
+        Ok(Some(entry)) => match pin {
+            Some(Pin::Claimed(owner)) => owner.owned_op(&entry).is_some(),
+            Some(Pin::Retry(_)) => false,
+            None => {
+                let changed = entry.stack_id().is_some_and(|stack| stack != saved.stack);
+                let claimed = entry.op().is_some_and(|op| op.name() != DELETE);
+                !changed && !claimed
             }
-        }
-        effects.remove_entry(&paths::project_dir(home, store, project))
-    })()
-    .is_ok();
+        },
+        Ok(None) => true,
+        Err(_) => false,
+    };
+    let cleared = !deferred
+        && clearable
+        && effects
+            .remove_entry(&paths::project_dir(home, store, project))
+            .is_ok();
     if cleared {
         Intent::unlink(home, store, project)?;
+    } else if saved.state == IntentState::Pending {
+        // Only an unfinished cleanup needs a receipt that skips admission.
+        let mut remaining = saved.clone();
+        remaining.deleted_ms = deleted_ms;
+        remaining.state = IntentState::Marked;
+        remaining.attempt_ms = now_ms();
+        Intent::write(home, &remaining)?;
     }
-    Ok(removed(store, project, saved.deleted_ms, cleared))
+    Ok(removed(store, project, deleted_ms, cleared))
 }
 
 /// Runs `project.delete` for a home entry whose Store side is `effects`.
@@ -443,19 +431,32 @@ pub fn delete_pinned(
     store: &str,
     project: &str,
     stack: Option<LayerStackId>,
-    retry: Option<&Intent>,
+    pin: Option<&Pin>,
     effects: &mut impl Effects,
 ) -> Outcome {
+    let retry = match pin {
+        Some(Pin::Retry(saved)) => Some(saved),
+        _ => None,
+    };
     let guard = retry
         .map(|_| layerfs_home::lock::home::take(home))
         .transpose()?;
     let record = ProjectRecord::read(home, store, project)?;
-    let record_stack = record.as_ref().and_then(ProjectRecord::stack_id);
+    let record_stack = match pin {
+        Some(Pin::Claimed(owner)) => {
+            if record.as_ref().and_then(|r| owner.owned_op(r)).is_none() {
+                return Err(refused("Conflict", "delete claim changed"));
+            }
+            owner.stack
+        }
+        _ => record.as_ref().and_then(ProjectRecord::stack_id),
+    };
     let intent = Intent::read(home, store, project)?;
     if retry.is_some() && (record.is_some() || intent.as_ref() != retry) {
         return Err(refused("Unresolved", "project delete receipt changed"));
     }
 
+    drop(record);
     // The Stack the name resolves to now: the caller's listing first, then
     // the record. A different Stack id for the same name is a project made
     // again: the stale intent must not touch its entry, so it is discarded
@@ -466,6 +467,12 @@ pub fn delete_pinned(
     if let (Some(stale), Some(current)) = (&intent, current_stack) {
         if stale.stack != current {
             Intent::discard(home, store, project)?;
+            if pin.and_then(Pin::claim).is_some_and(|c| c.prior.is_some()) {
+                return Err(refused(
+                    "Unresolved",
+                    "stale receipt during interrupted Init",
+                ));
+            }
             return Err(refused(
                 "NoSuchProject",
                 format!("no project {store}/{project}"),
@@ -493,7 +500,7 @@ pub fn delete_pinned(
             if saved.state == IntentState::Marked {
                 effects.settle(saved.stack)?;
             }
-            return finish_entry(home, &saved, effects);
+            return finish_entry(home, &saved, saved.deleted_ms, false, pin, effects);
         }
         Some(saved) => saved,
         None => {
@@ -514,37 +521,69 @@ pub fn delete_pinned(
     // Save identity before admission so a lost reply can reuse its row.
     let stack = current.stack;
     let op = current.op.unwrap_or_else(store_admission::op_id);
-    current.op = Some(op);
-    current.attempt_ms = now_ms();
-    Intent::write(home, &current)?;
+    // Only a fresh or pre-op_id receipt needs a durable write.
+    if current.op.is_none() {
+        current.op = Some(op);
+        current.attempt_ms = now_ms();
+        Intent::write(home, &current)?;
+    }
+    // An orphan retry has no project claim. Pin the saved receipt inode
+    // without waiting so two callers cannot admit and release the same op.
+    let _receipt = if retry.is_some() {
+        let path = Intent::path(home, store, project);
+        Some(
+            layerfs_home::lock::entity::try_current(&path, true)?
+                .ok_or_else(|| refused("Busy", "project delete retry in progress"))?,
+        )
+    } else {
+        None
+    };
     drop(guard);
     let admission = match effects.admit(stack, op, project) {
         Ok(admission) => admission,
         Err(refusal) => {
-            let _ = effects.release(Admission::new(stack, op));
-            return Err(refusal);
+            let released = effects.release(Admission::new(stack, op));
+            return Err(crate::admin::record::intent::with_settle(refusal, released));
         }
     };
-    let attempt = mark_and_finish(home, current, pending_retry, admission, effects);
+    // Keep the pending receipt through release. A lost release reply must
+    // leave the operation id available to the next explicit attempt.
+    let attempt = effects.mark(admission, current.deleted_ms, pending_retry);
     let released = effects.release(admission);
-    match attempt {
-        Ok(outcome) => {
-            released?;
-            Ok(outcome)
-        }
-        // The original failure is the reported one; a failed release is named
-        // so a leaked admission row is not silent.
-        Err(error) => Err(match released {
-            Ok(()) => error,
-            Err(cause) => SdkRefusal {
+    let (deletion, cleanup_pending) = match (attempt, released) {
+        (Ok(deletion), Ok(())) => deletion,
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error),
+        (Err(error), Err(cause)) => {
+            return Err(SdkRefusal {
                 message: format!(
                     "{}; releasing the project admission: {}",
                     error.message, cause.message
                 ),
                 ..error
-            },
-        }),
+            });
+        }
+    };
+    let marked = matches!(deletion, Deletion::Marked { .. });
+    if !pending_retry && !marked && !cleanup_pending {
+        let _lock = layerfs_home::lock::home::take(home)?;
+        if Intent::read(home, store, project)?.as_ref() != Some(&current) {
+            return Err(refused("Unresolved", "project delete receipt changed"));
+        }
+        Intent::unlink(home, store, project)?;
+        return Err(refused(
+            "NoSuchProject",
+            format!("no project {store}/{project}"),
+        ));
     }
+    let deleted_ms = deletion.deleted_ms(current.deleted_ms);
+    finish_entry(
+        home,
+        &current,
+        deleted_ms,
+        cleanup_pending || (pending_retry && marked),
+        pin,
+        effects,
+    )
 }
 
 /// Removes a directory tree, treating an absent entry as removed.
@@ -614,7 +653,7 @@ impl Effects for Local {
         admission: Admission,
         deleted_ms: i64,
         _pending_retry: bool,
-    ) -> Result<Deletion> {
+    ) -> Result<(Deletion, bool)> {
         let intent = store_admission::project_removal_at(
             admission.stack,
             admission.op,
@@ -624,6 +663,7 @@ impl Effects for Local {
         crate::admin::route::place_view::scoped(open, || {
             service::with_service(open, |service| {
                 delete_stack_with(&service.store, admission.stack, deleted_ms, &intent)
+                    .map(|deletion| (deletion, false))
             })
         })
     }
@@ -641,61 +681,74 @@ impl Effects for Local {
 /// durable intent lets a same-home retry finish it.
 pub fn delete(
     home: &Path,
-    retry: Option<&Intent>,
+    pin: &Pin,
     project: &ProjectRef,
     related: crate::users::Related,
 ) -> Outcome {
-    let home = home.to_path_buf();
     let store = project.store.as_str();
     let name = project.project.as_str();
-    let record = StoreRecord::read(&home, store)?;
-    let project_record = ProjectRecord::read(&home, store, name)?;
+    let record = StoreRecord::read(home, store)?;
     // §5: a recorded Sandbox is another user of the project, even with
     // nothing mounted; refuse before the sidecar and the marker.
-    if record.is_some() || project_record.is_some() {
-        (related.can_remove_project)(&home, project.to_string().as_str())?;
+    if record.is_some() || pin.claim().is_some() {
+        (related.can_remove_project)(home, project.to_string().as_str())?;
     }
-    let stack = project_record.as_ref().and_then(ProjectRecord::stack_id);
-    match record {
-        Some(record) => {
-            record.unblocked()?;
-            // the caller holds the Store's lease while it sends the call
-            // there, as every call that runs in a worker does
-            let (_lease, record) = lease::claim(&home, store)?;
-            let store_ref = record.store_ref()?.clone();
-            match executor::plan(&home, &store_ref)? {
-                Executor::Local => {
-                    let open = OpenArgs::of_record(&home, store, &record)?.with_project(name);
-                    // Resolve the project by the Stack its Store lists now,
-                    // never by the home record alone: a fresh delete of a
-                    // retired project is `NoSuchProject`, and a stale record
-                    // from another home is not evidence (spec §4.2). A retry
-                    // resolves itself through its sidecar inside
-                    // `delete_with`.
-                    let stack = listed_stack(&open, name)?;
-                    let mut effects = Local {
-                        project: name.to_owned(),
-                        open,
+    record
+        .ok_or_else(|| refused("NoSuchStore", format!("no Store named {store}")))?
+        .unblocked()?;
+    // Only the leased Store record is needed during admission and marking.
+    let (_lease, record) = lease::claim(home, store)?;
+    match executor::plan(home, record.store_ref()?)? {
+        Executor::Local => {
+            let open = OpenArgs::of_record(home, store, &record)?.with_project(name);
+            // A stale home record alone cannot authorize a fresh local delete.
+            let stack = listed_stack(&open, name)?;
+            let mut effects = Local {
+                project: name.to_owned(),
+                open,
+            };
+            delete_pinned(home, store, name, stack, Some(pin), &mut effects)
+        }
+        Executor::Worker(worker) => {
+            // An interrupted Init reserved a Stack before dispatch. Only the
+            // worker can confirm which Stack was actually published.
+            let claim = pin.claim();
+            let mut stack = match claim {
+                Some(owner) if owner.prior.is_none() && owner.stack.is_some() => owner.stack,
+                _ => listed_on_worker(home, name, &record)?,
+            };
+            // The worker can publish between the first listing and discard.
+            // Fence the staged copy before relying on absence, even on retry.
+            let prior = claim.and_then(|owner| owner.prior.as_ref());
+            if let Some(init) = prior.filter(|_| stack.is_none()) {
+                let args = init.args();
+                if let Some(copy) = args.get_text("copy") {
+                    let machine = match record.store_ref()? {
+                        StoreRef::Sqlite { machine, .. }
+                            if args.get_text("machine") == Some(machine.as_str()) =>
+                        {
+                            machine
+                        }
+                        _ => return Err(refused("Unresolved", "worker changed during Init")),
                     };
-                    delete_pinned(&home, store, name, stack, retry, &mut effects)
-                }
-                Executor::Worker(worker) => {
-                    // Ask the worker when no local identity is available.
-                    let stack = match stack {
-                        None => listed_on_worker(&home, name, &record)?,
-                        known => known,
-                    };
-                    let mut effects = Remote {
-                        worker,
-                        store: store.to_owned(),
-                        project: name.to_owned(),
-                        store_record: record.to_record().clone(),
-                        place: crate::admin::route::place_view::encoded_from_home(&home),
-                    };
-                    delete_pinned(&home, store, name, stack, retry, &mut effects)
+                    crate::admin::record::settle::discard_init_staged_copy(
+                        home,
+                        store,
+                        name,
+                        machine.as_str(),
+                        copy,
+                    )?;
+                    stack = listed_on_worker(home, name, &record)?;
                 }
             }
+            let mut effects = Remote {
+                worker,
+                store: store.to_owned(),
+                project: name.to_owned(),
+                store_record: record,
+                place: crate::admin::route::place_view::encoded_from_home(home),
+            };
+            delete_pinned(home, store, name, stack, Some(pin), &mut effects)
         }
-        None => Err(refused("NoSuchStore", format!("no Store named {store}"))),
     }
 }

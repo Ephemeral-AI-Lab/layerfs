@@ -167,7 +167,7 @@ fn actual_daemon_install_hello_bind_status_no_constructor_and_session_end() {
     let history = support::commits(&installed.manifest, bound.binding.branch.id, 1);
     assert!(history.records.is_empty());
     layerfs_sandbox::internal::workspace(&mut control)
-        .unmount(bound.token, false)
+        .release_unattached(bound.token)
         .unwrap();
     assert_eq!(
         control.call(Request::EndSession).unwrap(),

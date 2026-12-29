@@ -4,8 +4,7 @@ use crate::backend::sqlite::session::rows;
 use layerfs_history::error::HistoryError;
 use layerfs_storage::port::PersistenceError;
 
-/// The sidecar record suffix (§11: SQLite keeps its phase outside the sealed
-/// database).
+/// The durable admission and receipt marker beside the SQLite Store.
 pub(crate) const OP_SUFFIX: &str = ".compact-op";
 
 /// The legacy fresh rebuild suffix, kept for legacy settlement and the
@@ -17,8 +16,8 @@ pub(crate) const VISITED_SUFFIX: &str = ".compact-visited";
 
 /// The legacy fixed SQLite artifact suffixes, without the variable `-mj*`
 /// journals: the legacy staged file and visited names plus `.compact-op.tmp`.
-/// They are recognized only to settle a recorded legacy leftover and to refuse
-/// an unrecorded stray `Exists`; new runs never write them.
+/// The temporary marker is still written. The other fixed names are only
+/// used to settle legacy records or refuse unrecorded strays.
 pub(crate) const ARTIFACT_SUFFIXES: [&str; 7] = [
     COMPACT_SUFFIX,
     ".compact-journal",

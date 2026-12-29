@@ -274,54 +274,29 @@ pub fn force_unmounted(outcome: &ForcedOutcome) -> SdkValue {
 pub fn unmounted_reclaimed(
     store: &str,
     handed: &[layerfs_sandbox::lifecycle::mount_intents::Bound],
-) -> Result<SdkValue, SdkRefusal> {
+) -> SdkValue {
     match layerfs_sandbox::lifecycle::mount_intents::handed_reclaimed(store, handed) {
-        Some(ending) => Ok(SdkValue::map([
+        Some(ending) => SdkValue::map([
             ("kind", SdkValue::text("Unmounted")),
             (layerfs_sandbox::lifecycle::mount_intents::HANDED, ending),
-        ])),
+        ]),
         None => unmounted(&Unmounted::Closed),
     }
 }
 
-/// What a `Dirty` refusal says of the `listed` changes: "or more" when the
-/// list is `cut`, and no number when a cut list holds none.
-pub fn uncommitted(listed: usize, cut: bool) -> String {
-    let changes = match (listed, cut) {
-        (0, true) => {
-            "uncommitted change(s) that could not be listed (a Commit may be running, or a merge is pending)".to_owned()
-        }
-        (_, true) => format!("{listed} or more uncommitted change(s)"),
-        (_, false) => format!("{listed} uncommitted change(s)"),
-    };
-    format!("{changes}; unmount with discard to drop them")
-}
-
-/// `sandbox.unmount`: Unmounted, or the `Dirty` refusal naming the paths.
-pub fn unmounted(answer: &Unmounted) -> Result<SdkValue, SdkRefusal> {
+/// The terminal receipt for a destructive unmount.
+pub fn unmounted(answer: &Unmounted) -> SdkValue {
     match answer {
-        Unmounted::Closed => Ok(SdkValue::map([("kind", SdkValue::text("Unmounted"))])),
-        Unmounted::ClosedWithCommit(commit) => Ok(SdkValue::map([
+        Unmounted::Closed => SdkValue::map([("kind", SdkValue::text("Unmounted"))]),
+        Unmounted::ClosedWithCommit(commit) => SdkValue::map([
             ("kind", SdkValue::text("Unmounted")),
             ("commit", commit_notice(commit)),
-        ])),
-        Unmounted::Pending(commit) => Ok(SdkValue::map([
+        ]),
+        Unmounted::Pending(commit) => SdkValue::map([
             ("kind", SdkValue::text("Unmounted")),
             ("cleanup", SdkValue::text("Held")),
             ("commit", commit_notice(commit)),
-        ])),
-        Unmounted::Forced(outcome) => Ok(force_unmounted(outcome)),
-        Unmounted::Dirty(report) => Err(SdkRefusal {
-            code: "Dirty".to_owned(),
-            message: uncommitted(report.paths.len(), report.truncated),
-            detail: SdkValue::map([
-                (
-                    "changed",
-                    SdkValue::List(report.paths.iter().map(SdkValue::text).collect()),
-                ),
-                ("pendingMerge", SdkValue::Bool(report.pending_merge)),
-                ("truncated", SdkValue::Bool(report.truncated)),
-            ]),
-        }),
+        ]),
+        Unmounted::Forced(outcome) => force_unmounted(outcome),
     }
 }

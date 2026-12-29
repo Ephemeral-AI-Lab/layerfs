@@ -371,6 +371,87 @@ fn an_empty_store_takes_the_none_path() {
     reopened.history.mark().unwrap();
 }
 
+#[test]
+fn a_long_store_basename_leaves_space_for_sqlite_scratch() {
+    let (temp, handles, path) = create_store();
+    let live = filesystem_root(&handles, 1);
+    initialize(&handles, 1, live);
+    let dead = whole_file(&handles, b"nobody reaches this object");
+    let before = generation(&handles);
+    drop(handles);
+    let long = temp.join(&"x".repeat(120));
+    std::fs::rename(&path, &long).unwrap();
+    let receipt = reopen(&long).compact(&request(3)).unwrap();
+    assert_eq!(receipt.path, CompactPath::Rebuild);
+    let reopened = reopen(&long);
+    assert_eq!(generation(&reopened), before + 1);
+    assert!(located(&reopened, live));
+    assert!(!located(&reopened, dead));
+    clean(&reopened);
+}
+
+/// A competing file arrives after the visited scratch was created but
+/// before build reserved its target. Abort must remove only files it owns.
+#[test]
+fn a_collision_before_target_reservation_keeps_the_existing_file() {
+    let (_temp, handles, path) = create_store();
+    let live = filesystem_root(&handles, 1);
+    initialize(&handles, 1, live);
+    let dead = whole_file(&handles, b"unreachable data");
+    let before = generation(&handles);
+    let mut collision = None;
+    let result = handles.compact_observed(&request(8), &mut |phase| {
+        if phase == "build" {
+            let target = artifacts::staged_visited(&path).with_extension("db");
+            assert!(!target.exists());
+            std::fs::write(&target, b"existing file").unwrap();
+            collision = Some(target);
+        }
+    });
+    let target = collision.expect("build reached the collision");
+    assert!(matches!(result, Err(HistoryError::Exists(_))), "{result:?}");
+    assert_eq!(std::fs::read(&target).unwrap(), b"existing file");
+    assert_eq!(artifacts::rebuild_entries(&path), vec![target.clone()]);
+    let reopened = reopen(&path);
+    assert_eq!(generation(&reopened), before);
+    assert!(located(&reopened, live));
+    assert!(located(&reopened, dead));
+    std::fs::remove_file(target).unwrap();
+    let receipt = reopened.compact(&request(9)).unwrap();
+    assert_eq!(receipt.generation_after, before + 1);
+    clean(&reopen(&path));
+}
+
+#[test]
+fn replacing_the_verified_target_cannot_install_or_delete_the_substitute() {
+    fn substitute(path: &Path) {
+        let staged = artifacts::staged_target(path);
+        std::fs::remove_file(&staged).unwrap();
+        std::fs::write(staged, b"unrelated replacement").unwrap();
+    }
+
+    let (_temp, handles, path) = create_store();
+    let live = filesystem_root(&handles, 1);
+    initialize(&handles, 1, live);
+    let dead = whole_file(&handles, b"unreachable data");
+    let before = generation(&handles);
+    let mut req = request(10);
+    req.before_install_hook = Some(substitute);
+    let error = handles.compact(&req).unwrap_err();
+    assert!(matches!(error, HistoryError::Conflict(_)), "{error:?}");
+    let unexpected = artifacts::staged_target(&path);
+    assert_eq!(
+        std::fs::read(&unexpected).unwrap(),
+        b"unrelated replacement"
+    );
+    std::fs::remove_file(unexpected).unwrap();
+    let reopened = reopen(&path);
+    assert_eq!(generation(&reopened), before);
+    assert!(located(&reopened, dead));
+    assert!(located(&reopened, live));
+    clean(&reopened);
+}
+
 const FOREIGN_STORE: &str = "LAYERFS_COMPACTION_FOREIGN_STORE";
 const FOREIGN_READY: &str = "LAYERFS_COMPACTION_FOREIGN_READY";
 
@@ -1212,27 +1293,35 @@ fn an_observed_run_is_told_each_phase_once_in_order() {
     assert_eq!(phases, ["mark"]);
 }
 
-/// A panic that unwinds out of a run (here the observer's, as the run enters
-/// `mark`, once its record is written) marks the record returned: a worker
-/// that lives on after it would otherwise read the Store `busy` until it
-/// restarts (plan Part 3 fix 2). The record stays for the next run to judge.
+/// Unwinding releases the marker lock without rewriting the file, even
+/// when the worker remains alive and can run another compaction.
 #[test]
-fn a_panic_out_of_a_run_marks_its_record_returned() {
+fn a_panic_releases_the_record_without_rewriting_it() {
     let (_temp, handles, path) = create_store();
     let request = CompactRequest {
         op_id: [36; 16],
         owner_pid: Some(std::process::id()),
         ..CompactRequest::default()
     };
+    let mut held = None;
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         handles.compact_observed(&request, &mut |phase| {
+            held = Some((
+                artifacts::read_op_text(&path),
+                compact_op_status(&path).expect("live marker"),
+            ));
             assert_ne!(phase, "mark", "the observer stops the run in mark");
         })
     }));
     assert!(run.is_err(), "the run unwound");
     let op = compact_op_status(&path).expect("the run left its record");
     assert_eq!(op.op_id, [36; 16]);
-    assert!(op.returned, "an unwound run's record is marked returned");
+    let (text, live) = held.unwrap();
+    assert!(!live.returned);
+    assert_eq!(live.status(true).state, "busy");
+    assert_eq!(artifacts::op_field(&text, "returned"), None);
+    assert_eq!(text, artifacts::read_op_text(&path));
+    assert!(op.returned, "the marker lock was released on unwind");
     assert_eq!(op.status(true).state, "unresolved");
 }
 
@@ -1620,14 +1709,15 @@ fn table_count(path: &Path, table: &str) -> i64 {
         .unwrap()
 }
 
-/// Writes an op record the way `RunOp` does, with `generation` deliberately
-/// not the Store's.
+/// A v1 marker for the fixture's catalog at the specified generation.
 fn write_op_record(path: &Path, generation: u64) {
     let zeros = "00".repeat(32);
+    let id = layerfs_history::CatalogId::derive(BINDING).unwrap();
+    let catalog = artifacts::hex(id.as_slice());
     let text = format!(
         "version=1\nop_id=00112233445566778899aabbccddeeff\ngeneration={generation}\n\
 phase=mark\nstarted_ms=1\nowner_pid=\nowner_pid_start=\nowner_pid_boot=\n\
-catalog_id=0102030405060708090a0b0c0d0e0f10\nnext_history_serial=1\nnext_pack_id=1\n\
+catalog_id={catalog}\nnext_history_serial=1\nnext_pack_id=1\n\
 next_ordinal=1\nmark_serial=0\nmark_pack_id=1\nmark_digest={zeros}\nmark_totals=0,0,0,0\n\
 mark_stamp=0\nhistory_rows=0\nlive_heads_digest={zeros}\n"
     );
@@ -1699,6 +1789,11 @@ fn hex16(bytes: &[u8; 16]) -> String {
 /// this live process, so the second must refuse it and change nothing.
 fn refuse_live_owner(store: &Path) {
     let first = compact_op_status(store).expect("the first run's record");
+    assert!(!first.returned, "the owner holds the install marker");
+    assert_eq!(first.status(true).state, "busy");
+    // A caller with no process evidence must respect the marker lock too.
+    let error = reopen(store).compact(&request(0x7c)).unwrap_err();
+    assert!(matches!(error, HistoryError::BusyOp(_)), "{error:?}");
     let second = reopen(store);
     let error = second
         .compact(&CompactRequest {
@@ -1896,7 +1991,7 @@ fn a_returned_unknown_outcome_is_judged_by_the_next_run() {
     let returned = compact_op_status(&path).expect("the returned run's record");
     assert!(
         returned.returned,
-        "the record is marked returned once the call replies"
+        "the record is unlocked once the call replies"
     );
     assert_eq!(
         returned.owner_pid,
@@ -1962,7 +2057,7 @@ fn a_returned_residue_is_judged_by_the_next_run() {
         receipt.residue
     );
     let returned = compact_op_status(&path).expect("the returned residue's record");
-    assert!(returned.returned, "the record is marked returned");
+    assert!(returned.returned, "the record is unlocked");
     assert_eq!(returned.status(true).state, "unresolved");
 
     // The recorded leftover is not refused `Busy` while the artifact cannot be

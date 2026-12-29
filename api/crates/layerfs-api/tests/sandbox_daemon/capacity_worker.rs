@@ -129,14 +129,9 @@ fn sandbox_record(home: &Path) {
 fn full_pool() -> SdkValue {
     refused(
         "Capacity",
-        "the Sandbox's daemon has no vacant control slot: 0 pool slot(s) and 1 \
-         reserved slot(s) are vacant, with 3 retained failure record(s). The call was not \
-         admitted; retrying is safe",
+        "the Sandbox's daemon has no vacant control slot. The call was not admitted; retrying is safe",
         SdkValue::map([
             ("resource", t("daemon_control_slot")),
-            ("retained", SdkValue::Int(3)),
-            ("pool_vacant", SdkValue::Int(0)),
-            ("reserved_vacant", SdkValue::Int(1)),
             ("retryable", SdkValue::Bool(true)),
             ("admission", t("no-pool-slot")),
         ]),
@@ -230,16 +225,10 @@ fn a_full_pool_s_get_reads_the_worker_route() {
     assert_eq!(got.get_text("reason"), Some("not_answering"), "{got:?}");
     // the Workspace list is what was refused, so there are none to show
     assert_eq!(got.get("workspaces"), Some(&SdkValue::Null), "{got:?}");
-    // the refusal's words and its counts
+    // the refusal's words
     let said = got.get_text("message").unwrap_or_else(|| panic!("{got:?}"));
     assert!(said.contains("no vacant control slot"), "{said}");
-    assert!(
-        said.contains(
-            "(Capacity on daemon_control_slot: 0 pool and 1 reserved slots vacant, \
-             3 failures retained)"
-        ),
-        "{said}"
-    );
+    assert!(said.contains("(Capacity on daemon_control_slot)"), "{said}");
     // the notice is partial: it is never dressed up as the full model, and
     // the get dials nothing for one
     assert_eq!(got.get("stats"), Some(&SdkValue::Null), "{got:?}");

@@ -171,7 +171,7 @@ fn answer_host_request(
             )),
         },
     };
-    reply(socket, request_id, traced, outcome)
+    reply(socket, request_id, traced, outcome).is_ok()
 }
 
 /// A `store.write` request with a valid id, this generation and a map of
@@ -241,14 +241,14 @@ fn held_write(
     })
 }
 
-/// Writes one request's answer, with its trace steps when traced; whether
-/// it was delivered.
+/// Return the original frame on failed delivery. Successful writes never
+/// need a second copy of the answer for possible recovery.
 pub(crate) fn reply(
     socket: &std::os::unix::net::UnixStream,
     request_id: &str,
     traced: bool,
     outcome: layerfs_home::reply::outcome::Outcome,
-) -> bool {
+) -> Result<(), SdkValue> {
     use layerfs_home::log::trace;
     use layerfs_machine::route::{write_host_frame, HOST_MAX_REPLY};
 
@@ -271,13 +271,10 @@ pub(crate) fn reply(
         trace::step("host_dispatch");
         fields.push(("steps".to_owned(), trace::steps_value(trace::steps_take())));
     }
-    write_host_frame(
-        socket,
-        &SdkValue::Map(fields),
-        HOST_MAX_REPLY,
-        Instant::now() + EGRESS,
-    )
-    .is_ok()
+    let frame = SdkValue::Map(fields);
+    write_host_frame(socket, &frame, HOST_MAX_REPLY, Instant::now() + EGRESS)
+        .map(|_| ())
+        .map_err(|_| frame)
 }
 
 /// Tells a held write's caller to send its input now (`{"request_id",

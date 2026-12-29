@@ -252,7 +252,7 @@ impl Overlay {
             // The descriptor's row names the mount and the kernel
             // request that receives it.
             let key = super::file::kernel_request(request);
-            open_candidate = Some(self.retain_file(Some(mount.owner), key, serial, writable)?);
+            open_candidate = Some(self.retain_file(mount.owner, key, serial, writable)?);
             Ok(())
         });
         KernelObservation {

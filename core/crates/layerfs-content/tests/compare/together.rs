@@ -386,6 +386,27 @@ fn a_page_read_ahead_lists_the_same_pairs_in_fewer_demands() {
     assert!(together * 3 <= alone, "{together} demands, {alone} without");
 }
 
+#[test]
+fn resumed_read_ahead_respects_scope_when_returning_to_an_ancestor() {
+    let trees = changed(2, 3, 6);
+    let plan = trees.plan(&trees.hints).unwrap();
+    let resume = Some("/p000/s001/f0004");
+    let scope = Some("/p000/s001");
+
+    // The current folder has two names from the resume point. A window of
+    // three continues through the parent into the next folder if in scope.
+    let sibling = trees.files[12].1;
+    let value = trees.left.value(&trees.reader, sibling).unwrap().unwrap();
+    trees.reader.lost.borrow_mut().insert(value.content_root);
+    let page = trees.page(&plan, resume, scope, 1, true).unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].0, "/p000/s001/f0005");
+    assert!(matches!(
+        trees.page(&plan, resume, None, 1, true),
+        Err(ContentError::MissingObject)
+    ));
+}
+
 /// Reading ahead asks for names and inodes one side may not have; on trees
 /// with nothing lost that is never a failure, and never another answer.
 #[test]
@@ -478,7 +499,22 @@ fn a_lost_page_refuses_the_walk_that_reads_ahead_to_it() {
     }
     let after = trees.page(&plan, Some("/s040"), Some("/s041"), 100, true);
     assert_eq!(after.unwrap().len(), 1);
-    // A new plan checks every recorded name, that one too.
+    // Merge stops at the first missing hint. A later lost listing may only
+    // refuse the merge plan when all the earlier files had their hints.
+    let merge = |hints| Plan::make(&Memo::new(&trees.reader), hints, &trees.left, &trees.right);
+    let mut missing = trees.hints.clone();
+    missing.0.remove(&trees.files[39].0).unwrap();
+    assert!(matches!(merge(&missing), Ok(None)));
+    assert!(matches!(
+        merge(&trees.hints),
+        Err(ContentError::MissingObject)
+    ));
+
+    // Diff checks a level together, including the lost listing even
+    // when the previous file had no hint.
+    let memo = Memo::new(&trees.reader);
+    let made = Plan::together(&memo, &missing, &trees.left, &trees.right);
+    assert!(matches!(made, Err(ContentError::MissingObject)));
     let memo = Memo::new(&trees.reader);
     let made = Plan::together(&memo, &trees.hints, &trees.left, &trees.right);
     assert!(matches!(made, Err(ContentError::MissingObject)));

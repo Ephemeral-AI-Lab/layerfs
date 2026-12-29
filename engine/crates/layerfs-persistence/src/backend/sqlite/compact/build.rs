@@ -9,30 +9,20 @@
 //! bytes about four times over (measured), while this path writes them once.
 
 use super::lengths::PackLengths;
-use super::op::create_target;
-use super::op::hex;
-use super::op::reserve_new_file;
-use super::op::stop_at;
-use super::op::RunOp;
+use super::op::{hex, open_scratch, reserve_scratch, sidecars, stop_at};
 use super::repack::Repacked;
 use super::space;
-use super::types::db_error;
-use super::types::io_error;
-use super::types::MarkTuple;
+use super::types::{db_error, io_error, MarkTuple};
 use super::verify::immutable_uri;
-use super::window::windows;
-use super::window::ReadAhead;
+use super::window::{windows, ReadAhead};
 use crate::backend::error::BackendError;
 use crate::backend::sqlite::lifecycle::seal::SealedFacts;
 use crate::backend::sqlite::session::connection::Session;
-use crate::gc::compact::CompactFailpoint;
-use crate::gc::compact::CompactRequest;
+use crate::gc::compact::{CompactFailpoint, CompactRequest};
 use crate::history::spill::Space;
 use crate::KeptObjects;
-use layerfs_history::error::HistoryError;
-use layerfs_history::error::HistoryResult;
-use rusqlite::params;
-use rusqlite::Connection;
+use layerfs_history::error::{HistoryError, HistoryResult};
+use rusqlite::{params, Connection};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -481,7 +471,6 @@ WHERE sql IS NOT NULL AND substr(name,1,7)!='sqlite_' ORDER BY rowid",
 #[allow(clippy::too_many_arguments)]
 fn copy_rows(
     connection: &Connection,
-    op: &RunOp,
     generation: i64,
     target_tables: &BTreeSet<String>,
     sealed: &mut ReadAhead,
@@ -562,7 +551,7 @@ fn copy_rows(
                     }
                     Copy::Done => format!(
                         "INSERT INTO main.{name} SELECT * FROM src.{name} WHERE op_id=x'{}' OR state='done'",
-                        hex(&op.op_id)
+                        hex(&request.op_id)
                     ),
                     Copy::Empty => continue,
                 }
@@ -688,9 +677,8 @@ fn page_settings(connection: &Connection) -> HistoryResult<(i64, i64, i64, i64)>
 /// file to WAL.
 pub(crate) fn build(
     input: BuildInput<'_>,
-    capacity: bool,
+    reserved: &mut Option<std::fs::File>,
     request: &CompactRequest,
-    op: &RunOp,
     on_bytes: &mut dyn FnMut(u64, u64),
 ) -> HistoryResult<Built> {
     let BuildInput {
@@ -710,9 +698,6 @@ pub(crate) fn build(
     // The mark already streamed the §6.3 visited set into `visited`; only the
     // staged Store is judged here. A missing scratch means the mark's table
     // did not survive its own transaction.
-    if std::fs::symlink_metadata(target).is_ok() {
-        return Err(HistoryError::Exists("staged compaction artifact"));
-    }
     let visited_bytes = std::fs::metadata(visited)
         .map_err(|_| HistoryError::Integrity("visited scratch"))?
         .len();
@@ -720,25 +705,21 @@ pub(crate) fn build(
     if request.stopped() {
         return Err(HistoryError::Stopped);
     }
-    if capacity {
-        // §7 step 3 on a bounded filesystem: the fresh file has already been
-        // created when the write meets ENOSPC. The abort path removes it and
-        // the live Store is unchanged.
-        reserve_new_file(target)?;
-        std::fs::write(target, b"staged").map_err(io_error)?;
+    // BeforeLoad models a crash after the visited sink completed but
+    // before the fresh target was reserved.
+    stop_at(request, CompactFailpoint::BeforeLoad)?;
+    let file = reserved.insert(reserve_scratch(target)?);
+    if request.failpoint == Some(CompactFailpoint::CapacityAtBuild) {
+        // Exercise a partial write without reopening the reserved name.
+        use std::io::Write as _;
+        file.write_all(b"staged").map_err(io_error)?;
         return Err(io_error(std::io::Error::from_raw_os_error(28)));
     }
-
-    // A real-process crash arm stops here: the visited scratch is written and
-    // the fresh file has not been created. `BeforeLoad` is the build's first
-    // write, so the arm proves the crash before the staged name exists.
-    stop_at(request, CompactFailpoint::BeforeLoad)?;
-
-    // §7 step 2: a raw connection on a fresh file reserved exclusively with
-    // `create_new`. The source is attached `immutable=1` so the sealed file
-    // stays byte-identical and no sidecar appears beside it; the mark's scratch
-    // is attached from the same file the mark wrote.
-    let connection = create_target(target)?;
+    let connection = open_scratch(target)?;
+    #[cfg(unix)]
+    if !super::install::still_reserved(file, target) {
+        return Err(HistoryError::Conflict("the staged Store identity changed"));
+    }
     connection
         .execute("ATTACH DATABASE ?1 AS src", params![immutable_uri(store)])
         .map_err(db_error)?;
@@ -788,7 +769,7 @@ PRAGMA user_version={user_version};PRAGMA application_id={application_id};"
     // The load appends the retained payload: size the file for it once, so
     // its page writes land inside the file instead of each moving its end.
     let page_bytes = u64::try_from(page_size).unwrap_or(0);
-    space::reserve(target, payload_bytes, page_bytes)?;
+    space::reserve(file, payload_bytes, page_bytes)?;
     let target_tables = main_tables(&connection)?;
     let mut sealed = ReadAhead::open(store)?;
     let stopped_flag = std::sync::Mutex::new(false);
@@ -831,7 +812,6 @@ PRAGMA user_version={user_version};PRAGMA application_id={application_id};"
             };
             let repacked = copy_rows(
                 &connection,
-                op,
                 tuple.generation + 1,
                 &target_tables,
                 &mut sealed,
@@ -946,14 +926,12 @@ WHERE sql IS NOT NULL AND substr(name,1,7)!='sqlite_' ORDER BY type,name",
                 return Err(HistoryError::Busy);
             }
             connection.close().map_err(|(_, error)| db_error(error))?;
-            for suffix in ["-wal", "-shm", "-journal"] {
-                let mut sidecar = target.as_os_str().to_os_string();
-                sidecar.push(suffix);
+            for sidecar in sidecars(target) {
                 if std::fs::symlink_metadata(sidecar).is_ok() {
                     return Err(HistoryError::Integrity("staged Store sidecar"));
                 }
             }
-            let target_bytes = space::trim(target, u64::try_from(pages).unwrap_or(0), page_bytes)?;
+            let target_bytes = space::trim(file, u64::try_from(pages).unwrap_or(0), page_bytes)?;
             Ok(Built {
                 target: target.to_path_buf(),
                 target_bytes,

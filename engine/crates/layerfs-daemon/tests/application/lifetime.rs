@@ -416,17 +416,6 @@ fn a_bind_cancels_the_quiet_period() {
         exchange(&mut connection, 4, Request::DetachRevoked(token, 1)),
         Reply::Refused(ref refusal) if refusal.code == layerfs_protocol::daemon::ControlCode::Invalid
     ));
-    assert!(matches!(
-        exchange(
-            &mut connection,
-            5,
-            Request::ForceUnmount {
-                token,
-                relinquish_unknown: true
-            }
-        ),
-        Reply::Refused(_)
-    ));
     match exchange(&mut resumed, 3, Request::DetachRevoked(token, 2)) {
         Reply::UnmountPending(closed, _) => assert_eq!(closed, token),
         other => panic!("unexpected Unmount reply: {other:?}"),
@@ -553,7 +542,7 @@ fn a_drain_writes_back_in_a_child_of_the_daemon_s_program() {
     let mut command = command(&folder, &setup, &[], false);
     command
         .env("LAYERFS_NFS_MOUNT", "/usr/bin/true")
-        .env("LAYERFS_NFS_UNMOUNT", "/usr/bin/true")
+        .env("LAYERFS_NFS_FORCE", "/usr/bin/true")
         .env_remove("LAYERFS_NFS_FLUSH");
     let launched = started(command, folder, true);
     let mut connection = control(launched.address.unwrap());

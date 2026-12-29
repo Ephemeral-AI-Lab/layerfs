@@ -264,7 +264,11 @@ pub(super) fn run_cancellable(
         // `{ store, store_record, op }`; its phases go out as events, and
         // `store.cancel { op }`, on another connection, stops it before
         // its commit
-        layerfs_store::upgrade::WORKER_OP => layerfs_store::upgrade::in_worker(root, &args, events),
+        // Old callers get the same fence. New callers never fall back
+        // when a worker does not recognize the fenced operation.
+        layerfs_store::upgrade::WORKER_OP | "store.upgrade" => {
+            layerfs_store::upgrade::in_worker(root, &args, events)
+        }
         layerfs_store::upgrade::CANCEL_OP => layerfs_store::upgrade::cancel_in_worker(&args),
         // a sqlite Store's format, from its header (`--with format`)
         layerfs_store::upgrade::FORMAT_OP => layerfs_store::upgrade::format_in_worker(root, &args),

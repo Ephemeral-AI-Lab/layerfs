@@ -229,6 +229,16 @@ fn expected_reads_the_head_branch_get_answers() {
     assert_eq!(listed_head(&none, id), None);
 }
 
+#[test]
+fn status_shows_only_the_first_twenty_but_counts_the_whole_read() {
+    let changes = SdkValue::List((0..90).map(SdkValue::Int).collect());
+    let answer = SdkValue::map([("changes", changes)]);
+    let status = answers::status(&answer, "box:agent");
+    let first = SdkValue::List((0..20).map(SdkValue::Int).collect());
+    assert_eq!(status.get("changes"), Some(&first));
+    assert_eq!(status.get_int("changes_count"), Some(90));
+}
+
 /// While a Commit runs the overlay read finds nothing and says `partial`: the
 /// status says so too, and gives no number, never "0".
 #[test]
@@ -290,6 +300,7 @@ fn a_kept_bind_after_a_refused_writeback_attach_names_the_workspace() {
     assert_eq!(released, refused(true));
     let kept = still_bound(refused(false), "box", &bound);
     assert_eq!(kept.code, "Unsupported");
+    assert!(kept.message.contains("release failed"));
     let id = "ab".repeat(32);
     assert!(
         kept.message
@@ -305,6 +316,7 @@ fn a_kept_bind_after_a_refused_writeback_attach_names_the_workspace() {
     // the host environment is never removed: its refusal names no such fix
     // and says its daemon releases the Workspace only when it exits
     let host = still_bound(refused(false), "host", &bound);
+    assert!(host.message.contains("release failed"));
     assert_eq!(host.detail.get_text("fix"), None, "{host:?}");
     assert!(
         host.message.contains("stays bound in the host environment")
@@ -433,11 +445,11 @@ fn unmount_preserves_an_unknown_commit_with_or_without_kernel_facts() {
             cleanup: ForcedCleanup::Gone,
         })),
     ] {
-        let answer = answers::unmounted(&unmounted(&result).unwrap());
+        let answer = answers::unmounted(&unmounted(&result));
         assert_eq!(answer.get_text("commit"), Some("unknown"));
         assert_eq!(
             answer.get_text("warning"),
-            Some("Unpublished changes and command output are discarded. Commit outcome unknown. It may have landed.")
+            Some("Uncommitted changes and command output are discarded. Commit outcome unknown. It may have landed.")
         );
     }
 }
@@ -503,7 +515,7 @@ fn logical_detach_reports_pending_cleanup_and_unknown_publication() {
     use layerfs_protocol::daemon::CommitKnowledge;
     use layerfs_sandbox::Unmounted;
     use layerfs_workspace::machine::values::unmounted;
-    let raw = unmounted(&Unmounted::Pending(CommitKnowledge::Unknown)).unwrap();
+    let raw = unmounted(&Unmounted::Pending(CommitKnowledge::Unknown));
     let answer = answers::unmounted(&raw);
     assert_eq!(answer.get_text("cleanup"), Some("held"));
     assert_eq!(answer.get_text("commit"), Some("unknown"));

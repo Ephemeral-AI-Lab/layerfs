@@ -514,7 +514,7 @@ fn successful_calls_clear_only_same_call_last_op() {
                     ("file", SdkValue::text("localshop")),
                 ]),
             ),
-            ("owner", SdkValue::map([("pid", SdkValue::Int(0))])),
+            ("owner", SdkValue::map([("pid", SdkValue::Int(99_999_999))])),
             ("started", SdkValue::Int(1)),
             ("updated", SdkValue::Int(1)),
             ("uncertain", SdkValue::Bool(false)),
@@ -1023,9 +1023,11 @@ fn backup_restore_install_advances_op_and_lock_waits_wake_on_stop() {
                     held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
                 } else if phase == Some("install") {
                     op_phase_at_install = read_record(&rec_path).unwrap().and_then(|r| {
-                        r.get("op")
-                            .and_then(|o| o.get_text("phase"))
-                            .map(str::to_owned)
+                        let op = r.get("op")?;
+                        let args = op.get("args").expect("install recovery evidence");
+                        assert!(args.get("staged").is_some());
+                        assert!(args.get("sha256").is_some());
+                        op.get_text("phase").map(str::to_owned)
                     });
                     stop_ov.request();
                 }
