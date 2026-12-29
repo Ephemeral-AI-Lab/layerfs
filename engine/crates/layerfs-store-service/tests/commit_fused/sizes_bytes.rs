@@ -51,6 +51,7 @@ const KIB: usize = 1024;
 
 /// One cell: `large` new files of `length` bytes, compressible text or
 /// incompressible noise, then `small` tiny files, in new directories.
+#[derive(Clone, Copy)]
 struct Case {
     large: usize,
     length: usize,
@@ -111,12 +112,12 @@ fn cells(cases: &[Case]) -> Vec<Cell> {
     cases
         .iter()
         .enumerate()
-        .map(|(cell, case)| {
+        .map(|(cell, &case)| {
             let kind = if case.text { "text" } else { "" };
-            Cell::new(
+            Cell::generated(
                 format!("{}x{}{kind}+{}", case.large, case.length, case.small),
                 case.probe,
-                files(cell, case),
+                move || vec![files(cell, &case)],
             )
             .splits(case.splits)
         })
@@ -257,18 +258,18 @@ fn mixed_cells() -> Vec<Cell> {
     let mut cells = Vec::new();
     for seed in SEEDS_4MIB {
         let cell = cells.len();
-        cells.push(Cell::new(
+        cells.push(Cell::generated(
             format!("mix-seed{seed}"),
             "seeded 20-60 large + 0-600 tiny: 4 MiB-scale batch splits",
-            mixed(cell, seed, (20, 60)),
+            move || vec![mixed(cell, seed, (20, 60))],
         ));
     }
     for seed in SEEDS_16MIB {
         let cell = cells.len();
-        cells.push(Cell::new(
+        cells.push(Cell::generated(
             format!("mix16-seed{seed}"),
             "seeded 100-180 large + 0-600 tiny: 16 MiB-scale batch splits",
-            mixed(cell, seed, (100, 180)),
+            move || vec![mixed(cell, seed, (100, 180))],
         ));
     }
     cells
@@ -308,18 +309,18 @@ fn zero_padded_cells() -> Vec<Cell> {
             .collect()
     };
     vec![
-        Cell::rounds(
+        Cell::generated(
             "delta-rewrite-120x120K",
             "120 zero-padded 120 KiB files, then each rewritten with one byte \
              changed: PREFIX records whose bases are stored",
-            vec![write(0, 120, 120 * KIB, false), rewrite(0, 120, 120 * KIB)],
+            move || vec![write(0, 120, 120 * KIB, false), rewrite(0, 120, 120 * KIB)],
         )
         .splits_in(0, &[Kind::Sqlite])
         .splits_in(1, &[Kind::Sqlite]),
-        Cell::new(
+        Cell::generated(
             "zero-600x48K",
             "600 zero-padded 48 KiB files (28 MiB canonical, past 16 MiB - 1)",
-            write(1, 600, 48 * KIB, false),
+            move || vec![write(1, 600, 48 * KIB, false)],
         )
         .splits(&[Kind::Sqlite, Kind::Postgres]),
     ]

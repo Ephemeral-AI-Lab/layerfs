@@ -107,7 +107,23 @@ fn cells() -> Vec<Cell> {
     ));
 
     let cell = cells.len();
-    let rounds = (0..5)
+    cells.push(Cell::generated(
+        "five-mid-saves",
+        "5 Commits of 1,500 new files on one handle",
+        move || mid_saves(cell),
+    ));
+
+    let cell = cells.len();
+    cells.push(Cell::generated(
+        "large-small-large",
+        "70 x 120 KiB, 2,000 tiny, the 70 rewritten, then deleted",
+        move || large_small_large(cell),
+    ));
+    cells
+}
+
+fn mid_saves(cell: usize) -> Vec<Vec<Op>> {
+    (0..5)
         .map(|round| {
             std::iter::once(Op::Mkdir(format!("/p{round}")))
                 .chain(
@@ -116,14 +132,10 @@ fn cells() -> Vec<Cell> {
                 )
                 .collect()
         })
-        .collect();
-    cells.push(Cell::rounds(
-        "five-mid-saves",
-        "5 Commits of 1,500 new files on one handle",
-        rounds,
-    ));
+        .collect()
+}
 
-    let cell = cells.len();
+fn large_small_large(cell: usize) -> Vec<Vec<Op>> {
     let large = |round: usize| -> Vec<Op> {
         (0..70)
             .map(|n| {
@@ -136,20 +148,14 @@ fn cells() -> Vec<Cell> {
     };
     let mut first = vec![Op::Mkdir("/g".into())];
     first.extend(large(0));
-    let rounds = vec![
+    vec![
         first,
         std::iter::once(Op::Mkdir("/h".into()))
             .chain((0..2_000).map(|n| Op::Write(format!("/h/f{n:04}"), tiny(cell, n, 1))))
             .collect(),
         large(2),
         (0..70).map(|n| Op::Unlink(format!("/g/l{n:02}"))).collect(),
-    ];
-    cells.push(Cell::rounds(
-        "large-small-large",
-        "70 x 120 KiB, 2,000 tiny, the 70 rewritten, then deleted",
-        rounds,
-    ));
-    cells
+    ]
 }
 
 #[test]

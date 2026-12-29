@@ -74,12 +74,14 @@ fn moves_cells() -> Vec<Cell> {
                 .map(|n| Op::Append(seed_path(n), text_bytes(n as u64, 100)))
                 .collect(),
         ),
-        Cell::new(
+        Cell::generated(
             "rewrite-60-large",
             "60 spread rewrites to 120 KiB beside a spread leaf rebuild",
-            spread(60)
-                .map(|n| Op::Write(seed_path(n), noise(7, n, 120 * 1024)))
-                .collect(),
+            move || {
+                vec![spread(60)
+                    .map(|n| Op::Write(seed_path(n), noise(7, n, 120 * 1024)))
+                    .collect()]
+            },
         ),
     ]
 }
@@ -193,21 +195,22 @@ fn mixed(cell: usize, seed: u64, base: &Tree, count: usize) -> Vec<Op> {
 /// The listed seeds of the mixed cells.
 const SEEDS: [u64; 4] = [1, 7, 768, 65_537];
 
-fn mixed_cells() -> Vec<Cell> {
-    let base = seed_files(SEEDED);
+fn mixed_cells(base: &[(String, Vec<u8>)]) -> Vec<Cell> {
     let refs: Vec<(&str, &[u8])> = base
         .iter()
         .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
         .collect();
-    let tree = seed_tree(&refs);
+    // Only materialize the selected scripts, each starting at the same seed.
+    let tree = std::rc::Rc::new(seed_tree(&refs));
     SEEDS
-        .iter()
+        .into_iter()
         .enumerate()
         .map(|(cell, seed)| {
-            Cell::new(
+            let tree = tree.clone();
+            Cell::generated(
                 format!("mix-seed{seed}"),
                 "1,500 seeded mixed changes over the 4,000-file seed",
-                mixed(cell, *seed, &tree, 1_500),
+                move || vec![mixed(cell, seed, &tree, 1_500)],
             )
         })
         .collect()
@@ -215,22 +218,24 @@ fn mixed_cells() -> Vec<Cell> {
 
 #[test]
 fn seeded_mixes_sqlite() {
+    let seed = seed_files(SEEDED);
     run(
         Kind::Sqlite,
         "mixes",
-        &seed_files(SEEDED),
-        &mixed_cells(),
+        &seed,
+        &mixed_cells(&seed),
         Stores::Shared,
     );
 }
 
 #[test]
 fn seeded_mixes_postgresql() {
+    let seed = seed_files(SEEDED);
     run(
         Kind::Postgres,
         "mixes",
-        &seed_files(SEEDED),
-        &mixed_cells(),
+        &seed,
+        &mixed_cells(&seed),
         Stores::Shared,
     );
 }

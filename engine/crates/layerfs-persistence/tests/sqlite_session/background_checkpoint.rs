@@ -282,14 +282,13 @@ fn automatic_idle_checkpoints_do_not_disturb_concurrent_saves() {
 /// header. An 8 MiB Store sets the routine threshold
 /// to 4 MiB and an explicit TRUNCATE every 64 writes keeps the log under it,
 /// so no routine PASSIVE runs and only the probes meet the writes.
-#[test]
-fn back_to_back_writes_meet_no_busy_from_the_log_probe() {
+fn probe_between_writes(writes: u32) {
     let temp = Temp::new("background-checkpoint-probe");
     let path = temp.join("store.sqlite");
     let handles = create(&path, SqlitePersistenceProfile::Normal);
     let storage = Storage::new(handles.storage.clone()).unwrap();
     save(&storage, &random(8 << 20));
-    for write in 0..100_000u32 {
+    for write in 0..writes {
         if let Err(error) = handles.storage.reserve(Reserve {
             packs: 1,
             ordinals: 0,
@@ -302,6 +301,18 @@ fn back_to_back_writes_meet_no_busy_from_the_log_probe() {
         }
     }
     assert!(handles.checkpoint_failure().is_none());
+}
+
+#[test]
+fn back_to_back_writes_meet_no_busy_from_the_log_probe() {
+    // Exercise 32 full write/checkpoint cycles on every default run.
+    probe_between_writes(2_048);
+}
+
+#[test]
+#[ignore = "load: tools/run_tests.py load"]
+fn back_to_back_writes_meet_no_busy_from_the_log_probe_stress() {
+    probe_between_writes(100_000);
 }
 
 /// #1414: the quiet pass copies nothing while a writer holds the lane, since

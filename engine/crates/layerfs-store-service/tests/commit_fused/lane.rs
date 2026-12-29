@@ -132,8 +132,8 @@ fn terminate(admin: &mut postgres::Client, pid: i32) {
 fn case(store: &TestStore, remover: &Service, blocker: Blocker, action: Action) {
     let name = format!("{blocker:?}-{action:?}").to_lowercase();
     let gone = format!("gone-{name}");
-    store.fork(&gone);
-    let branch = store.fork(&name);
+    let forks = store.fork_all([gone.clone(), name.clone()].into_iter());
+    let branch = forks[1];
     let service = Service::open(
         store,
         store.with_lock_timeout(&store.selection, LOCK_TIMEOUT_MS),

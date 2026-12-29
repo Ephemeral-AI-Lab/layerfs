@@ -34,6 +34,8 @@
 //! At the end no backend of the Store is left idle in a transaction.
 use super::adversary::{self, wait_until, Service, TestStore};
 use super::fault_proxy::{assert_reached, steps, this_turn, Fault, FaultProxy, Window};
+use layerfs_history::ForkSource;
+use layerfs_persistence::Handles;
 use std::time::Duration;
 
 /// The lane wait of the faulted sessions.
@@ -82,7 +84,7 @@ fn proxied(store: &TestStore, proxy: &FaultProxy) -> String {
 /// Live intent rows of Branch `name`.
 fn rows(store: &TestStore, name: &str) -> i64 {
     store
-        .admin()
+        .observe()
         .query_one(
             "SELECT count(*) FROM gc_intent WHERE scope_kind = 'branch' AND scope_id = $1 \
              AND state <> 'done'",
@@ -95,7 +97,7 @@ fn rows(store: &TestStore, name: &str) -> i64 {
 /// One-key advisory locks backend `pid` holds.
 fn keys(store: &TestStore, pid: i32) -> i64 {
     store
-        .admin()
+        .observe()
         .query_one(
             "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 1 \
              AND granted AND pid = $1",
@@ -109,7 +111,7 @@ fn keys(store: &TestStore, pid: i32) -> i64 {
 fn proxied_keys(store: &TestStore, proxy: &FaultProxy) -> i64 {
     let pids: Vec<i32> = proxy.pids().into_iter().flatten().collect();
     store
-        .admin()
+        .observe()
         .query_one(
             "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 1 \
              AND granted AND pid = ANY($1)",
@@ -129,7 +131,7 @@ fn reopens(service: &Service) -> u64 {
 
 fn alive(store: &TestStore, pid: i32) -> bool {
     store
-        .admin()
+        .observe()
         .query_one(
             "SELECT count(*) FROM pg_stat_activity WHERE pid = $1",
             &[&pid],
@@ -142,12 +144,13 @@ fn alive(store: &TestStore, pid: i32) -> bool {
 /// One run on a new Branch `name`.
 fn run(
     store: &TestStore,
+    setup: &Handles,
     proxy: &FaultProxy,
     name: &str,
     flight: Flight,
     target: Option<(u64, Fault)>,
 ) -> Run {
-    let branch = store.fork(name);
+    let branch = store.fork_on(setup, name, ForkSource::Layer(store.layer));
     let selection = store.with_lock_timeout(
         &store.selection_via(&proxied(store, proxy)),
         LOCK_TIMEOUT_MS,
@@ -161,7 +164,7 @@ fn run(
     // the dedicated admission peer opened during the first bind.
     let pids: Vec<i32> = proxy.pids().into_iter().flatten().collect();
     let writer: i32 = store
-        .admin()
+        .observe()
         .query_one(
             concat!(
                 "SELECT pid FROM pg_locks ",
@@ -378,7 +381,10 @@ pub fn sweep(tag: &str, fault: Fault, flight: Flight) {
     };
     let (url, _) = store.postgres.clone().unwrap();
     let (proxy, _) = FaultProxy::start(&url);
-    let clean = run(&store, &proxy, "clean", flight, None);
+    // Share only the direct Branch setup. Each flight still opens its own
+    // service through the proxy, including the clean flights.
+    let setup = store.handles();
+    let clean = run(&store, &setup, &proxy, "clean", flight, None);
     assert!(clean.ok, "the clean call: {:?}", clean.error);
     check(&store, "clean", flight, &clean);
     let k = clean.window.seen;
@@ -394,7 +400,7 @@ pub fn sweep(tag: &str, fault: Fault, flight: Flight) {
     let mut states = std::collections::BTreeMap::<&str, Vec<u64>>::new();
     for n in this_turn(tag, steps(&clean.window.log, fault)) {
         let name = format!("n{n}");
-        let faulted = run(&store, &proxy, &name, flight, Some((n, fault)));
+        let faulted = run(&store, &setup, &proxy, &name, flight, Some((n, fault)));
         assert!(faulted.window.fired.is_some(), "{name}: the fault fired");
         assert_reached(&clean.window.log, &faulted.window.log, n, &name);
         states
@@ -402,6 +408,7 @@ pub fn sweep(tag: &str, fault: Fault, flight: Flight) {
             .or_default()
             .push(n);
     }
+    setup.close();
     println!("MOUNT_FAULT_STATES {{\"tag\":\"{tag}\",\"K\":{k},\"states\":{states:?}}}");
     assert!(
         store.no_open_transaction(),

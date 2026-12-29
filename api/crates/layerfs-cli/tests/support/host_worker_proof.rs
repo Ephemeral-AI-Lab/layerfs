@@ -20,8 +20,16 @@ pub struct Cli(Option<Child>);
 
 impl Cli {
     pub fn spawn(home: &Path, words: &[&str]) -> Self {
+        Self::spawn_with_ready(home, words, None)
+    }
+
+    fn spawn_with_ready(home: &Path, words: &[&str], ready: Option<Duration>) -> Self {
+        let mut command = Command::new(CLI);
+        if let Some(ready) = ready {
+            command.env("LAYERFS_TEST_HOST_READY_MS", ready.as_millis().to_string());
+        }
         Self(Some(
-            Command::new(CLI)
+            command
                 .args(words)
                 .arg("--json")
                 .env("LAYERFS_ROOT", crate::root::root_of(home))
@@ -145,6 +153,15 @@ pub fn lease_file(home: &Fixture, pid: i64) -> PathBuf {
 }
 
 pub fn spawn_reads(home: &Fixture, count: usize, detailed: bool) -> Vec<Cli> {
+    spawn_reads_with_ready(home, count, detailed, None)
+}
+
+pub fn spawn_reads_with_ready(
+    home: &Fixture,
+    count: usize,
+    detailed: bool,
+    ready: Option<Duration>,
+) -> Vec<Cli> {
     (0..count)
         .map(|index| {
             let method = [READ, STAT, LIST][index % 3];
@@ -152,7 +169,7 @@ pub fn spawn_reads(home: &Fixture, count: usize, detailed: bool) -> Vec<Cli> {
             if detailed {
                 words.push("--detail");
             }
-            Cli::spawn(&home.paths.home, &words)
+            Cli::spawn_with_ready(&home.paths.home, &words, ready)
         })
         .collect()
 }

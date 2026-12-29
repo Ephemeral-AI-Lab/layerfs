@@ -1,6 +1,6 @@
 #![cfg(all(feature = "machine", any(target_os = "macos", target_os = "linux")))]
-//! Explicit drain, and idle exit with nobody asking (about 10 s: the idle
-//! limit is shortened to 8 s, and what a held hello is given to 2 s). The
+//! Explicit drain, and idle exit with nobody asking (about 6 s: the idle
+//! limit is shortened to 5 s, and what a held hello is given to 1 s). The
 //! other idle cases are in `idle.rs`.
 
 use crate::fixture;
@@ -45,21 +45,20 @@ fn idle_worker_releases_endpoints_even_after_abandoned_hellos() {
     let home = Fixture::new();
     let last_call = Instant::now();
     let mut worker = home.start_with_waits(&[
-        ("LAYERFS_TEST_HOST_WORKER_IDLE_MS", 8_000),
-        ("LAYERFS_TEST_HOST_INGRESS_MS", 2_000),
+        ("LAYERFS_TEST_HOST_WORKER_IDLE_MS", 3_000),
+        ("LAYERFS_TEST_HOST_INGRESS_MS", 500),
     ]);
     home.ping();
-    std::thread::sleep(Duration::from_secs(4));
+    std::thread::sleep(Duration::from_millis(1_500));
     // Both have consumed a hello, but neither sent a complete operation.
     drop(home.dial(false));
     let pending = home.dial(false);
-    // The held one is dropped after its 2 s, well before the idle limit, and
-    // nothing wakes the worker after that: it looks at its idle time by
-    // itself, and exits 1 s after it, about 5.5 s from here. Either of them
-    // counted as a call would keep it 9 s from here.
-    assert!(worker.wait(Duration::from_millis(7_300)).success());
+    // The held hello expires after 0.5 s. The worker exits about 2.5 s
+    // from here, including 1 s unpublished. Counting either hello as a
+    // call would keep it for at least 4 s.
+    assert!(worker.wait(Duration::from_millis(3_500)).success());
     drop(pending);
-    assert!(last_call.elapsed() >= Duration::from_secs(8));
+    assert!(last_call.elapsed() >= Duration::from_secs(3));
     assert!(home.paths.try_hold().unwrap().is_some());
     assert!(!home.paths.socket.exists());
     assert!(!home.paths.writes.exists());

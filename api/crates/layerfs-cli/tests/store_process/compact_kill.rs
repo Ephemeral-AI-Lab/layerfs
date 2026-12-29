@@ -144,7 +144,7 @@ fn crash_and_kill(home: &Path, failpoint: &'static str) -> u32 {
                     Instant::now() < deadline,
                     "store.compact never reached the gate ({failpoint})"
                 );
-                std::thread::yield_now();
+                std::thread::sleep(Duration::from_millis(1));
             }
             Err(error) => panic!("crash gate accept: {error}"),
         }

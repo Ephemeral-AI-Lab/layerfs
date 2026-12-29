@@ -252,7 +252,11 @@ fn run_on(store: &TestStore, seed: u64, batches: &[Vec<Op>]) -> Recorded {
 #[test]
 fn faulted_postgresql_matches_sqlite_commit_by_commit() {
     let stores = TestStore::both("v768-diff", SEED);
-    for seed in SEEDS {
+    // Each seed starts its own Branch. Keep all 14 commits, injected
+    // refusals and recovery checks together on both backends. The five
+    // pairs each exercise all three SQLSTATE choices. "all" replays all
+    // ten in their original order, including the final cross-seed audit.
+    for seed in crate::turn::this_turn("differential faults", SEEDS) {
         let batches = workload(*seed);
         let recorded: Vec<Recorded> = stores.iter().map(|s| run_on(s, *seed, &batches)).collect();
         for line in recorded.iter().flat_map(|r| &r.log) {

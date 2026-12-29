@@ -34,8 +34,9 @@
 //! cell wrote or moved and of one in 64 untouched seed files), and its
 //! first-parent chain is linear with one Commit per round.
 //!
-//! SQLite cells each get their own pair of Stores, copied from one Store
-//! initialized from the seed. PostgreSQL cells get their own pair
+//! SQLite cells each get their own pair of Stores from one sealed seed.
+//! The last pair can use the seed itself as its forced twin after all
+//! copies are made. PostgreSQL cells get their own pair
 //! ([`Stores::PerCell`]) or, for a large seed, share one per group
 //! ([`Stores::Shared`]), each cell on its own Branch.
 //!
@@ -51,7 +52,8 @@
 mod turn;
 
 use super::adversary::{
-    apply, commit, commit_forced, seed_tree, verdict, Kind, Node, Op, TestStore, Tree, Verdict,
+    apply, commit, commit_forced, materialize, pg_url, seed_tree, verdict, Kind, Node, Op, Seed,
+    TestStore, Tree, Verdict,
 };
 use layerfs_content::object::inode_leaf::InodeKind;
 use layerfs_history::{BranchId, CommitOutcome, CommitStatistics};
@@ -75,12 +77,14 @@ pub enum Path {
     Separate(&'static str),
 }
 
+type Rounds = std::cell::LazyCell<Vec<Vec<Op>>, Box<dyn FnOnce() -> Vec<Vec<Op>>>>;
+
 /// One cell of the matrix: rounds of changes, each Committed once.
 pub struct Cell {
     pub name: String,
     /// The bound this cell probes, for the report.
     pub probe: String,
-    pub rounds: Vec<Vec<Op>>,
+    rounds: Rounds,
     pub path: Path,
     /// Rounds whose default Commit must show a split finish, by backend.
     pub splits: Vec<(Kind, usize)>,
@@ -88,20 +92,24 @@ pub struct Cell {
 
 impl Cell {
     pub fn new(name: impl Into<String>, probe: impl Into<String>, ops: Vec<Op>) -> Self {
-        Self {
-            name: name.into(),
-            probe: probe.into(),
-            rounds: vec![ops],
-            path: Path::Fused,
-            splits: Vec::new(),
-        }
+        Self::rounds(name, probe, vec![ops])
     }
 
     pub fn rounds(name: impl Into<String>, probe: impl Into<String>, rounds: Vec<Vec<Op>>) -> Self {
+        Self::generated(name, probe, move || rounds)
+    }
+
+    /// Defer large payloads until the turn and optional cell filter select
+    /// this cell. Both Stores and the model read the same immutable rounds.
+    pub fn generated(
+        name: impl Into<String>,
+        probe: impl Into<String>,
+        build: impl FnOnce() -> Vec<Vec<Op>> + 'static,
+    ) -> Self {
         Self {
             name: name.into(),
             probe: probe.into(),
-            rounds,
+            rounds: Rounds::new(Box::new(build)),
             path: Path::Fused,
             splits: Vec::new(),
         }
@@ -342,9 +350,8 @@ fn statistics(result: &Result<CommitSuccess, Box<CommitFailure>>) -> Option<Comm
     }
 }
 
-/// Runs every round of `cell` on `store`'s Branch `name`: forced or not.
-fn side(store: &TestStore, name: &str, rounds: &[Vec<Op>], forced: bool) -> Side {
-    let branch = store.fork(name);
+/// Runs every round on the cell's Branch, forced or not.
+fn side(store: &TestStore, branch: BranchId, rounds: &[&[Op]], forced: bool) -> Side {
     let service = store.open();
     let workspace = service.bind(branch);
     let mut out = Side {
@@ -353,6 +360,9 @@ fn side(store: &TestStore, name: &str, rounds: &[Vec<Op>], forced: bool) -> Side
         stopped: None,
         complete: false,
     };
+    // One independent read connection per side. Each phase samples a new
+    // autocommit snapshot, even when several rounds share the connection.
+    let observer = Rc::new(RefCell::new(Observer::open(store)));
     for (r, ops) in rounds.iter().enumerate() {
         if let Some(error) = ops.iter().find_map(|op| {
             apply(&workspace, op)
@@ -366,7 +376,7 @@ fn side(store: &TestStore, name: &str, rounds: &[Vec<Op>], forced: bool) -> Side
         // The Store's published rows when `finish` starts and ends, read on
         // the Commit's own thread at the phase boundaries.
         let recording = Recording::start();
-        let observer = RefCell::new(Observer::open(store));
+        let observer = observer.clone();
         let marks = Rc::new(RefCell::new((Published::default(), Published::default())));
         let seen = marks.clone();
         mark_phases(Some(Box::new(move |name, end| {
@@ -416,6 +426,7 @@ fn side(store: &TestStore, name: &str, rounds: &[Vec<Op>], forced: bool) -> Side
             break;
         }
     }
+    drop(observer);
     out.complete = out.stopped.is_none() && out.rounds.len() == rounds.len();
     if !out.complete {
         let _ = service.try_unmount(workspace);
@@ -543,20 +554,24 @@ fn run_cell(
     cell: &Cell,
     seed: &Tree,
     tainted: bool,
-    kind: Kind,
+    stores: Stores,
 ) -> Report {
+    let kind = fused.kind;
     let name = format!("c{index}");
+    let branch = |store: &TestStore| match (kind, stores) {
+        (Kind::Postgres, Stores::PerCell) => store.branch(&name),
+        _ => store.fork(&name),
+    };
     let mut notes = Vec::new();
-    let mut rounds = cell.rounds.clone();
-    rounds.push(vec![Op::Write(
-        format!("/after-c{index}"),
-        tiny(index, 0, 99),
-    )]);
+    // Both sides and the model read the same payloads, including the follow-up.
+    let after = [Op::Write(format!("/after-c{index}"), tiny(index, 0, 99))];
+    let mut rounds: Vec<_> = cell.rounds.iter().map(Vec::as_slice).collect();
+    rounds.push(&after);
     let last = rounds.len() - 1;
     let mut failures = Vec::new();
     let started = Instant::now();
-    let ours = side(fused, &name, &rounds, false);
-    let twin = side(forced, &name, &rounds, true);
+    let ours = side(fused, branch(fused), &rounds, false);
+    let twin = side(forced, branch(forced), &rounds, true);
     if let Some(stop) = &ours.stopped {
         failures.push(format!("default: {stop}"));
     }
@@ -672,7 +687,7 @@ fn run_cell(
         })
         .collect();
     let mut expected = seed.clone();
-    for op in rounds.iter().flatten() {
+    for op in rounds.iter().flat_map(|ops| ops.iter()) {
         model(&mut expected, op);
     }
     if !roots_differ.is_empty() {
@@ -775,7 +790,7 @@ struct Report {
 }
 
 /// How a group's PostgreSQL cells get their Stores. SQLite cells always
-/// get their own pair: copies of one Store initialized from the seed.
+/// get their own independent pair from one sealed seed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Stores {
     /// One pair per cell: cells cannot influence each other.
@@ -811,15 +826,21 @@ fn copy_sqlite(template: &TestStore, side: &str) -> TestStore {
         dir,
         selection: StoreSelection::Sqlite(config),
         postgres: None,
+        observer: None,
         stack: template.stack,
         layer: template.layer,
     }
 }
 
 /// A PostgreSQL pair, or `None` (NOT_RUN) without a server.
-fn postgres_pair(label: &str, seed: &[(&str, &[u8])]) -> Option<(TestStore, TestStore)> {
-    let fused = TestStore::postgres(&format!("{label}_d"), seed)?;
-    let forced = TestStore::postgres(&format!("{label}_f"), seed)?;
+fn postgres_pair(label: &str, seed: &Seed, cell: Option<usize>) -> Option<(TestStore, TestStore)> {
+    let url = pg_url()?;
+    let name = cell.map(|index| format!("c{index}"));
+    let make = |side: &str, url| {
+        TestStore::postgres_seeded(&format!("{label}_{side}"), seed, url, name.as_deref())
+    };
+    let fused = make("d", url.clone());
+    let forced = make("f", url);
     Some((fused, forced))
 }
 
@@ -852,13 +873,16 @@ pub fn run(kind: Kind, label: &str, seed: &[(String, Vec<u8>)], cells: &[Cell], 
     );
     {
         let begun = Instant::now();
-        // SQLite: one template, copied for every cell. PostgreSQL: one
+        let source = materialize(&seed);
+        // SQLite: one sealed template, used last. PostgreSQL: one
         // shared pair, or none here and one per cell.
         let mut template = None;
         let mut shared = None;
         match (kind, stores) {
-            (Kind::Sqlite, _) => template = Some(TestStore::sqlite(&format!("{label}-t"), &seed)),
-            (Kind::Postgres, Stores::Shared) => match postgres_pair(label, &seed) {
+            (Kind::Sqlite, _) => {
+                template = Some(TestStore::sqlite_from(&format!("{label}-t"), &source))
+            }
+            (Kind::Postgres, Stores::Shared) => match postgres_pair(label, &source, None) {
                 Some(made) => shared = Some(made),
                 None => {
                     println!(
@@ -881,6 +905,7 @@ pub fn run(kind: Kind, label: &str, seed: &[(String, Vec<u8>)], cells: &[Cell], 
             Some(_) => cells,
             None => turn::this_turn(label, cells),
         };
+        let last = cells.last().map(|(index, _)| *index);
         for (index, cell) in cells {
             if only
                 .as_ref()
@@ -889,21 +914,28 @@ pub fn run(kind: Kind, label: &str, seed: &[(String, Vec<u8>)], cells: &[Cell], 
                 continue;
             }
             let own = match (&template, &shared) {
-                (Some(template), _) => {
-                    Some((copy_sqlite(template, "d"), copy_sqlite(template, "f")))
+                (Some(seed), _) => {
+                    let fused = copy_sqlite(seed, "d");
+                    let forced = if Some(index) == last {
+                        template.take().unwrap()
+                    } else {
+                        copy_sqlite(seed, "f")
+                    };
+                    Some((fused, forced))
                 }
                 (None, Some(_)) => None,
-                (None, None) => match postgres_pair(&format!("{label}c{index}"), &seed) {
-                    Some(made) => Some(made),
-                    None => {
+                (None, None) => {
+                    let cell_label = format!("{label}c{index}");
+                    let Some(pair) = postgres_pair(&cell_label, &source, Some(index)) else {
                         println!("CELL {label}/{} {kind:?}: NOT_RUN", cell.name);
                         continue;
-                    }
-                },
+                    };
+                    Some(pair)
+                }
             };
             let (fused, forced) = shared.as_ref().or(own.as_ref()).unwrap();
             let outcome = catch_unwind(AssertUnwindSafe(|| {
-                run_cell(fused, forced, index, cell, &model_seed, tainted, kind)
+                run_cell(fused, forced, index, cell, &model_seed, tainted, stores)
             }));
             let report = outcome.unwrap_or_else(|panic| Report {
                 failures: vec![format!("panicked: {}", panic_text(panic))],

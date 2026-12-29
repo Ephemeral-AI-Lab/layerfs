@@ -43,6 +43,7 @@ use support::{branch_id, name, stack};
 
 /// Drops the test's schema when the test ends, pass or fail.
 struct Schema {
+    observer: support::pg::Observer,
     url: String,
     selection: PostgresSelection,
     /// This test's own catalog identity. The Store-scoped admission advisory
@@ -57,12 +58,13 @@ impl Schema {
         let selection = PostgresSelection::new(url, name);
         let binding = binding(tag);
         let schema = Self {
+            observer: support::pg::Observer::new(url, &selection.schema),
             url: url.to_owned(),
             selection,
             binding,
         };
         schema.drop_schema();
-        support::pg::amcheck::install(url);
+        support::pg::amcheck::install_on(&mut schema.observer.session());
         schema
     }
     fn open(&self) -> PostgresHandles {
@@ -85,16 +87,15 @@ impl Schema {
         client
     }
     fn count(&self, table: &str) -> i64 {
-        let sql = format!("SELECT count(*) FROM {}.{}", self.selection.schema, table);
-        self.client().query_one(&sql, &[]).expect("count").get(0)
-    }
-    fn count_where(&self, sql: &str) -> i64 {
-        let sql = sql.replace("{s}", &self.selection.schema);
-        self.client().query_one(&sql, &[]).expect("count").get(0)
+        self.scalar(&format!("SELECT count(*) FROM {{s}}.{table}"))
     }
     fn scalar(&self, sql: &str) -> i64 {
         let sql = sql.replace("{s}", &self.selection.schema);
-        self.client().query_one(&sql, &[]).expect("scalar").get(0)
+        self.observer
+            .session()
+            .query_one(&sql, &[])
+            .expect("scalar")
+            .get(0)
     }
     fn exists(&self, sql: &str) -> bool {
         self.scalar(sql) != 0
@@ -109,22 +110,11 @@ impl Schema {
         ))
     }
     fn drop_scratch(&self) {
-        let scratch = self.scratch();
-        if let Ok(mut client) = postgres::Client::connect(&self.url, postgres::NoTls) {
-            let _ = client.batch_execute(&format!("DROP SCHEMA IF EXISTS {scratch} CASCADE"));
-        }
+        self.observer.drop_schema(&self.scratch());
     }
     fn drop_schema(&self) {
-        if let Ok(mut client) = postgres::Client::connect(&self.url, postgres::NoTls) {
-            let _ = client.batch_execute(&format!(
-                "DROP SCHEMA IF EXISTS {} CASCADE",
-                self.selection.schema
-            ));
-            // The scratch name is per Store, so a failed run can leave one
-            // outside the Store schema; the disposable test drops both.
-            let scratch = self.scratch();
-            let _ = client.batch_execute(&format!("DROP SCHEMA IF EXISTS {scratch} CASCADE"));
-        }
+        self.observer.drop_schema(&self.selection.schema);
+        self.observer.drop_schema(&self.scratch());
     }
 }
 impl Drop for Schema {
@@ -743,7 +733,7 @@ fn assert_settled(schema: &Schema, _op: u8) {
         "the transient mark closure is cleared on settle"
     );
     assert_eq!(
-        schema.count_where("SELECT count(*) FROM {s}.gc_intent WHERE kind='compaction'"),
+        schema.scalar("SELECT count(*) FROM {s}.gc_intent WHERE kind='compaction'"),
         0,
         "the compaction intent is released"
     );
@@ -1070,7 +1060,8 @@ fn a_rebuild_writes_the_build_and_cleanup_phases_to_the_op() {
         layerfs_history::HistoryError::UnknownOutcome
     ));
     let phase: String = schema
-        .client()
+        .observer
+        .session()
         .query_one("SELECT phase FROM gc_op WHERE id=1", &[])
         .unwrap()
         .get(0);
@@ -1848,8 +1839,9 @@ fn a_head_moved_while_the_swap_waits_for_the_lane_is_a_conflict() {
 /// The four `store_totals` columns, so a killed round can be shown not to have
 /// settled them.
 fn totals(schema: &Schema) -> (i64, i64, i64, i64) {
-    let mut client = schema.client();
-    let row = client
+    let row = schema
+        .observer
+        .session()
         .query_one(
             &format!(
                 "SELECT COALESCE(SUM(logical),0)::bigint,COALESCE(SUM(canonical),0)::bigint,COALESCE(SUM(stored),0)::bigint,COALESCE(SUM(metadata),0)::bigint FROM {}.store_totals",
@@ -1863,8 +1855,9 @@ fn totals(schema: &Schema) -> (i64, i64, i64, i64) {
 
 /// One `gc_op` row: `(pid, backend_start, phase)`.
 fn op_owner(schema: &Schema) -> Option<(Option<i64>, Option<String>, String)> {
-    let mut client = schema.client();
-    let row = client
+    let row = schema
+        .observer
+        .session()
         .query_opt(
             &format!(
                 "SELECT pid, backend_start::text, phase::text FROM {}.gc_op WHERE id=1",
@@ -3038,8 +3031,9 @@ fn phase_c_never_deletes_a_live_init() {
 /// `(layer_lineage, commit_lineage, absorbed, reach)` rows one project owns.
 fn lineage_counts(schema: &Schema, stack: LayerStackId) -> (i64, i64, i64, i64) {
     let s = &schema.selection.schema;
-    let mut client = schema.client();
-    let row = client
+    let row = schema
+        .observer
+        .session()
         .query_one(
             &format!(
                 "SELECT \
@@ -3065,8 +3059,9 @@ fn lineage_counts(schema: &Schema, stack: LayerStackId) -> (i64, i64, i64, i64) 
 /// `(layer_lineage, commit_lineage, absorbed, reach)` rows no live row names.
 fn lineage_orphans(schema: &Schema) -> (i64, i64, i64, i64) {
     let s = &schema.selection.schema;
-    let mut client = schema.client();
-    let row = client
+    let row = schema
+        .observer
+        .session()
         .query_one(
             &format!(
                 "SELECT \
@@ -3202,7 +3197,7 @@ fn a_duplicate_retained_location_row_refuses_the_mark() {
     // it (`Integrity("compaction copy set")`): the old outcome, nothing
     // installed but the scratch schema and the op row naming it left (§9).
     assert_eq!(
-        schema.count_where("SELECT count(*) FROM {s}.gc_op"),
+        schema.scalar("SELECT count(*) FROM {s}.gc_op"),
         0,
         "the refused mark leaves no op row"
     );

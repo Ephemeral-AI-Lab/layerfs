@@ -256,7 +256,7 @@ fn kept_ids_survive_drops_failures_reopens_and_a_swap() {
     let Some(store) = TestStore::postgres("v768_kept", SEED) else {
         return;
     };
-    let branches: Vec<BranchId> = (0..3).map(|n| store.fork(&format!("k{n}"))).collect();
+    let branches = store.fork_all((0..3).map(|n| format!("k{n}")));
     let mut expected: BTreeMap<BranchId, Tree> = BTreeMap::new();
     let mut leaked: Vec<Service> = Vec::new();
     let mut log = Vec::new();

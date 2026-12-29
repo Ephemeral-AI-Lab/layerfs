@@ -390,7 +390,17 @@ fn recorded(fixture: &Fixture, reader: &dyn AuthenticatedObjects, root: ObjectId
 
 #[test]
 fn change_walk_equals_the_full_walk() {
-    for seed in [352u64, 7, 2026] {
+    check_histories(&[352]);
+}
+
+#[test]
+#[ignore = "load: tools/run_tests.py load"]
+fn change_walk_equals_the_full_walk_all_seeds() {
+    check_histories(&[352, 7, 2026]);
+}
+
+fn check_histories(seeds: &[u64]) {
+    for &seed in seeds {
         let fixture = Fixture::new(&format!("diff-oracle-{seed}"), |source| {
             for dir in ["a", "a/b", "c"] {
                 fs::create_dir(source.join(dir)).unwrap();

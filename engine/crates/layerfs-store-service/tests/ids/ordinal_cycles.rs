@@ -94,8 +94,9 @@ fn cycle(store: &TestStore, n: usize, shape: Shape) {
             close(service);
         }
         Shape::SlotTaken => {
-            let first = service.bind(store.fork(&format!("c{n}a")));
-            let second = service.bind(store.fork(&format!("c{n}b")));
+            let branches = store.fork_all([format!("c{n}a"), format!("c{n}b")].into_iter());
+            let first = service.bind(branches[0]);
+            let second = service.bind(branches[1]);
             change(&first, &format!("c{n}a"), files);
             committed(&first, "first");
             change(&second, &format!("c{n}b"), files);

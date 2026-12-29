@@ -1,5 +1,6 @@
 //! #768 independent verification on PostgreSQL: the Store's allocators
-//! after a Commit whose reply is lost, at every step of its flight
+//! after a Commit whose reply is lost. Full samples race and backend-kill
+//! boundaries. Load keeps their sweeps. Drop still takes every step
 //! (`fault_proxy::steps`, a run's turn of them; every message with
 //! `LAYERFS_SWEEP_ALL=1`).
 //!
@@ -21,10 +22,12 @@
 //! change, so ids reserved after a rewind are used. At the end the audit
 //! and amcheck pass. Needs `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it.
 use crate::adversary::{
-    apply, check_attempt, commit, random_bytes, tree_of, verdict, write, Op, Service, TestStore,
-    Verdict,
+    apply, check_attempt, commit, random_bytes, tree_of, verdict, write, Node, Op, Service,
+    TestStore, Verdict,
 };
-use crate::fault_proxy::{assert_reached, flight as text, steps, this_turn, Fault, FaultProxy};
+use crate::fault_proxy::{
+    assert_reached, flight as text, steps, this_turn, Fault, FaultProxy, Raced,
+};
 use crate::verify768;
 
 const SEED: &[(&str, &[u8])] = &[("/seed", b"seed\n")];
@@ -34,6 +37,7 @@ enum Flight {
     Warm,
     Cold,
     Raced,
+    RaceBoundaries,
 }
 
 /// A new directory of `files` small files and one 140 KiB file.
@@ -81,7 +85,8 @@ fn run(
             other => panic!("{name}: warm-up {other:?}"),
         }
     }
-    if flight == Flight::Raced {
+    let raced = matches!(flight, Flight::Raced | Flight::RaceBoundaries);
+    if raced {
         let mover = store.open();
         let other = mover.bind(branch);
         write(&other, "/mover", b"mover\n");
@@ -94,18 +99,23 @@ fn run(
     }
     // The raced flight's merge makes its message long: fewer files keep
     // the sweep and the final audit inside their bounds.
-    let files = if flight == Flight::Raced { 40 } else { 150 };
+    let files = if raced { 40 } else { 150 };
     for op in change(name, files) {
         apply(&workspace, &op).unwrap();
     }
-    // The intended tree: the Branch's head merged with this change.
-    let mut expected = store.tree(branch);
-    for (path, node) in tree_of(&workspace) {
-        expected.insert(path, node);
+    // The only change outside this Workspace is the mover's file. Build
+    // the oracle from that known input instead of opening another service
+    // before each fault. check_attempt still reopens for the read-back.
+    let mut expected = tree_of(&workspace);
+    if raced {
+        expected.insert("/mover".into(), Node::File(b"mover\n".to_vec()));
     }
     proxy.arm(fault);
     let first = verdict(&commit(&workspace));
     let window = proxy.disarm();
+    if let Some((at, _)) = fault {
+        assert_eq!(window.fired.as_ref().map(|f| f.at), Some(at), "{name}");
+    }
     let follow = verdict(&commit(&workspace));
     let _ = service.try_unmount(workspace);
     service.abandon();
@@ -137,7 +147,7 @@ fn audit_limit(located: i64) -> std::time::Duration {
     scaled.max(std::time::Duration::from_secs(30))
 }
 
-fn sweep(tag: &str, flight: Flight, fault: Fault) {
+fn sweep(tag: &str, flight: Flight, fault: Fault, edges: bool) {
     let _slot = verify768::sweep_slot();
     let Some(store) = TestStore::postgres(tag, SEED) else {
         return;
@@ -148,7 +158,14 @@ fn sweep(tag: &str, flight: Flight, fault: Fault) {
     proxy.rows_as_one();
     run(&store, &proxy, &proxied, "prime", flight, None);
     let (log, _) = run(&store, &proxy, &proxied, "clean", flight, None);
-    let (k, selected) = (log.len(), this_turn(tag, steps(&log, fault)));
+    let k = log.len();
+    let selected = if flight == Flight::RaceBoundaries {
+        Raced::from_log(&log).boundaries()
+    } else if edges {
+        crate::fault_proxy::reply_edges(&log)
+    } else {
+        this_turn(tag, steps(&log, fault))
+    };
     println!(
         "VERIFY_UNKNOWN_FLIGHT {{\"tag\":\"{tag}\",\"flight\":\"{}\"}}",
         text(&log)
@@ -207,25 +224,43 @@ fn sweep(tag: &str, flight: Flight, fault: Fault) {
 
 #[test]
 fn drop_warm() {
-    sweep("v768u_dw", Flight::Warm, Fault::Drop);
+    sweep("v768u_dw", Flight::Warm, Fault::Drop, false);
 }
 
 #[test]
+fn holdkill_warm_boundaries() {
+    sweep("v768u_kw", Flight::Warm, Fault::HoldKill, true);
+}
+
+#[test]
+#[ignore = "load: tools/run_tests.py load"]
 fn holdkill_warm() {
-    sweep("v768u_kw", Flight::Warm, Fault::HoldKill);
+    sweep("v768u_kw", Flight::Warm, Fault::HoldKill, false);
 }
 
 #[test]
 fn drop_cold() {
-    sweep("v768u_dc", Flight::Cold, Fault::Drop);
+    sweep("v768u_dc", Flight::Cold, Fault::Drop, false);
 }
 
 #[test]
+fn holdkill_cold_boundaries() {
+    sweep("v768u_kc", Flight::Cold, Fault::HoldKill, true);
+}
+
+#[test]
+#[ignore = "load: tools/run_tests.py load"]
 fn holdkill_cold() {
-    sweep("v768u_kc", Flight::Cold, Fault::HoldKill);
+    sweep("v768u_kc", Flight::Cold, Fault::HoldKill, false);
 }
 
 #[test]
+fn drop_at_race_boundaries() {
+    sweep("v768u_dr_edges", Flight::RaceBoundaries, Fault::Drop, false);
+}
+
+#[test]
+#[ignore = "load: tools/run_tests.py load"]
 fn drop_raced() {
-    sweep("v768u_dr", Flight::Raced, Fault::Drop);
+    sweep("v768u_dr", Flight::Raced, Fault::Drop, false);
 }

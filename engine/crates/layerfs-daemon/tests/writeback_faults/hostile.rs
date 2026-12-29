@@ -224,7 +224,11 @@ fn commit_while_writer_saturates_dirty_limit() {
                 "lost acknowledged bytes"
             );
             for n in 0..before {
-                same_bytes(&seen.payload[n << 20..(n + 1) << 20], &chunk, "chunk");
+                same_bytes(
+                    &seen.payload[n << 20..(n + 1) << 20],
+                    &chunk,
+                    &format!("commit {round}, chunk {n}"),
+                );
             }
         } else {
             assert_eq!(before, 0);
@@ -232,7 +236,11 @@ fn commit_while_writer_saturates_dirty_limit() {
     }
     drop(writer.join().unwrap());
     let tree = commit_ok(&rig, ready.token, "after stream");
-    assert_eq!(file(&tree, "stream.bin").len(), 96 << 20);
+    let bytes = file(&tree, "stream.bin");
+    assert_eq!(bytes.len(), 96 << 20);
+    for (n, seen) in bytes.chunks(chunk.len()).enumerate() {
+        same_bytes(seen, &chunk, &format!("after stream, chunk {n}"));
+    }
     rig.harness.unmount(&ready);
     rig.finish();
 }

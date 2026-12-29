@@ -36,7 +36,7 @@ fn a_base_loses(
         let store = Store::with_policy(&url, tag, StoragePolicy::default());
         for &(on, late) in ways {
             each(kinds, |_| {
-                empty(&mut store.admin());
+                empty(&mut store.observe());
                 a_race(&deep, &store, theirs(), on, late);
             });
         }

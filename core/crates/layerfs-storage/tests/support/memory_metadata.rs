@@ -203,22 +203,36 @@ impl PackPersistence for MemoryMetadata {
                 return Ok(Published { lost: vec![id, id] });
             }
         }
-        let mut next = state.clone();
+        // Validate the entire batch under the lock before applying it. A refused
+        // publication changes nothing, without copying the Store's full history.
+        let mut packs = BTreeSet::new();
+        for pack in &batch.packs {
+            let id = pack.info().pack_id;
+            if state.packs.contains_key(&id) || !packs.insert(id) {
+                return Err(PersistenceError::Malformed);
+            }
+        }
+        for row in &batch.objects {
+            if !packs.contains(&row.pack_id) && !state.packs.contains_key(&row.pack_id) {
+                return Err(PersistenceError::Malformed);
+            }
+        }
+        let mut ordinals = BTreeSet::new();
+        for row in &batch.inode_values {
+            let id = row.ordinal;
+            if id == 0 || state.values.contains_key(&id) || !ordinals.insert(id) {
+                return Err(PersistenceError::Malformed);
+            }
+        }
         let mut lost = Vec::new();
         for pack in &batch.packs {
             let info = pack.info();
-            if next.packs.contains_key(&info.pack_id) {
-                return Err(PersistenceError::Malformed);
-            }
-            next.next_pack = next.next_pack.max(info.pack_id + 1);
+            state.next_pack = state.next_pack.max(info.pack_id + 1);
             let body = pack.body().clone();
-            next.packs.insert(info.pack_id, StoredPack { info, body });
+            state.packs.insert(info.pack_id, StoredPack { info, body });
         }
         for row in &batch.objects {
-            if !next.packs.contains_key(&row.pack_id) {
-                return Err(PersistenceError::Malformed);
-            }
-            match next.objects.entry(row.object_id) {
+            match state.objects.entry(row.object_id) {
                 std::collections::btree_map::Entry::Occupied(_) => lost.push(row.object_id),
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     entry.insert(*row);
@@ -226,21 +240,18 @@ impl PackPersistence for MemoryMetadata {
             }
         }
         for row in &batch.inode_values {
-            if row.ordinal == 0 || next.values.insert(row.ordinal, row.value).is_some() {
-                return Err(PersistenceError::Malformed);
-            }
-            next.next_ordinal = next.next_ordinal.max(u64::from(row.ordinal) + 1);
+            state.values.insert(row.ordinal, row.value);
+            state.next_ordinal = state.next_ordinal.max(u64::from(row.ordinal) + 1);
         }
         for row in &batch.signatures {
-            next.signatures.insert(row.slot, *row);
+            state.signatures.insert(row.slot, *row);
         }
         if let Some((first, count)) = batch.release_ordinals {
-            if u64::from(first) + count as u64 == next.next_ordinal {
-                next.next_ordinal = u64::from(first);
+            if u64::from(first) + count as u64 == state.next_ordinal {
+                state.next_ordinal = u64::from(first);
             }
         }
-        next.registrations.push(batch.clone());
-        *state = next;
+        state.registrations.push(batch.clone());
         Ok(Published { lost })
     }
 }

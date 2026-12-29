@@ -17,6 +17,7 @@ use layerfs_storage::{
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 pub const BINDING: &[u8] = b"postgresql-ancestor-lists";
 pub const CURSOR: [u8; 32] = [75; 32];
@@ -46,6 +47,9 @@ pub struct Store {
     pub handles: PostgresHandles,
     /// Left in place when dropped, for a later test process ([`Store::kept`]).
     pub keep: bool,
+    /// Only for autocommit setup, reference walks and cleanup. A race,
+    /// transaction, or change of session settings gets its own admin().
+    pub observer: OnceLock<Mutex<postgres::Client>>,
 }
 
 impl Store {
@@ -55,7 +59,12 @@ impl Store {
     pub fn with_policy(url: &str, tag: &str, policy: StoragePolicy) -> Self {
         let name = format!("lfs758_{tag}_{}", std::process::id());
         let selection = PostgresSelection::new(url, &name);
-        drop_schema(url, &name);
+        let mut client = postgres::Client::connect(url, postgres::NoTls).unwrap();
+        client
+            .batch_execute(&format!(
+                "DROP SCHEMA IF EXISTS {name} CASCADE; SET search_path TO {name}"
+            ))
+            .unwrap();
         let handles = PostgresHandles::create(&selection, policy, &catalog()).expect("create");
         Self {
             url: url.to_owned(),
@@ -63,6 +72,7 @@ impl Store {
             selection,
             handles,
             keep: false,
+            observer: OnceLock::from(Mutex::new(client)),
         }
     }
     /// The Store schema `name`, kept across test processes: created afresh
@@ -82,6 +92,7 @@ impl Store {
             selection,
             handles,
             keep: true,
+            observer: OnceLock::new(),
         }
     }
     /// A second writable session over the same Store.
@@ -96,16 +107,30 @@ impl Store {
             .unwrap();
         client
     }
+    pub fn observe(&self) -> MutexGuard<'_, postgres::Client> {
+        self.observer
+            .get_or_init(|| Mutex::new(self.admin()))
+            .lock()
+            .unwrap()
+    }
     pub fn scalar(&self, sql: &str) -> i64 {
-        self.admin().query_one(sql, &[]).unwrap().get(0)
+        self.observe().query_one(sql, &[]).unwrap().get(0)
     }
 }
 
 impl Drop for Store {
     fn drop(&mut self) {
-        if !self.keep {
-            drop_schema(&self.url, &self.name);
+        if self.keep {
+            return;
         }
+        if let Some(session) = self.observer.get_mut() {
+            let client = session.get_mut().unwrap_or_else(|error| error.into_inner());
+            let sql = format!("DROP SCHEMA IF EXISTS {} CASCADE", self.name);
+            if client.batch_execute(&sql).is_ok() {
+                return;
+            }
+        }
+        drop_schema(&self.url, &self.name);
     }
 }
 
@@ -277,7 +302,7 @@ const ROW: &str =
 
 /// Every stored location row.
 pub fn rows(store: &Store) -> Vec<Row> {
-    rows_by(&mut store.admin())
+    rows_by(&mut store.observe())
 }
 fn rows_by(admin: &mut postgres::Client) -> Vec<Row> {
     admin
@@ -293,7 +318,7 @@ fn rows_by(admin: &mut postgres::Client) -> Vec<Row> {
 
 /// The stored row of `id`.
 pub fn row(store: &Store, id: ObjectId) -> Row {
-    row_by(&mut store.admin(), id)
+    row_by(&mut store.observe(), id)
 }
 /// The same on a connection there is.
 pub fn row_by(admin: &mut postgres::Client, id: ObjectId) -> Row {
@@ -364,7 +389,7 @@ pub fn decode(own: i64, list: &[u8]) -> Vec<(i64, usize, usize, usize)> {
 /// A [`Source`] over the Store's own rows through an admin connection, for
 /// the record-header reference walk.
 struct Reference<'a> {
-    client: RefCell<postgres::Client>,
+    client: RefCell<&'a mut postgres::Client>,
     rows: &'a BTreeMap<ObjectId, ObjectLocation>,
 }
 
@@ -405,14 +430,14 @@ fn walked(
     store: &Store,
     wanted: impl Fn(&ObjectId) -> bool,
 ) -> BTreeMap<ObjectId, (Option<Vec<u8>>, Vec<u8>)> {
-    let mut admin = store.admin();
+    let mut admin = store.observe();
     let all = rows_by(&mut admin);
     let located: BTreeMap<ObjectId, ObjectLocation> = all
         .iter()
         .map(|row| (row.location.object_id, row.location))
         .collect();
     let source = Reference {
-        client: RefCell::new(admin),
+        client: RefCell::new(&mut admin),
         rows: &located,
     };
     let mut packs = PackCache::new();

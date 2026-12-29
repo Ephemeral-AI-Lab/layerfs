@@ -308,6 +308,11 @@ fn every_value_comes_back_exactly_from_blocks_of_at_most_4000_bytes() {
 
 #[test]
 fn a_store_of_the_value_group_format_is_refused_at_open() {
+    // Seal one current Store before copying so every independent corruption
+    // starts with identical bytes and no pending WAL or borrowed connection.
+    let template = Temp::new("inode-values-current-store");
+    let current = template.join("store.sqlite");
+    create(&current).seal().unwrap();
     // Versions 1 to 6 are the Stores that kept values in pooled packs behind
     // `metadata_value_group`. Neither the old version number nor the old
     // table is accepted, with or without the other. Versions 7 and 13 are
@@ -319,7 +324,7 @@ fn a_store_of_the_value_group_format_is_refused_at_open() {
     for version in [16, 17, 18, 22, 23, 24] {
         let temp = Temp::new("inode-values-v1-store");
         let path = temp.join("store.sqlite");
-        drop(create(&path));
+        std::fs::copy(&current, &path).unwrap();
         rusqlite::Connection::open(&path)
             .unwrap()
             .execute_batch(&format!("PRAGMA user_version={version}"))
@@ -354,7 +359,7 @@ fn a_store_of_the_value_group_format_is_refused_at_open() {
     {
         let temp = Temp::new("inode-values-v2-store");
         let path = temp.join("store.sqlite");
-        drop(create(&path));
+        std::fs::copy(&current, &path).unwrap();
         rusqlite::Connection::open(&path)
             .unwrap()
             .execute_batch(&format!("PRAGMA user_version={version}"))
@@ -395,7 +400,7 @@ fn a_store_of_the_value_group_format_is_refused_at_open() {
     ] {
         let temp = Temp::new("inode-values-old-store");
         let path = temp.join("store.sqlite");
-        drop(create(&path));
+        std::fs::copy(&current, &path).unwrap();
         rusqlite::Connection::open(&path)
             .unwrap()
             .execute_batch(change)
@@ -408,15 +413,12 @@ fn a_store_of_the_value_group_format_is_refused_at_open() {
         }
     }
     // An unchanged Store of this format opens.
-    let temp = Temp::new("inode-values-current-store");
-    let path = temp.join("store.sqlite");
-    drop(create(&path));
-    let version: i64 = rusqlite::Connection::open(&path)
+    let version: i64 = rusqlite::Connection::open(&current)
         .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
     assert_eq!(version, 96);
-    SqliteHandles::open_writable(config(&path), BINDING, [73; 32]).unwrap();
+    SqliteHandles::open_writable(config(&current), BINDING, [73; 32]).unwrap();
 }
 
 /// The block of four fixed values, byte for byte: the vector

@@ -196,7 +196,7 @@ fn identical_objects(store: &TestStore) {
     let services = services(store);
     let big = text_bytes(768, 300 * 1024);
     let small = b"the same small file\n".to_vec();
-    let own: Vec<_> = (0..3).map(|n| store.fork(&format!("own{n}"))).collect();
+    let own = store.fork_all((0..3).map(|n| format!("own{n}")));
     let twin = store.fork("twin");
     let direct = store.fork("direct");
     let mut bound: Vec<(usize, BoundWorkspace)> = own

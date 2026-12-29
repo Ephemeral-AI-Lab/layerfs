@@ -1,6 +1,6 @@
 #![cfg(all(feature = "machine", any(target_os = "macos", target_os = "linux")))]
 //! Idle exit, with the worker's idle limit shortened: under management
-//! polling (about 5 s) and with callers waiting at the mark (about 7 s).
+//! polling (about 3 s) and with callers waiting at the mark (about 5 s).
 
 use crate::fixture;
 use crate::proof;
@@ -12,7 +12,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::{Duration, Instant};
 
 /// The idle limit of the workers here.
-const IDLE: Duration = Duration::from_secs(4);
+const IDLE: Duration = Duration::from_secs(2);
 
 fn start(home: &Fixture) -> fixture::Worker {
     home.start_with("LAYERFS_TEST_HOST_WORKER_IDLE_MS", IDLE.as_millis() as u64)
@@ -40,7 +40,7 @@ fn management_polling_does_not_keep_an_idle_worker_alive() {
         std::thread::sleep(Duration::from_millis(300));
     }
     // well under a new idle limit after the last ping
-    assert!(worker.wait(Duration::from_secs(3)).success());
+    assert!(worker.wait(IDLE * 3 / 4).success());
     assert!(began.elapsed() >= IDLE);
     assert!(!home.paths.socket.exists());
 }

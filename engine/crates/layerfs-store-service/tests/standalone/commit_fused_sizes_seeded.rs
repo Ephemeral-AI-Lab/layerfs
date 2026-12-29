@@ -17,10 +17,11 @@
 //! * `DEPENDENCY_PACK_CACHE_BYTES` (2 MiB): metadata packs the Save reads
 //!   back while it rebuilds leaves spread over the whole tree.
 //!
-//! On both backends the seed is 8,000 files; a PostgreSQL Init of 20,000
-//! took 35 s per Store on the test server. The 20,000-file shape runs on
-//! SQLite only (its review case, 400 spread rewrites, also runs on both
-//! backends in `commit_fused_held.rs`).
+//! On 8,000 files the two backends take opposite turns so each default run
+//! crosses both boundaries. The extra SQLite comparison on 20,000 files
+//! runs on turns 2, 3 and 4 (4,100, 7,200 and 400 rewrites respectively).
+//! `commit_fused/held.rs` also checks 400 spread rewrites on 20,000 files
+//! on both backends every turn. LAYERFS_TEST_TURN=all takes every cell.
 //!
 //! The PostgreSQL tests need `LAYERFS_TEST_POSTGRES_URL` and report
 //! NOT_RUN without it.
@@ -42,15 +43,15 @@ fn rewrite(cell: usize, count: usize, seeded: usize) -> Vec<Op> {
 
 fn rewrite_cells(seeded: usize) -> Vec<Cell> {
     vec![
-        Cell::new(
+        Cell::generated(
             "rewrite-4100",
             "4,100 spread rewrites: READ_OBJECT_LIMIT, 8,200 rows",
-            rewrite(0, 4_100, seeded),
+            move || vec![rewrite(0, 4_100, seeded)],
         ),
-        Cell::new(
+        Cell::generated(
             "rewrite-7200",
             "7,200 spread rewrites: PUBLISHED_VALUES 7,182 just above",
-            rewrite(1, 7_200, seeded),
+            move || vec![rewrite(1, 7_200, seeded)],
         )
         // 7,200 new inode values and their files pass TRANSACTION_ROW_LIMIT:
         // the finish publishes a batch before the held tail.
@@ -60,7 +61,8 @@ fn rewrite_cells(seeded: usize) -> Vec<Cell> {
 
 #[test]
 fn spread_rewrites_sqlite() {
-    let cells = rewrite_cells(8_000);
+    let mut cells = rewrite_cells(8_000);
+    cells.reverse();
     run(
         Kind::Sqlite,
         "seed1",
@@ -84,10 +86,10 @@ fn spread_rewrites_postgresql() {
 
 #[test]
 fn spread_rewrites_over_20000_files_sqlite() {
-    let mut cells = vec![Cell::new(
+    let mut cells = vec![Cell::generated(
         "rewrite-400",
         "400 spread rewrites over 20,000 files: the value FIFO review case",
-        rewrite(2, 400, 20_000),
+        || vec![rewrite(2, 400, 20_000)],
     )];
     cells.extend(rewrite_cells(20_000));
     run(

@@ -222,15 +222,16 @@ impl Made {
         drop_schema(&store.url, &copy);
         let keep = |table| format!("CREATE TABLE {copy}.{table} AS TABLE {table};");
         let sql = format!("CREATE SCHEMA {copy};{}", TABLES.map(keep).concat());
-        store.admin().batch_execute(&sql).unwrap();
+        store.observe().batch_execute(&sql).unwrap();
         Self { store, copy }
     }
     /// The Store with its first rows and no others. A case opens a session of
     /// its own, which knows nothing of the case before.
     fn again(&self) -> &Store {
-        let mut admin = self.store.admin();
+        let mut admin = self.store.observe();
         empty(&mut admin);
         add_rows(&mut admin, &self.copy);
+        drop(admin);
         self.store.handles.storage.reserve(PAST_THEIRS).unwrap();
         &self.store
     }
@@ -302,7 +303,7 @@ fn with_base(
 /// publication, which no Save sends.
 fn together(store: &Store, ids: &[(ObjectId, Option<ObjectId>)]) -> Publication {
     let mut batch = Publication::default();
-    let mut admin = store.admin();
+    let mut admin = store.observe();
     for (id, base) in ids {
         let mut location = row_by(&mut admin, *id).location;
         location.base = *base;
@@ -483,7 +484,7 @@ fn read(store: &Store, id: ObjectId) -> StorageResult<Vec<Vec<u8>>> {
 }
 fn without_lists(store: &Store) {
     let sql = "UPDATE object_location SET ancestors = NULL";
-    store.admin().batch_execute(sql).unwrap();
+    store.observe().batch_execute(sql).unwrap();
 }
 
 /// Each version from `first` of each of `kinds` reads back, by its list and
@@ -571,7 +572,7 @@ fn versions_on(store: &Store, kinds: &[usize], way: Way) {
             let sql = "UPDATE object_location SET ancestors = $1 WHERE object_id = $2";
             let child = version(CHILD).id();
             let changed = store
-                .admin()
+                .observe()
                 .execute(sql, &[&list, &child.as_bytes().as_slice()]);
             assert_eq!(changed.unwrap(), 1);
         }
@@ -620,8 +621,10 @@ fn versions_on(store: &Store, kinds: &[usize], way: Way) {
     if past {
         // It took the lists away. A file or a chunk may have been read by its
         // list until then, on the record that lost.
+        let session = store.open();
         each(kinds, |kind| {
-            let read = read(store, version(CHILD).id());
+            let fresh = Storage::new(session.storage.clone()).unwrap();
+            let read = fresh.reader().unwrap().read_objects(&[version(CHILD).id()]);
             let refused = read.expect_err("the child reads").to_string();
             println!("CHILD of {} reads {refused}", name_of(kind));
             assert!(refused.contains(if heavy { "work" } else { "depth" }));
@@ -636,7 +639,7 @@ fn past_the_cap(url: &str, tag: &str, kinds: &[usize]) -> Store {
     let storage = Storage::new(deep.handles.storage.clone()).unwrap();
     crate::chains::save(&storage, each(kinds, |_| on_the_last(CHILD)));
     let store = new_store(url, tag);
-    add_rows(&mut store.admin(), &deep.name);
+    add_rows(&mut store.observe(), &deep.name);
     each(kinds, |_| {
         assert_eq!(lengths(&store, CHILD).1, cap() + 3);
     });

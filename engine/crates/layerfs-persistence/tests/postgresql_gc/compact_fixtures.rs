@@ -131,6 +131,7 @@ fn url() -> Option<String> {
 
 /// One schema, dropped when the test ends, pass or fail.
 struct Schema {
+    observer: support::pg::Observer,
     url: String,
     selection: PostgresSelection,
     /// This test's own catalog identity. The Store advisory key derives from
@@ -145,12 +146,13 @@ impl Schema {
         let selection = PostgresSelection::new(url, name);
         let binding = format!("postgresql-fixtures-{tag}-{}", std::process::id()).into_bytes();
         let schema = Self {
+            observer: support::pg::Observer::new(url, &selection.schema),
             url: url.to_owned(),
             selection,
             binding,
         };
         schema.drop_schema();
-        support::pg::amcheck::install(url);
+        support::pg::amcheck::install_on(&mut schema.observer.session());
         schema
     }
     fn open(&self) -> PostgresHandles {
@@ -172,16 +174,15 @@ impl Schema {
         client
     }
     fn count(&self, table: &str) -> i64 {
-        let sql = format!("SELECT count(*) FROM {}.{table}", self.selection.schema);
-        self.client().query_one(&sql, &[]).expect("count").get(0)
-    }
-    fn count_where(&self, sql: &str) -> i64 {
-        let sql = sql.replace("{s}", &self.selection.schema);
-        self.client().query_one(&sql, &[]).expect("count").get(0)
+        self.scalar(&format!("SELECT count(*) FROM {{s}}.{table}"))
     }
     fn scalar(&self, sql: &str) -> i64 {
         let sql = sql.replace("{s}", &self.selection.schema);
-        self.client().query_one(&sql, &[]).expect("scalar").get(0)
+        self.observer
+            .session()
+            .query_one(&sql, &[])
+            .expect("scalar")
+            .get(0)
     }
     fn exists(&self, sql: &str) -> bool {
         self.scalar(sql) != 0
@@ -202,14 +203,8 @@ impl Schema {
         ))
     }
     fn drop_schema(&self) {
-        if let Ok(mut client) = postgres::Client::connect(&self.url, postgres::NoTls) {
-            let _ = client.batch_execute(&format!(
-                "DROP SCHEMA IF EXISTS {} CASCADE",
-                self.selection.schema
-            ));
-            let scratch = self.scratch();
-            let _ = client.batch_execute(&format!("DROP SCHEMA IF EXISTS {scratch} CASCADE"));
-        }
+        self.observer.drop_schema(&self.selection.schema);
+        self.observer.drop_schema(&self.scratch());
     }
 }
 
@@ -686,7 +681,8 @@ struct Totals {
 
 fn totals(schema: &Schema) -> Totals {
     let row = schema
-        .client()
+        .observer
+        .session()
         .query_one(
             &format!(
                 "SELECT COALESCE(SUM(logical),0)::bigint,COALESCE(SUM(canonical),0)::bigint,COALESCE(SUM(stored),0)::bigint,COALESCE(SUM(metadata),0)::bigint FROM {}.store_totals",
@@ -714,7 +710,8 @@ struct PackFacts {
 
 fn pack_facts(schema: &Schema, live_packs: &[i64]) -> PackFacts {
     let rows = schema
-        .client()
+        .observer
+        .session()
         .query(
             &format!(
                 "SELECT pack_id, length FROM {}.pack ORDER BY pack_id",
@@ -748,7 +745,8 @@ fn pack_facts(schema: &Schema, live_packs: &[i64]) -> PackFacts {
 fn pack_of(schema: &Schema, id: ObjectId) -> Option<i64> {
     let object = id.as_bytes();
     let row = schema
-        .client()
+        .observer
+        .session()
         .query_opt(
             &format!(
                 "SELECT pack_id FROM {}.object_location WHERE object_id=$1",
@@ -763,7 +761,8 @@ fn pack_of(schema: &Schema, id: ObjectId) -> Option<i64> {
 fn object_count(schema: &Schema, id: ObjectId) -> i64 {
     let object = id.as_bytes();
     schema
-        .client()
+        .observer
+        .session()
         .query_one(
             &format!(
                 "SELECT count(*) FROM {}.object_location WHERE object_id=$1",
@@ -778,7 +777,8 @@ fn object_count(schema: &Schema, id: ObjectId) -> i64 {
 /// Whether a pack row's body is its recorded length and SHA-256 digest.
 fn pack_body_consistent(schema: &Schema, pack: i64) -> bool {
     schema
-        .client()
+        .observer
+        .session()
         .query_one(
             &format!(
                 "SELECT digest = sha256(body) AND length = octet_length(body) FROM {}.pack WHERE pack_id=$1",
@@ -792,7 +792,8 @@ fn pack_body_consistent(schema: &Schema, pack: i64) -> bool {
 
 fn pack_length(schema: &Schema, pack: i64) -> u64 {
     let length = schema
-        .client()
+        .observer
+        .session()
         .query_one(
             &format!(
                 "SELECT length FROM {}.pack WHERE pack_id=$1",
@@ -807,7 +808,8 @@ fn pack_length(schema: &Schema, pack: i64) -> u64 {
 
 fn pack_row(schema: &Schema, pack: i64) -> i64 {
     schema
-        .client()
+        .observer
+        .session()
         .query_one(
             &format!(
                 "SELECT count(*) FROM {}.pack WHERE pack_id=$1",
@@ -822,7 +824,8 @@ fn pack_row(schema: &Schema, pack: i64) -> i64 {
 fn branch_row(schema: &Schema, id: BranchId) -> i64 {
     let bytes = id.as_slice();
     schema
-        .client()
+        .observer
+        .session()
         .query_one(
             &format!(
                 "SELECT count(*) FROM {}.branch WHERE branch_id=$1",
@@ -837,7 +840,8 @@ fn branch_row(schema: &Schema, id: BranchId) -> i64 {
 fn stack_row(schema: &Schema, id: LayerStackId) -> i64 {
     let bytes = id.as_slice();
     schema
-        .client()
+        .observer
+        .session()
         .query_one(
             &format!(
                 "SELECT count(*) FROM {}.layer_stack WHERE layer_stack_id=$1",
@@ -851,7 +855,8 @@ fn stack_row(schema: &Schema, id: LayerStackId) -> i64 {
 
 fn retired_branches(schema: &Schema) -> Vec<BranchId> {
     let rows = schema
-        .client()
+        .observer
+        .session()
         .query(
             &format!(
                 "SELECT branch_id FROM {}.branch_retired ORDER BY branch_id",
@@ -874,7 +879,8 @@ fn retired_stacks(schema: &Schema) -> i64 {
 
 fn digest_rows(schema: &Schema, digest: &[u8; 32]) -> i64 {
     schema
-        .client()
+        .observer
+        .session()
         .query_one(
             &format!(
                 "SELECT count(*) FROM {}.file_digest WHERE digest=$1",
@@ -889,7 +895,8 @@ fn digest_rows(schema: &Schema, digest: &[u8; 32]) -> i64 {
 fn epoch(schema: &Schema, stack: LayerStackId) -> i64 {
     let bytes = stack.as_slice();
     schema
-        .client()
+        .observer
+        .session()
         .query_one(
             &format!(
                 "SELECT epoch FROM {}.project_epoch WHERE layer_stack_id=$1",
@@ -997,7 +1004,7 @@ fn assert_settled(schema: &Schema, _op: u8) {
     assert_eq!(schema.count("gc_op"), 0, "gc_op is cleared on settle");
     assert_eq!(schema.count("gc_dead"), 0, "gc_dead is cleared on settle");
     assert_eq!(
-        schema.count_where("SELECT count(*) FROM {s}.gc_intent WHERE kind='compaction'"),
+        schema.scalar("SELECT count(*) FROM {s}.gc_intent WHERE kind='compaction'"),
         0,
         "the compaction intent is released"
     );
@@ -1633,7 +1640,8 @@ fn a_save_after_the_swap_survives_the_resumed_cleanup() {
     assert_eq!(db_generation(schema), before + 1);
     assert_eq!(schema.count("gc_op"), 1, "the op still names Phase C");
     let phase: String = schema
-        .client()
+        .observer
+        .session()
         .query_one(
             &format!(
                 "SELECT phase FROM {}.gc_op WHERE id=1",
@@ -1690,7 +1698,8 @@ fn a_save_after_the_swap_survives_the_resumed_cleanup() {
         schema.selection.schema
     );
     let dead_signature: Vec<u8> = schema
-        .client()
+        .observer
+        .session()
         .query_one(&dead_signature_sql, &[])
         .expect("a dead signature")
         .get(0);
@@ -1701,7 +1710,8 @@ fn a_save_after_the_swap_survives_the_resumed_cleanup() {
     let refilled_stamp = base + delta;
     assert!(refilled_stamp > mark_stamp);
     let updated = schema
-        .client()
+        .observer
+        .session()
         .execute(
             &format!(
                 "UPDATE {}.content_signature SET stamp=$1,object_id=$2,signature=$3 WHERE slot=$4",
@@ -1716,7 +1726,8 @@ fn a_save_after_the_swap_survives_the_resumed_cleanup() {
     // row whose root is dead is collected even when a different digest names
     // it, so a digest-keyed delete would leave this row behind.
     let dead_root: Vec<u8> = schema
-        .client()
+        .observer
+        .session()
         .query_one(
             &format!(
                 "SELECT id FROM {}.gc_dead WHERE kind='digest' ORDER BY id LIMIT 1",
@@ -1727,7 +1738,8 @@ fn a_save_after_the_swap_survives_the_resumed_cleanup() {
         .expect("a dead digest root")
         .get(0);
     let inserted_dead_root = schema
-        .client()
+        .observer
+        .session()
         .execute(
             &format!(
                 "INSERT INTO {}.file_digest(digest,length,root) VALUES ($1,$2,$3)",
@@ -2003,7 +2015,7 @@ fn dead_digest_rows_leave_in_key_order_beside_a_writer() {
     });
     assert_eq!(schema.count("file_digest"), 2_000, "the live rows stay");
     assert_eq!(
-        schema.count_where(&format!(
+        schema.scalar(&format!(
             "SELECT count(*) FROM {{s}}.file_digest WHERE root=decode('{}','hex')",
             hex(&[9u8; 32])
         )),
@@ -2039,7 +2051,7 @@ fn a_marker_write_bumps_the_epoch_and_the_fence_refuses_a_racing_write() {
     // removal win: the fence refuses and leaves no Commit behind.
     let candidate = whole_file(&f, b"epoch racing commit content");
     let stale = commit_request(&f.handles, branch, candidate);
-    let commits_before = f.schema.count_where("SELECT count(*) FROM {s}.\"commit\"");
+    let commits_before = f.schema.scalar("SELECT count(*) FROM {s}.\"commit\"");
     f.handles
         .history
         .mark_branch_removed(branch, 1_000)
@@ -2058,7 +2070,7 @@ fn a_marker_write_bumps_the_epoch_and_the_fence_refuses_a_racing_write() {
         "{refused:?}"
     );
     assert_eq!(
-        f.schema.count_where("SELECT count(*) FROM {s}.\"commit\""),
+        f.schema.scalar("SELECT count(*) FROM {s}.\"commit\""),
         commits_before,
         "the refused write left no Commit"
     );
@@ -2106,14 +2118,14 @@ fn a_marker_write_bumps_the_epoch_and_the_fence_refuses_a_racing_write() {
         .unwrap();
     let candidate = whole_file(&f, b"epoch missing row content");
     let stale = commit_request(&f.handles, branch_2, candidate);
-    let before = f.schema.count_where("SELECT count(*) FROM {s}.\"commit\"");
+    let before = f.schema.scalar("SELECT count(*) FROM {s}.\"commit\"");
     let refused = f.handles.history.commit_branch(&stale).unwrap_err();
     assert!(
         matches!(refused, HistoryError::Conflict("project epoch")),
         "{refused:?}"
     );
     assert_eq!(
-        f.schema.count_where("SELECT count(*) FROM {s}.\"commit\""),
+        f.schema.scalar("SELECT count(*) FROM {s}.\"commit\""),
         before,
         "the missing fence row wrote nothing"
     );
@@ -2190,7 +2202,8 @@ fn every_postgresql_failpoint_leaves_a_resumable_leftover() {
         if let Some(phase) = phase {
             let recorded: String = f
                 .schema
-                .client()
+                .observer
+                .session()
                 .query_one(
                     &format!(
                         "SELECT phase FROM {}.gc_op WHERE id=1",
@@ -2261,7 +2274,8 @@ fn a_signature_slot_rewritten_after_the_mark_survives_cleanup() {
     let mark_stamp = schema.scalar("SELECT mark_stamp FROM {s}.gc_op WHERE id=1");
     let dead_bytes = dead.as_bytes().to_vec();
     let row = schema
-        .client()
+        .observer
+        .session()
         .query_one(
             &format!(
                 "SELECT slot FROM {}.content_signature WHERE object_id=$1",
@@ -2276,7 +2290,8 @@ fn a_signature_slot_rewritten_after_the_mark_survives_cleanup() {
     // stamp (both steps are what a publication between mark and Phase C does).
     let late = saved_whole_file(&f.handles, b"signature written after the swap");
     let late_row = schema
-        .client()
+        .observer
+        .session()
         .query_one(
             &format!(
                 "SELECT signature FROM {}.content_signature WHERE object_id=$1",
@@ -2291,7 +2306,8 @@ fn a_signature_slot_rewritten_after_the_mark_survives_cleanup() {
     let new_stamp = base + (first - base).rem_euclid(8192);
     assert!(new_stamp > mark_stamp);
     schema
-        .client()
+        .observer
+        .session()
         .execute(
             &format!(
                 "UPDATE {}.content_signature SET object_id=$1,stamp=$2,signature=$3 WHERE slot=$4",
@@ -2379,7 +2395,8 @@ fn a_digest_root_updated_after_the_mark_survives_cleanup() {
     // root. (The hint is deliberately inconsistent for the test; only the
     // cleanup's membership key is under test.)
     schema
-        .client()
+        .observer
+        .session()
         .execute(
             &format!(
                 "UPDATE {}.file_digest SET root=$1 WHERE digest=$2 AND length=$3",
@@ -2403,7 +2420,8 @@ fn a_digest_root_updated_after_the_mark_survives_cleanup() {
         "the post-mark root update survives Phase C"
     );
     let root: Vec<u8> = schema
-        .client()
+        .observer
+        .session()
         .query_one(
             &format!(
                 "SELECT root FROM {}.file_digest WHERE digest=$1 AND length=$2",

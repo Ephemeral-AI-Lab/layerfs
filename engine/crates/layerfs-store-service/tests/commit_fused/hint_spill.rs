@@ -179,7 +179,7 @@ fn a_spilled_postgresql_commit_refused_writes_no_hints_before_its_objects() {
         .find(|target| target.table == "\"commit\"")
         .expect("the commit table target");
     let probe = |root: Option<&[u8]>| {
-        let mut admin = store.admin();
+        let mut admin = store.observe();
         let hints: i64 = admin
             .query_one("SELECT count(*) FROM binding_hint_block", &[])
             .unwrap()

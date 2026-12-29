@@ -73,11 +73,12 @@ fn split(store: &MemoryMetadata) -> bool {
     let packs = |batch: &layerfs_storage::port::Publication| -> BTreeSet<i64> {
         batch.objects.iter().map(|row| row.pack_id).collect()
     };
+    let late_id = late().id();
     let carries = |batch: &&layerfs_storage::port::Publication| {
         batch
             .objects
             .iter()
-            .any(|row| row.object_id == late().id() && row.base.is_none())
+            .any(|row| row.object_id == late_id && row.base.is_none())
     };
     let with = state.registrations.iter().find(carries).expect("sent");
     let mut others = state.registrations.iter().filter(|batch| !carries(batch));
@@ -100,17 +101,20 @@ pub(crate) fn medium(skip: usize, count: usize) -> Vec<FinalizedObject> {
 #[test]
 fn a_record_stored_again_in_a_wave_split_over_publications_reads_back() {
     let mut splits = 0;
-    for more in [80, 110, 140, 170] {
+    let mut first = vec![version(cap())];
+    first.extend(medium(0, 100));
+    let late = [late()];
+    let files = medium(100, 170);
+    for count in [80, 110, 140, 170] {
         let store = empty();
-        let first = [vec![version(cap())], medium(0, 100)].concat();
-        let (late, more) = ([late()], medium(100, more));
+        let more = &files[..count];
         let (outcome, noted) =
-            first_wave_loses_before(&store, chain(cap()), &first, &late, &more, &|save| {
+            first_wave_loses_before(&store, chain(cap()), &first, &late, more, &|save| {
                 save.finish()
             });
         assert_eq!(outcome.reused, 1, "the base lost, and nothing else");
         assert_eq!(noted, [1, 1, 1]);
-        for some in [&first[..], &late, &more] {
+        for some in [&first[..], &late, more] {
             all_read_back(&store, some);
         }
         splits += usize::from(split(&store));
@@ -149,6 +153,12 @@ fn objects() -> &'static [FinalizedObject] {
     })
 }
 
+/// Immutable input only. Each race writes it into a fresh Store.
+fn winner() -> &'static [FinalizedObject] {
+    static CHAIN: OnceLock<Vec<FinalizedObject>> = OnceLock::new();
+    CHAIN.get_or_init(|| chain(cap()))
+}
+
 /// The base in flight loses, then `fault` at read `nth`. How the Save ended,
 /// and which call that read was; `None` when the Save read less often.
 /// `gated` holds the base's wave at the gate, so a wave that does not carry
@@ -166,19 +176,20 @@ fn faulted(
     // first: a wave that does not carry the base would then land it before
     // the other writer's store. The rival store is pinned to the base's
     // own wave, so the base loses whichever wave takes the step (#1718).
+    let base = objects()[0].id();
     script
         .rivals
         .lock()
         .unwrap()
-        .insert(first()[0].id(), chain(cap()));
+        .insert(base, winner().to_vec());
     if gated {
-        *script.gated.lock().unwrap() = Some(first()[0].id());
+        *script.gated.lock().unwrap() = Some(base);
     }
     let reached = Arc::new(Mutex::new(None));
     let seen = reached.clone();
     let wins = Box::new(move || {
         hook.wait();
-        other_stores(&other, &chain(cap()));
+        other_stores(&other, winner());
         let mut reads = 0;
         *hook.at_read.lock().unwrap() = Some(Box::new(move |call| {
             reads += 1;
@@ -222,7 +233,7 @@ fn a_failed_call_while_a_record_is_checked_fails_the_save_as_itself() {
                 Err(StorageError::Io(_)) if !busy => {}
                 other => panic!("read {nth}: {other:?}"),
             }
-            all_read_back(&store, &chain(cap()));
+            all_read_back(&store, winner());
             nth += 1;
         }
         println!("FAULTS {nth} reads after the race, busy {busy}");
@@ -283,7 +294,7 @@ fn damage_in_the_winners_chain_is_reported_and_not_stored_over() {
     // The bytes do not decode.
     let malformed = |error: &StorageError| matches!(error, StorageError::Io(_));
     let damaged = |store: &MemoryMetadata| {
-        damage(store, &chain(cap()));
+        damage(store, winner());
         Ok(())
     };
     damaged_at_each_read("a pack", damaged, malformed);
@@ -319,6 +330,8 @@ fn the_base_loses_whichever_wave_takes_the_script_step() {
 /// of it: a winner that does not read fails the Save, in flight or not.
 #[test]
 fn a_lost_object_is_compared_with_the_stored_record() {
+    let mut objects = first();
+    objects.extend(payloads(120, 200));
     for damaged in [false, true] {
         let store = empty();
         let (handle, script) = Peered::new(store.clone());
@@ -334,7 +347,6 @@ fn a_lost_object_is_compared_with_the_stored_record() {
             wins(&other);
         });
         script.steps.lock().unwrap().push_back(Step::Other(step));
-        let objects = [first(), payloads(120, 200)].concat();
         let in_flight = saved(&storage, &script, &objects, |_| ());
 
         // Nothing in flight: the file loses while it waits in its open pack.

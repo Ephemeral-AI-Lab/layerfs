@@ -163,7 +163,7 @@ fn six_queued_calls_reopen_once() {
     let Some(rig) = rig("wr_queue") else {
         return;
     };
-    let branches: Vec<_> = (0..6).map(|n| rig.store.fork(&format!("q{n}"))).collect();
+    let branches = rig.store.fork_all((0..6).map(|n| format!("q{n}")));
     let workspaces: Vec<_> = branches[..3]
         .iter()
         .map(|branch| rig.service.bind(*branch))
@@ -260,7 +260,7 @@ fn queued_calls_against_a_refusing_server_fail_cleanly() {
     let Some(rig) = rig("wr_queue_down") else {
         return;
     };
-    let branches: Vec<_> = (0..4).map(|n| rig.store.fork(&format!("d{n}"))).collect();
+    let branches = rig.store.fork_all((0..4).map(|n| format!("d{n}")));
     let workspaces: Vec<_> = branches[..3]
         .iter()
         .map(|branch| rig.service.bind(*branch))
@@ -758,16 +758,20 @@ fn a_persistence_handle_still_refuses_and_never_reconnects() {
         adversary::CURSOR,
     )
     .unwrap();
-    let pids: Vec<i32> = rig.proxy.pids()[before..]
+    // The writable session opens first. Its transaction-pooler probe
+    // briefly opens another backend, which can still be exiting here.
+    let opened = rig.proxy.pids();
+    let (writer, probes) = opened[before..].split_first().expect("writable session");
+    let writer = writer.expect("writable backend pid");
+    assert!(wait_until(Duration::from_secs(5), || probes
         .iter()
         .flatten()
-        .copied()
-        .filter(|pid| alive(&rig.store, *pid))
-        .collect();
-    assert!(!pids.is_empty(), "open_writable holds a live backend");
-    for pid in &pids {
-        kill(&rig.store, *pid);
-    }
+        .all(|pid| !alive(&rig.store, *pid))));
+    assert!(
+        alive(&rig.store, writer),
+        "open_writable holds a live backend"
+    );
+    kill(&rig.store, writer);
     let attempts = rig.gate.attempts();
     let fork = |name: &str| {
         adversary::history(&handles).fork(&layerfs_history::ForkRequest {

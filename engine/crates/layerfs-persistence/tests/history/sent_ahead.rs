@@ -298,13 +298,21 @@ impl Script<'_> {
 
 #[test]
 fn postgresql_answers_a_script_as_sqlite() {
+    compare_scripts(&SEEDS[..1]);
+}
+
+#[test]
+#[ignore = "load: tools/run_tests.py load"]
+fn postgresql_answers_all_scripts_as_sqlite() {
+    compare_scripts(&SEEDS);
+}
+
+fn compare_scripts(seeds: &[u64]) {
     let Some(url) = pg::url() else { return };
-    let schema = Schema::new(url, "sent_script");
-    drop(schema.create(BINDING, CURSOR));
-    for seed in SEEDS {
+    for &seed in seeds {
         let temp = Temp::new("sent-ahead");
         let sqlite = support::create(&temp.join("store"));
-        schema.drop_schema();
+        let schema = Schema::new(url.clone(), &format!("sent_script_{seed}"));
         let postgresql = schema.create(BINDING, CURSOR);
         let on: [&dyn HistoryCatalog; 2] = [&sqlite, &postgresql.history];
         let mut nodes = Vec::new();
@@ -821,41 +829,64 @@ fn postgresql_a_connection_cut_at_any_message_is_an_unknown_outcome() {
     let mut selection = schema.selection();
     selection.url = proxied;
     let mut n = 0;
-    let mut turns = 0;
+    // Rotate whole operations: their message sequences can change as the
+    // history grows. LAYERFS_TEST_TURN=all sweeps every operation together.
+    let sweep = pg::fault_proxy::this_turn("sent_ahead", 0..CALLS.len());
     for (kind, name) in CALLS.into_iter().enumerate() {
-        // The messages of the call on a session that has its statements.
-        let mut seen = 0;
-        for at in 0.. {
-            if at > seen {
-                break;
-            }
+        let mut run = |at: Option<u64>| {
             let through = PostgresHandles::open_writable(&selection, BINDING, CURSOR).unwrap();
             n += 1;
             let (call, done) = calls.call(kind, n);
-            let fault = match at % 2 {
-                0 => Fault::Drop,
-                _ => Fault::HoldKill,
-            };
-            proxy.arm((at > 0).then_some((at, fault)));
+            proxy.arm(at.map(|i| {
+                let fault = match i % 2 {
+                    0 => Fault::Drop,
+                    _ => Fault::HoldKill,
+                };
+                (i, fault)
+            }));
             let answer = call(&through.history);
             let window = proxy.disarm();
-            let what = format!("{name} cut at {at} of {seen}: {answer:?}");
+            let what = format!("{name} cut at {at:?}: {answer:?}");
             match &answer {
                 Ok(()) => assert!(done(&handles.history), "{what}"),
-                Err(HistoryError::UnknownOutcome) => {}
+                Err(HistoryError::UnknownOutcome) if window.fired.is_some() => {}
                 Err(_) => panic!("{what}"),
-            }
-            if at == 0 {
-                answer.unwrap();
-                seen = window.seen;
-            } else {
-                turns += 1;
             }
             // Whatever happened, the next call finds a whole Store.
             std::thread::sleep(Duration::from_millis(1));
+            window
+        };
+        // The proxy counts from zero, so keep the clean call separate.
+        let clean = run(None);
+        assert!(clean.seen >= 2, "{name} must exercise both fault modes");
+        let mut points = vec![0, 1, clean.seen - 2, clean.seen - 1];
+        if sweep.contains(&kind) {
+            points = (0..clean.seen).collect();
+        } else {
+            // Also interrupt the first row, command and ready replies.
+            for message in ['D', 'C', 'Z'] {
+                if let Some(i) = clean.log.iter().position(|(_, kind)| *kind == message) {
+                    points.push(i as u64);
+                }
+            }
+            points.sort_unstable();
+            points.dedup();
         }
+        let mut fired = 0;
+        for &at in &points {
+            let cut = run(Some(at));
+            if cut.fired.is_some() {
+                fired += 1;
+            } else {
+                // Unlike a fixed Commit flight, a later call can finish early.
+                assert!(at >= 2 && cut.seen <= at, "{name} missed cut {at}");
+            }
+        }
+        println!(
+            "SENT_AHEAD {name}: {fired} cuts of {} selected",
+            points.len()
+        );
     }
-    println!("SENT_AHEAD cut {turns} times");
 }
 
 #[test]

@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import ci_tests  # noqa: E402
+import ci_tests
 
 
 class SelectionAgainstTheTree(unittest.TestCase):
@@ -24,15 +24,93 @@ class SelectionAgainstTheTree(unittest.TestCase):
     def test_a_load_test_is_marked_in_its_source_and_in_no_other_tier(self):
         load = ci_tests.load_tests(self.meta)
         self.assertIn(("layerfs-sandbox", "full_pool", "many_callers_at_once_are_all_served"), load)
-        self.assertIn(("layerfs-daemon", "writeback_faults2", "memory::rss_after_20k_lookups_writeback_vs_default"), load)
+        self.assertIn(
+            ("layerfs-daemon", "writeback_faults2", "memory::rss_after_20k_lookups_writeback_vs_default"), load
+        )
+        self.assertIn(("layerfs-store-service", "postgresql", "phase_attribution::postgresql_case_attribution"), load)
         self.assertFalse(set(load) & ci_tests.BASIC)
         self.assertFalse(set(load) & set(ci_tests.recorded()), "record leaves them out: the default run skips them")
-        marks = sum(file.read_text().count(ci_tests.LOAD_MARK) for file in ci_tests.ROOT.glob("*/crates/*/tests/**/*.rs"))
+        marks = sum(
+            file.read_text().count(ci_tests.LOAD_MARK) for file in ci_tests.ROOT.glob("*/crates/*/tests/**/*.rs")
+        )
         self.assertEqual(len(load), marks, "a mark in a file no program is made of")
         quick = ci_tests.picked("quick", self.meta, ci_tests.Change(["Cargo.lock"], self.meta))[1]
         default, only = ci_tests.picked("default", self.meta)[1], ci_tests.picked("load", self.meta)[1]
         for key in load:
             self.assertEqual((quick(key), default(key), only(key)), (False, False, True))
+
+    def test_default_keeps_boundary_cases_and_load_keeps_the_sweeps(self):
+        default = ci_tests.picked("default", self.meta)[1]
+        load = ci_tests.picked("load", self.meta)[1]
+        for package, binary, boundary, sweep in [
+            (
+                "layerfs-store-service",
+                "allocators",
+                "lost_reply::drop_at_race_boundaries",
+                "lost_reply::drop_raced",
+            ),
+            (
+                "layerfs-store-service",
+                "commit_fault",
+                "race_drop::a_connection_dropped_at_race_and_fallback_boundaries",
+                "race_drop::a_connection_dropped_at_any_message_of_a_raced_commit",
+            ),
+            (
+                "layerfs-store-service",
+                "commit_abort_paused_commit_sweeps",
+                "swap_at_race_boundaries",
+                "swap_at_every_pause_of_a_raced_commit",
+            ),
+            (
+                "layerfs-store-service",
+                "commit_abort_paused_commit_sweeps",
+                "third_writer_at_race_boundaries",
+                "third_writer_at_every_pause_of_a_raced_commit",
+            ),
+            (
+                "layerfs-store-service",
+                "compare",
+                "history_diff_oracle::change_walk_equals_the_full_walk",
+                "history_diff_oracle::change_walk_equals_the_full_walk_all_seeds",
+            ),
+            (
+                "layerfs-persistence",
+                "acquisition",
+                "placement::sqlite_placement_equals_the_per_row_loop",
+                "placement::sqlite_placement_equals_the_per_row_loop_wide",
+            ),
+            (
+                "layerfs-persistence",
+                "history",
+                "sent_ahead::postgresql_answers_a_script_as_sqlite",
+                "sent_ahead::postgresql_answers_all_scripts_as_sqlite",
+            ),
+            (
+                "layerfs-persistence",
+                "sqlite_session",
+                "reads_beside_writes::reads_on_other_connections_refuse_no_write",
+                "reads_beside_writes::reads_on_other_connections_refuse_no_write_stress",
+            ),
+            (
+                "layerfs-persistence",
+                "sqlite_session",
+                "background_checkpoint::back_to_back_writes_meet_no_busy_from_the_log_probe",
+                "background_checkpoint::back_to_back_writes_meet_no_busy_from_the_log_probe_stress",
+            ),
+            (
+                "layerfs-store-service",
+                "commit_fault",
+                "race_kill::the_backend_killed_at_race_and_fallback_boundaries",
+                "race_kill::the_backend_killed_at_any_message_of_a_raced_commit",
+            ),
+        ]:
+            key = (package, binary, boundary)
+            with self.subTest(key=key):
+                self.assertIn(key, ci_tests.recorded())
+                self.assertTrue(default(key))
+                self.assertFalse(load(key))
+                self.assertTrue(load((package, binary, sweep)))
+                self.assertFalse(default((package, binary, sweep)))
 
     def test_a_changed_file_brings_in_its_part_or_the_programs_that_use_it(self):
         def change(*paths):
@@ -78,10 +156,14 @@ class SelectionAgainstTheTree(unittest.TestCase):
             self.assertIn(feature, features[package])
             self.assertNotIn(feature, features[package].get("default", []))
             source = sources[(package, name)]
-            whole = f'#![cfg(feature = "{feature}")]' in source.read_text().splitlines()
+            gate = f'#![cfg(feature = "{feature}")]'
+            whole = gate in source.read_text().splitlines()
             # an area binary may gate only the tests that need the feature
             ignored = f'#[cfg_attr(not(feature = "{feature}"), ignore'
-            some = source.name == "main.rs" and any(ignored in file.read_text() for _, file in ci_tests.modules(source))
+            some = source.name == "main.rs" and any(
+                gate in text.splitlines() or ignored in text
+                for text in (file.read_text() for _, file in ci_tests.modules(source))
+            )
             self.assertTrue(whole or some, f"{package} {name} is not gated on {feature}")
         groups = list(ci_tests.featured_groups())
         self.assertIn(("layerfs-api", "machine", "--test doctors --test project --test sandbox --test store"), groups)
@@ -124,6 +206,9 @@ class SelectionAgainstTheTree(unittest.TestCase):
         turns = [ci_tests.due(slow, turn) for turn in range(ci_tests.TURNS)]
         self.assertEqual(sorted(set().union(*turns)), slow)
         self.assertEqual(ci_tests.due(slow, None), slow)
+        self.assertEqual([i + 1 for i, keys in enumerate(turns) if ci_tests.EXTRA_TREE in keys], [2, 3, 4])
+        held = ("layerfs-store-service", "commit_fused", "held::spread_rewrites_over_a_large_tree_commit_fused")
+        self.assertTrue(all(held in keys for keys in turns))
         modules = {(key[0], key[1], key[2].split("::")[0]) for key in slow}
         self.assertFalse(ci_tests.TURNED - modules, "a turned module has no slow test")
         for turn in turns:

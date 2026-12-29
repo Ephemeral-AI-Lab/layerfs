@@ -35,7 +35,7 @@ fn counts(store: &TestStore) -> (i64, i64) {
             )
         }
         _ => {
-            let mut admin = store.admin();
+            let mut admin = store.observe();
             (
                 admin.query_one(NEXT, &[]).unwrap().get(0),
                 admin.query_one(USED, &[]).unwrap().get(0),
@@ -67,7 +67,8 @@ fn two_workspaces_per_call_lose_no_ordinals_in_steady_state() {
     for store in TestStore::both("slot-taken", SEED) {
         let kind = store.kind;
         let service = store.open();
-        let branches = [store.fork("w0"), store.fork("w1")];
+        let forks = store.fork_all(["w0", "w1"].into_iter().map(String::from));
+        let branches = [forks[0], forks[1]];
         for n in 0..5 {
             cycle(&service, &branches, n);
         }

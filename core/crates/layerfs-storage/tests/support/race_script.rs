@@ -484,7 +484,7 @@ pub fn race(seed: u64, setup: Setup, prepare: impl Fn(&Storage, bool), may_refus
         every.insert(object.id(), (object.clone(), name));
     };
     // The Save's own objects: versions of each family, on an earlier one.
-    let mut objects: Vec<FinalizedObject> = Vec::new();
+    let mut objects: Vec<&FinalizedObject> = Vec::new();
     let mut others = Vec::new();
     let waves = 3;
     let span = waves * full;
@@ -615,12 +615,14 @@ pub fn race(seed: u64, setup: Setup, prepare: impl Fn(&Storage, bool), may_refus
         });
     }
     placed.sort_by_key(|(place, _)| *place);
-    let mut placed = placed.into_iter().peekable();
+    // The filler files can total 48 MiB per seed. Borrow them until the sink
+    // needs its owned copy, including when the race is run again after refusal.
+    let mut placed = placed.iter().peekable();
     for (nth, file) in (0..span).map(unlike).enumerate() {
         while placed.peek().is_some_and(|(place, _)| *place <= nth) {
-            objects.push(placed.next().unwrap().1);
+            objects.push(&placed.next().unwrap().1);
         }
-        objects.push(file.clone());
+        objects.push(file);
     }
     objects.extend(placed.map(|(_, object)| object));
     if let Some((late, theirs)) = on_waiting {
@@ -661,7 +663,7 @@ pub fn race(seed: u64, setup: Setup, prepare: impl Fn(&Storage, bool), may_refus
         let mut sink = save.captured_sink();
         let mut reading = Dice::new(seed ^ (1 << 51));
         let mut given: Vec<&FinalizedObject> = Vec::new();
-        for (at, object) in objects.iter().enumerate() {
+        for (at, &object) in objects.iter().enumerate() {
             if let Some(script) = script {
                 script.run(&other, false, at);
             }
@@ -704,13 +706,21 @@ pub fn race(seed: u64, setup: Setup, prepare: impl Fn(&Storage, bool), may_refus
     let read = |ended: &mut Ended, all: bool| {
         let storage = Storage::new(other.clone()).unwrap();
         let reader = storage.reader().unwrap();
-        for (id, (object, name)) in &every {
-            match reader.read_objects(&[*id]) {
-                Ok(bytes) if bytes[0] == object.canonical() => {}
-                Err(StorageError::ObjectMissing(missing)) if missing == *id && !all => {}
-                answer => ended
-                    .broken
-                    .push(format!("{name}: {:?}", answer.map(|_| "other bytes"))),
+        // Other writers may not have reached all their objects. Retain each
+        // object's own error while sharing one Store demand per window.
+        let ids: Vec<_> = every.keys().copied().collect();
+        for window in ids.chunks(32) {
+            let answers = reader.read_objects_each(window).unwrap();
+            assert_eq!(answers.len(), window.len());
+            for (id, answer) in window.iter().zip(answers) {
+                let (object, name) = &every[id];
+                match answer {
+                    Ok(bytes) if bytes == object.canonical() => {}
+                    Err(StorageError::ObjectMissing(missing)) if missing == *id && !all => {}
+                    answer => ended
+                        .broken
+                        .push(format!("{name}: {:?}", answer.map(|_| "other bytes"))),
+                }
             }
         }
     };
@@ -719,9 +729,12 @@ pub fn race(seed: u64, setup: Setup, prepare: impl Fn(&Storage, bool), may_refus
             read(&mut ended, false);
             let own = Storage::new(other.clone()).unwrap();
             let reader = own.reader().unwrap();
-            for object in &objects {
-                if let Err(StorageError::ObjectMissing(_)) = reader.read_objects(&[object.id()]) {
-                    ended.broken.push(format!("missing: {:?}", object.role()));
+            for window in objects.chunks(32) {
+                let ids: Vec<_> = window.iter().map(|object| object.id()).collect();
+                let bytes = reader.read_objects(&ids).unwrap();
+                let expected = window.iter().map(|object| object.canonical());
+                if !bytes.iter().map(Vec::as_slice).eq(expected) {
+                    ended.broken.push(format!("wrong bytes in {ids:?}"));
                 }
             }
         }

@@ -204,7 +204,10 @@ class InstallTests(unittest.TestCase):
     def test_pagination_and_shasum_without_gnu_coreutils(self):
         (self.root / "page-1").rename(self.root / "page-2")
         (self.root / "page-1").write_text(json.dumps([{"tag_name": "v1", "prerelease": False}] * 10, indent=2))
-        tools = ["awk", "cat", "cp", "grep", "gzip", "ln", "mkdir", "mktemp", "mv", "readlink", "rm", "shasum", "tar"]
+        # This fixture has a plain Linux PATH without realpath. The WSL path
+        # check has its own fixture below, even on a WSL-hosted Docker engine.
+        self.stub("grep", 'if [ "${3:-}" = /proc/version ]; then exit 1; fi; exec /usr/bin/grep "$@"')
+        tools = ["awk", "cat", "cp", "gzip", "ln", "mkdir", "mktemp", "mv", "readlink", "rm", "shasum", "tar"]
         for program in tools:
             (self.tools / program).symlink_to(shutil.which(program))
         self.env["PATH"] = str(self.tools)

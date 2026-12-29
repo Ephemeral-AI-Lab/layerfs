@@ -350,16 +350,19 @@ fn the_host_machine_s_daemon_is_checked_against_this_build() {
     assert_eq!(other.evidence.get_text("path"), Some(shown.as_str()));
     assert_eq!(other.evidence.get_text("commit"), Some(theirs));
     assert_eq!(other.evidence.get("matches"), Some(&SdkValue::Bool(false)));
-    // the same commit; a build that cannot compare
-    assert_eq!(
-        machine_with(&home, HOST_MACHINE, &with(theirs)),
-        Verdict::ok()
-    );
-    assert_eq!(machine(&home, HOST_MACHINE), Verdict::ok());
-    // stopped on purpose: a notice
+    // A matching or incomparable build leaves only the host's WSL sharing
+    // notice, if any. Its own checks live in probe_machine_share.
+    let sharing = probe::machine::share::check();
+    let healthy = sharing.clone().unwrap_or_else(Verdict::ok);
+    assert_eq!(machine_with(&home, HOST_MACHINE, &with(theirs)), healthy);
+    assert_eq!(machine(&home, HOST_MACHINE), healthy);
+    // The sharing notice also precedes a stopped provider's notice.
     record(&home, HOST_MACHINE, fields(vec![("state", t("stopped"))]));
     let stopped = machine(&home, HOST_MACHINE);
-    is(&stopped, Status::Notice, "machine.provider");
+    match sharing {
+        Some(notice) => assert_eq!(stopped, notice),
+        None => is(&stopped, Status::Notice, "machine.provider"),
+    }
     // its daemon outranks the notice
     let found = machine_with(&home, HOST_MACHINE, &with(ours));
     is(&found, Status::Warning, "machine.daemon");

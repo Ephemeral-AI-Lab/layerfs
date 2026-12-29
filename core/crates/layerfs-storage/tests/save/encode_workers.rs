@@ -4,6 +4,7 @@
 //! start once and stay, however many Saves and slices follow.
 use crate::metadata::MemoryMetadata;
 use crate::support;
+use crate::trials_ahead::on_workers;
 use layerfs_content::{FinalizedConsumer, FinalizedObject, ObjectRole};
 use layerfs_storage::Storage;
 use std::sync::Arc;
@@ -118,10 +119,14 @@ fn a_small_save_is_not_offered_to_the_encode_workers() {
     let large = payloads(16, 3);
     save(&storage, &large);
     let index = last_profile(&storage).index;
-    assert!(
-        index.ahead_by_workers + index.ahead_by_save > 0,
-        "2 MiB of new objects: {index:?}"
-    );
+    if on_workers() {
+        assert!(
+            index.ahead_by_workers + index.ahead_by_save > 0,
+            "2 MiB of new objects: {index:?}"
+        );
+    } else {
+        assert_eq!((index.ahead_by_workers, index.ahead_by_save), (0, 0));
+    }
     reads_back(&store, &small);
     reads_back(&store, &large);
 }
@@ -140,11 +145,16 @@ fn the_profile_separates_the_workers_wall_from_the_save_threads_wait() {
         "WORKER_PROFILE ahead_by_workers={} ahead_by_save={} full_ns={} {off_thread:?}",
         profile.index.ahead_by_workers, profile.index.ahead_by_save, profile.full_ns
     );
-    assert!(
-        profile.index.ahead_by_workers > 0,
-        "fixture: no record came from a worker: {profile:?}"
-    );
-    assert!(off_thread.encode_ns > 0, "{off_thread:?}");
+    if on_workers() {
+        assert!(
+            profile.index.ahead_by_workers > 0,
+            "fixture: no record came from a worker: {profile:?}"
+        );
+        assert!(off_thread.encode_ns > 0, "{off_thread:?}");
+    } else {
+        assert_eq!(profile.index.ahead_by_workers, 0);
+        assert_eq!((off_thread.encode_ns, off_thread.wait_ns), (0, 0));
+    }
     assert!(off_thread.wait_ns <= profile.full_ns, "{off_thread:?}");
     reads_back(&store, &objects);
 }

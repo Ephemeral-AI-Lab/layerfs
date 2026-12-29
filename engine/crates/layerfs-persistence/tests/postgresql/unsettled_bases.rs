@@ -787,7 +787,7 @@ fn count_statements(store: &Store) {
         CREATE TRIGGER count_rows BEFORE INSERT ON {s}.object_location
             FOR EACH STATEMENT EXECUTE FUNCTION {s}.count_rows();";
     let sql = sql.replace("{s}", &store.name);
-    store.admin().batch_execute(&sql).unwrap();
+    store.observe().batch_execute(&sql).unwrap();
 }
 
 /// The plain and the captured statements counted so far.
@@ -850,7 +850,7 @@ fn told_a_higher_cap(tag: &str, captured: bool, list: List) {
         let id = versions[cap()].id();
         let sql = "UPDATE object_location SET ancestors = $1 WHERE object_id = $2";
         let changed = store
-            .admin()
+            .observe()
             .execute(sql, &[&list, &id.as_bytes().as_slice()]);
         assert_eq!(changed.unwrap(), 1);
     };

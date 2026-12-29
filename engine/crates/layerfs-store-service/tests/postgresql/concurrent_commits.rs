@@ -9,7 +9,8 @@
 //! process (`--exact … --test-threads 1`) with `TMPDIR` on a real disk.
 //! Knobs: `LAYERFS_CONCURRENT_WORKSPACES` (3), `LAYERFS_CONCURRENT_MIB` (64,
 //! new incompressible bytes per Workspace and round),
-//! `LAYERFS_CONCURRENT_ROUNDS` (3), `LAYERFS_CONCURRENT_DEADLINE_S` (180),
+//! `LAYERFS_CONCURRENT_ROUNDS` (2, or 3 with `LAYERFS_TEST_TURN=all`),
+//! `LAYERFS_CONCURRENT_DEADLINE_S` (180),
 //! `LAYERFS_CONCURRENT_BRANCHES` (one per Workspace): with fewer Branches
 //! than Workspaces, Workspace `at` binds Branch `at % branches`, so several
 //! Workspaces Commit to one Branch at once. Paths are distinct per
@@ -58,7 +59,9 @@ fn postgresql_concurrent_multi_wave_commits_on_one_service() {
     };
     let workspaces = knob("LAYERFS_CONCURRENT_WORKSPACES", 3).max(2) as usize;
     let mib = knob("LAYERFS_CONCURRENT_MIB", 64).max(1);
-    let rounds = knob("LAYERFS_CONCURRENT_ROUNDS", 3).max(1);
+    // Keep the initial Commit and a second round reusing the same writer.
+    let all = std::env::var("LAYERFS_TEST_TURN").as_deref() == Ok("all");
+    let rounds = knob("LAYERFS_CONCURRENT_ROUNDS", if all { 3 } else { 2 }).max(1);
     let deadline = Duration::from_secs(knob("LAYERFS_CONCURRENT_DEADLINE_S", 180));
     let branches =
         knob("LAYERFS_CONCURRENT_BRANCHES", workspaces as u64).clamp(1, workspaces as u64) as usize;

@@ -6,7 +6,7 @@
 #[path = "support/install/host.rs"]
 mod host;
 #[allow(dead_code)]
-#[path = "application/lifetime.rs"]
+#[path = "support/install/daemon_process.rs"]
 mod lifetime;
 
 use layerfs_protocol::daemon::{

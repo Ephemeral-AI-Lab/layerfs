@@ -134,7 +134,14 @@ fn an_uncertain_outcome_or_a_local_failure_is_workspace_activity() {
         );
         // no call gives up custody (Ephemeral-AI-Lab/layerfs#747)
         let why = verdict.no_fix_reason.as_deref().unwrap();
-        assert!(why.contains("custody") && why.contains("#747"), "{why}");
+        let message = verdict.message.as_deref().unwrap();
+        assert!(message.contains("retains custody"), "{message}");
+        assert!(
+            why.contains("inspect its detach outcome before another unmount"),
+            "{why}"
+        );
+        let check = layerfs_inspect::doctor::probe::check_of("workspace.activity").unwrap();
+        assert!(check.meaning.contains("#747"));
         server.join().unwrap();
     }
 }

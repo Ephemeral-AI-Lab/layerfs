@@ -78,17 +78,15 @@ fn one_directory_cells() -> Vec<Cell> {
         (8_200, "TRANSACTION_ROW_LIMIT 8,191 in files alone"),
     ];
     cases
-        .iter()
+        .into_iter()
         .enumerate()
         .map(|(cell, (files, probe))| {
-            Cell::new(
-                format!("one-dir-{files}"),
-                *probe,
-                one_directory(cell, *files),
-            )
+            Cell::generated(format!("one-dir-{files}"), probe, move || {
+                vec![one_directory(cell, files)]
+            })
             // Past TRANSACTION_ROW_LIMIT the finish publishes a batch of
             // inode values alone before the held tail.
-            .splits(if *files > 8_191 { BOTH } else { &[] })
+            .splits(if files > 8_191 { BOTH } else { &[] })
         })
         .collect()
 }
@@ -107,14 +105,12 @@ fn many_directories_cells() -> Vec<Cell> {
         ),
     ];
     cases
-        .iter()
+        .into_iter()
         .enumerate()
         .map(|(cell, (directories, files, probe))| {
-            Cell::new(
-                format!("spread-{directories}x{files}"),
-                *probe,
-                spread(cell, *directories, *files),
-            )
+            Cell::generated(format!("spread-{directories}x{files}"), probe, move || {
+                vec![spread(cell, directories, files)]
+            })
             .splits(if directories * files > 4_100 {
                 BOTH
             } else {
@@ -130,14 +126,12 @@ fn chain_cells() -> Vec<Cell> {
         (64, 16, "64 chains 16 deep: 1,024 directories"),
     ];
     cases
-        .iter()
+        .into_iter()
         .enumerate()
         .map(|(cell, (count, depth, probe))| {
-            Cell::new(
-                format!("chains-{count}x{depth}"),
-                *probe,
-                chains(cell, *count, *depth),
-            )
+            Cell::generated(format!("chains-{count}x{depth}"), probe, move || {
+                vec![chains(cell, count, depth)]
+            })
         })
         .collect()
 }
@@ -159,15 +153,15 @@ fn symlinks(cell: usize, count: usize) -> Vec<Op> {
 /// targets are staged whole, so a few thousand long ones cross it.
 fn staging_cells() -> Vec<Cell> {
     vec![
-        Cell::new(
+        Cell::generated(
             "symlinks-1500x4000",
             "staging set 8 MiB, below: 6.1 MB of symlink targets",
-            symlinks(0, 1_500),
+            || vec![symlinks(0, 1_500)],
         ),
-        Cell::new(
+        Cell::generated(
             "symlinks-2400x4000",
             "staging set 8 MiB, above: 9.6 MB of symlink targets",
-            symlinks(1, 2_400),
+            || vec![symlinks(1, 2_400)],
         )
         .separate(
             "the staging set dropped objects (ConstructedObjects::covers is false): \

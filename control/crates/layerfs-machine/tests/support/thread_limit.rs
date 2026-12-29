@@ -199,8 +199,8 @@ impl Parent {
     /// Waits for the copy's `ready`, then lets its step start `more` threads
     /// and no further one, whether or not those have ended by then. Threads
     /// of other programs do not count, nor does a process the step starts;
-    /// the threads such a process starts do, as it inherits the count, and
-    /// it can start none once the copy has ended.
+    /// only the kernel listener also counts threads after exec. These tests
+    /// use single-threaded stand-ins for external commands.
     pub fn admit_only(&mut self, more: usize) {
         self.ready();
         self.admitted = Some(more);

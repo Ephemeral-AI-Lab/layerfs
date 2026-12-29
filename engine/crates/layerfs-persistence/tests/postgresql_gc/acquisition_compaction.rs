@@ -22,7 +22,7 @@ const TABLES: [&str; 3] = ["init_entry", "init_host_file", "init_operation"];
 
 /// Drops the test's schema when the test ends, pass or fail.
 struct Schema {
-    url: String,
+    observer: crate::support::pg::Observer,
     selection: PostgresSelection,
     /// Per-test catalog identity: PostgreSQL advisory keys are server-wide,
     /// so parallel tests must not share one binding.
@@ -34,7 +34,7 @@ impl Schema {
         let selection = PostgresSelection::new(&url, &name);
         let binding = format!("postgresql-acquisition-{tag}-{}", std::process::id()).into_bytes();
         let schema = Self {
-            url,
+            observer: crate::support::pg::Observer::new(&url, &name),
             selection,
             binding,
         };
@@ -52,12 +52,10 @@ impl Schema {
     fn open(&self) -> PostgresHandles {
         PostgresHandles::open_writable(&self.selection, &self.binding, CURSOR).unwrap()
     }
-    fn client(&self) -> postgres::Client {
-        postgres::Client::connect(&self.url, postgres::NoTls).unwrap()
-    }
     /// Every table's total size (heap, indexes, TOAST, FSM and VM forks).
     fn sizes(&self) -> Vec<(String, i64)> {
-        self.client()
+        self.observer
+            .session()
             .query(
                 "SELECT c.relname::text, pg_total_relation_size(c.oid) FROM pg_class c \
                  JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -81,24 +79,20 @@ impl Schema {
             .iter()
             .map(|t| format!("{}.{t}", self.selection.schema))
             .collect();
-        self.client()
+        self.observer
+            .session()
             .batch_execute(&format!("VACUUM {}", tables.join(", ")))
             .unwrap();
     }
     fn drop_schema(&self) {
-        if let Ok(mut client) = postgres::Client::connect(&self.url, postgres::NoTls) {
-            let _ = client.batch_execute(&format!(
-                "DROP SCHEMA IF EXISTS {} CASCADE",
-                self.selection.schema
-            ));
-            let catalog = layerfs_history::CatalogId::derive(&self.binding).expect("catalog");
-            let mut scratch = String::from("lfs_gc_");
-            for byte in catalog.as_slice() {
-                scratch.push_str(&format!("{byte:02x}"));
-            }
-            scratch.truncate(63);
-            let _ = client.batch_execute(&format!("DROP SCHEMA IF EXISTS {scratch} CASCADE"));
+        self.observer.drop_schema(&self.selection.schema);
+        let catalog = layerfs_history::CatalogId::derive(&self.binding).expect("catalog");
+        let mut scratch = String::from("lfs_gc_");
+        for byte in catalog.as_slice() {
+            scratch.push_str(&format!("{byte:02x}"));
         }
+        scratch.truncate(63);
+        self.observer.drop_schema(&scratch);
     }
 }
 impl Drop for Schema {
@@ -302,14 +296,14 @@ fn another_sessions_live_operation_keeps_its_rows() {
 #[test]
 fn a_held_table_keeps_the_release_and_the_rows_until_the_next_init() {
     let Some(url) = url() else { return };
-    let schema = Schema::new(url, "held");
+    let schema = Schema::new(url.clone(), "held");
     let handles = schema.create();
     let fresh = schema.acquisition_sizes();
     let port = &handles.acquisition;
     let owner = scan(port, 1_000);
     construct(port, owner, 1_000);
     // A concurrent reader holds `init_entry` in its open transaction.
-    let mut reader = schema.client();
+    let mut reader = postgres::Client::connect(&url, postgres::NoTls).unwrap();
     let mut hold = reader.transaction().unwrap();
     hold.query(
         &format!(

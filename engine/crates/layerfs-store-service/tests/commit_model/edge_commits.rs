@@ -210,6 +210,9 @@ fn run(store: &TestStore) -> Vec<(String, String, Outcome)> {
         let chain = store.chain(branch);
         assert_linear(&chain);
         let head = chain.first();
+        // No writes intervene between checking the live view and comparing
+        // backends. Read the published tree once from a fresh service.
+        let published = store.tree(branch);
         let kind = match &answer {
             Verdict::Committed(id) => {
                 assert_eq!(head.map(|r| r.id), Some(*id), "{at}: answered head");
@@ -218,11 +221,7 @@ fn run(store: &TestStore) -> Vec<(String, String, Outcome)> {
                     before,
                     "{at}: one past the previous head"
                 );
-                assert_eq!(
-                    store.tree(branch),
-                    view,
-                    "{at}: Branch equals the live view"
-                );
+                assert_eq!(published, view, "{at}: Branch equals the live view");
                 "committed"
             }
             Verdict::UpToDate => {
@@ -233,16 +232,12 @@ fn run(store: &TestStore) -> Vec<(String, String, Outcome)> {
             other => panic!("{at}: {other:?}"),
         };
         // After any answer the Workspace's view is the Branch plus nothing.
-        assert_eq!(
-            tree_of(&main),
-            store.tree(branch),
-            "{at}: view after the Commit"
-        );
+        assert_eq!(tree_of(&main), published, "{at}: view after the Commit");
         out.push((
             label.to_owned(),
             kind.to_owned(),
             if move_head {
-                Outcome::Merged(store.tree(branch))
+                Outcome::Merged(published)
             } else {
                 Outcome::Root(head.map(|r| *r.root.as_bytes()))
             },

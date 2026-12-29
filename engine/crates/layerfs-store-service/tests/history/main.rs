@@ -18,4 +18,7 @@ mod scale_lineage_cap;
 #[allow(dead_code)]
 #[path = "../support/sdk.rs"]
 mod support;
+#[allow(dead_code)]
+#[path = "../../../../../core/crates/layerfs-storage/tests/support/turn.rs"]
+mod turn;
 mod wire_codes;

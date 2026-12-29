@@ -29,7 +29,7 @@ use crate::verify768y;
 use adversary::{
     apply, commit, seed_tree, verdict, write, Gate, Node, Op, Service, TestStore, Tree, Verdict,
 };
-use layerfs_history::{BranchId, CommitId};
+use layerfs_history::CommitId;
 use layerfs_store_service::store::BoundWorkspace;
 use std::collections::HashSet;
 use verify768x::Rng;
@@ -77,9 +77,7 @@ fn scenario(store: &TestStore, seed: u64, w: usize, cycles: usize, shared: bool)
     let mut rng = Rng(seed);
     let branch_count = if shared { w - 1 } else { w };
     let branch_of = |i: usize| if shared && i > 0 { i - 1 } else { i };
-    let branches: Vec<BranchId> = (0..branch_count)
-        .map(|b| store.fork(&format!("s{seed:x}b{b}")))
-        .collect();
+    let branches = store.fork_all((0..branch_count).map(|b| format!("s{seed:x}b{b}")));
     let mut expected: Vec<Tree> = (0..branch_count).map(|_| seed_tree(SEED)).collect();
     let mut answered = vec![0usize; branch_count];
     let mut ids: HashSet<CommitId> = HashSet::new();
@@ -183,8 +181,8 @@ fn scenario(store: &TestStore, seed: u64, w: usize, cycles: usize, shared: bool)
             );
         }
     }
-    for (b, branch) in branches.iter().enumerate() {
-        let chain = store.chain(*branch);
+    let trees = store.trees(&branches);
+    for (b, chain) in store.branch_chains(&branches).into_iter().enumerate() {
         assert_eq!(
             chain.len(),
             answered[b],
@@ -192,8 +190,7 @@ fn scenario(store: &TestStore, seed: u64, w: usize, cycles: usize, shared: bool)
         );
         assert!(chain.iter().all(|r| ids.contains(&r.id)));
         assert_eq!(
-            store.tree(*branch),
-            expected[b],
+            trees[b], expected[b],
             "{kind:?} seed {seed:x}: Branch {b}'s tree reads back"
         );
     }

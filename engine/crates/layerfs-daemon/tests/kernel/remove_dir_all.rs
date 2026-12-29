@@ -23,10 +23,9 @@ use std::{
     time::Instant,
 };
 
-/// Package directories under `.pnpm`. The first [`POPULAR`] share one inode
+/// The first 303 package directories under `.pnpm` share one inode
 /// as their `LICENSE`, as pnpm links one stored file into many packages;
 /// `shared0` to `shared2` are linked in groups across packages.
-const PACKAGES: usize = 3_500;
 const POPULAR: usize = 303;
 const GROUPS: usize = 700;
 /// `remove_dir_all` at once, each on the next package directory.
@@ -34,11 +33,11 @@ const REMOVERS: usize = 32;
 
 /// One pnpm-shaped `.pnpm`. Every hard link is inside `.pnpm`, so the
 /// removal takes last links of shared inodes while sibling names go.
-fn pnpm_tree(source: &Path) {
+fn pnpm_tree(source: &Path, count: usize) {
     let pnpm = source.join("node_modules/.pnpm");
     let mut popular = None;
     let mut groups: Vec<Option<PathBuf>> = vec![None; GROUPS];
-    for package in 0..PACKAGES {
+    for package in 0..count {
         let version = package / 400;
         let (scope, name) = (package / 8 % 50, package % 8);
         let scoped = package % 4 != 0;
@@ -149,10 +148,23 @@ fn brief(value: &impl Debug, max: usize) -> String {
 
 #[test]
 fn concurrent_remove_dir_all_of_a_hardlink_tree_keeps_the_mount_serving() {
+    // At 750 packages each of the 700 groups still has at least three names,
+    // and all 303 popular links race the same 32 removers.
+    let all = std::env::var("LAYERFS_TEST_TURN").as_deref() == Ok("all");
+    remove_packages(if all { 1_750 } else { 750 });
+}
+
+#[test]
+#[ignore = "load: tools/run_tests.py load"]
+fn concurrent_remove_dir_all_of_3500_packages() {
+    remove_packages(3_500);
+}
+
+fn remove_packages(count: usize) {
     // Reclaim by a test beside this one slows the import past its deadline.
     let _kept = crate::reclaim::kept();
     let fixture = installed::Fixture::built("remove-dir-all", |source| {
-        pnpm_tree(source);
+        pnpm_tree(source, count);
         crate::model::Model::host(source).1
     });
     let store = open_store(
@@ -190,7 +202,7 @@ fn concurrent_remove_dir_all_of_a_hardlink_tree_keeps_the_mount_serving() {
         .map(|entry| entry.unwrap().path())
         .collect();
     packages.sort();
-    assert_eq!(packages.len(), PACKAGES);
+    assert_eq!(packages.len(), count);
 
     let queue = Arc::new(Mutex::new(packages));
     let failures = Arc::new(Mutex::new(Vec::<(PathBuf, io::Error)>::new()));
@@ -199,7 +211,11 @@ fn concurrent_remove_dir_all_of_a_hardlink_tree_keeps_the_mount_serving() {
         for _ in 0..REMOVERS {
             let (queue, failures) = (queue.clone(), failures.clone());
             scope.spawn(move || {
-                while let Some(path) = queue.lock().unwrap().pop() {
+                loop {
+                    // A while-let scrutinee would hold the guard through the
+                    // removal, serializing all 32 callers on the queue.
+                    let next = queue.lock().unwrap().pop();
+                    let Some(path) = next else { break };
                     if let Err(error) = fs::remove_dir_all(&path) {
                         failures.lock().unwrap().push((path, error));
                     }
@@ -222,7 +238,7 @@ fn concurrent_remove_dir_all_of_a_hardlink_tree_keeps_the_mount_serving() {
     let work = harness.status(token).kernel.unwrap().work.unwrap();
     let stopped = stopped_by(&harness, token);
     println!(
-        "#1426 mounting={mounting:?} packages={PACKAGES} removers={REMOVERS} removed_in={removed:?} failures={} work={work:?} stopped={stopped:?} custody={:?}",
+        "#1426 mounting={mounting:?} packages={count} removers={REMOVERS} removed_in={removed:?} failures={} work={work:?} stopped={stopped:?} custody={:?}",
         failures.len(),
         harness.engine_resources(token).open
     );

@@ -13,10 +13,20 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How many scripts are written and run, and how many copies.
-const ROUNDS: usize = 300;
+const ROUNDS: usize = 32;
 
 #[test]
 fn a_written_script_runs_while_other_threads_start_processes() {
+    race(ROUNDS);
+}
+
+#[test]
+#[ignore = "load: tools/run_tests.py load"]
+fn all_three_hundred_rounds() {
+    race(300);
+}
+
+fn race(rounds: usize) {
     let stop = Arc::new(AtomicBool::new(false));
     let spawners: Vec<_> = (0..4)
         .map(|_| {
@@ -40,7 +50,7 @@ fn a_written_script_runs_while_other_threads_start_processes() {
         Err(error) if error.kind() == ErrorKind::ExecutableFileBusy => busy += 1,
         Err(error) => panic!("{}: {error}", path.display()),
     };
-    for round in 0..ROUNDS {
+    for round in 0..rounds {
         let path = scratch.base.join(format!("script{round}"));
         crate::script::write(&path, "#!/bin/sh\nexit 0\n", 0o755);
         run(&path);
@@ -54,6 +64,6 @@ fn a_written_script_runs_while_other_threads_start_processes() {
     }
     assert_eq!(
         busy, 0,
-        "{busy} of {ROUNDS} scripts and {ROUNDS} copies were refused as busy"
+        "{busy} of {rounds} scripts and {rounds} copies were refused as busy"
     );
 }

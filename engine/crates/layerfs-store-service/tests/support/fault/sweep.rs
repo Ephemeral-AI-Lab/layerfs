@@ -39,7 +39,7 @@
 use super::adversary::{
     self, commit, verdict, wait_until, write, Node, Service, TestStore, Tree, Verdict,
 };
-use super::fault_proxy::{steps, this_turn, Fault, FaultProxy, Window};
+use super::fault_proxy::{steps, this_turn, Fault, FaultProxy, Raced, Window};
 use layerfs_content::filesystem::{
     name::path::LogicalPath, read::FilesystemRead, root::FilesystemRootId,
 };
@@ -310,7 +310,7 @@ fn run(
     proxy: &FaultProxy,
     name: &str,
     flight: Flight,
-    base: ForkSource,
+    (setup, base): (&Handles, ForkSource),
     target: Option<(u64, Fault)>,
 ) -> Run {
     let commit = |workspace: &_| {
@@ -320,7 +320,7 @@ fn run(
             commit(workspace)
         }
     };
-    let branch = store.fork_from(name, base);
+    let branch = store.fork_on(setup, name, base);
     let selection = store.with_lock_timeout(
         &store.selection_via(&proxied(store, proxy)),
         LOCK_TIMEOUT_MS,
@@ -406,15 +406,6 @@ fn run(
 fn proxied(store: &TestStore, proxy: &FaultProxy) -> String {
     let (url, _) = store.postgres.as_ref().unwrap();
     super::fault_proxy::proxied_url(url, proxy.port).0
-}
-
-/// Where a raced flight's fused attempt stands in the clean flight: the
-/// race refusal, and the last reply of its message (the `COMMIT`'s
-/// `ReadyForQuery`, which follows the first `CommandComplete` after it).
-#[derive(Clone, Copy, Debug)]
-pub struct Raced {
-    pub refusal: u64,
-    pub fused_end: u64,
 }
 
 /// Checks the invariants of one run on Branch `name`; returns the state
@@ -513,12 +504,44 @@ pub enum Positions {
     /// The steps of the flight ([`steps`]) that are due in this run
     /// ([`turn`](super::fault_proxy::turn)).
     Turn,
-    /// Every step of the flight: the sweep each change runs.
-    Every,
+    /// The refusal, fallback and completion of a raced Commit.
+    RaceBoundaries,
+    /// The first faultable message and the final reply of each connection.
+    Edges,
+    /// Commit boundaries on each run, every step with LAYERFS_TEST_TURN=all.
+    Cuts,
     /// The writer's messages while the lane is held that are due: after the lane
     /// connection's first replies (its `BEGIN` batch with the lane row) and
     /// before its last (the lane's release).
     InLaneWriter,
+}
+
+/// Default covers entry, each connection's final reply and the final
+/// CommandComplete before ReadyForQuery. Base-file flights also check
+/// each batched demand on the reader. Preserve the turn-based raw sweep
+/// for long flights that cannot fit every message in one bounded run.
+pub fn commit_steps(
+    tag: &str,
+    log: &[(usize, char)],
+    fault: Fault,
+    reader: Option<usize>,
+) -> Vec<u64> {
+    if super::fault_proxy::turn::turn().is_none()
+        || std::env::var_os("LAYERFS_SWEEP_ALL").is_some_and(|all| all == "1")
+    {
+        return this_turn(tag, steps(log, fault));
+    }
+    let mut points = super::fault_proxy::reply_edges(log);
+    let command = log.iter().rposition(|(_, kind)| *kind == 'C').unwrap();
+    points.push(command as u64);
+    for (index, &(connection, kind)) in log.iter().enumerate() {
+        if Some(connection) == reader && kind == 'Z' {
+            points.push(index as u64);
+        }
+    }
+    points.sort_unstable();
+    points.dedup();
+    points
 }
 
 /// The sweep: `fault` at every step of the `flight` Commit that `positions`
@@ -540,12 +563,15 @@ pub fn sweep(tag: &str, fault: Fault, flight: Flight, positions: Positions) {
     };
     let (url, _) = store.postgres.clone().unwrap();
     let (proxy, _) = FaultProxy::start(&url);
+    // Share only the direct Branch setup. Each flight still opens its own
+    // service through the proxy, including the clean flights.
+    let setup = store.handles();
     // The first service on a newly initialized Store sends a shorter flight
     // (it reserves nothing the Init left it); every later one sends the
     // same. Prime once, then count.
-    let prime = run(&store, &proxy, "prime", flight, base, None);
+    let prime = run(&store, &proxy, "prime", flight, (&setup, base), None);
     check(&store, "prime", flight, None, &prime);
-    let clean = run(&store, &proxy, "clean", flight, base, None);
+    let clean = run(&store, &proxy, "clean", flight, (&setup, base), None);
     assert!(
         matches!(clean.first, Verdict::Committed(_)),
         "{:?}",
@@ -563,17 +589,7 @@ pub fn sweep(tag: &str, fault: Fault, flight: Flight, positions: Positions) {
             (0, 1),
             "the clean raced Commit fell back once"
         );
-        let refusal = kinds.find('E').expect("the fused attempt's race refusal");
-        let end = refusal
-            + kinds[refusal..]
-                .find('C')
-                .expect("the fused COMMIT's answer")
-            + 1;
-        assert_eq!(&kinds[end..=end], "Z", "the fused message's last reply");
-        Raced {
-            refusal: refusal as u64,
-            fused_end: end as u64,
-        }
+        Raced::from_log(&clean.window.log)
     });
     let race_refusal = raced.map(|raced| raced.refusal);
     if flight != Flight::Raced {
@@ -613,7 +629,9 @@ pub fn sweep(tag: &str, fault: Fault, flight: Flight, positions: Positions) {
     let mut unfired = Vec::new();
     let selected: Vec<u64> = match positions {
         Positions::Turn => this_turn(tag, steps(&clean.window.log, fault)),
-        Positions::Every => steps(&clean.window.log, fault),
+        Positions::RaceBoundaries => raced.expect("a raced Commit").boundaries(),
+        Positions::Edges => super::fault_proxy::reply_edges(&clean.window.log),
+        Positions::Cuts => commit_steps(tag, &clean.window.log, fault, None),
         Positions::InLaneWriter => {
             let log = &clean.window.log;
             let writer = log[0].0;
@@ -637,7 +655,14 @@ pub fn sweep(tag: &str, fault: Fault, flight: Flight, positions: Positions) {
     for n in selected {
         let name = format!("n{n}");
         names.push(name.clone());
-        let outcome = run(&store, &proxy, &name, flight, base, Some((n, fault)));
+        let outcome = run(
+            &store,
+            &proxy,
+            &name,
+            flight,
+            (&setup, base),
+            Some((n, fault)),
+        );
         if outcome.window.fired.is_none() {
             unfired.push(n);
         }
@@ -694,7 +719,8 @@ pub fn sweep(tag: &str, fault: Fault, flight: Flight, positions: Positions) {
     );
     // The flight is the same at the end: every position above was the
     // message it names.
-    let again = run(&store, &proxy, "again", flight, base, None);
+    let again = run(&store, &proxy, "again", flight, (&setup, base), None);
+    setup.close();
     check(&store, "again", flight, raced, &again);
     assert_eq!(
         again
@@ -731,14 +757,11 @@ pub fn sweep(tag: &str, fault: Fault, flight: Flight, positions: Positions) {
     assert_eq!(store.duplicate_locators(), 0, "no object located twice");
     // Every Commit row is reachable from the swept Branches. A source
     // Commit shared by their chains counts once.
-    let reached: std::collections::BTreeSet<_> = names
-        .iter()
-        .flat_map(|name| {
-            store
-                .chain(store.branch(name))
-                .into_iter()
-                .map(|row| row.id)
-        })
+    let reached: std::collections::BTreeSet<_> = store
+        .chains(&names)
+        .into_iter()
+        .flatten()
+        .map(|row| row.id)
         .collect();
     assert_eq!(
         store.commit_rows(),

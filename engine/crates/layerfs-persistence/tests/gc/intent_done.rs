@@ -57,18 +57,40 @@ fn op(body: u8) -> [u8; 16] {
 /// Inserts one retained done row, as an operator release leaves it: owner
 /// columns cleared so the unique owner key can never block a remount.
 fn done_row(path: &std::path::Path, branch: BranchId, body: u8, evidence: &str, updated_ms: i64) {
-    let connection = rusqlite::Connection::open(path).unwrap();
-    connection
-        .execute(
+    done_rows(path, branch, evidence, [(body, updated_ms)]);
+}
+
+/// Seed the audit in one transaction, before any release or page read.
+fn done_rows(
+    path: &std::path::Path,
+    branch: BranchId,
+    evidence: &str,
+    rows: impl IntoIterator<Item = (u8, i64)>,
+) {
+    let mut connection = rusqlite::Connection::open(path).unwrap();
+    let tx = connection.transaction().unwrap();
+    let mut insert = tx
+        .prepare(
             "INSERT INTO gc_intent (
                 op_id, kind, scope_kind, scope_id, workspace, sandbox, machine,
                 project, branch, owner_runtime, owner_boot, state, uncertain,
                 phase, evidence, updated_ms
              ) VALUES (?1, 'mount', 'branch', ?2, NULL, 'box', 'box',
                 'proj', 'work', NULL, NULL, 'done', 0, 'release', ?3, ?4)",
-            params![op(body).as_slice(), branch.as_slice(), evidence, updated_ms],
         )
         .unwrap();
+    for (body, updated_ms) in rows {
+        insert
+            .execute(params![
+                op(body).as_slice(),
+                branch.as_slice(),
+                evidence,
+                updated_ms
+            ])
+            .unwrap();
+    }
+    drop(insert);
+    tx.commit().unwrap();
 }
 
 #[test]
@@ -375,9 +397,8 @@ fn a_release_keeps_at_most_the_newest_done_rows_of_its_branch() {
     let history = catalog(&temp);
     let (_, branch) = project(&history);
     let path = temp.join("store.sqlite");
-    for body in 1..=RETAINED as u8 {
-        done_row(&path, branch, body, "release", i64::from(body));
-    }
+    let rows = (1..=RETAINED as u8).map(|body| (body, i64::from(body)));
+    done_rows(&path, branch, "release", rows);
     // another Branch's done row is not this Branch's to bound
     let other = branch_id(2);
     history
@@ -478,10 +499,8 @@ fn a_release_between_audit_pages_neither_skips_nor_repeats_a_row() {
     let (_, branch) = project(&history);
     let path = temp.join("store.sqlite");
     // two rows share a time: the op orders them
-    for body in 1..=100u8 {
-        let ms = i64::from(body.min(99));
-        done_row(&path, branch, body, "release", ms);
-    }
+    let rows = (1..=100u8).map(|body| (body, i64::from(body.min(99))));
+    done_rows(&path, branch, "release", rows);
     let mut seen: Vec<[u8; 16]> = Vec::new();
     let mut after = None;
     let mut pages = 0;
@@ -529,9 +548,8 @@ fn a_release_stamped_behind_the_newest_row_is_kept_and_listed_last() {
         .unwrap()
         .as_millis() as i64
         + 3_600_000;
-    for body in 1..=100u8 {
-        done_row(&path, branch, body, "release", ahead + i64::from(body));
-    }
+    let rows = (1..=100u8).map(|body| (body, ahead + i64::from(body)));
+    done_rows(&path, branch, "release", rows);
     release_one(&history, branch, 200);
 
     let page = audit_page(&history, None, 1000);

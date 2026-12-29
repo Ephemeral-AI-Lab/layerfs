@@ -55,7 +55,7 @@ fn ordinals(store: &TestStore) -> (i64, Vec<(i64, i64)>) {
             (next, blocks)
         }
         _ => {
-            let mut admin = store.admin();
+            let mut admin = store.observe();
             let next = admin.query_one(NEXT, &[]).unwrap().get(0);
             let blocks = admin
                 .query(BLOCKS, &[])

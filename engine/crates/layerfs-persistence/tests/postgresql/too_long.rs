@@ -104,7 +104,7 @@ fn a_wrong_length_of_a_files_base() {
     assert!(read(CHILD + 1).unwrap()[0] == version(CHILD + 1).canonical());
     // Not by its list, which names the record that lost.
     let sql = "UPDATE object_location SET ancestors = NULL";
-    store.admin().batch_execute(sql).unwrap();
+    store.observe().batch_execute(sql).unwrap();
     let refused = read(CHILD).expect_err("the child reads").to_string();
     println!("LENGTH {refused}");
     let mut failed = 0;

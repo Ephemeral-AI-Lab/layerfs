@@ -139,7 +139,7 @@ pub fn writer_connects(service: &Service) -> u64 {
 /// The Store's generation (`catalog_incarnation`).
 pub fn generation(store: &TestStore) -> i64 {
     store
-        .admin()
+        .observe()
         .query_one(
             "SELECT catalog_incarnation FROM history_meta WHERE id = 1",
             &[],
@@ -181,7 +181,7 @@ pub fn reopens(service: &Service) -> u64 {
 
 pub fn alive(store: &TestStore, pid: i32) -> bool {
     store
-        .admin()
+        .observe()
         .query_opt("SELECT 1 FROM pg_stat_activity WHERE pid = $1", &[&pid])
         .unwrap()
         .is_some()
@@ -201,7 +201,7 @@ pub fn kill(store: &TestStore, pid: i32) {
 pub fn live_proxied(rig: &Rig) -> Vec<i32> {
     let pids: Vec<i32> = rig.proxy.pids().into_iter().flatten().collect();
     rig.store
-        .admin()
+        .observe()
         .query(
             "SELECT pid FROM pg_stat_activity WHERE pid = ANY($1) ORDER BY pid",
             &[&pids],
@@ -216,7 +216,7 @@ pub fn live_proxied(rig: &Rig) -> Vec<i32> {
 pub fn key_holders_now(rig: &Rig) -> Vec<(i32, i64)> {
     let pids: Vec<i32> = rig.proxy.pids().into_iter().flatten().collect();
     rig.store
-        .admin()
+        .observe()
         .query(
             "SELECT pid, count(*) FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 1 \
              AND granted AND pid = ANY($1) GROUP BY pid ORDER BY pid",
@@ -231,7 +231,7 @@ pub fn key_holders_now(rig: &Rig) -> Vec<(i32, i64)> {
 /// The session advisory keys backend `pid` holds, as `bigint` keys.
 pub fn keys_of(store: &TestStore, pid: i32) -> Vec<i64> {
     store
-        .admin()
+        .observe()
         .query(
             "SELECT ((classid::bigint << 32) | objid::bigint) FROM pg_locks \
               WHERE locktype = 'advisory' AND objsubid = 1 AND granted AND pid = $1 \
@@ -249,7 +249,7 @@ pub fn keys_of(store: &TestStore, pid: i32) -> Vec<i64> {
 /// how many of `keys` it holds.
 pub fn holders_of(store: &TestStore, keys: &[i64]) -> Vec<(i32, i64)> {
     store
-        .admin()
+        .observe()
         .query(
             "SELECT pid, count(*) FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 1 \
              AND granted AND ((classid::bigint << 32) | objid::bigint) = ANY($1) \
@@ -282,8 +282,12 @@ pub fn writer_pid(rig: &Rig) -> i32 {
 
 /// (live, uncertain) intent rows of Branch `branch`.
 pub fn rows(store: &TestStore, branch: BranchId) -> (i64, i64) {
-    let row = store
-        .admin()
+    rows_on(&mut store.observe(), branch)
+}
+
+/// One admin session can inspect several Branches at the same fault step.
+pub fn rows_on(admin: &mut postgres::Client, branch: BranchId) -> (i64, i64) {
+    let row = admin
         .query_one(
             "SELECT count(*) FILTER (WHERE state = 'live'), \
                     count(*) FILTER (WHERE state = 'uncertain') \
@@ -297,7 +301,7 @@ pub fn rows(store: &TestStore, branch: BranchId) -> (i64, i64) {
 /// Every non-done intent row of the Store.
 pub fn all_rows(store: &TestStore) -> i64 {
     store
-        .admin()
+        .observe()
         .query_one("SELECT count(*) FROM gc_intent WHERE state <> 'done'", &[])
         .unwrap()
         .get(0)
@@ -350,7 +354,7 @@ pub fn committed(workspace: &BoundWorkspace, what: &str) -> CommitId {
 /// Commit rows the Store holds.
 pub fn commit_rows(store: &TestStore) -> i64 {
     store
-        .admin()
+        .observe()
         .query_one("SELECT count(*) FROM \"commit\"", &[])
         .unwrap()
         .get(0)
@@ -409,7 +413,7 @@ pub fn lose_mount(rig: &Rig, twin: BranchId, branch: BranchId, k: u64) {
 /// before ReadyForQuery. Keep the actual message indices for fault injection.
 pub fn reports_transaction_status(store: &TestStore) -> bool {
     let version: i32 = store
-        .admin()
+        .observe()
         .query_one("SELECT current_setting('server_version_num')::int", &[])
         .unwrap()
         .get(0);
@@ -481,7 +485,7 @@ pub fn lose_commit_backend(
             flights.push(rig.proxy.disarm().seen);
         }
         let k = flights[0];
-        let old = rig.store.chain(branch)[0].id;
+        let old = rig.store.head_record(branch).id;
         let path = format!("{path}-{attempt}");
         write(workspace, &path, path.as_bytes());
         rig.proxy.arm(Some((k - 1, Fault::Drop)));

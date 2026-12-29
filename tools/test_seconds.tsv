@@ -218,8 +218,6 @@ layerfs-persistence	history	fused_commit::postgresql_lost_backend_without_start_
 layerfs-persistence	history	sent_ahead::postgresql_a_connection_cut_at_any_message_is_an_unknown_outcome	30.6
 layerfs-persistence	history	sent_ahead::postgresql_answers_a_script_as_sqlite	8.0
 layerfs-persistence	history	sent_ahead::postgresql_round_trips_of_a_relation	0.9
-layerfs-persistence	postgresql	alone_message::a_block_cut_at_every_message	5.4
-layerfs-persistence	postgresql	alone_message::a_return_cut_at_every_message	5.3
 layerfs-persistence	postgresql	alone_message::writers_at_the_same_time_get_ids_of_their_own	0.6
 layerfs-persistence	postgresql	captured_save_fault::captured_save_drop_at_every_message	0.6
 layerfs-persistence	postgresql	captured_save_fault::captured_save_kill_at_every_message	0.7
@@ -232,7 +230,7 @@ layerfs-persistence	postgresql	chain_counts::postgresql_a_table_emptied_within_a
 layerfs-persistence	postgresql	chain_counts::postgresql_random_histories_count_as_stored	4.2
 layerfs-persistence	postgresql	chain_counts::sqlite_random_histories_count_as_stored	1.3
 layerfs-persistence	postgresql	commit_round_trips::commit_store_calls_are_counted_on_both_engines	0.7
-layerfs-persistence	postgresql	history_scaling::stage_1_grow_to_50_and_probe	6.7
+layerfs-persistence	postgresql	history_scaling::probe_after_one_depth_period	6.7
 layerfs-persistence	postgresql	identical_ids::a_held_lane_makes_another_writer_wait_then_fail_busy_once	0.5
 layerfs-persistence	postgresql	identical_ids::round4_r1_upload_pool_lost_reply_resolves_via_pass_lane	2.2
 layerfs-persistence	postgresql	identical_ids::stage_f_concurrent_branches_with_concurrent_branch_removal	0.6
@@ -439,7 +437,6 @@ layerfs-persistence	postgresql_session	mount_pipeline::a_definite_refusal_of_the
 layerfs-persistence	postgresql_session	mount_pipeline::a_lock_timeout_of_the_one_message_answers_busy	0.6
 layerfs-persistence	postgresql_session	mount_pipeline::an_insert_reaching_the_lock_timeout_gives_its_keys_back	1.5
 layerfs-persistence	postgresql_session	mount_pipeline::the_one_message_admits_exactly_what_the_shared_checks_admit	0.8
-layerfs-persistence	postgresql_session	opening::an_open_cut_at_any_message_is_whole_or_an_error	6.0
 layerfs-persistence	postgresql_session	pipeline::the_proxy_keeps_accepting_while_an_upstream_connect_hangs	0.5
 layerfs-persistence	postgresql_session	proxy_accept::a_hung_upstream_connect_holds_no_other_dial	0.5
 layerfs-persistence	postgresql_session	unit::unit_kill_at_every_message	0.5
@@ -460,7 +457,7 @@ layerfs-persistence	sqlite_compact	matrix::the_sqlite_half_of_the_acceptance_mat
 layerfs-persistence	sqlite_compact	repack::a_run_stopped_before_the_rename_leaves_the_old_store_valid	0.6
 layerfs-persistence	sqlite_compact	units::the_staged_locators_of_a_large_store_are_sorted_through_a_file	1.1
 layerfs-persistence	sqlite_session	background_checkpoint::a_normal_session_copies_its_log_with_normal_synchronization	0.6
-layerfs-persistence	sqlite_session	background_checkpoint::back_to_back_writes_meet_no_busy_from_the_log_probe	9.9
+layerfs-persistence	sqlite_session	background_checkpoint::back_to_back_writes_meet_no_busy_from_the_log_probe	0.8
 layerfs-persistence	sqlite_session	background_checkpoint::the_quiet_pass_leaves_the_log_to_a_writer_in_the_lane	1.1
 layerfs-persistence	sqlite_session	concurrent_first_installs::two_writers_saving_the_same_new_content_both_complete	0.8
 layerfs-persistence	sqlite_session	counters_during_lane::counters_are_read_while_the_session_waits_for_another_sessions_lane	0.5
@@ -641,10 +638,8 @@ layerfs-store	postgresql	repair::an_orphaned_operation_row_is_repaired_on_postgr
 layerfs-store	postgresql	repair::operator_repair_round_trips_on_postgresql	1.1
 layerfs-store	postgresql	url_corpus::every_url_is_shown_written_and_dialled_as_the_rule_says	1.0
 layerfs-store-service	allocators	lost_reply::drop_cold	7.7
-layerfs-store-service	allocators	lost_reply::drop_raced	16.8
+layerfs-store-service	allocators	lost_reply::drop_at_race_boundaries	16.8
 layerfs-store-service	allocators	lost_reply::drop_warm	5.3
-layerfs-store-service	allocators	lost_reply::holdkill_cold	14.2
-layerfs-store-service	allocators	lost_reply::holdkill_warm	10.1
 layerfs-store-service	change	edit_large_text::large_edits_replace_exactly_across_windows	1.4
 layerfs-store-service	change	edit_replace::a_long_old_text_of_one_letter_is_sought_in_one_pass	0.8
 layerfs-store-service	change	edit_replace::edits_about_the_length_of_a_window_replace_as_a_string_does	0.5
@@ -689,9 +684,9 @@ layerfs-store-service	commit_abort_failed_save	postgres_big_change_fails_in_earl
 layerfs-store-service	commit_abort_failed_save	postgres_big_change_fails_in_late_batches	8.1
 layerfs-store-service	commit_abort_failed_save	postgres_raced_merge_save_fails	4.1
 layerfs-store-service	commit_abort_failed_save	sqlite_big_change_fails_in_each_batch	3.4
-layerfs-store-service	commit_abort_paused_commit_sweeps	swap_at_every_pause_of_a_raced_commit	12.2
+layerfs-store-service	commit_abort_paused_commit_sweeps	swap_at_race_boundaries	12.2
 layerfs-store-service	commit_abort_paused_commit_sweeps	swap_at_every_pause_of_a_warm_commit	3.1
-layerfs-store-service	commit_abort_paused_commit_sweeps	third_writer_at_every_pause_of_a_raced_commit	16.7
+layerfs-store-service	commit_abort_paused_commit_sweeps	third_writer_at_race_boundaries	16.7
 layerfs-store-service	commit_abort_paused_commit_sweeps	third_writer_at_every_pause_of_a_warm_commit	3.8
 layerfs-store-service	commit_abort_release	release_faults::slot_release_backend_killed_in_order	7.2
 layerfs-store-service	commit_abort_release	release_faults::slot_release_backend_killed_reverse	7.1
@@ -705,17 +700,13 @@ layerfs-store-service	commit_fault	base_files_kill::a_backend_killed_at_any_mess
 layerfs-store-service	commit_fault	base_files_kill::a_backend_killed_at_any_message_of_a_commit_that_replaces_files	9.2
 layerfs-store-service	commit_fault	base_files_kill::a_backend_killed_at_any_message_of_a_commit_whose_lengths_are_not_located	5.3
 layerfs-store-service	commit_fault	directories::a_connection_dropped_at_any_message_of_a_spread_commit	3.7
-layerfs-store-service	commit_fault	directories::the_backend_killed_at_any_message_of_a_spread_commit	6.1
 layerfs-store-service	commit_fault	drop::a_connection_dropped_at_any_message_of_a_warm_commit	5.9
 layerfs-store-service	commit_fault	first_drop::a_connection_dropped_at_any_message_of_a_first_commit	4.4
-layerfs-store-service	commit_fault	first_kill::the_backend_killed_at_any_message_of_a_first_commit	7.4
 layerfs-store-service	commit_fault	kill::the_backend_killed_at_any_message_of_a_warm_commit	4.5
-layerfs-store-service	commit_fault	race_drop::a_connection_dropped_at_any_message_of_a_raced_commit	10.7
-layerfs-store-service	commit_fault	race_kill::the_backend_killed_at_any_message_of_a_raced_commit	21.1
+layerfs-store-service	commit_fault	race_drop::a_connection_dropped_at_race_and_fallback_boundaries	10.7
+layerfs-store-service	commit_fault	race_kill::the_backend_killed_at_race_and_fallback_boundaries	4.0
 layerfs-store-service	commit_fault	similar_drop::a_connection_dropped_at_any_message_of_a_similar_files_commit	3.3
-layerfs-store-service	commit_fault	similar_kill::a_backend_killed_at_any_message_of_a_similar_files_commit	5.8
 layerfs-store-service	commit_fault_wide	drop::a_connection_dropped_at_a_wide_commit_step	7.7
-layerfs-store-service	commit_fault_wide	kill::the_backend_killed_at_a_wide_commit_step	11.5
 layerfs-store-service	commit_fused	held::a_new_directory_of_many_small_files_commits_fused	2.9
 layerfs-store-service	commit_fused	held::large_files_beside_small_ones_commit_fused	1.5
 layerfs-store-service	commit_fused	held::many_large_files_commit_fused	1.9
@@ -986,8 +977,6 @@ layerfs-store-service	writer_reopen	reopen::a_mount_lost_after_its_commit_leaves
 layerfs-store-service	writer_reopen	reopen::a_reopen_against_a_server_that_is_down_fails_and_the_next_one_works	1.1
 layerfs-store-service	writer_reopen	reopen::two_commits_queued_when_the_writer_dies_reopen_once	1.1
 layerfs-store-service	writer_reopen	resolve_sweep::a_drop_at_every_message_of_an_uncertain_commits_resolution	1.8
-layerfs-store-service	writer_reopen_sweep	a_drop_at_every_message_of_a_reopen_and_its_commit	21.7
-layerfs-store-service	writer_reopen_sweep	a_kill_at_every_message_of_a_reopen_and_its_commit	22.2
 layerfs-telemetry	timer	compile_fail::external_compile_fail_checks	1.1
 layerfs-vfs	captured_namespace	replaced::files_that_trade_their_bytes_across_pages_are_checked_too	0.9
 layerfs-vfs	captured_namespace	replaced::mappings_of_two_levels_are_read_a_level_at_a_time_in_bounded_runs	0.5

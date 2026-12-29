@@ -1,9 +1,8 @@
 //! #810 F5: a killed backend (the message held, the backend terminated)
 //! at the server messages of a Commit whose Workspace reader opens its
-//! changed base files in one batched window (`support/base_file_sweep.rs`
-//! states the invariants). A run takes its turn of every step of every
-//! distinct message (`LAYERFS_TEST_TURN`), five runs all of them. Needs
-//! `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it.
+//! changed base files in one batched window. Default covers the batched
+//! reads and Commit boundaries. LAYERFS_TEST_TURN=all takes every step.
+//! Needs `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it.
 use crate::base_file_sweep;
 use crate::fault_proxy;
 

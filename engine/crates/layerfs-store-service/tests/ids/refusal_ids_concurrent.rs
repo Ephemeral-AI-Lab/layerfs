@@ -52,7 +52,7 @@ fn schema(store: &TestStore) -> String {
 fn arm(store: &TestStore, code: &str, sleep: f64) {
     let s = schema(store);
     store
-        .admin()
+        .observe()
         .batch_execute(&format!(
             "CREATE SEQUENCE IF NOT EXISTS {s}.v768x_fire; \
              ALTER SEQUENCE {s}.v768x_fire RESTART; \
@@ -107,7 +107,7 @@ fn arm(store: &TestStore, code: &str, sleep: f64) {
 fn disarm(store: &TestStore) {
     let s = schema(store);
     store
-        .admin()
+        .observe()
         .batch_execute(&format!(
             "DROP TRIGGER IF EXISTS v768x_note_v ON {s}.inode_value_block; \
              DROP TRIGGER IF EXISTS v768x_note_p ON {s}.pack; \
@@ -123,7 +123,7 @@ type Range = Option<(i64, i64)>;
 fn noted(store: &TestStore) -> (bool, Range, Range) {
     let s = schema(store);
     let row = store
-        .admin()
+        .observe()
         .query_one(
             &format!(
                 "SELECT (SELECT is_called FROM {s}.v768x_fire), \
@@ -145,7 +145,7 @@ fn noted(store: &TestStore) -> (bool, Range, Range) {
 /// trigger sleeps).
 fn sleeping(store: &TestStore) -> i64 {
     store
-        .admin()
+        .observe()
         .query_one(
             "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
              AND wait_event = 'PgSleep'",
@@ -208,7 +208,14 @@ fn a_refused_fused_commit_never_lends_its_ids_to_another_service() {
             1 => Other::AtOnce,
             _ => Other::None,
         };
-        let sleep = [0.2, 0.5, 0.05][round % 3];
+        // Only WhileSleeping polls for a sleeping backend. AtOnce starts
+        // both calls immediately and the serial case has no other caller.
+        // The all-turn run also retains the original long delays.
+        let sleep = match (other, crate::fault_proxy::turn::turn()) {
+            (Other::AtOnce, Some(_)) => 0.05,
+            (Other::None, Some(_)) => 0.0,
+            _ => [0.2, 0.5, 0.05][round % 3],
+        };
         // A new handle (a reservation) on even rounds of four, else kept.
         let fresh_a = round % 4 < 2 || kept_a.is_none();
         let fresh_b = round % 4 != 1 || kept_b.is_none();
@@ -225,8 +232,9 @@ fn a_refused_fused_commit_never_lends_its_ids_to_another_service() {
             kept_b = Some(store.open());
         }
         let (a, b) = (kept_a.as_ref().unwrap(), kept_b.as_ref().unwrap());
-        let refused_ws = a.bind(store.fork(&format!("a{round}")));
-        let other_ws = b.bind(store.fork(&format!("b{round}")));
+        let branches = store.fork_all(["a", "b"].into_iter().map(|side| format!("{side}{round}")));
+        let refused_ws = a.bind(branches[0]);
+        let other_ws = b.bind(branches[1]);
         change(&refused_ws, &format!("a{round}"), 20 + round);
         change(&other_ws, &format!("b{round}"), 20 + round);
         let before = alloc(&store);

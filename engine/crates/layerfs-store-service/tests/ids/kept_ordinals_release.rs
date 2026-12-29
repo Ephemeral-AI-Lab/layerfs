@@ -48,7 +48,7 @@ fn ordinals(store: &TestStore) -> (i64, Vec<(i64, i64)>) {
             (next, blocks)
         }
         _ => {
-            let mut admin = store.admin();
+            let mut admin = store.observe();
             let next = admin.query_one(NEXT, &[]).unwrap().get(0);
             let blocks = admin
                 .query(BLOCKS, &[])
@@ -139,8 +139,9 @@ fn a_handle_that_finds_the_idle_slot_taken_returns_its_kept_ordinals() {
     adversary::tmp();
     for store in TestStore::both("ordinals-handoff", SEED) {
         let service = store.open();
-        let first = service.bind(store.fork("first"));
-        let second = service.bind(store.fork("second"));
+        let branches = store.fork_all(["first", "second"].into_iter().map(String::from));
+        let first = service.bind(branches[0]);
+        let second = service.bind(branches[1]);
         write(&first, "/a", b"a\n");
         assert!(matches!(verdict(&commit(&first)), Verdict::Committed(_)));
         write(&second, "/b", b"b\n");

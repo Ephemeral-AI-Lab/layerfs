@@ -491,6 +491,77 @@ pub fn flight(log: &[(usize, char)]) -> String {
     text.trim_start().to_owned()
 }
 
+/// Positions relative to a clean raced commit. The first error is the fused
+/// refusal. The following CommandComplete and ReadyForQuery end that attempt.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub struct Raced {
+    pub refusal: u64,
+    pub fused_end: u64,
+    messages: u64,
+}
+
+#[allow(dead_code)]
+impl Raced {
+    pub fn from_log(log: &[(usize, char)]) -> Self {
+        let refusal = log
+            .iter()
+            .position(|(_, kind)| *kind == 'E')
+            .expect("the fused attempt's race refusal");
+        let end = refusal
+            + log[refusal..]
+                .iter()
+                .position(|(_, kind)| *kind == 'C')
+                .expect("the fused COMMIT's answer")
+            + 1;
+        assert_eq!(log[end].1, 'Z', "the fused message's last reply");
+        Self {
+            refusal: refusal as u64,
+            fused_end: end as u64,
+            messages: log.len() as u64,
+        }
+    }
+
+    /// Fault entry, refusal, fallback and completion. Each sweep must also
+    /// verify that the faulted run reached the selected prefix of this log.
+    pub fn boundaries(self) -> Vec<u64> {
+        assert!(
+            self.fused_end + 1 < self.messages,
+            "a fallback follows the race"
+        );
+        let mut points = vec![
+            0,
+            self.refusal.saturating_sub(1),
+            self.refusal,
+            self.fused_end - 1,
+            self.fused_end,
+            self.fused_end + 1,
+            self.messages - 2,
+            self.messages - 1,
+        ];
+        points.sort_unstable();
+        points.dedup();
+        points
+    }
+}
+
+/// Full exercises loss on entry to the flight and at completion on every
+/// participating connection, including the writer and the lane release.
+/// Only used when the caller also checks the prefix against the clean log.
+#[allow(dead_code)]
+pub fn reply_edges(log: &[(usize, char)]) -> Vec<u64> {
+    assert!(!log.is_empty(), "the clean flight sent messages");
+    let mut seen = std::collections::BTreeSet::new();
+    let mut points = Vec::new();
+    for (index, (connection, _)) in log.iter().enumerate().rev() {
+        if seen.insert(*connection) || index == 0 {
+            points.push(index as u64);
+        }
+    }
+    points.reverse();
+    points
+}
+
 /// The messages of a clean window's `log` that a sweep faults: enough of
 /// every reply that no outcome is missed, not every message.
 ///
@@ -507,7 +578,7 @@ pub fn flight(log: &[(usize, char)]) -> String {
 ///
 /// This holds only where a faulted run sends what the clean one sent up to
 /// the fault: a sweep that selects steps checks it ([`assert_reached`]).
-/// `standalone/writer_reopen_sweep.rs` cannot, so it faults every message.
+/// `standalone/writer_reopen_sweep.rs` cannot, so Load keeps every message.
 ///
 /// `LAYERFS_SWEEP_ALL=1` keeps every message: run it once when a flight's
 /// messages change, with `LAYERFS_TEST_TURN=all` or on each turn ([`turn`]).

@@ -72,7 +72,7 @@ pub fn alloc(store: &TestStore) -> Alloc {
             .unwrap(),
         Kind::Postgres => {
             let row = store
-                .admin()
+                .observe()
                 .query_one(&ALLOC.replace("{c}", "::bigint"), &[])
                 .unwrap();
             Alloc {
@@ -155,7 +155,7 @@ pub fn value_blocks(store: &TestStore) -> Vec<(i64, i64)> {
             .collect::<Result<Vec<_>, _>>()
             .unwrap(),
         Kind::Postgres => store
-            .admin()
+            .observe()
             .query(BLOCKS, &[])
             .unwrap()
             .iter()
@@ -176,7 +176,7 @@ pub fn pack_ids(store: &TestStore) -> Vec<i64> {
             .collect::<Result<Vec<_>, _>>()
             .unwrap(),
         Kind::Postgres => store
-            .admin()
+            .observe()
             .query(PACKS, &[])
             .unwrap()
             .iter()

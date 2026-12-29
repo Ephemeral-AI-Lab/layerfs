@@ -101,7 +101,7 @@ fn schema(store: &TestStore) -> String {
 /// first time a fused transaction touches a row there.
 pub fn arm(store: &TestStore, target: Target, code: &str) {
     let s = schema(store);
-    let mut admin = store.admin();
+    let mut admin = store.observe();
     admin
         .batch_execute(&format!(
             "CREATE SEQUENCE IF NOT EXISTS {s}.v768_fire; \
@@ -131,7 +131,7 @@ pub fn arm(store: &TestStore, target: Target, code: &str) {
 pub fn fired(store: &TestStore) -> bool {
     let s = schema(store);
     store
-        .admin()
+        .observe()
         .query_one(&format!("SELECT is_called FROM {s}.v768_fire"), &[])
         .unwrap()
         .get(0)
@@ -141,7 +141,7 @@ pub fn fired(store: &TestStore) -> bool {
 pub fn disarm(store: &TestStore, target: Target) {
     let s = schema(store);
     store
-        .admin()
+        .observe()
         .batch_execute(&format!(
             "DROP TRIGGER IF EXISTS v768_t ON {s}.{table}; \
              DROP FUNCTION IF EXISTS {s}.v768_fail(); \
@@ -156,7 +156,7 @@ pub fn disarm(store: &TestStore, target: Target) {
 /// Commit may take a value, and serials may have gaps.
 pub fn written(store: &TestStore) -> String {
     store
-        .admin()
+        .observe()
         .query_one(
             "SELECT (SELECT count(*) FROM \"commit\")::text || '/' || \
              (SELECT count(*) FROM commit_lineage)::text || '/' || \
@@ -210,23 +210,17 @@ pub fn amcheck(store: &TestStore) -> Vec<String> {
             failures.push(format!("index {name}: {error}"));
         }
     }
+    // Check every heap in the same statement, keeping each table's count.
     let tables = admin
         .query(
-            "SELECT c.oid::bigint, c.relname::text FROM pg_class c \
-             JOIN pg_namespace n ON n.oid = c.relnamespace \
+            "SELECT c.relname::text, (SELECT count(*) FROM public.verify_heapam(c.oid)) \
+             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
              WHERE n.nspname = $1 AND c.relkind = 'r'",
             &[&s],
         )
         .unwrap();
     for row in &tables {
-        let (oid, name): (i64, String) = (row.get(0), row.get(1));
-        let corrupt: i64 = admin
-            .query_one(
-                &format!("SELECT count(*) FROM public.verify_heapam({oid}::oid)"),
-                &[],
-            )
-            .unwrap()
-            .get(0);
+        let (name, corrupt): (String, i64) = (row.get(0), row.get(1));
         if corrupt != 0 {
             failures.push(format!("heap {name}: {corrupt} corruption rows"));
         }
@@ -237,7 +231,7 @@ pub fn amcheck(store: &TestStore) -> Vec<String> {
 /// Object ids referenced by the Store's locators more than once, and pack
 /// ids or inode-value ordinal ranges used twice (duplicated allocation).
 pub fn duplicate_allocations(store: &TestStore) -> Vec<String> {
-    let mut admin = store.admin();
+    let mut admin = store.observe();
     let mut out = Vec::new();
     let checks = [
         (
@@ -265,8 +259,15 @@ pub fn duplicate_allocations(store: &TestStore) -> Vec<String> {
             "SELECT count(*) FROM pack, store_policy p WHERE p.id = 1 AND pack_id >= p.next_pack_id",
         ),
     ];
-    for (what, sql) in checks {
-        let n: i64 = admin.query_one(sql, &[]).unwrap().get(0);
+    // Read all five allocator invariants at the same snapshot.
+    let columns = checks
+        .iter()
+        .map(|(_, sql)| format!("({sql})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let counts = admin.query_one(&format!("SELECT {columns}"), &[]).unwrap();
+    for (index, (what, _)) in checks.into_iter().enumerate() {
+        let n: i64 = counts.get(index);
         if n != 0 {
             out.push(format!("{what}: {n}"));
         }

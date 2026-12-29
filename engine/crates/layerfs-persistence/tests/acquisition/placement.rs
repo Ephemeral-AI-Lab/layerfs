@@ -297,7 +297,7 @@ fn constraint() -> AcquisitionResult<Vec<u64>> {
     ))
 }
 
-fn shapes(backend: Backend) {
+fn shapes(backend: Backend, mixed_children: u64) {
     let store = |tag| Rig::new(backend, tag);
     let (Some(set), Some(reference)) = (store("s"), store("r")) else {
         return;
@@ -530,7 +530,7 @@ fn shapes(backend: Backend) {
     // and symlinks, over several set windows.
     let mut rows = Vec::new();
     let mut placed = Vec::new();
-    for n in 0..1000u64 {
+    for n in 0..mixed_children {
         let name = format!("x{n:04}");
         let position = 1 + n;
         if n % 11 == 3 {
@@ -550,12 +550,26 @@ fn shapes(backend: Backend) {
 
 #[test]
 fn sqlite_placement_equals_the_per_row_loop() {
-    shapes(Backend::Sqlite);
+    // Exercise multiple 32-row windows, a partial tail and distant aliases
+    // without paying for 1,000 separate reference transactions every run.
+    shapes(Backend::Sqlite, 129);
+}
+
+#[test]
+#[ignore = "load: tools/run_tests.py load"]
+fn sqlite_placement_equals_the_per_row_loop_wide() {
+    shapes(Backend::Sqlite, 1_000);
 }
 
 #[test]
 fn postgresql_placement_equals_the_per_row_loop() {
-    shapes(Backend::Postgresql);
+    shapes(Backend::Postgresql, 257);
+}
+
+#[test]
+#[ignore = "load: tools/run_tests.py load"]
+fn postgresql_placement_equals_the_per_row_loop_wide() {
+    shapes(Backend::Postgresql, 1_000);
 }
 
 /// SQLite's window update probes the primary key once per child: a plan

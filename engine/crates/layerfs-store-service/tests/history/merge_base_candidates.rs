@@ -247,7 +247,7 @@ impl Lcg {
 
 #[test]
 fn c_random_merge_graphs_equal_the_reference() {
-    for seed in [243u64, 11, 2026] {
+    for seed in crate::turn::this_turn("merge graphs", [243u64, 11, 2026]) {
         random_graph(seed);
     }
 }

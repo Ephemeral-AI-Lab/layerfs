@@ -446,7 +446,16 @@ fn randomized_scratch_and_marker_states_match_the_custody_model() {
         .unwrap_or(0x0004_716a_2026_1229);
     eprintln!("randomized_scratch_and_marker_states_match_the_custody_model seed={seed_num}");
     let mut rng = SplitMix64(seed_num);
-    let trials = 32usize;
+    // A complete cycle of markers plus both temporary-record refusals
+    // and the pre-advanced, clean Store. Turn "all" preserves the original
+    // sequence of 32 trials and its seeded random stream.
+    let exhaustive = crate::support::pg::fault_proxy::turn::turn().is_none();
+    let trials: Vec<usize> = if exhaustive {
+        (0..32).collect()
+    } else {
+        (0..=8).chain([16, 24]).collect()
+    };
+    eprintln!("compaction trials {trials:?} (LAYERFS_TEST_TURN=all runs all 32)");
     let mut counts = [0usize; 8];
     let mut ok_count = 0usize;
     let mut err_count = 0usize;
@@ -455,7 +464,7 @@ fn randomized_scratch_and_marker_states_match_the_custody_model() {
     let mut saw_replay = false;
     let mut saw_none = false;
 
-    for trial in 0..trials {
+    for trial in trials {
         let marker_kind = match trial % 8 {
             0 => MarkerKind::Absent,
             1 => MarkerKind::Write1,
@@ -948,7 +957,7 @@ fn randomized_scratch_and_marker_states_match_the_custody_model() {
             }
         }
 
-        if refused && (trial % 2 == 1 || rng.chance(25)) {
+        if refused && (!exhaustive || trial % 2 == 1 || rng.chance(25)) {
             phase2_count += 1;
             // Reverse direction: remove only the blocking hazards (keep every
             // KeepAlways foreign/malformed entry and own regular scratch), then
@@ -1023,19 +1032,20 @@ fn randomized_scratch_and_marker_states_match_the_custody_model() {
             assert_eq!(table_rows(&case.path, "gc_intent"), 0);
         }
     }
-    assert_eq!(
-        counts,
-        [4, 4, 4, 4, 4, 4, 4, 4],
-        "every marker kind exercised equally"
-    );
+    if exhaustive {
+        assert_eq!(counts, [4; 8], "every marker kind exercised equally");
+        assert!(err_count >= 16 && phase2_count >= 8);
+    } else {
+        assert_eq!(counts, [4, 1, 1, 1, 1, 1, 1, 1]);
+        // Four invalid or busy markers and two forced temporary records.
+        assert!(err_count >= 6);
+        assert_eq!(phase2_count, err_count, "recover from every refusal");
+    }
     assert!(
         saw_fresh_rebuild && saw_replay && saw_none,
         "Rebuild, Replay and None paths all exercised"
     );
-    assert!(
-        ok_count >= 3 && err_count >= 16 && phase2_count >= 8,
-        "coverage floors (guaranteed by trial design for any seed): ok={ok_count} err={err_count} phase2={phase2_count}"
-    );
+    assert!(ok_count >= 3, "at least three successful compactions");
     eprintln!(
         "randomized summary seed={seed_num} ok={ok_count} err={err_count} phase2={phase2_count}"
     );

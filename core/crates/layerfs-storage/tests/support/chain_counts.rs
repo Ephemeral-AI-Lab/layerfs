@@ -118,7 +118,7 @@ pub enum Fault {
 /// What the Saves sent and the Store kept.
 #[derive(Default)]
 pub struct Sent {
-    /// The base and the counted depth of every row that was inserted.
+    /// The base and counted depth of each row inserted since the last check.
     rows: Mutex<BTreeMap<ObjectId, (Option<ObjectId>, u8)>>,
     publications: AtomicUsize,
     /// Meets the publication of this number.
@@ -283,36 +283,42 @@ impl Records {
                 }
             }
             let mut below = Vec::new();
-            for (pack, rows) in packs {
+            for (pack, mut rows) in packs {
                 let mut read = Vec::new();
                 self.store.read_packs(&[pack], &mut read).unwrap();
                 let body = read[0].body();
-                for row in rows {
-                    let base = self.base(body, &row);
-                    self.bases.insert(row.object_id, (row.role, base));
-                    below.extend(base);
+                let header = parse_header(body).unwrap();
+                // Decode each group once, still checking every record in it.
+                rows.sort_unstable_by_key(|row| row.group_number);
+                for group in rows.chunk_by(|a, b| a.group_number == b.group_number) {
+                    let view = group_view(body, header, group[0].group_number).unwrap();
+                    let bytes = &body[view.start..view.end];
+                    let decoded;
+                    let bytes = match view.codec {
+                        GroupCodec::Raw => bytes,
+                        GroupCodec::Zstandard => {
+                            decoded = self
+                                .decode
+                                .decompress_group(bytes, view.decoded_length)
+                                .unwrap();
+                            &decoded
+                        }
+                    };
+                    for row in group {
+                        let nth = match header.lane {
+                            PackLane::Singleton => 0,
+                            _ => row.record_number,
+                        };
+                        let record = framed_record(bytes, nth).unwrap();
+                        let len = row.canonical_length;
+                        let base = stored_base(header.lane, record, len, row.role).unwrap();
+                        self.bases.insert(row.object_id, (row.role, base));
+                        below.extend(base);
+                    }
                 }
             }
             wanted = new(&mut below.into_iter(), &self.bases);
         }
-    }
-    fn base(&mut self, body: &[u8], row: &ObjectLocation) -> Option<ObjectId> {
-        let header = parse_header(body).unwrap();
-        let view = group_view(body, header, row.group_number).unwrap();
-        let group = &body[view.start..view.end];
-        let decoded = match view.codec {
-            GroupCodec::Raw => group.to_vec(),
-            GroupCodec::Zstandard => {
-                let length = view.decoded_length;
-                self.decode.decompress_group(group, length).unwrap()
-            }
-        };
-        let nth = match header.lane {
-            PackLane::Singleton => 0,
-            _ => row.record_number,
-        };
-        let record = framed_record(&decoded, nth).unwrap();
-        stored_base(header.lane, record, row.canonical_length, row.role).unwrap()
     }
     /// How many deltas lie from `id` down to the whole record.
     fn depth(&self, id: ObjectId) -> usize {
@@ -427,7 +433,8 @@ impl Alone {
     }
     /// Compares what was sent since the last time with the records.
     pub fn check(&mut self) {
-        let sent = self.sent.rows.lock().unwrap().clone();
+        // Each Save appends a batch. Do not clone and rescan the entire history.
+        let sent = std::mem::take(&mut *self.sent.rows.lock().unwrap());
         let new = |id: &ObjectId| !self.checked.contains(id);
         let ids: Vec<ObjectId> = sent.keys().copied().filter(new).collect();
         self.records.read(ids.iter().copied());
@@ -454,7 +461,10 @@ impl Alone {
         }
     }
     /// Reads all that is stored back on a new handle, and answers what broke.
-    pub fn end(mut self, what: &str) -> Vec<String> {
+    pub fn end(self, what: &str) -> Vec<String> {
+        self.read_back(what, 16)
+    }
+    fn read_back(mut self, what: &str, batch: usize) -> Vec<String> {
         self.check();
         let fresh = Storage::new(self.store.clone()).unwrap();
         let reader = fresh.reader().unwrap();
@@ -466,7 +476,7 @@ impl Alone {
         };
         // One by one where a few together do not read back.
         let some: Vec<ObjectId> = all
-            .chunks(16)
+            .chunks(batch)
             .filter(|ids| !same(ids))
             .flatten()
             .copied()
@@ -501,7 +511,10 @@ impl Alone {
 }
 
 pub fn on(object: FinalizedObject, base: &FinalizedObject) -> FinalizedObject {
-    object.with_predecessors(AdvisoryPredecessors::explicit(base.id()).unwrap())
+    on_id(object, base.id())
+}
+fn on_id(object: FinalizedObject, base: ObjectId) -> FinalizedObject {
+    object.with_predecessors(AdvisoryPredecessors::explicit(base).unwrap())
 }
 /// Versions `from..to` of one object, each on the one before it.
 fn run(kind: usize, tag: u64, from: usize, to: usize) -> Vec<FinalizedObject> {
@@ -607,30 +620,39 @@ pub fn emptied(mut alone: Alone, role: ObjectRole, phases: std::ops::Range<usize
     let cap = alone.cap(role);
     let chains = 4_096 / (cap + 1) + 40;
     let kept = alone.handle();
+    // Keep just the ids so the next level and each phase can name a base
+    // without rebuilding and hashing its entire canonical object.
+    let mut levels: Vec<Vec<ObjectId>> = Vec::new();
     for at in 0..=cap {
-        let level = (0..chains as u64).map(|tag| match at {
-            0 => small(role, tag, 0),
-            at => on(small(role, tag, at), &small(role, tag, at - 1)),
-        });
-        alone
-            .save(&kept, &level.collect::<Vec<_>>(), false)
-            .unwrap();
+        let level: Vec<_> = (0..chains)
+            .map(|tag| {
+                let object = small(role, tag as u64, at);
+                match levels.last() {
+                    Some(ids) => on_id(object, ids[tag]),
+                    None => object,
+                }
+            })
+            .collect();
+        alone.save(&kept, &level, false).unwrap();
+        levels.push(level.iter().map(FinalizedObject::id).collect());
     }
     for phase in this_turn(&format!("emptied {role:?}"), phases) {
         // Its walk leaves `phase` entries and one before the others begin.
-        let lead = on(
-            small(role, 0, 1_000 + phase),
-            &small(role, 0, phase % (cap + 1)),
-        );
-        let rest = (1..chains as u64).map(|tag| {
-            let base = cap - usize::from((tag as usize + phase) % 2 == 0);
-            on(small(role, tag, 1_000 + phase), &small(role, tag, base))
-        });
-        let objects: Vec<_> = std::iter::once(lead).chain(rest).collect();
+        let objects: Vec<_> = (0..chains)
+            .map(|tag| {
+                let base = if tag == 0 {
+                    phase % (cap + 1)
+                } else {
+                    cap - usize::from((tag + phase) % 2 == 0)
+                };
+                on_id(small(role, tag as u64, 1_000 + phase), levels[base][tag])
+            })
+            .collect();
         alone.save(&kept, &objects, phase % 2 == 1).unwrap();
     }
     alone.reached(role);
-    alone.end(&format!("emptied table {role:?}"))
+    // Thousands of small objects: amortize each read demand over 128 ids.
+    alone.read_back(&format!("emptied table {role:?}"), 128)
 }
 
 /// More chains of pages than the memo holds, and the next versions of each in

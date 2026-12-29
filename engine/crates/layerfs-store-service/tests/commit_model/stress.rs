@@ -94,7 +94,7 @@ fn stress(store: &TestStore) {
         Kind::Sqlite => vec![store.open()],
     };
     let per_branch = if store.kind == Kind::Postgres { 3 } else { 2 };
-    let branches: Vec<BranchId> = (0..2).map(|n| store.fork(&format!("s{n}"))).collect();
+    let branches = store.fork_all((0..2).map(|n| format!("s{n}")));
     let bound: Vec<(usize, BranchId, BoundWorkspace)> = (0..2 * per_branch)
         .map(|n| {
             let at = n % services.len();
@@ -142,8 +142,9 @@ fn stress(store: &TestStore) {
         service.stop();
     }
     let mut rows = 0;
-    for branch in &branches {
-        let chain = store.chain(*branch);
+    let trees = store.trees(&branches);
+    let chains = store.branch_chains(&branches);
+    for ((branch, chain), tree) in branches.iter().zip(chains).zip(trees) {
         rows += chain.len() as i64;
         assert_linear(&chain);
         let mut ids: Vec<_> = chain.iter().map(|r| r.id).collect();
@@ -155,7 +156,7 @@ fn stress(store: &TestStore) {
             "{:?}: the chain is exactly the landed Commits",
             store.kind
         );
-        assert_eq!(&store.tree(*branch), &expected[branch], "{:?}", store.kind);
+        assert_eq!(tree, expected[branch], "{:?}", store.kind);
     }
     assert_eq!(store.commit_rows(), rows, "no Commit row off the chains");
     assert_eq!(store.duplicate_locators(), 0);

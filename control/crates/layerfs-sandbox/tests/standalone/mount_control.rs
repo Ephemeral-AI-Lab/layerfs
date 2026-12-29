@@ -635,6 +635,14 @@ fn revocation_checks_tokens_and_detach_reports_pending_cleanup() {
     loop {
         match client.call(Request::Status(token)).unwrap() {
             Reply::Status(_) if std::time::Instant::now() < deadline => std::thread::yield_now(),
+            // The registry can release the binding before the final overlay pin.
+            Reply::Refused(value)
+                if value.code == ControlCode::Busy && std::time::Instant::now() < deadline =>
+            {
+                assert_eq!(value.phase, "admission");
+                assert_eq!(value.detail, "Workspace cleanup pending");
+                std::thread::yield_now();
+            }
             Reply::Refused(value) => {
                 assert_eq!(value.code, ControlCode::Missing, "{value:?}");
                 assert_eq!(value.phase, "admission");

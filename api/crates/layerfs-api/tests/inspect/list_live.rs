@@ -1,7 +1,7 @@
 //! `machine.list` and `machine.get` answer from the records alone, probing
 //! nothing; with `--with live` (call surface 2.0, review fix 1) each VM
 //! machine is probed once, here with a stand-in `limactl`, all at the same
-//! time within 10 s, 4 s in this test. A machine recorded running whose provider says it is
+//! time within 10 s, 3 s in this test. A machine recorded running whose provider says it is
 //! stopped is `stopped`; one whose probe does not answer is `unknown` with
 //! `observed_at`, and is never recorded so. A running VM whose forwarded
 //! worker port accepts but does not answer the worker's secret (an `ssh -L`
@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// How long a live read waits for its probes, shortened.
-const PROBE_NOW: Duration = Duration::from_secs(4);
+const PROBE_NOW: Duration = Duration::from_secs(3);
 
 const STAND_IN: &str = r#"#!/bin/sh
 echo "$*" >> "${0%/*}/calls.log"
@@ -183,7 +183,7 @@ fn log(tools: &Path) -> String {
 fn list_and_get_answer_the_records_then_the_live_state() {
     assert_eq!(layerfs_machine::status::PROBE, Duration::from_secs(10));
     let name = "list_live::list_and_get_answer_the_records_then_the_live_state";
-    if !crate::shortened::shortened(name, &[("LAYERFS_TEST_LIVE_PROBE_MS", 4_000)]) {
+    if !crate::shortened::shortened(name, &[("LAYERFS_TEST_LIVE_PROBE_MS", 3_000)]) {
         return;
     }
     // PATH is the process's, which the other modules' tests also use
@@ -231,7 +231,7 @@ fn list_and_get_answer_the_records_then_the_live_state() {
     let slow = listed(&list, "slow");
     assert_eq!(slow.get_text("state"), Some("unknown"), "{slow:?}");
     let why = slow.get_text("message").unwrap_or("");
-    assert!(why.contains("did not answer within 4 s"), "{why}");
+    assert!(why.contains("did not answer within 3 s"), "{why}");
     // when LayerFS last knew: the record's write, before any live read
     assert!(slow.get_text("observed_at").is_some(), "{slow:?}");
     assert!(

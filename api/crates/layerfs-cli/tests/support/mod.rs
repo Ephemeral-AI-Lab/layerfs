@@ -116,7 +116,8 @@ pub fn bare_layerfs<S: AsRef<std::ffi::OsStr>>(home: &Path, words: &[S]) -> Comm
 pub fn finish(mut child: Child) -> Output {
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
-    let until = Instant::now() + DEADLINE;
+    let started = Instant::now();
+    let until = started + DEADLINE;
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
@@ -126,7 +127,14 @@ pub fn finish(mut child: Child) -> Output {
             let _ = child.wait();
             panic!("layerfs did not end within {DEADLINE:?}");
         }
-        std::thread::sleep(Duration::from_millis(10));
+        // Most CLI calls exit in milliseconds. Poll quickly only during
+        // startup so short calls do not each cost a full 10 ms tick.
+        let tick = if started.elapsed() < Duration::from_millis(30) {
+            1
+        } else {
+            10
+        };
+        std::thread::sleep(Duration::from_millis(tick));
     };
     Output {
         status,

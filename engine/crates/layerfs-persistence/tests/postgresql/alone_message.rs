@@ -15,7 +15,7 @@
 //!   nothing is sent again.
 //!
 //! Needs `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it.
-use crate::support::pg::fault_proxy::{Fault, FaultProxy};
+use crate::support::pg::fault_proxy::{assert_reached, steps, Fault, FaultProxy};
 use crate::support::pg::{url, Schema};
 use layerfs_persistence::{PostgresHandles, PostgresSelection, SqlWork};
 use layerfs_storage::port::{
@@ -231,7 +231,7 @@ type Sample = (
     Result<(i64, u32), PersistenceError>,
     (i64, i64),
     (i64, i64),
-    u64,
+    Vec<(usize, char)>,
 );
 fn sample(
     schema: &Schema,
@@ -263,7 +263,7 @@ fn sample(
         }
     }
     drop(handles);
-    (answer, before, counters(schema), window.seen)
+    (answer, before, counters(schema), window.log)
 }
 
 fn gone(schema: &Schema, pid: i32) {
@@ -279,7 +279,7 @@ fn gone(schema: &Schema, pid: i32) {
     }
 }
 
-fn sweep(tag: &str, returns: bool, fault: Fault) {
+fn sweep(tag: &str, returns: bool, fault: Fault, exhaustive: bool) {
     let Some(url) = url() else { return };
     let (proxy, proxied) = FaultProxy::start(&url);
     let schema = Schema::new(url, tag);
@@ -289,12 +289,21 @@ fn sweep(tag: &str, returns: bool, fault: Fault) {
         true => (pack, ordinal - 4),
         false => (pack + 2, ordinal + 4),
     };
-    let (answer, before, after, seen) = sample(&schema, &proxy, &proxied, returns, None);
+    let (answer, before, after, clean) = sample(&schema, &proxy, &proxied, returns, None);
     assert!(answer.is_ok(), "{answer:?}");
     assert_eq!(after, moved(before));
-    for at in 0..seen {
+    let cuts = if exhaustive {
+        (0..clean.len() as u64).collect()
+    } else {
+        steps(&clean, fault)
+    };
+    assert!(!cuts.is_empty());
+    for at in cuts {
         let damage = Some((at, fault));
-        let (answer, before, after, _) = sample(&schema, &proxy, &proxied, returns, damage);
+        let (answer, before, after, log) = sample(&schema, &proxy, &proxied, returns, damage);
+        if !exhaustive {
+            assert_reached(&clean, &log, at, tag);
+        }
         eprintln!("{tag} {fault:?} at {at}: {answer:?}, {before:?} -> {after:?}");
         match answer {
             Ok(block) => {
@@ -313,13 +322,27 @@ fn sweep(tag: &str, returns: bool, fault: Fault) {
 }
 
 #[test]
-fn a_block_cut_at_every_message() {
-    sweep("alone_take_drop", false, Fault::Drop);
-    sweep("alone_take_kill", false, Fault::HoldKill);
+fn a_block_cut_at_reply_boundaries() {
+    sweep("alone_take_drop", false, Fault::Drop, false);
+    sweep("alone_take_kill", false, Fault::HoldKill, false);
 }
 
 #[test]
+#[ignore = "load: tools/run_tests.py load"]
+fn a_block_cut_at_every_message() {
+    sweep("alone_take_drop", false, Fault::Drop, true);
+    sweep("alone_take_kill", false, Fault::HoldKill, true);
+}
+
+#[test]
+fn a_return_cut_at_reply_boundaries() {
+    sweep("alone_back_drop", true, Fault::Drop, false);
+    sweep("alone_back_kill", true, Fault::HoldKill, false);
+}
+
+#[test]
+#[ignore = "load: tools/run_tests.py load"]
 fn a_return_cut_at_every_message() {
-    sweep("alone_back_drop", true, Fault::Drop);
-    sweep("alone_back_kill", true, Fault::HoldKill);
+    sweep("alone_back_drop", true, Fault::Drop, true);
+    sweep("alone_back_kill", true, Fault::HoldKill, true);
 }

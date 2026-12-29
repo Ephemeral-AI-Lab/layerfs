@@ -191,9 +191,7 @@ impl World {
 fn run(store: TestStore, seed: u64, rounds: usize) {
     let kind = store.kind;
     let mut rng = Rng(seed);
-    let branches: Vec<BranchId> = (0..BRANCHES)
-        .map(|b| store.fork(&format!("b{b}")))
-        .collect();
+    let branches = store.fork_all((0..BRANCHES).map(|b| format!("b{b}")));
     let mut world = World {
         store,
         branches,
@@ -264,10 +262,9 @@ fn run(store: TestStore, seed: u64, rounds: usize) {
     world.close(0);
     world.close(1);
     world.check(rounds, true);
-    for (b, branch) in world.branches.iter().enumerate() {
+    for (b, tree) in world.store.trees(&world.branches).into_iter().enumerate() {
         assert_eq!(
-            world.store.tree(*branch),
-            world.expected[b],
+            tree, world.expected[b],
             "{kind:?}: Branch b{b} holds exactly the answered Commits' files\n{:#?}",
             world.log
         );

@@ -140,7 +140,14 @@ fn store_remove_deletes_a_dead_pushes_partial_copy() {
 /// A legacy incoming_on is not evidence that the file now there belongs to us.
 #[test]
 fn store_remove_refuses_a_legacy_partial_without_identity() {
-    let (home, root) = home_with_box("certain-record");
+    // No worker should be contacted for an unidentified partial copy. Keep
+    // the endpoint bound, without racing worker startup against teardown.
+    let home = new_dir("certain-record");
+    layerfs_home::disk::open(&home).unwrap();
+    let root = new_dir("certain-record-root");
+    private_dir(&root).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    box_machine(&home, &listener.local_addr().unwrap().to_string());
     let remote = shop_with_partial(&home, &root, vec![("incoming_on", t("box"))]);
     let name = StoreName::parse("shop").unwrap();
     assert_eq!(
@@ -148,6 +155,11 @@ fn store_remove_refuses_a_legacy_partial_without_identity() {
         "Conflict"
     );
     assert!(paths::store_record(&home, "shop").is_file());
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     assert_eq!(
         std::fs::read(remote.join("store.sqlite.incoming")).unwrap(),
         b"partial-bytes"

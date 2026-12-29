@@ -87,7 +87,8 @@ impl Store {
     }
 }
 
-fn on_workers() -> bool {
+/// A Save needs two encode workers in addition to producer and admission.
+pub(crate) fn on_workers() -> bool {
     std::thread::available_parallelism().map_or(1, usize::from) > 3
 }
 

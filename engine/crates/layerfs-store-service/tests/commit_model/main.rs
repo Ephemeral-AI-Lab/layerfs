@@ -7,6 +7,9 @@ mod history_readback;
 mod random_model;
 mod similar_tiny_files;
 mod stress;
+#[allow(dead_code)]
+#[path = "../../../../../core/crates/layerfs-storage/tests/support/turn.rs"]
+mod turn;
 mod two_daemons_one_branch;
 #[allow(dead_code)]
 #[path = "../support/verify/core.rs"]

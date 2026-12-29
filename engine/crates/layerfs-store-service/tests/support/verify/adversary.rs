@@ -30,8 +30,9 @@ use layerfs_store_service::store::{
 use layerfs_store_service::{Owner, OwnerConfig, StoreService};
 use layerfs_telemetry::timer::Timing;
 use layerfs_vfs::{Operation, Outcome as Applied, Position, Time};
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -81,6 +82,7 @@ pub struct TestStore {
     pub selection: StoreSelection,
     /// The server URL and schema of a PostgreSQL Store.
     pub postgres: Option<(String, String)>,
+    pub(crate) observer: Option<std::sync::Mutex<postgres::Client>>,
     pub stack: LayerStackId,
     pub layer: LayerId,
 }
@@ -109,45 +111,58 @@ fn scratch(label: &str) -> PathBuf {
     dir
 }
 
-fn initialize(
-    dir: &Path,
-    storage: &Storage,
-    history: &dyn HistoryCatalog,
-    acquisition: &dyn layerfs_storage::port::acquisition::Acquisition,
-    seed: &[(&str, &[u8])],
-) -> (LayerStackId, LayerId) {
-    let source = dir.join("source");
-    std::fs::create_dir_all(&source).unwrap();
-    for (path, bytes) in seed {
-        let path = source.join(path.trim_start_matches('/'));
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, bytes).unwrap();
+/// One immutable import tree. Every Store still creates its own catalog,
+/// binding and history, including when two Stores import this same seed.
+pub struct Seed(PathBuf);
+
+impl Drop for Seed {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
-    // One fixed mtime on every seed entry, the directories last: two Stores
-    // initialized from equal seeds hold equal roots, whenever they ran.
+}
+
+pub fn materialize(seed: &[(&str, &[u8])]) -> Seed {
+    let source = Seed(scratch("seed"));
     let fixed = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000);
-    let mut entries = vec![source.clone()];
-    let mut at = 0;
-    while at < entries.len() {
-        if entries[at].is_dir() {
-            for entry in std::fs::read_dir(&entries[at]).unwrap() {
-                entries.push(entry.unwrap().path());
+    let mut dirs = BTreeSet::from([source.0.clone()]);
+    for (path, bytes) in seed {
+        let path = source.0.join(path.trim_start_matches('/'));
+        let parent = path.parent().unwrap();
+        if !dirs.contains(parent) {
+            std::fs::create_dir_all(parent).unwrap();
+            for dir in parent.ancestors() {
+                if !dirs.insert(dir.to_path_buf()) {
+                    break;
+                }
             }
         }
-        at += 1;
+        let mut file = std::fs::File::create(path).unwrap();
+        file.write_all(bytes).unwrap();
+        file.set_modified(fixed).unwrap();
     }
-    for entry in entries.iter().rev() {
-        std::fs::File::open(entry)
+    // Directory timestamps change as children are added. Stamp them last
+    // so both imports see identical metadata without a second file walk.
+    for dir in dirs {
+        std::fs::File::open(dir)
             .unwrap()
             .set_modified(fixed)
             .unwrap();
     }
+    source
+}
+
+fn initialize(
+    source: &Seed,
+    storage: &Storage,
+    history: &dyn HistoryCatalog,
+    acquisition: &dyn layerfs_storage::port::acquisition::Acquisition,
+) -> (LayerStackId, LayerId) {
     let initialized = Timing::disabled("init", |timing| {
         init(
             storage,
             history,
             InitRequest {
-                source: &source,
+                source: &source.0,
                 acquisition,
                 stack: LayerStackId::from_authority([97; 16]),
                 name: HistoryName::new(PROJECT).unwrap(),
@@ -159,13 +174,16 @@ fn initialize(
     })
     .0
     .unwrap();
-    std::fs::remove_dir_all(source).unwrap();
     (initialized.stack.id, initialized.stack.head_layer)
 }
 
 impl TestStore {
     /// A sealed SQLite Store (Normal profile).
     pub fn sqlite(label: &str, seed: &[(&str, &[u8])]) -> Self {
+        Self::sqlite_from(label, &materialize(seed))
+    }
+
+    pub fn sqlite_from(label: &str, source: &Seed) -> Self {
         let dir = scratch(label);
         let config = PersistenceConfig::sqlite(dir.join("store.sqlite"))
             .with_sqlite_profile(SqlitePersistenceProfile::Normal)
@@ -175,8 +193,7 @@ impl TestStore {
             SqliteHandles::create(config, StoragePolicy::frozen_default(), &catalog(&binding))
                 .unwrap();
         let storage = Storage::new(handles.storage.clone()).unwrap();
-        let (stack, layer) =
-            initialize(&dir, &storage, &handles.history, &handles.acquisition, seed);
+        let (stack, layer) = initialize(source, &storage, &handles.history, &handles.acquisition);
         drop(storage);
         let sealed = handles.seal().unwrap();
         let selection = StoreSelection::Sqlite(
@@ -189,6 +206,7 @@ impl TestStore {
             dir,
             selection,
             postgres: None,
+            observer: None,
             stack,
             layer,
         }
@@ -198,6 +216,16 @@ impl TestStore {
     /// server.
     pub fn postgres(label: &str, seed: &[(&str, &[u8])]) -> Option<Self> {
         let url = pg_url()?;
+        Some(Self::postgres_from(label, &materialize(seed), url))
+    }
+
+    pub fn postgres_from(label: &str, source: &Seed, url: String) -> Self {
+        Self::postgres_seeded(label, source, url, None)
+    }
+
+    /// A private cell can fork its Branch with the Init writer. Close that
+    /// writer as usual before the first service opens the Store.
+    pub fn postgres_seeded(label: &str, source: &Seed, url: String, branch: Option<&str>) -> Self {
         let dir = scratch(label);
         let schema = format!(
             "lfs768adv_{}_{}_{}",
@@ -205,7 +233,12 @@ impl TestStore {
             std::process::id(),
             next()
         );
-        drop_schema(&url, &schema);
+        let mut observer = postgres::Client::connect(&url, postgres::NoTls).unwrap();
+        observer
+            .batch_execute(&format!(
+                "DROP SCHEMA IF EXISTS {schema} CASCADE; SET search_path TO {schema}"
+            ))
+            .unwrap();
         let selection = PostgresSelection::new(&url, &schema);
         let binding = binding();
         let handles = PostgresHandles::create(
@@ -215,25 +248,40 @@ impl TestStore {
         )
         .unwrap();
         let storage = Storage::new(handles.storage.clone()).unwrap();
-        let (stack, layer) =
-            initialize(&dir, &storage, &handles.history, &handles.acquisition, seed);
+        let (stack, layer) = initialize(source, &storage, &handles.history, &handles.acquisition);
         drop(storage);
+        if let Some(name) = branch {
+            let name = HistoryName::new(name).unwrap();
+            handles
+                .history
+                .fork(&ForkRequest {
+                    stack,
+                    branch: BranchId::named(stack, &name),
+                    name,
+                    source: ForkSource::Layer(layer),
+                })
+                .unwrap();
+        }
         drop(handles);
-        Some(Self {
+        Self {
             kind: Kind::Postgres,
             binding,
             dir,
             selection: StoreSelection::Postgres(selection),
             postgres: Some((url, schema)),
+            observer: Some(std::sync::Mutex::new(observer)),
             stack,
             layer,
-        })
+        }
     }
 
     /// SQLite always, PostgreSQL when the server is configured.
     pub fn both(label: &str, seed: &[(&str, &[u8])]) -> Vec<Self> {
-        let mut stores = vec![Self::sqlite(&format!("{label}-sqlite"), seed)];
-        stores.extend(Self::postgres(&format!("{label}-pg"), seed));
+        let source = materialize(seed);
+        let mut stores = vec![Self::sqlite_from(&format!("{label}-sqlite"), &source)];
+        if let Some(url) = pg_url() {
+            stores.push(Self::postgres_from(&format!("{label}-pg"), &source, url));
+        }
         stores
     }
 
@@ -276,11 +324,29 @@ impl TestStore {
         self.fork_from(name, ForkSource::Layer(self.layer))
     }
 
+    /// Fork an initial group of branches, each a separate operation. Close
+    /// the setup writer before any test service binds or races on them.
+    pub fn fork_all(&self, names: impl Iterator<Item = String>) -> Vec<BranchId> {
+        let handles = self.handles();
+        let branches = names
+            .map(|name| self.fork_on(&handles, &name, ForkSource::Layer(self.layer)))
+            .collect();
+        handles.close();
+        branches
+    }
+
     /// Forks from a selected Layer or Commit on a session of its own.
     pub fn fork_from(&self, name: &str, source: ForkSource) -> BranchId {
-        let branch = self.branch(name);
         let handles = self.handles();
-        history(&handles)
+        let branch = self.fork_on(&handles, name, source);
+        handles.close();
+        branch
+    }
+
+    /// Several setup forks may share a writer before the exercise starts.
+    pub fn fork_on(&self, handles: &Handles, name: &str, source: ForkSource) -> BranchId {
+        let branch = self.branch(name);
+        history(handles)
             .fork(&ForkRequest {
                 stack: self.stack,
                 branch,
@@ -288,13 +354,24 @@ impl TestStore {
                 source,
             })
             .unwrap();
-        handles.close();
         branch
     }
 
     /// Opens a Store service on this Store, as the daemon opens it.
     pub fn open(&self) -> Service {
         Service::open(self, self.selection.clone())
+    }
+
+    /// Reuse the schema setup session for individual autocommit observations
+    /// and installing or removing the test triggers between attempts.
+    /// Never hold this guard over a wait, a fault, or a second observation.
+    /// Locks, transactions and session state belong on a dedicated admin().
+    pub fn observe(&self) -> std::sync::MutexGuard<'_, postgres::Client> {
+        self.observer
+            .as_ref()
+            .expect("a PostgreSQL Store")
+            .lock()
+            .unwrap()
     }
 
     /// An admin connection to the server (PostgreSQL only), with the
@@ -343,7 +420,7 @@ impl TestStore {
         const SQL: &str = "SELECT count(*) FROM (SELECT object_id FROM object_location \
                            GROUP BY object_id HAVING count(*) > 1) d";
         match self.kind {
-            Kind::Postgres => self.admin().query_one(SQL, &[]).unwrap().get(0),
+            Kind::Postgres => self.observe().query_one(SQL, &[]).unwrap().get(0),
             Kind::Sqlite => {
                 let StoreSelection::Sqlite(config) = &self.selection else {
                     unreachable!()
@@ -362,7 +439,7 @@ impl TestStore {
     pub fn commit_rows(&self) -> i64 {
         const SQL: &str = "SELECT count(*) FROM \"commit\"";
         match self.kind {
-            Kind::Postgres => self.admin().query_one(SQL, &[]).unwrap().get(0),
+            Kind::Postgres => self.observe().query_one(SQL, &[]).unwrap().get(0),
             Kind::Sqlite => {
                 let StoreSelection::Sqlite(config) = &self.selection else {
                     unreachable!()
@@ -375,13 +452,39 @@ impl TestStore {
         }
     }
 
+    fn read_history<T>(&self, read: impl FnOnce(&dyn HistoryCatalog) -> T) -> T {
+        let handles = Handles::open_read_only(&self.selection, &self.binding, CURSOR).unwrap();
+        let value = read(history(&handles));
+        handles.close();
+        value
+    }
+
+    /// A single head observation between fault steps. Reading all the
+    /// ancestors here would repeatedly walk the same growing prefix.
+    pub fn head_record(&self, branch: BranchId) -> CommitRecord {
+        self.read_history(|catalog| {
+            let head = catalog
+                .branch(branch)
+                .unwrap()
+                .unwrap()
+                .head_commit
+                .unwrap();
+            catalog.commit(head).unwrap().expect("a recorded head")
+        })
+    }
+
     /// The Branch head and its first-parent chain, newest first, from a
     /// fresh read-only session.
     pub fn chain(&self, branch: BranchId) -> Vec<CommitRecord> {
-        let handles = Handles::open_read_only(&self.selection, &self.binding, CURSOR).unwrap();
-        let chain = chain_of(history(&handles), branch);
-        handles.close();
-        chain
+        self.read_history(|catalog| chain_of(catalog, branch))
+    }
+
+    /// All swept branches after the last write. A single fresh read-only
+    /// session suffices for this final audit. Checks between faults still
+    /// reopen a session for each observation.
+    pub fn chains(&self, names: &[String]) -> Vec<Vec<CommitRecord>> {
+        let branches: Vec<_> = names.iter().map(|name| self.branch(name)).collect();
+        self.branch_chains(&branches)
     }
 
     /// The tree Branch `branch` holds, read through a Workspace bound on it
@@ -393,6 +496,29 @@ impl TestStore {
         service.unmount(workspace);
         service.stop();
         tree
+    }
+
+    /// After the last writer closes, read all Branches on one fresh
+    /// service. Every Branch still gets its own Workspace and unmount.
+    pub fn trees(&self, branches: &[BranchId]) -> Vec<Tree> {
+        let service = self.open();
+        let mut trees = Vec::with_capacity(branches.len());
+        for &branch in branches {
+            let workspace = service.bind(branch);
+            trees.push(tree_of(&workspace));
+            service.unmount(workspace);
+        }
+        service.stop();
+        trees
+    }
+
+    pub fn branch_chains(&self, branches: &[BranchId]) -> Vec<Vec<CommitRecord>> {
+        self.read_history(|catalog| {
+            branches
+                .iter()
+                .map(|&branch| chain_of(catalog, branch))
+                .collect()
+        })
     }
 
     /// The Store's own audit (`diagnose`, full) on a fresh session: every
@@ -429,16 +555,11 @@ impl TestStore {
 
 impl Drop for TestStore {
     fn drop(&mut self) {
-        if let Some((url, schema)) = &self.postgres {
-            drop_schema(url, schema);
+        if let (Some((_, schema)), Some(observer)) = (&self.postgres, &mut self.observer) {
+            let client = observer.get_mut().unwrap_or_else(|err| err.into_inner());
+            let _ = client.batch_execute(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"));
         }
         let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn drop_schema(url: &str, schema: &str) {
-    if let Ok(mut client) = postgres::Client::connect(url, postgres::NoTls) {
-        let _ = client.batch_execute(&format!("DROP SCHEMA IF EXISTS {schema} CASCADE"));
     }
 }
 

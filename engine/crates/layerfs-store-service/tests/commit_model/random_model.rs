@@ -13,6 +13,7 @@
 //! The PostgreSQL half needs `LAYERFS_TEST_POSTGRES_URL` and reports
 //! NOT_RUN without it (the SQLite half still runs against the model).
 use crate::adversary;
+use crate::turn;
 
 use adversary::{
     apply, assert_linear, commit, random_bytes, seed_tree, tree_of, verdict, Node, Op, Service,
@@ -358,10 +359,11 @@ fn check_seeds(stores: &[TestStore], seeds: &[(u64, &str)]) {
         }
     }
     for store in stores {
-        let rows: usize = seeds
+        let branches: Vec<_> = seeds
             .iter()
-            .map(|(seed, _)| store.chain(store.branch(&format!("s{seed}"))).len())
-            .sum();
+            .map(|(seed, _)| store.branch(&format!("s{seed}")))
+            .collect();
+        let rows: usize = store.branch_chains(&branches).iter().map(Vec::len).sum();
         assert_eq!(
             store.commit_rows(),
             rows as i64,
@@ -372,10 +374,6 @@ fn check_seeds(stores: &[TestStore], seeds: &[(u64, &str)]) {
         assert!(failures.is_empty(), "{:?} audit: {failures:#?}", store.kind);
     }
 }
-
-#[allow(dead_code)]
-#[path = "../../../../../core/crates/layerfs-storage/tests/support/turn.rs"]
-mod turn;
 
 /// Use a fresh Store per seed so selecting a turn cannot change other roots.
 #[test]

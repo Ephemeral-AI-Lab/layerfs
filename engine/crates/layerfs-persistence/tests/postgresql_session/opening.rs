@@ -14,7 +14,7 @@
 //!   whole open, never a session that answers from a broken one.
 //!
 //! Needs `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it.
-use crate::support::pg::fault_proxy::{Fault, FaultProxy};
+use crate::support::pg::fault_proxy::{assert_reached, steps, Fault, FaultProxy};
 use crate::support::{self, pg};
 use layerfs_history::*;
 use layerfs_persistence::{FirstRead, PostgresCheck, PostgresHandles, PostgresSelection, SqlWork};
@@ -195,7 +195,17 @@ fn a_statement_the_server_does_not_prepare_is_no_refusal_of_the_open() {
 }
 
 #[test]
+fn an_open_cut_at_reply_boundaries_is_whole_or_an_error() {
+    opening_cuts(false);
+}
+
+#[test]
+#[ignore = "load: tools/run_tests.py load"]
 fn an_open_cut_at_any_message_is_whole_or_an_error() {
+    opening_cuts(true);
+}
+
+fn opening_cuts(exhaustive: bool) {
     let Some((schema, project)) = store("opening_cut") else {
         return;
     };
@@ -205,11 +215,27 @@ fn an_open_cut_at_any_message_is_whole_or_an_error() {
     let open = || PostgresHandles::open_reader(&selection, BINDING, CURSOR, Some(&first));
     proxy.arm(None);
     let whole = open().unwrap();
-    let seen = proxy.disarm().seen;
+    let clean = proxy.disarm();
+    let seen = clean.seen;
     let expected = whole.history.read_context(&project, &ContextTarget::Main);
     let expected = expected.unwrap();
     let mut opened = 0;
+    // The check, prepares and first read share a flight. Keep both
+    // ends of the data, command and description sequences inside it.
+    let mut cuts = steps(&clean.log, Fault::Drop);
+    for kind in ['D', 'C', 'T', 'n', 'K'] {
+        let mut matches = clean.log.iter().enumerate().filter(|(_, m)| m.1 == kind);
+        if let Some((first, _)) = matches.next() {
+            cuts.push(first as u64);
+        }
+        if let Some((last, _)) = matches.next_back() {
+            cuts.push(last as u64);
+        }
+    }
     for at in 0..seen {
+        if !exhaustive && !cuts.contains(&at) {
+            continue;
+        }
         let connections = proxy.pids().len();
         proxy.arm(Some((at, Fault::Drop)));
         let reader = open();
@@ -220,6 +246,9 @@ fn an_open_cut_at_any_message_is_whole_or_an_error() {
             "message {at}: one login"
         );
         assert!(window.fired.is_some(), "message {at}");
+        if !exhaustive {
+            assert_reached(&clean.log, &window.log, at, "opening");
+        }
         let Ok(reader) = reader else { continue };
         // The check's own answer was whole; what was lost is an error of
         // the read that asks for it, never another answer.

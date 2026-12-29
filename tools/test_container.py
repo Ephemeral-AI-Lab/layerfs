@@ -13,6 +13,8 @@ build stays in a Docker volume, so the next run compiles only what changed;
 
   --name NAME   a second run beside another one: its own containers, and its own build in
                 the volume layerfs-test_NAME-work
+  --record-dir DIR  export per-case timings to a new directory outside the source tree
+  --benchmark-cpus A,B  pin both containers to two CPUs with 3 GiB for tests and 1 GiB for PostgreSQL
   --keep        leave the containers, to look into a failure; the next run replaces them
 
 What it sets up, and what goes wrong without it:
@@ -25,13 +27,14 @@ What it sets up, and what goes wrong without it:
   as many build jobs as there is     Docker kills a compiler
     free memory for
   loop devices                       the full-disk tests skip themselves
-  one database for each worker,      tests take each other's locks, or meet what a stopped
-    made anew for each run           run left
+  one database per worker per half, tests take each other's locks, or meet what a stopped
+    made on a fresh server           run left
 """
 
 import argparse
 import fcntl
 import hashlib
+import json
 import os
 import re
 import signal
@@ -112,7 +115,8 @@ def take(source, root):
             path.unlink(missing_ok=True)
             path.write_bytes(content)
             changed += 1
-        path.chmod(mode)
+        if path.stat().st_mode & 0o777 != mode:
+            path.chmod(mode)
     return changed
 
 
@@ -144,12 +148,18 @@ def volume(name):
     return work
 
 
-def database(name):
+def limits(cpus, memory):
+    """Share the CPU pair between containers. Equal memory and swap limits disable swap."""
+    return ["--cpuset-cpus", cpus, "--memory", memory, "--memory-swap", memory] if cpus else []
+
+
+def database(name, cpus=None):
     """Starts the PostgreSQL and answers its address."""
     pg = f"{name}-pg"
     words = [word for one in SETTINGS for word in ("-c", one)]
     docker(
         *("run", "-d", "--name", pg, "--label", f"{LABEL}={name}", "--network", name),
+        *limits(cpus, "1g"),
         *("-e", "POSTGRES_HOST_AUTH_METHOD=trust", POSTGRES, *words),
         stdout=subprocess.DEVNULL,
     )
@@ -157,7 +167,7 @@ def database(name):
     # over TCP: the image first serves its own set-up, on the socket alone
     while subprocess.run(["docker", "exec", pg, "pg_isready", "-q", "-h", "127.0.0.1"], capture_output=True).returncode:
         if time.monotonic() > until:
-            raise SystemExit(f"PostgreSQL did not start: docker logs {pg}")
+            raise TimeoutError(f"PostgreSQL did not start: docker logs {pg}")
         time.sleep(0.2)
     docker("exec", "-i", pg, "sh", "-c", "cat > $PGDATA/pg_hba.conf", input=LOGINS, text=True)
     lines = [f"create extension if not exists {one};" for one in EXTENSIONS] + ["select pg_reload_conf();"]
@@ -170,7 +180,17 @@ def sql(name, base, lines):
     docker(*words, input="\n".join(["set client_min_messages = warning;", *lines]), text=True, stdout=subprocess.DEVNULL)
 
 
-def start(name):
+def worker_sessions(name):
+    """Count connections to fresh worker databases, keeping this probe in postgres."""
+    query = (
+        "SELECT datname, sessions FROM pg_stat_database "
+        "WHERE datname ~ '^(mount_)?lfs_test_[0-9]+$' ORDER BY datname"
+    )
+    lines = said("exec", f"{name}-pg", "psql", "-XAt", "-U", "postgres", "-d", "postgres", "-c", query)
+    return {db: int(count) for db, count in (line.split("|") for line in lines.splitlines())}
+
+
+def start(name, cpus=None):
     """Starts both containers and answers the runner's setting for PostgreSQL."""
     built = image()
     remove(name)
@@ -179,6 +199,7 @@ def start(name):
     # `--init`: a first process that reaps what tests leave
     docker(
         *("run", "-d", "--init", "--privileged", "--name", name, "--label", f"{LABEL}={name}", "--network", name),
+        *limits(cpus, "3g"),
         *("-v", f"{work}:/work", built, "sleep", "infinity"),
         stdout=subprocess.DEVNULL,
     )
@@ -190,7 +211,14 @@ def start(name):
         "for i in $(seq 0 63); do [ -e /dev/loop$i ] || mknod /dev/loop$i b 7 $i; done"
     )
     docker("exec", name, "sh", "-c", ready)
-    return f"host={database(name)} port=5432 user=postgres dbname=DBNAME sslmode=disable"
+    began = time.monotonic()
+    try:
+        host = database(name, cpus)
+    except (subprocess.CalledProcessError, TimeoutError) as error:
+        print(f"INCOMPLETE: PostgreSQL setup failed: {error}", file=sys.stderr)
+        raise SystemExit(2) from error
+    print(f"PostgreSQL ready in {time.monotonic() - began:.2f}s", flush=True)
+    return f"host={host} port=5432 user=postgres dbname=DBNAME sslmode=disable"
 
 
 def fill(name):
@@ -211,15 +239,40 @@ def build_jobs(meminfo):
     return max(1, min(os.cpu_count() or 1, free // 2_000_000))
 
 
-def half(name, url, tier, jobs, mount, changed):
+def half(name, url, tier, jobs, mount, changed, shared=False, record_dir=None, benchmark=False):
     """One run of the runner: as an ordinary user, or as root for the tests that mount."""
-    sql(name, "postgres", [f"drop database if exists lfs_test_{n} with (force);\ncreate database lfs_test_{n};" for n in range(64)])
+    # The runner replaces DBNAME with lfs_test_<worker>. Give each phase its own
+    # names on this run's fresh server, even if the previous phase left sessions.
+    if jobs is None:
+        jobs = min(8, int(said("exec", name, "nproc")))
+    prefix = "mount_" if mount else ""
+    url = url.replace("DBNAME", f"{prefix}DBNAME")
+    began = time.monotonic()
+    try:
+        sql(name, "postgres", [f"create database {prefix}lfs_test_{n};" for n in range(jobs)])
+    except subprocess.CalledProcessError as error:
+        print(f"INCOMPLETE: PostgreSQL worker setup failed: {error}", file=sys.stderr)
+        return 2
+    print(f"PostgreSQL: created {jobs} worker databases in {time.monotonic() - began:.2f}s", flush=True)
     words = ["exec", "-i", "-u", "0:0" if mount else USER, "-e", f"LAYERFS_TEST_POSTGRES_URL={url}", "-e", "LAYERFS_TEST_EXPECT_AMCHECK=1"]
     words += ["-e", f"LAYERFS_TEST_TURN={os.environ['LAYERFS_TEST_TURN']}"]
-    words += ["-e", f"CARGO_BUILD_JOBS={os.environ.get('CARGO_BUILD_JOBS') or build_jobs(said('exec', name, 'cat', '/proc/meminfo'))}"]
+    # /proc/meminfo can describe the host even under a 3 GiB container limit.
+    compilers = os.environ.get("CARGO_BUILD_JOBS") or (1 if benchmark else build_jobs(said("exec", name, "cat", "/proc/meminfo")))
+    words += ["-e", f"CARGO_BUILD_JOBS={compilers}"]
     words += [name, "python3", "-B", "tools/run_tests.py", tier]
-    words += [*(["--jobs", str(jobs)] if jobs else []), *(["--mount"] if mount else []), *([] if changed is None else ["--changed", "-"])]
-    return subprocess.run(["docker", *words], input=changed or "", text=True).returncode
+    words += ["--jobs", str(jobs), *(["--mount"] if mount else []), *([] if changed is None else ["--changed", "-"])]
+    if shared:
+        # /tmp is fresh for each invocation, outside the persistent /work volume.
+        words += ["--mount-plan", "/tmp/layerfs-mount.json"]
+    report = "mount.tsv" if mount else "ordinary.tsv"
+    if record_dir:
+        words += ["--record", f"/tmp/{report}"]
+    code = subprocess.run(["docker", *words], input=changed or "", text=True).returncode
+    if record_dir:
+        copied = subprocess.run(["docker", "cp", f"{name}:/tmp/{report}", str(record_dir / report)])
+        if copied.returncode and not code:
+            return 2
+    return code
 
 
 def locked(name):
@@ -238,18 +291,27 @@ def locked(name):
 
 
 def main(given=None):
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(allow_abbrev=False, description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("tier", choices=["quick", "default", "load"])
     parser.add_argument("--name", default="")
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("--mount", action="store_true", help="only the tests that mount FUSE")
     parser.add_argument("--jobs", type=int, help="tests at once")
     parser.add_argument("--changed", metavar="FILE", help="quick: a list of the changed files, `-` for stdin")
+    parser.add_argument("--record-dir", type=Path, help="new directory for ordinary and mount timings")
+    parser.add_argument("--benchmark-cpus", metavar="A,B", help="two logical Docker CPU IDs for the warm benchmark")
     args = parser.parse_args(given)
+    if args.benchmark_cpus is not None:
+        cpus = args.benchmark_cpus
+        if not re.fullmatch(r"[0-9]+,[0-9]+", cpus) or len(set(map(int, cpus.split(",")))) != 2:
+            parser.error("--benchmark-cpus takes two distinct CPU numbers, for example 0,1")
+        if args.jobs not in (None, 2):
+            parser.error("--benchmark-cpus uses two workers")
+        args.jobs = 2
     if not re.fullmatch("[a-z0-9-]*", args.name):
         parser.error("--name takes a-z, 0-9 and -")
     if args.jobs is not None and not 1 <= args.jobs <= 64:
-        parser.error("--jobs is 1 to 64: there are 64 databases")
+        parser.error("--jobs is 1 to 64")
     name = f"layerfs-test_{args.name}" if args.name else "layerfs-test"
 
     import ci_tests  # here: the container has this file alone
@@ -263,30 +325,59 @@ def main(given=None):
     turn = ci_tests.turn()
     os.environ["LAYERFS_TEST_TURN"] = "all" if turn is None else str(turn + 1)
 
+    if args.record_dir:
+        args.record_dir.mkdir(parents=True, exist_ok=False)
+    started = time.monotonic()
     lock = locked(name)
     # each ends in `finally`, not only Ctrl-C; one that is ignored (nohup) stays so
     stops = [stop for stop in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP) if signal.getsignal(stop) != signal.SIG_IGN]
     for stop in stops:
         signal.signal(stop, lambda number, _: sys.exit(128 + number))
     codes = {}
+    sessions = None
     try:
-        url = start(name)
+        url = start(name, args.benchmark_cpus)
+        sync = time.monotonic()
         fill(name)
+        print(f"startup {sync - started:.2f}s, source sync {time.monotonic() - sync:.2f}s", flush=True)
         for mount in [True] if args.mount else [False, True]:
             print(f"\n== {args.tier}, {'the tests that mount' if mount else 'without mounts'}", flush=True)
-            codes[mount] = half(name, url, args.tier, args.jobs, mount, changed)
+            codes[mount] = half(name, url, args.tier, args.jobs, mount, changed, not args.mount, args.record_dir, bool(args.benchmark_cpus))
+        if args.record_dir:
+            try:
+                sessions = worker_sessions(name)
+                print(f"PostgreSQL worker sessions: {sum(sessions.values())}", flush=True)
+            except (subprocess.CalledProcessError, ValueError) as error:
+                print(f"PostgreSQL session count unavailable: {error}", file=sys.stderr)
     finally:
         for stop in stops:
             signal.signal(stop, signal.SIG_IGN)
+        stopping = time.monotonic()
         if args.keep:
             print(f"left: docker exec -it {name} bash; PostgreSQL in {name}-pg")
         else:
             remove(name)
         os.close(lock)
+        finished = time.monotonic()
+        print(f"cleanup {finished - stopping:.2f}s, total {finished - started:.2f}s", flush=True)
+    if args.record_dir:
+        summary = {
+            "tier": args.tier,
+            "turn": os.environ["LAYERFS_TEST_TURN"],
+            "jobs_requested": args.jobs,
+            "benchmark_cpus": args.benchmark_cpus,
+            "postgres_sessions": sessions,
+            "elapsed_seconds": finished - started,
+            "exit_codes": {"mount" if mount else "ordinary": code for mount, code in codes.items()},
+        }
+        (args.record_dir / "run.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     for mount, code in codes.items():
-        print(f"{args.tier}, {'the tests that mount' if mount else 'without mounts'}: {'passed' if code == 0 else 'FAILED'}")
+        status = {0: "passed", 2: "INCOMPLETE"}.get(code, "FAILED")
+        print(f"{args.tier}, {'the tests that mount' if mount else 'without mounts'}: {status}")
     print(f"the same long tests again: LAYERFS_TEST_TURN={os.environ['LAYERFS_TEST_TURN']}")
-    return int(any(codes.values()))
+    if any(code not in (0, 2) for code in codes.values()):
+        return 1
+    return max(codes.values())
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 //! #810 F5: the fault sweep of a Commit whose Workspace reader opens base
 //! files in one window (`commit_fault_base_files_*` binaries). One Workspace
 //! Commit on PostgreSQL through [`FaultProxy`], first clean (to count its `K`
-//! server messages), then once per message `N` in `0..K` with one fault at
+//! server messages), then once per selected message `N` with one fault at
 //! `N`. Each run has its own Branch forked from the project's initial Layer
 //! and its own Store service dialing through the proxy, so every run sends
 //! the same flight: a warm-up Commit of `/warm`, then the armed Commit,
@@ -32,8 +32,10 @@ use super::adversary::{
     self, commit, random_bytes, seed_tree, verdict, wait_until, write, Node, Service, TestStore,
     Tree, Verdict,
 };
-use super::fault_proxy::{steps, this_turn, Fault, FaultProxy, Window};
+use super::fault_proxy::{Fault, FaultProxy, Window};
 use layerfs_content::object::inode_leaf::InodeKind;
+use layerfs_history::ForkSource;
+use layerfs_persistence::Handles;
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_store_service::{
     families::args::snapshot,
@@ -88,8 +90,7 @@ fn edit(n: usize) -> Vec<u8> {
 /// Base file `n` as the armed Commit of `run` leaves it. A replaced file is
 /// written whole and has a digest: were its bytes another run's too, the
 /// Commit would find them stored and construct nothing.
-fn edited(lengths: Lengths, n: usize, run: &str) -> Vec<u8> {
-    let mut bytes = base(lengths, run).swap_remove(n).1;
+fn edited(lengths: Lengths, n: usize, run: &str, mut bytes: Vec<u8>) -> Vec<u8> {
     if lengths == Lengths::Replaced && n == SAME {
         return bytes;
     }
@@ -110,8 +111,8 @@ fn expected(lengths: Lengths, run: &str) -> Tree {
         .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
         .collect();
     let mut tree = seed_tree(&pairs);
-    for (n, (path, _)) in base.iter().enumerate().take(EDITED) {
-        tree.insert(path.clone(), Node::File(edited(lengths, n, run)));
+    for (n, (path, bytes)) in base.into_iter().enumerate().take(EDITED) {
+        tree.insert(path, Node::File(edited(lengths, n, run, bytes)));
     }
     tree.insert("/warm".into(), Node::File(b"warm\n".to_vec()));
     tree
@@ -167,16 +168,17 @@ struct Run {
 
 fn run(
     store: &TestStore,
+    (forks, preparer): (&Handles, Option<&Service>),
     proxy: &FaultProxy,
     name: &str,
     lengths: Lengths,
     target: Option<(u64, Fault)>,
 ) -> Run {
-    let branch = store.fork(name);
-    if lengths == Lengths::Replaced {
-        let service = store.open();
+    let branch = store.fork_on(forks, name, ForkSource::Layer(store.layer));
+    let original = base(lengths, name);
+    if let Some(service) = preparer {
         let workspace = service.bind(branch);
-        for (path, bytes) in base(lengths, name).iter().take(CHUNKED) {
+        for (path, bytes) in original.iter().take(CHUNKED) {
             write(&workspace, path, bytes);
         }
         let mut m = Mutation::new(&workspace).unwrap();
@@ -186,7 +188,6 @@ fn run(
         let chunked = verdict(&commit(&workspace));
         assert!(matches!(chunked, Verdict::Committed(_)), "{chunked:?}");
         service.unmount(workspace);
-        service.stop();
     }
     let (url, _) = store.postgres.as_ref().unwrap();
     let proxied = super::fault_proxy::proxied_url(url, proxy.port).0;
@@ -204,10 +205,9 @@ fn run(
     {
         let mut m = Mutation::new(&workspace).unwrap();
         m.now = adversary::NOW;
-        for n in 0..EDITED + KEPT {
-            let path = format!("/base/f{n}");
+        for (n, (path, bytes)) in original.into_iter().enumerate() {
             if n < EDITED && lengths == Lengths::Replaced {
-                let bytes = edited(lengths, n, name);
+                let bytes = edited(lengths, n, name, bytes);
                 let (parent, name) = m.parent(&path).unwrap();
                 m.apply(Operation::Unlink { parent, name }).unwrap();
                 m.write(&path, &bytes, None).unwrap();
@@ -247,6 +247,11 @@ pub fn sweep(tag: &str, fault: Fault, lengths: Lengths) {
     let started = Instant::now();
     let (url, _) = store.postgres.clone().unwrap();
     let (proxy, _) = FaultProxy::start(&url);
+    // Share only the direct Branch setup. Each flight still opens its own
+    // service through the proxy, including the clean flights.
+    let forks = store.handles();
+    let preparer = (lengths == Lengths::Replaced).then(|| store.open());
+    let setup = (&forks, preparer.as_ref());
     let check = |name: &str, run: &Run| {
         adversary::check_attempt(
             &store,
@@ -259,9 +264,9 @@ pub fn sweep(tag: &str, fault: Fault, lengths: Lengths) {
         )
     };
     // The first service on a new Store sends a shorter flight; prime once.
-    let prime = run(&store, &proxy, "prime", lengths, None);
+    let prime = run(&store, setup, &proxy, "prime", lengths, None);
     check("prime", &prime);
-    let clean = run(&store, &proxy, "clean", lengths, None);
+    let clean = run(&store, setup, &proxy, "clean", lengths, None);
     assert!(
         matches!(clean.first, Verdict::Committed(_)),
         "{:?}",
@@ -316,10 +321,10 @@ pub fn sweep(tag: &str, fault: Fault, lengths: Lengths) {
     let mut states = std::collections::BTreeMap::<String, u64>::new();
     let mut unfired = Vec::new();
     let mut names = vec!["prime".to_owned(), "clean".to_owned(), "again".to_owned()];
-    for n in this_turn(tag, steps(&clean.window.log, fault)) {
+    for n in super::fault_sweep::commit_steps(tag, &clean.window.log, fault, Some(reader)) {
         let name = format!("n{n}");
         names.push(name.clone());
-        let outcome = run(&store, &proxy, &name, lengths, Some((n, fault)));
+        let outcome = run(&store, setup, &proxy, &name, lengths, Some((n, fault)));
         if outcome.window.fired.is_none() {
             unfired.push(n);
         }
@@ -359,7 +364,11 @@ pub fn sweep(tag: &str, fault: Fault, lengths: Lengths) {
         "FAULT_SUMMARY {{\"tag\":\"{tag}\",\"K\":{k},\"states\":{states:?},\"unfired\":{unfired:?},\"seconds\":{:.1}}}",
         started.elapsed().as_secs_f64()
     );
-    let again = run(&store, &proxy, "again", lengths, None);
+    let again = run(&store, setup, &proxy, "again", lengths, None);
+    if let Some(service) = preparer {
+        service.stop();
+    }
+    forks.close();
     check("again", &again);
     assert_eq!(
         again
@@ -390,10 +399,7 @@ pub fn sweep(tag: &str, fault: Fault, lengths: Lengths) {
     let failures = store.integrity_failures();
     assert!(failures.is_empty(), "audit: {failures:#?}");
     assert_eq!(store.duplicate_locators(), 0, "no object located twice");
-    let reached: usize = names
-        .iter()
-        .map(|name| store.chain(store.branch(name)).len())
-        .sum();
+    let reached: usize = store.chains(&names).iter().map(Vec::len).sum();
     assert_eq!(
         store.commit_rows(),
         reached as i64,

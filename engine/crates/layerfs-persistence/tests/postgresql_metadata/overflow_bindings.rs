@@ -179,6 +179,7 @@ fn lookup_aids_take_no_store_lane() {
         selection,
         handles,
         keep: false,
+        observer: Default::default(),
     };
     let (floor, catalog) = (
         StoragePolicy::frozen_default().small_file_threshold_bytes(),

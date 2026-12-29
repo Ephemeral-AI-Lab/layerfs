@@ -1,6 +1,6 @@
 //! What a Save reads once another writer's record of an object won (#1439).
 //!
-//! Every Store read it makes from then on, failed one at a time: the Save ends
+//! Store reads after that loss fail one at a time across turns: the Save ends
 //! with the error or succeeds; the same handle then makes the same Save and
 //! everything reads back from a fresh handle.
 //!
@@ -297,15 +297,27 @@ fn fails(
 fn sweep(made: Made, tail: bool) {
     let objects = objects(made, tail);
     let last = on(made(0, 10), &objects.y);
+    // The first clean completion ends the sweep. Keep both carry modes,
+    // the first fault and the final guard on every turn. Only the repeated
+    // in-flight reads rotate. LAYERFS_TEST_TURN=all visits every position.
+    let positions = if tail {
+        (1..399).collect()
+    } else {
+        crate::turn::this_turn("in-flight read positions below the sweep limit", 1..399)
+    };
     for carried in [false, true] {
-        let mut nth = 0;
-        while let Some((what, how)) = fails(&objects, &last, tail, carried, nth) {
+        let mut failed = 0;
+        let reads = std::iter::once(0).chain(positions.iter().copied());
+        for nth in reads.chain([399]) {
+            let Some((what, how)) = fails(&objects, &last, tail, carried, nth) else {
+                break;
+            };
             println!("FAULT tail {tail} carried {carried} read {nth} {what}: {how}");
-            nth += 1;
-            assert!(nth < 400);
+            failed += 1;
+            assert!(nth < 399);
         }
-        println!("FAULT tail {tail} carried {carried}: {nth} reads failed in turn");
-        assert!(nth > 0, "no read after the loss");
+        println!("FAULT tail {tail} carried {carried}: {failed} reads failed in turn");
+        assert!(failed > 0, "no read after the loss");
     }
 }
 #[test]

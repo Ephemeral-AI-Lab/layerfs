@@ -45,6 +45,13 @@ mod trials_and_waiting_records;
 mod turn;
 mod turns;
 mod unsettled_bases;
+
+#[test]
+#[ignore = "load: tools/run_tests.py load"]
+fn a_chain_stored_before_each_publication() {
+    unsettled_bases::chain_before_publication(0..12);
+}
+
 mod unsettled_pages;
 mod unsettled_points;
 mod unsettled_restore;

@@ -473,9 +473,11 @@ impl Store {
 impl Drop for Store {
     fn drop(&mut self) {
         if self.backend == Backend::Postgresql {
-            if let Ok(mut client) = postgres::Client::connect(&self.url, postgres::NoTls) {
-                let _ =
-                    client.batch_execute(&format!("DROP SCHEMA IF EXISTS {} CASCADE", self.schema));
+            let drop_schema = format!("DROP SCHEMA IF EXISTS {} CASCADE", self.schema);
+            if let Some(server) = &mut self.server {
+                let _ = server.client.batch_execute(&drop_schema);
+            } else if let Ok(mut client) = postgres::Client::connect(&self.url, postgres::NoTls) {
+                let _ = client.batch_execute(&drop_schema);
             }
         }
         let _ = std::fs::remove_dir_all(&self.dir);

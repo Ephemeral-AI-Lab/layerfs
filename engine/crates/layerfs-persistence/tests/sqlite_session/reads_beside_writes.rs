@@ -51,8 +51,7 @@ impl Drop for Stop<'_> {
 
 /// One writer beside four read-only connections. Without the wait at `BEGIN`,
 /// 28 to 1,054 of these 30,000 writes were refused `Busy`.
-#[test]
-fn reads_on_other_connections_refuse_no_write() {
+fn reads_beside_writes(writes: usize) {
     let temp = Temp::new("reads-beside-writes");
     let path = temp.join("store.sqlite");
     let handles = create(&path);
@@ -70,13 +69,24 @@ fn reads_on_other_connections_refuse_no_write() {
                 }
             });
         }
-        let refused: Vec<_> = (0..30_000)
+        let refused: Vec<_> = (0..writes)
             .filter_map(|n| write(&handles).err().map(|error| (n, error)))
             .collect();
         drop(stopped);
         refused
     });
     assert!(refused.is_empty(), "{} refused: {refused:?}", refused.len());
+}
+
+#[test]
+fn reads_on_other_connections_refuse_no_write() {
+    reads_beside_writes(4_096);
+}
+
+#[test]
+#[ignore = "load: tools/run_tests.py load"]
+fn reads_on_other_connections_refuse_no_write_stress() {
+    reads_beside_writes(30_000);
 }
 
 /// A lock that is not let go within the bound, held here by a connection that

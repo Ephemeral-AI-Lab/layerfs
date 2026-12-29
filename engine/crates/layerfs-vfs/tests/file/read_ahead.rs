@@ -219,15 +219,17 @@ impl AuthenticatedObjects for Recording {
 }
 
 fn noise(length: usize) -> Vec<u8> {
+    noise_bytes(length).collect()
+}
+
+fn noise_bytes(length: usize) -> impl Iterator<Item = u8> {
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-    (0..length)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state >> 24) as u8
-        })
-        .collect()
+    (0..length).map(move |_| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 24) as u8
+    })
 }
 
 /// `bytes` as distinct 2 KiB chunks, one extent each (#246's fixture), so an
@@ -1249,8 +1251,9 @@ fn a_stream_that_began_inside_its_file_earns_its_steps() {
     // read less than twice that is fetched, and no more than for any stream:
     // one and a half windows, and 1 MiB when the last step reaches the end of
     // the file. The steps grow to whole ones, which fetch most of the file.
+    // Same read-only file, fresh cache, fetch threads and recorder for each request size.
+    let f = fixture_with(noise(LARGE));
     for request in [READ, READ / 2] {
-        let f = fixture_with(noise(LARGE));
         let (base, recording, cache) = open_behind(&f, 64 * MIB);
         let mut offset = MIB;
         while offset < f.bytes.len() {
@@ -1416,8 +1419,10 @@ fn eight_files_read_at_once_are_followed_and_share_the_room() {
     const READERS: usize = 8;
     const FILE: usize = 12 * MIB;
     let r = READ as usize;
-    let files: Vec<Fixture> = (noise(READERS * FILE).chunks(FILE))
-        .map(|bytes| fixture_with(bytes.to_vec()))
+    // Continue the same stream across files without a second 96 MiB buffer.
+    let mut bytes = noise_bytes(READERS * FILE);
+    let files: Vec<Fixture> = (0..READERS)
+        .map(|_| fixture_with(bytes.by_ref().take(FILE).collect()))
         .collect();
     for begin in [0, MIB] {
         let (_, recording, cache) = open_behind(&files[0], 64 * MIB);
@@ -1467,7 +1472,7 @@ fn a_stream_nobody_reads_on_gives_its_room_back() {
     // the ends of their files take no room at all.
     let r = READ as usize;
     let f = fixture_with(noise(LARGE));
-    let end = fixture_with(noise(4 * MIB));
+    let end = fixture_with(f.bytes[..4 * MIB].to_vec());
     for stopped in [true, false] {
         let (base, recording, cache) = open_behind(&f, 64 * MIB);
         for _ in 0..7 {

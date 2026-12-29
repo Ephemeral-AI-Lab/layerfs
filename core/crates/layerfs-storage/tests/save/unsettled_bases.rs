@@ -244,7 +244,10 @@ fn release_when_reached(
                 (last, since) = (now, Instant::now());
             }
             let sent = script.sent.load(Ordering::SeqCst);
-            if sent >= 3 || since.elapsed() > Duration::from_millis(300) {
+            // On Linux the caller must also have slept throughout this
+            // interval. Keep the conservative fallback without that signal.
+            let quiet_ms = if saving.is_some() { 100 } else { 300 };
+            if sent >= 3 || since.elapsed() > Duration::from_millis(quiet_ms) {
                 script.open();
                 break;
             }
@@ -678,6 +681,11 @@ pub(crate) fn a_chunk_is_not_built_on_one_whose_base_in_flight_loses() {
 /// of it this Save already sent, selected or holds, everything reads back.
 #[test]
 fn a_chain_stored_before_any_publication_leaves_every_object_readable() {
+    // First, next, middle and last scripted arrival. Load visits all twelve.
+    chain_before_publication([0, 1, 5, 11]);
+}
+
+pub(crate) fn chain_before_publication(turns: impl IntoIterator<Item = usize>) {
     let mut lost = 0;
     let mut noted = [0; 3];
     // Four families of similar files spread over the waves, half of them
@@ -695,7 +703,7 @@ fn a_chain_stored_before_any_publication_leaves_every_object_readable() {
         objects.extend_from_slice(unlike);
     }
     let theirs: Arc<Vec<_>> = Arc::new((0..30).map(deep).collect());
-    for turn in 0..12 {
+    for turn in turns {
         let store = empty();
         let (handle, script) = Peered::new(store.clone());
         let storage = Storage::new(handle).unwrap();

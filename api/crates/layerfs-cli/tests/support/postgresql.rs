@@ -47,6 +47,9 @@ pub fn random() -> String {
 
 /// One role and its database; dropped with the test.
 pub struct Db {
+    // This observer stays on the admin database, outside the role whose
+    // sessions we count. Lock holders still get independent connections.
+    observer: std::sync::Mutex<Postgres>,
     pub admin: Config,
     pub name: String,
     pub password: String,
@@ -58,14 +61,15 @@ impl Db {
     pub fn new(server: &Server, tag: &str) -> Self {
         let name = format!("lpb_{tag}_{}", std::process::id());
         let password = random();
-        let db = Db {
+        let mut db = Db {
+            observer: std::sync::Mutex::new(server.admin.connect(NoTls).unwrap()),
             admin: server.admin.clone(),
             name,
             password,
             host: server.host.clone(),
             port: server.port,
         };
-        let mut admin = db.admin();
+        let admin = db.observer.get_mut().unwrap();
         for statement in [
             format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", db.name),
             format!("DROP ROLE IF EXISTS {}", db.name),
@@ -94,7 +98,10 @@ impl Db {
 
     /// The role's backends now.
     pub fn backends(&self) -> BTreeSet<i32> {
-        let rows = (self.admin())
+        let rows = self
+            .observer
+            .lock()
+            .unwrap()
             .query(
                 "SELECT pid FROM pg_stat_activity WHERE datname = $1 AND usename = $1",
                 &[&self.name],
@@ -118,7 +125,9 @@ impl Db {
 
     pub fn rotate(&mut self) {
         self.password = random();
-        (self.admin())
+        self.observer
+            .get_mut()
+            .unwrap()
             .batch_execute(&format!(
                 "ALTER ROLE {} PASSWORD '{}'",
                 self.name, self.password
@@ -154,13 +163,12 @@ impl Db {
 
 impl Drop for Db {
     fn drop(&mut self) {
-        if let Ok(mut admin) = self.admin.connect(NoTls) {
-            let _ = admin.batch_execute(&format!(
-                "DROP DATABASE IF EXISTS {} WITH (FORCE)",
-                self.name
-            ));
-            let _ = admin.batch_execute(&format!("DROP ROLE IF EXISTS {}", self.name));
-        }
+        let admin = self.observer.get_mut().unwrap_or_else(|e| e.into_inner());
+        let _ = admin.batch_execute(&format!(
+            "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+            self.name
+        ));
+        let _ = admin.batch_execute(&format!("DROP ROLE IF EXISTS {}", self.name));
     }
 }
 

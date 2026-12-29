@@ -13,10 +13,10 @@
 //! means something else.
 //!
 //! The kernel must offer a seccomp listener and take the answer "continue"
-//! (Linux 5.5), and nothing around the copy may forbid them or have a
-//! listener of its own. A refusal of either fails the test, loudly: with no
-//! filter the copy panics, and with no "continue" no thread starts again,
-//! in the recovered step neither.
+//! (Linux 5.5). Some containers inherit a listener, so the kernel refuses a
+//! second with EBUSY. Only then, on dynamically linked glibc, count starts
+//! in this test binary at pthread_create and return the same EAGAIN there.
+//! Other filter errors still fail the test, as does a failed "continue".
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(target_os = "linux")]
 use std::{
@@ -59,12 +59,63 @@ fn supervised() {
 #[cfg(target_os = "linux")]
 fn supervised() {
     let (sent, listener) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    let supervisor = std::thread::spawn(move || {
         if let Ok(listener) = listener.recv() {
             supervise(listener);
         }
     });
-    sent.send(filter()).expect("the supervising thread");
+    match filter() {
+        Ok(listener) => {
+            sent.send(listener).expect("the supervising thread");
+            drop(supervisor);
+        }
+        #[cfg(all(target_env = "gnu", not(target_feature = "crt-static")))]
+        Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {
+            drop(sent);
+            supervisor.join().expect("the unused supervisor");
+            eprintln!("seccomp listener busy, counting pthread_create in the test copy");
+            pthread::COUNT.store(true, Ordering::SeqCst);
+        }
+        Err(error) => panic!("the thread filter: {error}"),
+    }
+}
+
+/// Only the isolated test copy switches this on. The stand-in commands it
+/// executes are separate programs and start no threads of their own.
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    not(target_feature = "crt-static")
+))]
+mod pthread {
+    use libc::{c_int, c_void, pthread_attr_t, pthread_t};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    pub(super) static COUNT: AtomicBool = AtomicBool::new(false);
+    type Start = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+    type Create =
+        unsafe extern "C" fn(*mut pthread_t, *const pthread_attr_t, Start, *mut c_void) -> c_int;
+
+    #[no_mangle]
+    unsafe extern "C" fn pthread_create(
+        thread: *mut pthread_t,
+        attr: *const pthread_attr_t,
+        start: Start,
+        arg: *mut c_void,
+    ) -> c_int {
+        if COUNT.load(Ordering::SeqCst) && !super::admitted() {
+            return libc::EAGAIN;
+        }
+        // SAFETY: the next pthread_create has this ABI and receives the
+        // caller's unmodified arguments. Never unwind across the C boundary.
+        unsafe {
+            let function = libc::dlsym(libc::RTLD_NEXT, c"pthread_create".as_ptr());
+            if function.is_null() {
+                std::process::abort();
+            }
+            std::mem::transmute::<*mut c_void, Create>(function)(thread, attr, start, arg)
+        }
+    }
 }
 
 /// This program's `AUDIT_ARCH_*`: a 64-bit little-endian machine.
@@ -78,7 +129,7 @@ const ARCH: u32 = 0xC000_0000
 
 /// Filters the calling thread; the descriptor its thread starts arrive at.
 #[cfg(target_os = "linux")]
-fn filter() -> OwnedFd {
+fn filter() -> io::Result<OwnedFd> {
     use libc::{
         BPF_ABS, BPF_JEQ, BPF_JMP, BPF_JSET, BPF_JUMP, BPF_K, BPF_LD, BPF_RET, BPF_STMT, BPF_W,
     };
@@ -121,13 +172,11 @@ fn filter() -> OwnedFd {
             &program,
         )
     };
-    assert!(
-        listener >= 0,
-        "the thread filter: {}",
-        io::Error::last_os_error()
-    );
+    if listener < 0 {
+        return Err(io::Error::last_os_error());
+    }
     // SAFETY: the kernel just made this descriptor, and nothing else has it.
-    unsafe { OwnedFd::from_raw_fd(listener as libc::c_int) }
+    Ok(unsafe { OwnedFd::from_raw_fd(listener as libc::c_int) })
 }
 
 /// Answers each thread start that arrives at `listener`, until no filtered

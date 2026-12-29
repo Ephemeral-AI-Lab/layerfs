@@ -24,7 +24,29 @@ fn rm(path: &str) -> SdkValue {
 /// `/d1/{a,b}.txt`, `/d2/c.txt`, `/top.txt` and the hard-linked
 /// `/h/one` and `/h/two`.
 fn seeded(label: &str) -> Fixture {
-    Fixture::new(label, |source| {
+    Fixture::open(seed(label))
+}
+
+/// The ordering variants of one test start from the same closed Store.
+/// Only private copies are ever opened, each with its own overlay.
+struct Template(installed::Fixture);
+
+impl Template {
+    fn open_copy(&self, name: &str) -> Fixture {
+        let seed = &self.0;
+        let copy = installed::Fixture::cloned(name, &seed.config.path, seed.count);
+        Fixture::open(copy)
+    }
+}
+
+impl Drop for Template {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0.directory);
+    }
+}
+
+fn seed(label: &str) -> installed::Fixture {
+    installed::Fixture::built(label, |source| {
         fs::create_dir(source.join("d1")).unwrap();
         fs::create_dir(source.join("d2")).unwrap();
         fs::create_dir(source.join("h")).unwrap();
@@ -209,11 +231,12 @@ fn move_and_edit_d1() -> Vec<SdkValue> {
 /// file, whichever side deleted, instead of silently keeping the moved copy.
 #[test]
 fn a_deleted_directory_against_a_move_and_edit_conflicts() {
+    let template = Template(seed("serial-template-move-edit"));
     for (name, left, right) in [
         ("serial-delete-move-edit", delete_d1(), move_and_edit_d1()),
         ("serial-move-edit-delete", move_and_edit_d1(), delete_d1()),
     ] {
-        let fixture = seeded(name);
+        let fixture = template.open_copy(name);
         let (_, merged) = merge(&fixture, left, right);
         let refusal = conflicted(merged);
         assert!(refusal.contains("/moved/a.txt"), "{name}: {refusal}");
@@ -226,11 +249,12 @@ fn a_deleted_directory_against_a_move_and_edit_conflicts() {
 /// deleted, as the merge by name did.
 #[test]
 fn a_deleted_directory_against_a_move_keeps_the_moved_directory() {
+    let template = Template(seed("serial-template-move"));
     for (name, left, right) in [
         ("serial-delete-move", delete_d1(), vec![mv("/d1", "/moved")]),
         ("serial-move-delete", vec![mv("/d1", "/moved")], delete_d1()),
     ] {
-        let fixture = seeded(name);
+        let fixture = template.open_copy(name);
         let (_, merged) = merge(&fixture, left, right);
         let merged_view = merged_view(&fixture, merged);
         assert_eq!(line(&merged_view, "/d1"), None, "{name}");
@@ -253,13 +277,14 @@ fn a_deleted_directory_against_a_move_keeps_the_moved_directory() {
 /// in a refusal `Internal` or `InvalidRecord`.
 #[test]
 fn a_directory_moved_below_one_the_other_side_took_away() {
+    let template = Template(seed("serial-template-below"));
     let moved = || vec![mv("/d2", "/d1/d2")];
     let replaced = || [delete_d1(), vec![write("/d1", "file\n")]].concat();
     for (name, left, right) in [
         ("serial-move-below-delete", moved(), delete_d1()),
         ("serial-delete-move-below", delete_d1(), moved()),
     ] {
-        let fixture = seeded(name);
+        let fixture = template.open_copy(name);
         let (_, merged) = merge(&fixture, left, right);
         let merged_view = merged_view(&fixture, merged);
         assert_eq!(line(&merged_view, "/d1/a.txt"), None, "{name}");
@@ -272,7 +297,7 @@ fn a_directory_moved_below_one_the_other_side_took_away() {
         ("serial-move-below-file", moved(), replaced()),
         ("serial-file-move-below", replaced(), moved()),
     ] {
-        let fixture = seeded(name);
+        let fixture = template.open_copy(name);
         let (_, merged) = merge(&fixture, left, right);
         let refusal = conflicted(merged);
         assert!(refusal.contains("/d1"), "{name}: {refusal}");
@@ -284,12 +309,13 @@ fn a_directory_moved_below_one_the_other_side_took_away() {
 /// in it. The merge deleted it without a word.
 #[test]
 fn a_directory_one_side_made_again_keeps_what_is_new_in_it() {
+    let template = Template(seed("serial-template-again"));
     let again = || [delete_d1(), vec![write("/d1/new.txt", "new\n")]].concat();
     for (name, left, right) in [
         ("serial-delete-again", delete_d1(), again()),
         ("serial-again-delete", again(), delete_d1()),
     ] {
-        let fixture = seeded(name);
+        let fixture = template.open_copy(name);
         let (_, merged) = merge(&fixture, left, right);
         let merged_view = merged_view(&fixture, merged);
         assert_eq!(line(&merged_view, "/d1/a.txt"), None, "{name}");

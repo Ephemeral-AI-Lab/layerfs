@@ -217,8 +217,9 @@ fn busy_rounds(label: &str, sizes: &[usize]) {
         service.unmount(other);
         close(service);
         let (lost_ord, _) = lost.closed_point(&store, &format!("{kind:?} closed"));
-        assert_eq!(store.tree(branch), tree, "{kind:?}");
-        assert_eq!(store.tree(other_branch), other_tree, "{kind:?}");
+        let trees = store.trees(&[branch, other_branch]);
+        assert_eq!(trees[0], tree, "{kind:?}");
+        assert_eq!(trees[1], other_tree, "{kind:?}");
         lost.closed_point(&store, &format!("{kind:?} after read-back"));
         println!(
             "Y_BUSY_END {{\"kind\":\"{kind:?}\",\"lost_ordinals\":{lost_ord},\"final\":\"{:?}\"}}",
@@ -236,8 +237,8 @@ fn busy_handle_handed_on_at_unmount() {
         let kind = store.kind;
         let mut lost = Lost::default();
         lost.closed_point(&store, "init");
-        let first_branch = store.fork("first");
-        let second_branch = store.fork("second");
+        let branches = store.fork_all(["first", "second"].into_iter().map(String::from));
+        let (first_branch, second_branch) = (branches[0], branches[1]);
         let service = open(&store);
         let first = service.bind(first_branch);
         let mut first_tree = seed_tree(SEED);
@@ -288,8 +289,9 @@ fn busy_handle_handed_on_at_unmount() {
         lost.closed_point(&store, &format!("{kind:?} closed"));
         // The first Branch never received its change.
         first_tree.remove("/lost");
-        assert_eq!(store.tree(first_branch), first_tree, "{kind:?}");
-        assert_eq!(store.tree(second_branch), second_tree, "{kind:?}");
+        let trees = store.trees(&[first_branch, second_branch]);
+        assert_eq!(trees[0], first_tree, "{kind:?}");
+        assert_eq!(trees[1], second_tree, "{kind:?}");
         lost.closed_point(&store, &format!("{kind:?} after read-back"));
     }
 }

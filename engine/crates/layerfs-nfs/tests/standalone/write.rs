@@ -948,31 +948,37 @@ fn two_guarded_creates_of_one_companion_name_leave_one_entry() {
 
     // Two actual connections start each CREATE together. Repeat the schedule
     // with an empty companion table, so every round exercises first insertion.
-    for _ in 0..4096 {
-        let start = std::sync::Barrier::new(2);
-        let (a, b) = std::thread::scope(|scope| {
-            let a = scope.spawn(|| {
-                start.wait();
-                c.create(&root, b"._dup", How::Guarded(Set::default()))
-            });
-            let b = scope.spawn(|| {
-                start.wait();
-                other.create(&root, b"._dup", How::Guarded(Set::default()))
-            });
-            (a.join().unwrap(), b.join().unwrap())
+    std::thread::scope(|scope| {
+        // Rendezvous for each pair of requests without starting two new
+        // threads per round. The peer waits for the next round until the
+        // first client has removed the companion and checked its handle.
+        let (start, rounds) = std::sync::mpsc::sync_channel(0);
+        let (send, replies) = std::sync::mpsc::channel();
+        let peer = &mut other;
+        let parent = &root;
+        scope.spawn(move || {
+            for () in rounds {
+                let result = peer.create(parent, b"._dup", How::Guarded(Set::default()));
+                send.send(result).unwrap();
+            }
         });
-        let mut statuses = [
-            a.as_ref().map(|_| OK).unwrap_or_else(|e| *e),
-            b.as_ref().map(|_| OK).unwrap_or_else(|e| *e),
-        ];
-        statuses.sort();
-        assert_eq!(statuses, [OK, EXIST]);
-        let made = a.or(b).unwrap();
-        assert_eq!(server.held().companions, 1);
-        c.remove(&root, b"._dup").unwrap();
-        assert_eq!(server.held().companions, 0);
-        assert_eq!(c.getattr(&made.handle), Err(STALE));
-    }
+        for _ in 0..4096 {
+            start.send(()).unwrap();
+            let a = c.create(&root, b"._dup", How::Guarded(Set::default()));
+            let b = replies.recv().unwrap();
+            let mut statuses = [
+                a.as_ref().map(|_| OK).unwrap_or_else(|e| *e),
+                b.as_ref().map(|_| OK).unwrap_or_else(|e| *e),
+            ];
+            statuses.sort();
+            assert_eq!(statuses, [OK, EXIST]);
+            let made = a.or(b).unwrap();
+            assert_eq!(server.held().companions, 1);
+            c.remove(&root, b"._dup").unwrap();
+            assert_eq!(server.held().companions, 0);
+            assert_eq!(c.getattr(&made.handle), Err(STALE));
+        }
+    });
     c.touch(&root, b"._dup", 0o644).unwrap();
     assert_eq!(server.held().names_refused, 0);
     drop((c, other));

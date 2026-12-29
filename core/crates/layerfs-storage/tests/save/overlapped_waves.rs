@@ -6,6 +6,7 @@
 //! before what its objects name.
 use crate::metadata;
 use crate::support;
+use crate::trials_ahead::on_workers;
 use layerfs_content::{
     AdvisoryPredecessors, FinalizedConsumer, FinalizedObject, ObjectId, ObjectRole,
     PredecessorProvenance,
@@ -348,8 +349,11 @@ pub(crate) fn reads_back(store: &Arc<MemoryMetadata>, objects: &[FinalizedObject
     let reader = Storage::new(store.clone()).unwrap();
     let ids: Vec<_> = objects.iter().map(FinalizedObject::id).collect();
     let read = reader.reader().unwrap().read_objects(&ids).unwrap();
-    let expected: Vec<_> = objects.iter().map(|o| o.canonical().to_vec()).collect();
-    assert!(read == expected, "objects read back differ");
+    let expected = objects.iter().map(FinalizedObject::canonical);
+    assert!(
+        read.iter().map(Vec::as_slice).eq(expected),
+        "objects read back differ"
+    );
 }
 
 /// Captured Save of `objects`: the first accept error with the Save's failure.
@@ -842,19 +846,6 @@ pub(crate) fn a_chunk_over_a_losing_base(
         *script.at_located.lock().unwrap() = Some((y.id(), held.at_drop()));
     }
 
-    // The gate opens once the Save has read `x`, which it does to prepare
-    // `n`'s trial; without workers it does so only after the wave landed.
-    let (opener, holds) = (script.clone(), held.clone());
-    let opened = thread::spawn(move || {
-        let until = std::time::Instant::now() + Duration::from_secs(5);
-        while !opener.has_read.load(Ordering::SeqCst) && std::time::Instant::now() < until {
-            thread::sleep(Duration::from_millis(1));
-        }
-        if let Some(holds) = holds {
-            holds.wait_claimed();
-        }
-        opener.open();
-    });
     let save = storage.begin_save().unwrap();
     let mut sink = save.captured_sink();
     let mut accept = |object: &FinalizedObject| {
@@ -879,9 +870,37 @@ pub(crate) fn a_chunk_over_a_losing_base(
     *script.awaited.lock().unwrap() = Some(stored);
     let has = |id| store.state.lock().unwrap().objects.contains_key(&id);
     assert_eq!(has(base_apart.id()), apart, "fixture: the base apart");
+    let opened = if on_workers() {
+        // The Save reads x while preparing n's trial.
+        let (opener, holds) = (script.clone(), held.clone());
+        Some(thread::spawn(move || {
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            while !opener.has_read.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                thread::sleep(Duration::from_millis(1));
+            }
+            if let Some(holds) = holds {
+                holds.wait_claimed();
+            }
+            opener.open();
+        }))
+    } else {
+        // Synchronous admission reads x only after the gated wave lands.
+        // Release it at the next wave's first read, after the rival won y.
+        let mut opener = Some(Arc::downgrade(&script));
+        *script.at_read.lock().unwrap() = Some(Box::new(move |_| {
+            if let Some(weak) = opener.take() {
+                weak.upgrade().unwrap().open();
+            }
+            Ok(())
+        }));
+        None
+    };
     second.iter().for_each(&mut accept);
     let outcome = save.finish().unwrap();
-    opened.join().unwrap();
+    if let Some(opened) = opened {
+        opened.join().unwrap();
+    }
+    assert!(!script.timed_out(), "the gate timed out");
     if let Some(held) = &held {
         held.end();
     }
@@ -918,8 +937,7 @@ pub(crate) fn a_chunk_over_a_losing_base(
         assert!(depth(of) <= depth_cap, "{lands:?}: stored past the cap");
         assert!(chained <= 4 * CUTOFF as usize, "{lands:?}: {chained} bytes");
     }
-    // On fewer than four CPUs there are no workers, so no trials ahead.
-    if std::thread::available_parallelism().map_or(1, usize::from) > 3 {
+    if on_workers() {
         let index = storage.save_work().recent[0].selection.index;
         assert!(index.trials_unused > 0, "fixture: no trial was dropped");
         if held.is_some() {

@@ -1,7 +1,6 @@
 //! #768 independent verification on PostgreSQL: a Workspace Commit whose
-//! session is paused at every step (`fault_proxy::steps`, a run's turn of
-//! them) of its flight (the proxy holds the replies from message `N`; the
-//! client is stopped there), and disturbed from elsewhere while it waits:
+//! session is paused at selected steps of its flight (the proxy holds
+//! the replies from message `N` onward) and disturbed from elsewhere:
 //!
 //! * `Swap`: what a compaction swap does, faithfully: one transaction locks
 //!   the base tables `ACCESS EXCLUSIVE NOWAIT` and bumps
@@ -20,8 +19,9 @@
 //!
 //! Each runs on a warm fused Commit and on a raced one (another Workspace
 //! moved the head first: the fused attempt's race refusal and the fallback
-//! on the separate path). Shares of each flight run as separate tests. At
-//! the end every Commit row is on a chain, the audit and amcheck pass.
+//! on the separate path). For raced commits, default checks boundaries
+//! and Load takes its turn of all steps. At the end every Commit row is on
+//! a chain and the audit and amcheck pass.
 //! Needs `LAYERFS_TEST_POSTGRES_URL`; NOT_RUN without it.
 #[path = "../support/verify/adversary.rs"]
 #[allow(dead_code)]
@@ -35,7 +35,7 @@ mod verify768;
 use adversary::{
     assert_linear, commit, seed_tree, verdict, write, Node, Service, TestStore, Tree, Verdict,
 };
-use fault_proxy::{assert_reached, flight as text, steps, this_turn, Fault, FaultProxy};
+use fault_proxy::{assert_reached, flight as text, steps, this_turn, Fault, FaultProxy, Raced};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -45,6 +45,7 @@ const SEED: &[(&str, &[u8])] = &[("/seed", b"seed\n"), ("/dir/inner", b"inner\n"
 enum Flight {
     Warm,
     Raced,
+    RaceBoundaries,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -121,14 +122,15 @@ struct Run {
 }
 
 /// One run on its own Branch `name`: a warm-up, the head moved (raced),
-/// `/x` written, the Commit paused at `at` and disturbed.
+/// `/x` written, the Commit paused at `at` and disturbed. Without
+/// `swap_tables` a third writer commits while the first is paused.
 fn run(
     store: &TestStore,
     proxy: &FaultProxy,
     proxied: &str,
     name: &str,
     flight: Flight,
-    disturb: Disturb,
+    swap_tables: Option<&str>,
     at: Option<u64>,
 ) -> (Run, Tree) {
     let branch = store.fork(name);
@@ -144,7 +146,7 @@ fn run(
     );
     let mut base = seed_tree(SEED);
     base.insert("/warm".into(), Node::File(b"warm\n".to_vec()));
-    if flight == Flight::Raced {
+    if matches!(flight, Flight::Raced | Flight::RaceBoundaries) {
         let mover = store.open();
         let other = mover.bind(branch);
         write(&other, "/mover", b"mover\n");
@@ -157,13 +159,13 @@ fn run(
         base.insert("/mover".into(), Node::File(b"mover\n".to_vec()));
     }
     write(&workspace, "/x", b"x\n");
-    let third_service = (disturb == Disturb::Third)
+    let third_service = swap_tables
+        .is_none()
         .then(|| Service::open(store, store.with_lock_timeout(&store.selection, 300)));
     let third_workspace = third_service.as_ref().map(|s| s.bind(branch));
     if let Some(w) = &third_workspace {
         write(w, "/third", b"third\n");
     }
-    let locked = tables(store);
     proxy.arm(at.map(|n| (n, Fault::Pause)));
     let (sent, answer) = mpsc::channel();
     let (first, fired, disturbed, third) = std::thread::scope(|scope| {
@@ -175,14 +177,14 @@ fn run(
         let mut disturbed = String::from("none");
         let mut third = None;
         if fired {
-            match disturb {
-                Disturb::Swap => {
-                    disturbed = match swap(store, &locked) {
+            match swap_tables {
+                Some(locked) => {
+                    disturbed = match swap(store, locked) {
                         Some(serial) => format!("swapped@{serial}"),
                         None => "busy".into(),
                     };
                 }
-                Disturb::Third => {
+                None => {
                     let w = third_workspace.as_ref().unwrap();
                     let (tx, rx) = mpsc::channel();
                     let handle = scope.spawn(move || {
@@ -304,11 +306,14 @@ fn sweep(tag: &str, flight: Flight, disturb: Disturb) {
     };
     let (url, _) = store.postgres.clone().unwrap();
     let (proxy, proxied) = FaultProxy::start(&url);
+    // A swap bumps the generation, never the schema. Reuse the table list.
+    let locked = (disturb == Disturb::Swap).then(|| tables(&store));
+    let locked = locked.as_deref();
     let mut names = Vec::new();
     let mut log = Vec::new();
     // Prime, then count the flight's messages.
     for name in ["prime", "clean"] {
-        let (outcome, base) = run(&store, &proxy, &proxied, name, flight, disturb, None);
+        let (outcome, base) = run(&store, &proxy, &proxied, name, flight, locked, None);
         check(&store, name, &outcome, &base);
         names.push(name.to_owned());
         log = outcome.log;
@@ -316,7 +321,11 @@ fn sweep(tag: &str, flight: Flight, disturb: Disturb) {
     let k = log.len();
     // A pause holds a reply from its message on: the client cannot act on a
     // part of it, so a reply is one state, as after a drop.
-    let selected = this_turn(tag, steps(&log, Fault::Drop));
+    let selected = if flight == Flight::RaceBoundaries {
+        Raced::from_log(&log).boundaries()
+    } else {
+        this_turn(tag, steps(&log, Fault::Drop))
+    };
     println!(
         "VERIFY_PAUSE_FLIGHT {{\"tag\":\"{tag}\",\"flight\":\"{}\"}}",
         text(&log)
@@ -325,7 +334,7 @@ fn sweep(tag: &str, flight: Flight, disturb: Disturb) {
     for n in selected {
         let name = format!("n{n}");
         let started = std::time::Instant::now();
-        let (outcome, base) = run(&store, &proxy, &proxied, &name, flight, disturb, Some(n));
+        let (outcome, base) = run(&store, &proxy, &proxied, &name, flight, locked, Some(n));
         assert!(outcome.fired, "{name}: the pause at {n} of {k} fired");
         assert_reached(&log, &outcome.log, n, &name);
         let state = check(&store, &name, &outcome, &base);
@@ -339,10 +348,7 @@ fn sweep(tag: &str, flight: Flight, disturb: Disturb) {
     println!(
         "VERIFY_PAUSE {{\"tag\":\"{tag}\",\"flight\":\"{flight:?}\",\"disturb\":\"{disturb:?}\",\"K\":{k},\"states\":{states:?}}}"
     );
-    let reached: usize = names
-        .iter()
-        .map(|name| store.chain(store.branch(name)).len())
-        .sum();
+    let reached: usize = store.chains(&names).iter().map(Vec::len).sum();
     assert_eq!(
         store.commit_rows(),
         reached as i64,
@@ -365,11 +371,23 @@ fn third_writer_at_every_pause_of_a_warm_commit() {
 }
 
 #[test]
+fn swap_at_race_boundaries() {
+    sweep("v768p_sw_edges", Flight::RaceBoundaries, Disturb::Swap);
+}
+
+#[test]
+#[ignore = "load: tools/run_tests.py load"]
 fn swap_at_every_pause_of_a_raced_commit() {
     sweep("v768p_sw_r", Flight::Raced, Disturb::Swap);
 }
 
 #[test]
+fn third_writer_at_race_boundaries() {
+    sweep("v768p_th_edges", Flight::RaceBoundaries, Disturb::Third);
+}
+
+#[test]
+#[ignore = "load: tools/run_tests.py load"]
 fn third_writer_at_every_pause_of_a_raced_commit() {
     sweep("v768p_th_r", Flight::Raced, Disturb::Third);
 }

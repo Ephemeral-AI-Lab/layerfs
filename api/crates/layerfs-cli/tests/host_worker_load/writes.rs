@@ -125,9 +125,9 @@ fn writes_queued_past_the_write_threads_wait_for_go_and_leave_reads_free() {
 
 #[test]
 fn a_stalled_input_is_refused_after_its_waiting_bound_despite_keepalives() {
-    // this worker's 30 s minimum-progress bound is shortened to 3 s
+    // this worker's 30 s minimum-progress bound is shortened to 1 s
     let home = fixture::Fixture::new();
-    let worker = home.start_with("LAYERFS_TEST_STREAM_WAIT_MS", 3_000);
+    let worker = home.start_with("LAYERFS_TEST_STREAM_WAIT_MS", 1_000);
     home.ping();
     let home = prepare_in(home, &["work"]);
     let path = &home.paths.home;
@@ -153,7 +153,7 @@ fn a_stalled_input_is_refused_after_its_waiting_bound_despite_keepalives() {
     std::thread::spawn(move || {
         let mut socket = &keepalive;
         while socket.write_all(&frame(br#"{"wait":true}"#, false)).is_ok() {
-            std::thread::sleep(Duration::from_secs(1));
+            std::thread::sleep(Duration::from_millis(250));
         }
     });
     let answer = raw_answer(exchange.socket());
@@ -163,12 +163,12 @@ fn a_stalled_input_is_refused_after_its_waiting_bound_despite_keepalives() {
     let message = error.get_text("message").unwrap();
     assert!(
         message.contains("less than")
-            && message.contains("in 3 s of waiting")
+            && message.contains("in 1 s of waiting")
             && message.contains("nothing was committed"),
         "{answer:?}"
     );
     assert!(
-        waited >= Duration::from_millis(2_900) && waited < Duration::from_secs(13),
+        waited >= Duration::from_millis(900) && waited < Duration::from_secs(11),
         "{waited:?}"
     );
     drop(exchange);
@@ -180,9 +180,12 @@ fn a_stalled_input_is_refused_after_its_waiting_bound_despite_keepalives() {
 /// Waits for the worker to exit; how long it took.
 fn exited(home: &fixture::Fixture) -> Duration {
     let began = Instant::now();
-    wait_for("the worker to exit", || {
-        (!home.paths.socket.exists() && !home.paths.control.exists()).then_some(())
+    // Endpoint removal precedes release of the worker's lifetime lock.
+    // A replacement must be able to own the home before the next phase.
+    wait_for("the worker to release its lock", || {
+        home.paths.try_hold().unwrap()
     });
+    assert!(home.paths.endpoints().iter().all(|path| !path.exists()));
     began.elapsed()
 }
 
@@ -214,7 +217,8 @@ fn drain_and_machine_stop_let_an_admitted_write_finish() {
     assert_eq!(size(path, "work", "/kept"), 1 << 20);
 
     // machine stop: it does not wait on the write, names it, and the write
-    // still commits
+    // still commits. A first write can run direct while startup continues.
+    warm(&home);
     ok(
         path,
         &["file", "write", "shop/api", "work", "/warm-2"],
@@ -225,6 +229,8 @@ fn drain_and_machine_stop_let_an_admitted_write_finish() {
     let id = "0000000000000000000000000d7a1701".to_owned();
     let writer = held_write(&home, id, "/kept-2".to_owned(), content, went, told);
     gone.recv_timeout(WAIT).expect("go");
+    let ready = home.ping();
+    assert_eq!(ready.get_int("writes"), Some(1), "{ready:?}");
     let began = Instant::now();
     let (success, answer) = run(path, &["machine", "stop", host()], b"");
     assert!(
@@ -239,7 +245,7 @@ fn drain_and_machine_stop_let_an_admitted_write_finish() {
     let printed = json::print(&answer);
     assert!(
         printed.contains("running_writes") && printed.contains("1 write still running"),
-        "{answer:?}"
+        "before stop: {ready:?}, stop: {answer:?}"
     );
     send.send(()).unwrap();
     committed(&writer.join().unwrap());

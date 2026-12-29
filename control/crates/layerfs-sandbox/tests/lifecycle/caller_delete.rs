@@ -83,6 +83,29 @@ fn fresh_record(
     .encode())
 }
 
+/// Keep the stand-in daemon out of Cargo's shared output and any installed build.
+/// Only the isolated child changes the build used by the calls under test.
+fn in_private_build(case: &str) -> bool {
+    if std::env::var_os("LAYERFS_CALLER_DELETE_CHILD").is_some() {
+        return true;
+    }
+    let case = &format!("caller_delete::{case}");
+    let build = std::env::temp_dir().join(format!("lfs-delete-{}-{case}", std::process::id()));
+    std::fs::create_dir(&build).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", case, "--nocapture"])
+        .env("LAYERFS_BUILD", &build)
+        .env("LAYERFS_CALLER_DELETE_CHILD", "1")
+        .status();
+    let exercised = build.read_dir().unwrap().next().is_some();
+    std::fs::remove_dir_all(build).unwrap();
+    assert!(
+        status.unwrap().success() && exercised,
+        "{case} did not pass"
+    );
+    false
+}
+
 fn home(tag: &str) -> std::path::PathBuf {
     let home = std::env::temp_dir().join(format!("lfs-caller-delete-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
@@ -95,19 +118,20 @@ fn home(tag: &str) -> std::path::PathBuf {
     .write(&home)
     .unwrap();
     let (daemon, _) = layerfs_machine::host_daemon_place().unwrap();
+    let build = std::env::var_os("LAYERFS_BUILD").unwrap();
+    assert!(daemon.starts_with(build), "expected a private daemon path");
     std::fs::create_dir_all(daemon.parent().unwrap()).unwrap();
-    // Both tests share the daemon path even though their homes differ.
-    static INSTALL: std::sync::Once = std::sync::Once::new();
-    INSTALL.call_once(|| {
-        if !daemon.exists() {
-            std::os::unix::fs::symlink("/bin/sh", daemon).unwrap();
-        }
-    });
+    if !daemon.exists() {
+        std::os::unix::fs::symlink("/bin/sh", daemon).unwrap();
+    }
     home
 }
 
 #[test]
 fn a_caller_record_deleted_after_start_closes_the_new_runtime_once() {
+    if !in_private_build("a_caller_record_deleted_after_start_closes_the_new_runtime_once") {
+        return;
+    }
     let home = home("new");
     let mut sink = |_| {};
     let mut events = layerfs_home::reply::events::Events::new(&mut sink);
@@ -127,6 +151,9 @@ fn a_caller_record_deleted_after_start_closes_the_new_runtime_once() {
 
 #[test]
 fn an_incomplete_record_without_a_runtime_is_recreated_fresh() {
+    if !in_private_build("an_incomplete_record_without_a_runtime_is_recreated_fresh") {
+        return;
+    }
     let home = home("restart");
     layerfs_sandbox::record::SandboxRecord::from_record(
         "restart",

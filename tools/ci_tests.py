@@ -82,7 +82,11 @@ LOAD_MARK = '#[ignore = "load:'
 BASIC = {
     ("layerfs-content", "filesystem", "construction::a_tiny_tree_is_created_and_read_back_exactly"),
     ("layerfs-content", "filesystem", "hardlinks::a_child_moved_out_of_a_removed_subtree_survives"),
-    ("layerfs-persistence", "sqlite", "publication::canonical_save_read_reuse_and_persisted_reservations_survive_reopen"),
+    (
+        "layerfs-persistence",
+        "sqlite",
+        "publication::canonical_save_read_reuse_and_persisted_reservations_survive_reopen",
+    ),
     ("layerfs-persistence", "sqlite_compact", "compact::retained_history_and_its_objects_survive_a_rebuild"),
     ("layerfs-persistence", "postgresql", "stale_lists::a_base_measured_elsewhere_is_refused"),
     ("layerfs-persistence", "postgresql", "stale_lists::damage::a_ring_of_two"),
@@ -91,11 +95,23 @@ BASIC = {
     ("layerfs-store-service", "commit", "publish_expected_base::a_stale_base_publish_is_refused_and_main_is_unchanged"),
     ("layerfs-store-service", "commit", "publish_expected_base::publishing_a_merged_branch_is_a_fast_forward"),
     ("layerfs-store-service", "commit", "refused_again::a_refused_commit_made_again_keeps_every_change"),
-    ("layerfs-store-service", "commit", "sealed_unlink::an_edited_file_saved_over_after_the_capture_is_committed_as_edited"),
-    ("layerfs-store-service", "commit_abort_release", "release_faults::slot_release_held_while_another_service_reserves"),
+    (
+        "layerfs-store-service",
+        "commit",
+        "sealed_unlink::an_edited_file_saved_over_after_the_capture_is_committed_as_edited",
+    ),
+    (
+        "layerfs-store-service",
+        "commit_abort_release",
+        "release_faults::slot_release_held_while_another_service_reserves",
+    ),
     ("layerfs-store-service", "commit_fault", "drop::a_connection_dropped_at_any_message_of_a_warm_commit"),
     ("layerfs-store-service", "commit_fused", "held::large_files_beside_small_ones_commit_fused"),
-    ("layerfs-store-service", "history_round_trips", "versions::a_damaged_version_refuses_only_where_the_walk_reaches_it"),
+    (
+        "layerfs-store-service",
+        "history_round_trips",
+        "versions::a_damaged_version_refuses_only_where_the_walk_reaches_it",
+    ),
     ("layerfs-store-service", "merge", "paths::a_merge_names_its_paths_without_listing_the_tree"),
     ("layerfs-store-service", "merge", "root_oracle::merged_roots_of_every_rule_case"),
     ("layerfs-daemon", "store", "commit::a_lost_acknowledgement_has_no_second_install"),
@@ -118,7 +134,11 @@ BASIC = {
 TURNS = 5
 # Modules whose slow tests are one check on many states or random orders: a
 # default run takes a turn of their tests, the next run the next.
+# The held test still covers 20k files on both backends every run.
+# Take the extra SQLite matrix once per cell, aligned with Rust's modulo 3.
+EXTRA_TREE = ("layerfs-store-service", "commit_fused_sizes_seeded", "spread_rewrites_over_20000_files_sqlite")
 TURNED = {
+    EXTRA_TREE,
     ("layerfs-persistence", "postgresql", "stale_lists"),
     ("layerfs-persistence", "postgresql", "random_races"),
     ("layerfs-storage", "save", "random_races"),
@@ -147,6 +167,8 @@ def due(tests, now):
         families.setdefault((key[0], key[1], key[2].split("::")[0]), []).append(key)
     kept = []
     for family, keys in families.items():
+        if family == EXTRA_TREE and now is not None and now not in (1, 2, 3):
+            continue
         every = min(len(keys), TURNS) if family in TURNED else 1
         kept += [key for at, key in enumerate(keys) if now is None or at % every == now % every]
     return sorted(kept)
@@ -194,6 +216,7 @@ FEATURED = {
     ("layerfs-store", "store_fault"): ("store-fault", 0.30),
     ("layerfs-storage", "trial_fault"): ("trial-fault", 14.82),
 }
+
 
 def metadata():
     out = subprocess.run(
@@ -248,10 +271,10 @@ def mount_targets(meta):
     return sorted(found)
 
 
-def slow_tests(meta):
+def slow_tests(meta, mounts=None):
     """The tests of `SLOW_SECONDS` or more, without the mount tests, which run apart,
     and the JavaScript API, which is in no tier (owner)."""
-    mount = set(mount_targets(meta))
+    mount = set(mount_targets(meta)) if mounts is None else mounts
     return sorted(
         key
         for key, took in recorded().items()
@@ -269,12 +292,12 @@ MODULE = re.compile(r"((?:#\[[^\]]*\]\s*|//[^\n]*\n\s*)*)(?:pub(?:\([^)]*\))?\s+
 NAMED = re.compile(r'"/?((?:[\w.@+-]+/)+[\w.@+-]+|[\w-]+\.\w+)"')
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def text_of(file):
     return file.read_text() if file.is_file() else None
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def sources(root):
     """`{file: module path}` of the Rust files the program at `root` is made of."""
     found, todo = {}, [(root, "", root.parent)]
@@ -297,7 +320,7 @@ def sources(root):
     return found
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def named(file, crate):
     """The files and folders of the repository that the text of `file` names: what a
     test includes or reads."""
@@ -306,7 +329,13 @@ def named(file, crate):
         # a bare name (`README.md`) is a file beside the test or in its crate
         for base in (file.parent, crate, ROOT) if "/" in text else (file.parent, crate):
             path = Path(os.path.normpath(base / text))
-            if path != ROOT and path.is_relative_to(ROOT) and path.exists() and path not in crate.parents and path != crate:
+            if (
+                path != ROOT
+                and path.is_relative_to(ROOT)
+                and path.exists()
+                and path not in crate.parents
+                and path != crate
+            ):
                 found.add(path)
     return found
 
@@ -374,10 +403,13 @@ class Change:
         return bool(self.everything) or key[0] in self.packages or key[:2] in self.programs
 
 
-def picked(tier, meta, change=None):
+def picked(tier, meta, change=None, *, load=None, slow=None):
     """`(binaries to build or None for all, whether a test is in the tier)`. Mount
     tests are in it as well: whoever runs the tier runs them apart."""
-    load, slow = set(load_tests(meta)), set(slow_tests(meta))
+    if load is None:
+        load = set(load_tests(meta))
+    if slow is None:
+        slow = set(slow_tests(meta))
     if tier == "load":
         return sorted({key[:2] for key in load}), lambda key: key in load
     if tier == "default":

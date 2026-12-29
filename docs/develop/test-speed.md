@@ -35,7 +35,93 @@ container by hand: a wrong one fails dozens of tests that have nothing wrong
 python3 tools/test_container.py default     # both halves; or quick, or load
 ```
 
-The first run compiles everything; the next one only what changed.
+The first run builds the selected programs. Later runs reuse compatible builds.
+In a combined run the ordinary user builds and lists both groups once. The
+mount phase reads the selected mount cases from a plan in the fresh container.
+A standalone `--mount` still builds and discovers its own selection. Each phase
+gets fresh PostgreSQL database names, one per test worker. With `--jobs 2` the
+two phases create four databases in total. The server is disposable.
+The Python tools suite uses one ordinary worker alongside Rust cases and
+finishes before the exclusive checks. Its duration is included in execution
+time. The separate TSVs count Rust cases only.
+
+To inspect the cost of a run, choose a **new** report directory outside the source
+tree. Pin the same turn, inputs and worker count for comparisons.
+
+For a warm comparison, build each revision first. Keep the same Docker host,
+storage, image, source base, turn and CPU pair. Pass `--benchmark-cpus 0,1`
+instead of `--jobs 2` below to pin the two workers and PostgreSQL to the same
+two logical CPUs. Choose two IDs available to the Docker Engine. This optional
+profile limits the runner to 3 GiB and PostgreSQL to 1 GiB with swap disabled.
+It records the pair in `run.json`. Other processes may still use the same CPUs.
+The profile defaults to one compiler unless `CARGO_BUILD_JOBS` is set.
+
+```bash
+LAYERFS_TEST_TURN=1 python3 tools/test_container.py default --jobs 2 --record-dir ../run-a
+python3 tools/testing/profile_tests.py ../run-a/ordinary.tsv --top 100
+python3 tools/testing/profile_tests.py ../run-a/mount.tsv ../run-b/mount.tsv
+```
+
+Use the comparison command after collecting a second run in `../run-b`.
+Check `run.json` for the turn, elapsed seconds and both exit codes. A test failure
+returns 1, incomplete coverage returns 2 and failures take precedence. The TSVs
+also include failed and skipped tests. Compare successful runs with identical IDs
+and inspect skipped cases in the logs. The profiler reports changed IDs and exits
+1 when the sets differ. Durations sum across workers, so use elapsed time for the
+whole run. The checked-in `tools/test_seconds.tsv` only inventories slow cases.
+
+The load tier runs the PostgreSQL phase attribution measurement (C01, C13,
+C14 and C16) including its 10,000-file workload. Default keeps the first-open
+check and the separate SQL round-trip contract tests.
+
+Default runs 2,048 back-to-back SQLite reservations with a checkpoint every
+64 writes. Load keeps the 100,000-write probe. Both use the same 8 MiB seed
+and check for write and checkpoint failures. The 20,000-file tree and the
+4,100 and 7,200 rewrite cases keep their sizes. Every turn checks 400 rewrites over
+20,000 files on both backends and both larger rewrite counts across the two
+8,000-file backends. Turns 2, 3 and 4 also run the SQLite 20,000-file
+differential matrix at 4,100, 7,200 and 400 rewrites respectively.
+
+The PostgreSQL multi-wave test uses two rounds and the Linux hardlink
+removal test uses 750 packages with 32 removers. The SQLite restart model
+keeps 11 trials spanning all eight marker kinds and both temporary-record
+refusals. For changes to these paths, the person merging runs each affected
+test by name with `LAYERFS_TEST_TURN=all` for the original three rounds,
+1,750 packages and 32 trials. Load still exercises 3,500 packages.
+
+The default PostgreSQL history probe checks 72 files after 18 versions.
+For scaling changes the person merging runs the five ignored
+`history_scaling::stage_` tests individually in numerical order in the same
+scratch database, from 50 versions through the 800-version comparison.
+The module comment gives the exact commands. The default probe uses a
+different schema and cannot prepare the staged run.
+
+For PostgreSQL raced commits, default checks entry, refusal, fallback and
+completion for backend kills, connection drops, lost allocator replies,
+schema swaps and third-writer interference. Load keeps the original message
+sweeps and their turn selection.
+Run Load for changes to these paths. Writer reopen keeps its existing sweep.
+For ordinary Commit faults the default cuts include reply edges, final
+command completion and the ends of base-file read batches. The history
+connection-cut test exercises all five operations, sampling the first and
+last two offsets and the first data, command and ready replies where present.
+One operation sweeps its clean trace on each turn, in order from Layer fork
+to Commit fork, publish, merge and merge into. A later call can be shorter,
+so the test reports how many selected cuts actually fired.
+
+Sampling can miss a fault specific to an intermediate reply. Before merging
+changes to these paths and before a release, the person merging or preparing
+the release runs the affected `commit_fault` and `sent_ahead` tests by name
+with `LAYERFS_TEST_TURN=all` for the full step and history sweeps. To exercise
+every raw Commit message, set `LAYERFS_SWEEP_ALL=1` across all five numbered
+turns. Keep the 120-second limit per case and record any incomplete sweep.
+
+Default runs a complete 120-step change-walk history with seed 352 and
+one 250-operation PostgreSQL/SQLite parity script. Load checks all three
+histories and all four parity scripts. SQLite placement uses 257 mixed children
+in default, crossing eight 32-row windows with a partial tail, and 1,000 in
+Load. PostgreSQL keeps all 1,000. Four SQLite readers run beside 4,096 writes
+in default and 30,000 in Load.
 
 **How quick knows what you changed.** It asks git which files differ from where
 the tree left `origin/main`; inside LayerFS that is the last sync from upstream.

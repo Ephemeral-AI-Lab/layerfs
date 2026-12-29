@@ -37,10 +37,15 @@ pub struct Fixture {
 impl Fixture {
     pub fn new(tag: &str) -> Option<Self> {
         let url = std::env::var("LAYERFS_TEST_POSTGRES_URL").ok()?;
-        crate::support::pg::amcheck::install(&url);
-        Self::at(tag, url)
+        let mut admin = Client::connect(&url, NoTls).unwrap();
+        crate::support::pg::amcheck::install_on(&mut admin);
+        Self::with_admin(tag, url, admin)
     }
     pub fn at(tag: &str, url: String) -> Option<Self> {
+        let admin = Client::connect(&url, NoTls).unwrap();
+        Self::with_admin(tag, url, admin)
+    }
+    fn with_admin(tag: &str, url: String, admin: Client) -> Option<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let schema = format!(
             "doctor_{tag}_{}_{}",
@@ -66,7 +71,6 @@ impl Fixture {
             layerfs_persistence::SynchronousCommit::Off,
             "Normal fixture"
         );
-        let admin = Client::connect(&selection.url, NoTls).unwrap();
         Some(Self {
             selection,
             writer: Some(writer),

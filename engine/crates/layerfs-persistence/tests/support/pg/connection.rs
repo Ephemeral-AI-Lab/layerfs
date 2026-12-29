@@ -28,16 +28,46 @@ pub fn url() -> Option<String> {
     url
 }
 
+/// One direct session per fixture for setup, observations and teardown.
+/// Never lend it to a transaction, lock holder or session under test.
+pub struct Observer(std::sync::Mutex<postgres::Client>);
+
+impl Observer {
+    pub fn new(url: &str, name: &str) -> Self {
+        let mut client = postgres::Client::connect(url, postgres::NoTls).expect("observer");
+        client
+            .batch_execute(&format!("SET search_path TO {name}"))
+            .expect("search path");
+        Self(std::sync::Mutex::new(client))
+    }
+
+    pub fn session(&self) -> std::sync::MutexGuard<'_, postgres::Client> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub fn drop_schema(&self, name: &str) {
+        let _ = self
+            .session()
+            .batch_execute(&format!("DROP SCHEMA IF EXISTS {name} CASCADE"));
+    }
+}
+
 /// One `PostgresSelection` under a disposable schema named for the test.
 pub struct Schema {
     pub url: String,
     pub name: String,
+    pub observer: Observer,
 }
 
 impl Schema {
     pub fn new(url: String, tag: &str) -> Self {
         let name = format!("lfsg6a_{tag}_{}", std::process::id());
-        let schema = Self { url, name };
+        let observer = Observer::new(&url, &name);
+        let schema = Self {
+            url,
+            name,
+            observer,
+        };
         schema.drop_schema();
         schema
     }
@@ -86,19 +116,21 @@ impl Schema {
             unsigned(class),
             unsigned(key)
         );
-        self.admin().query_one(&sql, &[]).unwrap().get(0)
+        self.observer.session().query_one(&sql, &[]).unwrap().get(0)
     }
 
     /// The live column definition the Store records, exactly as
     /// `history_meta.schema_definition` holds it.
     pub fn definition(&self) -> String {
-        self.admin().query_one(DEFINITION, &[]).unwrap().get(0)
+        self.observer
+            .session()
+            .query_one(DEFINITION, &[])
+            .unwrap()
+            .get(0)
     }
 
     pub fn drop_schema(&self) {
-        if let Ok(mut client) = postgres::Client::connect(&self.url, postgres::NoTls) {
-            let _ = client.batch_execute(&format!("DROP SCHEMA IF EXISTS {} CASCADE", self.name));
-        }
+        self.observer.drop_schema(&self.name);
     }
 }
 

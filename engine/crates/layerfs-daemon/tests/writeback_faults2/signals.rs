@@ -4,7 +4,12 @@
 //! the kill must hold every acknowledged record exactly; past them only the
 //! bytes of the record being written or zeros (a hole), never other bytes.
 use crate::{bounded_commit, file, rig, rig::root, tree_of, Helper};
-use std::time::{Duration, Instant};
+use std::{
+    io::BufRead,
+    os::unix::process::ExitStatusExt,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 const RECORD: usize = 6000;
 
@@ -18,35 +23,44 @@ fn kill_writer_mid_burst_then_commit() {
     let ready = rig.mount_writeback(1);
     // An acknowledgement is 64 bytes, so the pipe holds at most about 1,000 of
     // them and the writer cannot run far ahead of the count read here.
-    let script = "import os,sys\n\
-fd=os.open('burst.bin',os.O_RDWR|os.O_CREAT,0o644)\n\
-i=0\n\
-while True: os.pwrite(fd,(b'%08d'%i)*750,i*6000); i+=1; sys.stdout.write('%063d\\n'%i); sys.stdout.flush()\n";
+    let script = r"
+import os,sys
+fd=os.open('burst.bin',os.O_RDWR|os.O_CREAT,0o644)
+i=0
+while True:
+    if os.pwrite(fd,(b'%08d'%i)*750,i*6000) != 6000:
+        sys.exit('short record write')
+    i+=1
+    print('%063d'%i,flush=True)
+";
     let mut helper = Helper::spawn("python3", &["-c", script], root(&ready));
     let started = Instant::now();
-    let mut acked = 0usize;
-    while acked < 3000 && started.elapsed() < Duration::from_secs(30) {
-        match helper.line(Duration::from_secs(5)) {
-            Some(line) => acked = line.parse().unwrap(),
-            None => break,
+    // One bounded wait for the burst. Return the same buffered reader so
+    // records read ahead by the thread still count after the writer dies.
+    let mut lines = helper.stdout.take().unwrap().lines();
+    let (send, receive) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for n in 1..=3000 {
+            let line = lines.next().expect("writer exited").unwrap();
+            assert_eq!(line.parse::<usize>().unwrap(), n);
         }
+        let _ = send.send(lines);
+    });
+    let pending = receive.recv_timeout(Duration::from_secs(30)).unwrap();
+    let child = helper.child.as_mut().unwrap();
+    child.kill().unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.signal(), Some(nix::libc::SIGKILL));
+    reader.join().unwrap();
+    let mut acked = 3000usize;
+    for line in pending {
+        acked += 1;
+        assert_eq!(line.unwrap().parse::<usize>().unwrap(), acked);
     }
-    let pid = helper.pid();
-    // Lines already written by the child before the kill are acknowledged
-    // too; read what is buffered after the kill.
-    let mut killed = helper;
-    let _ = std::process::Command::new("kill")
-        .args(["-9", &pid.to_string()])
-        .status();
-    while let Some(line) = killed.line(Duration::from_millis(500)) {
-        acked = line.parse().unwrap_or(acked);
-    }
-    killed.kill();
     println!(
         "WB2 kill9: {acked} records acknowledged in {:?}",
         started.elapsed()
     );
-    assert!(acked > 100, "writer too slow: {acked}");
     let done = bounded_commit(&rig, ready.token, "kill9: after the kill");
     let tree = tree_of(
         &rig,
@@ -61,9 +75,10 @@ while True: os.pwrite(fd,(b'%08d'%i)*750,i*6000); i+=1; sys.stdout.write('%063d\
         bytes.len()
     );
     for n in 0..acked {
-        assert!(
-            bytes[n * RECORD..(n + 1) * RECORD] == record(n)[..],
-            "acknowledged record {n} differs"
+        crate::same_bytes(
+            &bytes[n * RECORD..(n + 1) * RECORD],
+            &record(n),
+            &format!("acknowledged record {n} at offset {}", n * RECORD),
         );
     }
     let tail = &bytes[acked * RECORD..];
@@ -80,7 +95,7 @@ while True: os.pwrite(fd,(b'%08d'%i)*750,i*6000); i+=1; sys.stdout.write('%063d\
         tail.iter().filter(|b| **b != 0).count()
     );
     assert_eq!(foreign, 0, "garbage after the acknowledged records");
-    // The view and a second Commit agree with the first.
+    // The mounted view agrees with the Commit.
     let view = std::fs::read(root(&ready).join("burst.bin")).unwrap();
     assert!(
         view == bytes,

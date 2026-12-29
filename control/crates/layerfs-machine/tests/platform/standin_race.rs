@@ -13,10 +13,20 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How many stand-ins are written and run.
-const ROUNDS: usize = 300;
+const ROUNDS: usize = 32;
 
 #[test]
 fn a_stand_in_runs_while_other_threads_start_processes() {
+    race(ROUNDS);
+}
+
+#[test]
+#[ignore = "load: tools/run_tests.py load"]
+fn all_three_hundred_rounds() {
+    race(300);
+}
+
+fn race(rounds: usize) {
     let stop = Arc::new(AtomicBool::new(false));
     let spawners: Vec<_> = (0..4)
         .map(|_| {
@@ -32,7 +42,7 @@ fn a_stand_in_runs_while_other_threads_start_processes() {
         .collect();
     let scratch = Scratch::new("standin-race");
     let mut busy = 0;
-    for round in 0..ROUNDS {
+    for round in 0..rounds {
         let name = format!("tool{round}");
         scratch.tool(&name, "exit 0");
         match Command::new(scratch.bin().join(&name)).status() {
@@ -45,5 +55,5 @@ fn a_stand_in_runs_while_other_threads_start_processes() {
     for spawner in spawners {
         spawner.join().unwrap();
     }
-    assert_eq!(busy, 0, "{busy} of {ROUNDS} stand-ins were refused as busy");
+    assert_eq!(busy, 0, "{busy} of {rounds} stand-ins were refused as busy");
 }

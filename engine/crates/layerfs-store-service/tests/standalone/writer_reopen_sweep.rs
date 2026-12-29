@@ -1,4 +1,5 @@
-//! A second fault at each message during writer reopen. An unknown result
+//! A second fault during writer reopen. Load sweeps all message positions.
+//! Full samples the start, middle and end of the calibrated flight. An unknown result
 //! breaks only the submitting mount. Observe the final chain independently
 //! after backend settlement, and submit any missing input on a fresh mount.
 #[path = "../support/verify/adversary.rs"]
@@ -17,13 +18,14 @@ use layerfs_history::CommitId;
 use layerfs_store_service::store::CommitError;
 use testerwr::*;
 
-fn sweep(tag: &str, fault: Fault) {
+fn sweep(tag: &str, fault: Fault, every: bool) {
     let Some(rig) = rig(tag) else {
         return;
     };
-    let held_branch = rig.store.fork("held");
-    let commit_branch = rig.store.fork("work");
-    let lost_branch = rig.store.fork("lost");
+    let branches = rig
+        .store
+        .fork_all(["held", "work", "lost"].into_iter().map(String::from));
+    let (held_branch, commit_branch, lost_branch) = (branches[0], branches[1], branches[2]);
     let held = rig.service.bind(held_branch);
     let mut workspace = rig.service.bind(commit_branch);
     let mut lost = rig.service.bind(lost_branch);
@@ -76,11 +78,18 @@ fn sweep(tag: &str, fault: Fault) {
 
     let mut states = std::collections::BTreeMap::<String, u64>::new();
     let mut early = 0;
-    let steps = this_turn(tag, 0..n);
+    // Reopen traffic varies, so sample ordinal positions without assuming
+    // a particular reply type. Load still visits every ordinal in five turns.
+    assert!(n >= 5, "expected a reopen and Commit");
+    let steps = if every {
+        this_turn(tag, 0..n)
+    } else {
+        vec![0, 1, n / 2, n - 2, n - 1]
+    };
     for &step in &steps {
         let label = format!("{tag} step {step}");
         let (old, _, backend) = lose_commit_backend(&rig, &lost, lost_branch, &format!("/l{step}"));
-        let head = rig.store.chain(commit_branch)[0].id;
+        let head = rig.store.head_record(commit_branch).id;
         let (reopened, attempts) = (reopens(&rig.service), rig.gate.attempts());
         write(
             &workspace,
@@ -134,10 +143,17 @@ fn sweep(tag: &str, fault: Fault) {
             "TESTERWR_STEP {label} at {}{} attempts={attempts} reopened={reopened}: {first:?}",
             fired.connection, fired.kind,
         );
-        // Custody, from the admin side.
-        assert_eq!(rows(&rig.store, held_branch), (1, 0), "{label}: held row");
-        assert_eq!(rows(&rig.store, commit_branch), (1, 0), "{label}: work row");
-        assert_eq!(rows(&rig.store, lost_branch), (1, 0), "{label}: lost row");
+        // One independent admin session checks custody on all three Branches.
+        {
+            let mut admin = rig.store.admin();
+            for (branch, name) in [
+                (held_branch, "held"),
+                (commit_branch, "work"),
+                (lost_branch, "lost"),
+            ] {
+                assert_eq!(rows_on(&mut admin, branch), (1, 0), "{label}: {name} row");
+            }
+        }
         let holders = key_holders(&rig);
         assert!(
             holders.is_empty() || (holders.len() == 1 && holders[0].1 == mount_keys),
@@ -162,16 +178,16 @@ fn sweep(tag: &str, fault: Fault) {
                 .unwrap();
             rig.service.unmount(workspace);
             workspace = rig.service.bind(commit_branch);
-            let after = rig.store.chain(commit_branch);
-            if after[0].id == head {
+            let after = rig.store.head_record(commit_branch);
+            if after.id == head {
                 write(
                     &workspace,
                     &format!("/f{step}"),
                     format!("f{step}\n").as_bytes(),
                 );
             } else {
-                assert_eq!(after[0].parent, Some(head));
-                reported.push(after[0].id);
+                assert_eq!(after.parent, Some(head));
+                reported.push(after.id);
             }
         }
         match verdict(&commit(&workspace)) {
@@ -186,12 +202,12 @@ fn sweep(tag: &str, fault: Fault) {
         ));
         rig.service.unmount(lost);
         lost = rig.service.bind(lost_branch);
-        let chain = rig.store.chain(lost_branch);
-        if chain[0].id == old {
+        let settled = rig.store.head_record(lost_branch);
+        if settled.id == old {
             early += 1;
         } else {
-            assert_eq!(chain[0].parent, Some(old));
-            lost_ids.push(chain[0].id);
+            assert_eq!(settled.parent, Some(old));
+            lost_ids.push(settled.id);
         }
     }
     println!("TESTERWR_STATES {tag} N={n} {states:?} early={early}");
@@ -245,11 +261,23 @@ fn sweep(tag: &str, fault: Fault) {
 }
 
 #[test]
-fn a_drop_at_every_message_of_a_reopen_and_its_commit() {
-    sweep("wr_sweep_drop", Fault::Drop);
+fn a_drop_during_reopen_and_commit() {
+    sweep("wr_drop_sample", Fault::Drop, false);
 }
 
 #[test]
+#[ignore = "load: tools/run_tests.py load"]
+fn a_drop_at_every_message_of_a_reopen_and_its_commit() {
+    sweep("wr_sweep_drop", Fault::Drop, true);
+}
+
+#[test]
+fn a_kill_during_reopen_and_commit() {
+    sweep("wr_kill_sample", Fault::HoldKill, false);
+}
+
+#[test]
+#[ignore = "load: tools/run_tests.py load"]
 fn a_kill_at_every_message_of_a_reopen_and_its_commit() {
-    sweep("wr_sweep_kill", Fault::HoldKill);
+    sweep("wr_sweep_kill", Fault::HoldKill, true);
 }

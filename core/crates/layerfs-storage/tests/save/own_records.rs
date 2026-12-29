@@ -452,8 +452,18 @@ fn every_wave_loses(waves: usize, below: usize) -> (usize, [u64; 3]) {
 /// that waits unsealed is checked when it is sent, not once for each loss.
 #[test]
 fn a_loss_does_not_have_the_same_records_read_again() {
+    check_loss_reads(&[6]);
+}
+
+#[test]
+#[ignore = "load: tools/run_tests.py load"]
+fn repeated_losses_across_twenty_four_waves() {
+    check_loss_reads(&[24]);
+}
+
+fn check_loss_reads(counts: &[usize]) {
     for below in [0, 4] {
-        for waves in [6, 24] {
+        for &waves in counts {
             let (lost, [noted, read, again]) = every_wave_loses(waves, below);
             assert_eq!(lost, waves, "fixture: each wave lost its file");
             assert!(noted >= 2 * waves as u64 + 12, "fixture: {noted} noted");

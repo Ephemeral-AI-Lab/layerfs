@@ -11,37 +11,20 @@ use crate::chain_count_script::{
     climb, emptied, evicted, made_again, none, random, randoms, Alone, DEEP, KINDS, TABLED,
 };
 use crate::chains::{empty, url, Store};
+use crate::support::Temp;
 use crate::turn::this_turn;
 use layerfs_history::HistoryCatalogConfig;
 use layerfs_persistence::{
     PersistenceConfig, SqliteAcquisitionSchema, SqliteHandles, SqlitePersistenceProfile,
 };
 use layerfs_storage::policy::StoragePolicy;
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Mutex,
-};
 
-fn on_sqlite(run: impl FnOnce(Alone) -> Vec<String>) -> Vec<String> {
-    static NTH: AtomicUsize = AtomicUsize::new(0);
-    let nth = NTH.fetch_add(1, Ordering::SeqCst);
-    let name = format!("lfs1477-{}-{nth}", std::process::id());
-    let dir = std::env::temp_dir().join(name);
-    std::fs::create_dir_all(&dir).unwrap();
-    let config = PersistenceConfig::sqlite(dir.join("store.sqlite"))
+fn sqlite_config(dir: &Temp) -> PersistenceConfig {
+    PersistenceConfig::sqlite(dir.join("store.sqlite"))
         .with_sqlite_profile(SqlitePersistenceProfile::Normal)
-        .with_sqlite_acquisition(SqliteAcquisitionSchema::Tables);
-    let catalog = HistoryCatalogConfig {
-        binding_key: b"counts".to_vec(),
-        cursor_key: [7; 32],
-        incarnation: 1,
-    };
-    let handles = SqliteHandles::create(config, StoragePolicy::default(), &catalog).unwrap();
-    let broken = run(Alone::new(handles.storage.clone(), false));
-    drop(handles);
-    let _ = std::fs::remove_dir_all(&dir);
-    broken
+        .with_sqlite_acquisition(SqliteAcquisitionSchema::Tables)
 }
+
 /// Every one of `runs` on a Store of its own, by its tag: the same one, emptied
 /// before each, on a session that knows nothing of the others. `run` gets what
 /// makes the lists of some rows wrong.
@@ -54,21 +37,25 @@ fn on_postgresql<T: Copy>(
         return Vec::new();
     };
     let store = Store::with_policy(&url, &format!("counts_{tag}"), StoragePolicy::default());
-    let admin = Mutex::new(store.admin());
+    runs.into_iter()
+        .flat_map(|this| counted(&store, |alone, disturb| run(alone, this, disturb)))
+        .collect()
+}
+
+/// Reuse only the schema and setup connection. The writer starts with an
+/// empty Store and a new session, including for each random seed.
+fn counted(store: &Store, run: impl FnOnce(Alone, &dyn Fn(u64)) -> Vec<String>) -> Vec<String> {
     let disturb = |dice: u64| {
         let list = ["NULL", "''::bytea"][(dice % 2) as usize];
         let some = dice / 2 % 3;
         let sql = format!(
             "UPDATE object_location SET ancestors = {list} WHERE get_byte(object_id, 0) % 3 = {some}"
         );
-        admin.lock().unwrap().batch_execute(&sql).unwrap();
+        store.observe().batch_execute(&sql).unwrap();
     };
-    let one = |this: T| {
-        empty(&mut admin.lock().unwrap());
-        let session = store.open();
-        run(Alone::new(session.storage.clone(), false), this, &disturb)
-    };
-    runs.into_iter().flat_map(one).collect()
+    empty(&mut store.observe());
+    let session = store.open();
+    run(Alone::new(session.storage.clone(), false), &disturb)
 }
 
 /// Each of `kinds` by a plain Save and a captured one.
@@ -113,16 +100,29 @@ fn postgresql_a_memo_smaller_than_the_chains_counts_as_stored() {
 /// All the kinds, Saves refused and made again, and handles kept and new.
 #[test]
 fn sqlite_random_histories_count_as_stored() {
-    let run = |seed| on_sqlite(|alone| random(alone, seed, None));
-    randoms("sqlite", 0..12, run);
+    let template = Temp::new("counts-template");
+    let catalog = HistoryCatalogConfig {
+        binding_key: b"counts".to_vec(),
+        cursor_key: [7; 32],
+        incarnation: 1,
+    };
+    let config = sqlite_config(&template);
+    let handles = SqliteHandles::create(config, StoragePolicy::default(), &catalog).unwrap();
+    let sealed = handles.seal().unwrap();
+    randoms("sqlite", 0..12, |seed| {
+        // Only the empty catalog is shared. Each history has its own WAL and handles.
+        let dir = Temp::new("counts");
+        std::fs::copy(&sealed.path, dir.join("store.sqlite")).unwrap();
+        let handles =
+            SqliteHandles::open_writable(sqlite_config(&dir), b"counts", [7; 32]).unwrap();
+        random(Alone::new(handles.storage.clone(), false), seed, None)
+    });
 }
 #[test]
 fn postgresql_random_histories_count_as_stored() {
-    if url().is_none() {
-        return;
-    }
-    let run = |alone, seed, disturb: &dyn Fn(u64)| random(alone, seed, Some(disturb));
+    let Some(url) = url() else { return };
+    let store = Store::with_policy(&url, "counts_random", StoragePolicy::default());
     randoms("postgresql", 0..12, |seed| {
-        on_postgresql("random", [seed], run)
+        counted(&store, |alone, disturb| random(alone, seed, Some(disturb)))
     });
 }

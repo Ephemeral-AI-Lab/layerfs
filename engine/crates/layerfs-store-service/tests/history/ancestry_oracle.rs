@@ -172,7 +172,7 @@ fn text(value: &str) -> SdkValue {
 
 #[test]
 fn bounded_ancestry_equals_the_whole_history_walk() {
-    for seed in [352u64, 7, 2026] {
+    for seed in crate::turn::this_turn("ancestry graphs", [352u64, 7, 2026]) {
         random_history(seed);
     }
 }

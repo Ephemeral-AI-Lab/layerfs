@@ -44,7 +44,7 @@ fn ordinals(store: &TestStore) -> (i64, Vec<(i64, i64)>) {
             (next, blocks)
         }
         _ => {
-            let mut admin = store.admin();
+            let mut admin = store.observe();
             let next = admin.query_one(NEXT, &[]).unwrap().get(0);
             let blocks = admin
                 .query(BLOCKS, &[])
@@ -87,7 +87,7 @@ fn refuse_locations(store: &TestStore) {
             )
             .unwrap(),
         Kind::Postgres => store
-            .admin()
+            .observe()
             .batch_execute(
                 "CREATE OR REPLACE FUNCTION v768_refuse() RETURNS trigger LANGUAGE plpgsql AS $f$ \
                  BEGIN RAISE EXCEPTION 'v768 refused publication' USING ERRCODE = 'P0001'; END $f$; \
@@ -102,7 +102,7 @@ fn allow(store: &TestStore) {
     match store.kind {
         Kind::Sqlite => sqlite(store).execute_batch("DROP TRIGGER v768_f").unwrap(),
         Kind::Postgres => store
-            .admin()
+            .observe()
             .batch_execute("DROP TRIGGER v768_f ON object_location; DROP FUNCTION v768_refuse();")
             .unwrap(),
     }

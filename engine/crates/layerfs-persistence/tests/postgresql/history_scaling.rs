@@ -15,12 +15,12 @@
 //! **Stages.** 800 versions do not fit one bounded test command, so the
 //! history grows in stages, one test process each, over a kept Store schema
 //! (`lfs758_history_scaling`) and a state schema beside it holding the
-//! heads, pack marks and probe results. Stage 1 runs by default and starts
-//! afresh; the later stages are `#[ignore]`d and run by name, in this order,
-//! each under the 120 s ceiling:
+//! heads, pack marks and probe results. Default probes a separate disposable
+//! Store after 18 versions, crossing one full depth period. Run all five
+//! ignored stages by name in order, each under the 120 s ceiling:
 //!
 //! ```text
-//! cargo +1.85.1 test --locked -p layerfs-persistence --test postgresql -- --exact history_scaling::stage_1_grow_to_50_and_probe
+//! cargo +1.85.1 test --locked -p layerfs-persistence --test postgresql -- --exact --ignored history_scaling::stage_1_grow_to_50_and_probe
 //! cargo +1.85.1 test --locked -p layerfs-persistence --test postgresql -- --exact --ignored history_scaling::stage_2_grow_to_200_and_probe
 //! cargo +1.85.1 test --locked -p layerfs-persistence --test postgresql -- --exact --ignored history_scaling::stage_3_grow_to_500
 //! cargo +1.85.1 test --locked -p layerfs-persistence --test postgresql -- --exact --ignored history_scaling::stage_4_grow_to_800
@@ -456,6 +456,14 @@ struct History {
     saved: HashSet<ObjectId>,
 }
 
+fn empty_history() -> History {
+    History {
+        heads: Vec::new(),
+        pack_marks: vec![0],
+        saved: HashSet::new(),
+    }
+}
+
 fn state(store: &Store) -> postgres::Client {
     let mut client = postgres::Client::connect(&store.url, postgres::NoTls).unwrap();
     client
@@ -467,11 +475,7 @@ fn state(store: &Store) -> postgres::Client {
 /// Stage 1's fresh Store and state, or a later stage's kept ones.
 fn open(url: &str, first: bool) -> (Store, History) {
     let store = Store::kept(url, SCHEMA, first);
-    let mut history = History {
-        heads: Vec::new(),
-        pack_marks: vec![0],
-        saved: HashSet::new(),
-    };
+    let mut history = empty_history();
     let mut admin = postgres::Client::connect(url, postgres::NoTls).unwrap();
     if first {
         admin
@@ -514,7 +518,7 @@ fn open(url: &str, first: bool) -> (Store, History) {
 /// the same.
 fn grow(store: &Store, history: &mut History, to: usize) {
     let mut admin = store.admin();
-    let mut client = state(store);
+    let mut client = store.keep.then(|| state(store));
     let mut files = match history.heads.len() {
         0 => bench_files(),
         done => files_at(done - 1),
@@ -534,13 +538,15 @@ fn grow(store: &Store, history: &mut History, to: usize) {
         save(&storage, objects);
         let mark = max_pack(&mut admin);
         let heads: Vec<ObjectId> = roots.iter().map(|r| r.unwrap()).collect();
-        let bytes: Vec<u8> = heads.iter().flat_map(|id| id.as_bytes().to_vec()).collect();
-        client
-            .execute(
-                "INSERT INTO version VALUES ($1,$2,$3)",
-                &[&(history.heads.len() as i32), &bytes, &mark],
-            )
-            .unwrap();
+        if let Some(client) = &mut client {
+            let bytes: Vec<u8> = heads.iter().flat_map(|id| id.as_bytes().to_vec()).collect();
+            client
+                .execute(
+                    "INSERT INTO version VALUES ($1,$2,$3)",
+                    &[&(history.heads.len() as i32), &bytes, &mark],
+                )
+                .unwrap();
+        }
         history.pack_marks.push(mark);
         history.heads.push(heads);
     }
@@ -563,17 +569,17 @@ fn checkpoint(store: &Store, history: &History, at: usize) {
         (0, 0),
         "the probe Save updates no row (at {at})"
     );
-    state(store)
-        .execute(
-            "INSERT INTO probe VALUES ($1,$2)",
-            &[&(at as i32), &probe.fields()],
-        )
-        .unwrap();
+    if store.keep {
+        state(store)
+            .execute(
+                "INSERT INTO probe VALUES ($1,$2)",
+                &[&(at as i32), &probe.fields()],
+            )
+            .unwrap();
+    }
 }
 
-#[test]
-fn stage_1_grow_to_50_and_probe() {
-    let Some(url) = url() else { return };
+fn check_locate_sql() {
     // The bench's statement file is the product's.
     let bench = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -586,6 +592,25 @@ fn stage_1_grow_to_50_and_probe() {
             .trim(),
         "b8_locate.sql is the product locate"
     );
+}
+
+#[test]
+fn probe_after_one_depth_period() {
+    let Some(url) = url() else { return };
+    check_locate_sql();
+    let store = Store::new(&url, "history_probe");
+    let mut history = empty_history();
+    // Match the offset of the 50-version probe within a depth period.
+    let at = PERIOD + 2;
+    grow(&store, &mut history, at);
+    checkpoint(&store, &history, at);
+}
+
+#[test]
+#[ignore = "stage 1 of 5: run by name before stage 2 (see the module comment)"]
+fn stage_1_grow_to_50_and_probe() {
+    let Some(url) = url() else { return };
+    check_locate_sql();
     let (store, mut history) = open(&url, true);
     grow(&store, &mut history, CHECKPOINTS[0]);
     checkpoint(&store, &history, CHECKPOINTS[0]);
