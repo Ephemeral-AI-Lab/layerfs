@@ -12,6 +12,7 @@
 //! copy within the Workspace writes them.
 use super::mutation::{Mutation, Result};
 use super::recursive::exists;
+use crate::filesystem::path::too_long_below;
 use crate::filesystem::root::{self, Snap};
 use crate::filesystem::tree::visibility::{self, Visibility};
 use crate::filesystem::tree::walk::Walker;
@@ -20,6 +21,7 @@ use crate::lookup::{self as args, node_text, short};
 use crate::store::{Store, StorePorts};
 use layerfs_content::compare::memo::Memo;
 use layerfs_content::file::FileView;
+use layerfs_content::filesystem::limits::MAXIMUM_PATH_BYTES;
 use layerfs_content::filesystem::tree::attribute::{read_portable, AttributeReadWork};
 use layerfs_content::filesystem::tree::entries::EntryFacts;
 use layerfs_content::filesystem::SymlinkTarget;
@@ -174,6 +176,10 @@ impl Mutation<'_> {
             while let Some((mut path, entry)) = walk.next_leaving(&hidden)? {
                 // The walker keeps its own source path for descent. Reuse
                 // this one after visibility, keeping the slash below root.
+                let target_len = path.len() - prefix + to.len();
+                if target_len > MAXIMUM_PATH_BYTES {
+                    return Err(too_long_below(to, target_len));
+                }
                 path.reserve_exact(growth);
                 path.replace_range(..prefix, to);
                 mutation.place(reader, &entry, &path, scope)?;

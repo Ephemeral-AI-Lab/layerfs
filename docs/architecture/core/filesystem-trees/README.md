@@ -156,7 +156,7 @@ same page partition is not established from source.
 | Limit or failure | Value or error | Source |
 | --- | --- | --- |
 | Name component | 1–255 bytes, UTF-8, no NUL, `/` or `\`, not `.` or `..`; `InvalidPath`, `InvalidUtf8`, `PathLimitExceeded`; at most 22 bytes are held in place, without an allocation | [`path.rs`](../../../../core/crates/layerfs-content/src/filesystem/name/path.rs), [`bytes.rs`](../../../../core/crates/layerfs-content/src/filesystem/name/bytes.rs) |
-| Path | 4,096 bytes, 256 components | [`limits.rs`](../../../../core/crates/layerfs-content/src/filesystem/limits.rs) |
+| Path | `LogicalPath` (`FilesystemRead`): 4,096 bytes, 256 components; tree construction, import, merge, export and Store `file.*` calls impose no 256-component limit (Store `file.*` calls enforce the 4,096-byte path limit) | [`limits.rs`](../../../../core/crates/layerfs-content/src/filesystem/limits.rs), [`path.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/path.rs) |
 | Tree page, level | 8,192 bytes, 31 | same |
 | Entries per directory, inodes per tree | no cap: they grow as pages | [Validation](validation.md) |
 | Foreign profile or scope | `UnsupportedProfile`, `ScopeMismatch` | [`root.rs`](../../../../core/crates/layerfs-content/src/filesystem/root.rs), [`checked.rs`](../../../../core/crates/layerfs-content/src/filesystem/construction/validate/checked.rs) |

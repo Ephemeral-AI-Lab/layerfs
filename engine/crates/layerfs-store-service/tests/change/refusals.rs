@@ -316,3 +316,295 @@ fn a_failed_read_keeps_no_store_call_workspace() {
     }
     fixture.cleanup();
 }
+
+/// Builds a valid absolute path of exact byte length `bytes` using components
+/// well under the 255-byte name limit.
+fn deep_path(prefix: &str, bytes: usize) -> String {
+    let mut path = format!("/{prefix}");
+    let mut index = 0usize;
+    while bytes - path.len() > 201 {
+        path.push('/');
+        let tag = format!("d{index:03}");
+        path.push_str(&tag);
+        for _ in 0..(199 - tag.len()) {
+            path.push('x');
+        }
+        index += 1;
+    }
+    let rem = bytes - path.len();
+    assert!((2..=201).contains(&rem));
+    path.push('/');
+    for _ in 0..(rem - 1) {
+        path.push('z');
+    }
+    assert_eq!(path.len(), bytes);
+    path
+}
+
+/// Direct paths at 4,096 bytes succeed; paths over 4,096 bytes are refused
+/// `InvalidInput` naming the length, while malformed syntax keeps its refusal.
+#[test]
+fn direct_paths_over_4096_bytes_name_the_length() {
+    let fixture = Fixture::new("direct-path-length-limit", |source| {
+        fs::write(source.join("a.txt"), b"a\n").unwrap();
+        1
+    });
+    fixture.fork("feat");
+    let t = SdkValue::text;
+
+    let exact_file = deep_path("w", 4096);
+    fixture.call(
+        "file.write",
+        vec![
+            ("branch", t("feat")),
+            ("path", t(&exact_file)),
+            ("content", t("ok\n")),
+        ],
+    );
+    let read = fixture.call(
+        "file.read",
+        vec![("branch", t("feat")), ("path", t(&exact_file))],
+    );
+    assert_eq!(read.get_text("text"), Some("ok\n"));
+
+    let over_file = deep_path("w", 4097);
+    for method in ["file.write", "file.read"] {
+        let r = refused(&fixture, method, &over_file);
+        assert_eq!(
+            (r.code.as_str(), r.message.as_str()),
+            (
+                "InvalidInput",
+                "path is 4097 bytes, over the 4096-byte path length limit",
+            ),
+            "{method}"
+        );
+    }
+
+    for bad in ["foo", "/a//b", "/a/../b", "/a/.", "/a/"] {
+        let r = refused(&fixture, "file.write", bad);
+        assert_eq!(
+            (r.code.as_str(), r.message.as_str()),
+            (
+                "InvalidInput",
+                "expected an absolute path without empty, dot or parent components",
+            ),
+            "{bad}"
+        );
+    }
+
+    // Store `file.*` calls enforce the 4,096-byte bound with no 256-component cap.
+    let deep_257 = format!("/{}", vec!["a"; 257].join("/"));
+    assert_eq!(deep_257.len(), 514);
+    fixture.call(
+        "file.write",
+        vec![
+            ("branch", t("feat")),
+            ("path", t(&deep_257)),
+            ("content", t("deep\n")),
+        ],
+    );
+    let deep_read = fixture.call(
+        "file.read",
+        vec![("branch", t("feat")), ("path", t(&deep_257))],
+    );
+    assert_eq!(deep_read.get_text("text"), Some("deep\n"));
+
+    fixture.cleanup();
+}
+
+/// Moving or copying a folder that would push a file, empty directory or
+/// symlink over 4,096 bytes is refused `InvalidInput` naming the length without
+/// mutating the Branch; exact 4,096-byte descendants and shorter moves succeed.
+#[test]
+fn folder_move_and_copy_refuse_paths_over_4096_bytes() {
+    let fixture = Fixture::new("folder-path-length-limit", |source| {
+        fs::create_dir_all(source.join("src/sub")).unwrap();
+        fs::write(source.join("src/sub/f.txt"), b"hello\n").unwrap();
+        fs::create_dir_all(source.join("onlydir/empty_sub")).unwrap();
+        fs::create_dir_all(source.join("linkdir")).unwrap();
+        std::os::unix::fs::symlink("target", source.join("linkdir/sym_name")).unwrap();
+        7
+    });
+    fixture.fork("feat");
+    let t = SdkValue::text;
+
+    // Create a 4,080-byte parent directory inside the Store.
+    let parent = deep_path("p", 4080);
+    fixture.call(
+        "file.mkdir",
+        vec![("branch", t("feat")), ("path", t(&parent))],
+    );
+    let commits_before =
+        support::items(&fixture.call("commit.list", vec![("branch", t("feat"))])).len();
+
+    // `/src/sub/f.txt` has suffix `/sub/f.txt` (10 bytes): 4,087 + 10 = 4,097.
+    let to_over = format!("{parent}/over01");
+    assert_eq!(to_over.len(), 4087);
+    let expected_over =
+        format!("a path below {to_over} would be 4097 bytes, over the 4096-byte path length limit");
+
+    let r = fixture
+        .try_call(
+            "file.mv",
+            vec![
+                ("branch", t("feat")),
+                ("from", t("/src")),
+                ("to", t(&to_over)),
+            ],
+        )
+        .expect_err("mv over 4096 bytes is refused");
+    assert_eq!(
+        (r.code.as_str(), r.message.as_str()),
+        ("InvalidInput", expected_over.as_str())
+    );
+
+    // Empty subdirectory `/onlydir/empty_sub` (suffix 10 bytes): 4,087 + 10 = 4,097.
+    let r = fixture
+        .try_call(
+            "file.mv",
+            vec![
+                ("branch", t("feat")),
+                ("from", t("/onlydir")),
+                ("to", t(&to_over)),
+            ],
+        )
+        .expect_err("mv of empty subdir over 4096 bytes is refused");
+    assert_eq!(
+        (r.code.as_str(), r.message.as_str()),
+        ("InvalidInput", expected_over.as_str())
+    );
+
+    // Symlink `/linkdir/sym_name` (suffix 9 bytes): 4,088 + 9 = 4,097.
+    let to_sym_over = format!("{parent}/symover");
+    assert_eq!(to_sym_over.len(), 4088);
+    let expected_sym = format!(
+        "a path below {to_sym_over} would be 4097 bytes, over the 4096-byte path length limit"
+    );
+    let r = fixture
+        .try_call(
+            "file.mv",
+            vec![
+                ("branch", t("feat")),
+                ("from", t("/linkdir")),
+                ("to", t(&to_sym_over)),
+            ],
+        )
+        .expect_err("mv of symlink over 4096 bytes is refused");
+    assert_eq!(
+        (r.code.as_str(), r.message.as_str()),
+        ("InvalidInput", expected_sym.as_str())
+    );
+
+    // `file.cp` (live Branch and `--at main`) shares the same bound.
+    for at in [None, Some("main")] {
+        let mut fields = vec![
+            ("branch", t("feat")),
+            ("from", t("/src")),
+            ("to", t(&to_over)),
+        ];
+        if let Some(source) = at {
+            fields.push(("at", t(source)));
+        }
+        let r = fixture
+            .try_call("file.cp", fields)
+            .expect_err("cp over 4096 bytes is refused");
+        assert_eq!(
+            (r.code.as_str(), r.message.as_str()),
+            ("InvalidInput", expected_over.as_str()),
+            "cp at={at:?}"
+        );
+    }
+
+    // An overlay-staged file in `file.apply` is also checked before `mv`.
+    let r = fixture
+        .try_call(
+            "file.apply",
+            vec![
+                ("branch", t("feat")),
+                (
+                    "changes",
+                    SdkValue::List(vec![
+                        SdkValue::map([
+                            ("op", t("write")),
+                            ("path", t("/staged/sub/f.txt")),
+                            ("content", t("x")),
+                        ]),
+                        SdkValue::map([
+                            ("op", t("mv")),
+                            ("from", t("/staged")),
+                            ("to", t(&to_over)),
+                        ]),
+                    ]),
+                ),
+            ],
+        )
+        .expect_err("apply write+mv over 4096 bytes is refused");
+    assert_eq!(
+        (r.code.as_str(), r.message.as_str()),
+        ("InvalidInput", expected_over.as_str())
+    );
+
+    // None of the refused calls mutated the Branch.
+    let commits_after =
+        support::items(&fixture.call("commit.list", vec![("branch", t("feat"))])).len();
+    assert_eq!(commits_after, commits_before);
+    assert_eq!(refused(&fixture, "file.stat", &to_over).code, "NoSuchPath");
+    assert_eq!(refused(&fixture, "file.stat", "/staged").code, "NoSuchPath");
+    let intact = fixture.call(
+        "file.read",
+        vec![("branch", t("feat")), ("path", t("/src/sub/f.txt"))],
+    );
+    assert_eq!(intact.get_text("text"), Some("hello\n"));
+
+    // Exact 4,096-byte descendants succeed for both `file.cp` and `file.mv`,
+    // and moving back to a shorter path succeeds.
+    let to_cp_exact = format!("{parent}/cpexa");
+    assert_eq!(to_cp_exact.len(), 4086);
+    fixture.call(
+        "file.cp",
+        vec![
+            ("branch", t("feat")),
+            ("from", t("/src")),
+            ("to", t(&to_cp_exact)),
+        ],
+    );
+    let cp_file = format!("{to_cp_exact}/sub/f.txt");
+    let copied = fixture.call(
+        "file.read",
+        vec![("branch", t("feat")), ("path", t(&cp_file))],
+    );
+    assert_eq!(copied.get_text("text"), Some("hello\n"));
+
+    let to_mv_exact = format!("{parent}/exact");
+    assert_eq!(to_mv_exact.len(), 4086);
+    fixture.call(
+        "file.mv",
+        vec![
+            ("branch", t("feat")),
+            ("from", t("/src")),
+            ("to", t(&to_mv_exact)),
+        ],
+    );
+    let mv_file = format!("{to_mv_exact}/sub/f.txt");
+    let moved = fixture.call(
+        "file.read",
+        vec![("branch", t("feat")), ("path", t(&mv_file))],
+    );
+    assert_eq!(moved.get_text("text"), Some("hello\n"));
+
+    fixture.call(
+        "file.mv",
+        vec![
+            ("branch", t("feat")),
+            ("from", t(&to_mv_exact)),
+            ("to", t("/back")),
+        ],
+    );
+    let back = fixture.call(
+        "file.read",
+        vec![("branch", t("feat")), ("path", t("/back/sub/f.txt"))],
+    );
+    assert_eq!(back.get_text("text"), Some("hello\n"));
+
+    fixture.cleanup();
+}

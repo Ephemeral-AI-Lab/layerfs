@@ -59,7 +59,7 @@ Shared rules:
 | Rule | Detail | Source |
 | --- | --- | --- |
 | Version | a read reads the Branch's head, or `--at C`: a full Commit id or a prefix of 8 or more characters (a prefix more than one Commit starts with is `InvalidInput` with `matches`; a Branch name or a shorter prefix is `InvalidInput`, never read as a Branch). Every long form names the Commit read as `commit` (its full id), its `root` and the `path`. Reads never see a live Workspace | [`filesystem/root.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/root.rs) |
-| Paths | absolute, starting with `/`, at most 4096 bytes, no NUL, no trailing `/`, no empty, `.` or `..` component | [`change/run.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/run.rs) |
+| Paths | absolute, starting with `/`, at most 4096 bytes (length refusals name the length), no NUL, no trailing `/`, no empty, `.` or `..` component | [`filesystem/path.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/path.rs) |
 | Pages | `list`, `glob`, `grep` and `history` answer `items` and `next_cursor`; `limit` is 1 to 1000 (100 by default), and a page also ends early at the reply budget, with a cursor. The cursor carries the call's filters and the Commit its first page read, so a later page reads the same tree while the Branch moves on. A cursor given with other filters or another pin, or to another call, is `InvalidInput`; one whose Commit is gone, `NotFound` | [`read.rs`](../../../../control/crates/layerfs-store/src/data/file/read.rs), [`cursor.rs`](../../../../control/crates/layerfs-home/src/reply/cursor.rs) |
 | Line windows | `read` and `blame` take `--line` (1-based, default 1) and `--limit` (`read` 1 or more, `blame` 1 to 2,000); `read` also takes `--offset` with `--at` to resume directly at a line byte offset authenticated by `--offset-proof`. A read returns up to 48 KiB whatever its line limit (the Store's reply budget, `window::BYTES`, bounds the answer, not the line count), and blame returns up to 2,000 lines. Both answer `next_line` (and `read` can answer `next_offset` and `next_offset_proof`) while lines are left | [`text/window.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/text/window.rs) |
 | Writes | through a private Workspace bound to the Branch's head, then one Commit through the Store's single writer. A write to `main` is `InvalidInput` (raised `ReadOnly`) with a `fix` that forks a Branch; `main` changes only through `branch.publish`. The bind registers a mount admission, so a live Init of the project, a removal of the Branch or project, or a Store compaction refuses it; a publish or merge of any Branch, this one's included, does not (both only hold GC away, and the Commit meets a moved head as it always does) | [`change/run.rs`](../../../../engine/crates/layerfs-store-service/src/filesystem/change/run.rs) |
@@ -599,8 +599,9 @@ Node    await layerfs.file.mv(project, branch, from, to, { expected, unchanged_s
 | long | `commit, unchanged, merged, overwritten, overwritten_count, outcome, branch, parent, root, message, created_at` |
 | call | writes one call-log line; MCP `work` |
 
-One rename: the entry keeps its inode serial. `to` must not exist and must
-not be `from` or under it (`Exists`, `InvalidInput`).
+One rename: the entry keeps its inode serial. `to` must not exist, must not
+be `from` or under it, and moving a folder must not push any path below it
+over 4096 bytes (`Exists`, `InvalidInput`).
 
 ```console
 $ layerfs file mv shop/api agent /src/lib/a.txt /src/lib/b.txt
