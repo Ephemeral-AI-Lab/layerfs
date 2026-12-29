@@ -149,11 +149,18 @@ pub(crate) fn kill(directory: &Path) -> io::Result<()> {
     let mut file = fs::OpenOptions::new()
         .write(true)
         .open(directory.join("cgroup.kill"))?;
-    file.write_all(b"1")
+    file.write_all(b"1")?;
+    #[cfg(feature = "sandbox-fault")]
+    crate::lifecycle::destroy::gate::reach("destroy:AfterCgroupKill");
+    Ok(())
 }
 
 /// The number of processes the Sandbox's group still has.
 pub(crate) fn populated(directory: &Path) -> io::Result<u64> {
+    #[cfg(feature = "sandbox-fault")]
+    if std::env::var_os("LAYERFS_TEST_CGROUP_POPULATED").is_some() {
+        return Ok(1);
+    }
     let events = fs::read_to_string(directory.join("cgroup.events"))?;
     let mut count = None;
     for line in events.lines() {

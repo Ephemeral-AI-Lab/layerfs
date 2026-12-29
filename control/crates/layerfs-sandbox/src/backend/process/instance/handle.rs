@@ -236,6 +236,10 @@ impl Sandbox {
             return Err(self.invalid("original local Stop admission"));
         }
         self.stop_attempted = true;
+        #[cfg(feature = "sandbox-fault")]
+        if std::env::var_os("LAYERFS_TEST_DAEMON_STOP_ERROR").is_some() {
+            return Err(self.invalid("injected local daemon Stop failure"));
+        }
         // A live NFS server can finish client writeback during detach. A
         // failed detach does not prevent crash teardown; Delete retains its
         // existing checked detach before removing anything through a mount.

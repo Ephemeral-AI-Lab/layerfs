@@ -11,7 +11,6 @@
 //! `sandbox remove`, which removes its records alone. Nothing is retried on
 //! the caller's behalf.
 use crate::record::{DaemonRecord, SandboxRecord};
-use crate::route::daemon::refusal;
 use crate::route::machine::{Deploy, Host, Started};
 use crate::Sandbox;
 use layerfs_home::lock::mutex::lock;
@@ -612,8 +611,7 @@ pub fn close_held(
         return Err(refused("NoSuchSandbox", format!("Sandbox {id} was closed")));
     }
     let destroyed = crate::lifecycle::destroy::destroy(
-        host,
-        directory,
+        crate::lifecycle::destroy::Target::Sandbox { host, directory },
         crate::lifecycle::destroy::Runtime::Stop(STOP_S),
         &bound,
     )?;
@@ -922,8 +920,7 @@ fn reclaim_held(host: &Host, container: &str, stopped: bool, directory: &Path) -
         ));
     }
     let destroyed = crate::lifecycle::destroy::destroy(
-        host,
-        directory,
+        crate::lifecycle::destroy::Target::Sandbox { host, directory },
         crate::lifecycle::destroy::Runtime::Gone { stopped },
         &[],
     )?;
@@ -951,7 +948,12 @@ fn reclaimed(id: &str, destroyed: crate::lifecycle::destroy::Destroyed) -> Outco
 /// is to be closed, but its process could not be read (`refusal`), so it
 /// may still run: nothing is cleared, ended or deleted (review F2). No
 /// `fix`: a fix never closes Workspaces.
-fn unreadable_daemon(id: &str, store: &str, pid: Option<i64>, refusal: &SdkRefusal) -> SdkRefusal {
+pub(crate) fn unreadable_daemon(
+    id: &str,
+    store: &str,
+    pid: Option<i64>,
+    refusal: &SdkRefusal,
+) -> SdkRefusal {
     let named = pid.map_or_else(String::new, |pid| format!(" (pid {pid})"));
     let mut busy = refused(
         "Busy",
@@ -1020,116 +1022,20 @@ pub fn reclaim_daemon_handed(
     host: &Host,
     store: &str,
 ) -> Result<Vec<crate::lifecycle::mount_intents::Bound>, SdkRefusal> {
-    let id = host.sandbox()?;
     let directory = crate::record::discovery::sandbox_dir(host)?;
-    // a daemon record this build cannot read (an earlier build's) names
-    // no process to end and no folder to delete: both are left as they are,
-    // and only its records go below, so a daemon of this build replaces it
-    let value = crate::record::discovery::daemon_record(&directory, store)
-        .ok()
-        .flatten();
-    let recorded = value.and_then(|value| {
-        let recorded = crate::record::reopen::recorded_daemon(host, id, &value).ok()?;
-        Some((value, recorded))
-    });
-    let found = match recorded {
-        None => None,
-        Some((value, recorded)) => {
-            let pid = value.pid();
-            match recorded.for_close() {
-                Ok(live) => Some((value, live)),
-                Err(refusal) => return Err(unreadable_daemon(id, store, pid, &refusal)),
-            }
-        }
-    };
-    let records = crate::record::discovery::workspaces(&directory)?;
-    let points: Vec<_> = (records.iter())
-        .filter(|(_, workspace)| workspace.store() == Some(store))
-        .filter(|(_, workspace)| !crate::record::discovery::used_since(&records, workspace))
-        .filter_map(|(_, workspace)| workspace.path().map(std::path::PathBuf::from))
-        .collect();
-    let workspaces = (records.into_iter())
-        .filter(|(_, workspace)| workspace.store() == Some(store))
-        .collect::<Vec<_>>();
-    for (json, _) in &workspaces {
-        crate::record::unmount_guard::in_flight(&json.with_extension("unmount"))?;
-    }
-    // each one's mount intent, ended once its daemon is stopped or proven gone
-    // Only a readable owner can prove the matching retired generation
-    // stopped. Include its intent, never its path, in reclamation.
-    let retired = if found.is_some() {
-        crate::record::unmount_guard::retired_by(&directory, store)?
-    } else {
-        Vec::new()
-    };
-    let mut bound = (workspaces.iter())
-        .filter_map(|(path, workspace)| {
-            crate::lifecycle::mount_intents::recorded_bound(workspace).map(|bound| {
-                crate::lifecycle::mount_intents::Bound {
-                    path: (workspace.path().map(str::to_owned))
-                        .unwrap_or_else(|| path.display().to_string()),
-                    bound: Some(bound),
-                }
-            })
-        })
-        .collect::<Vec<_>>();
-    // its mounts first (the engine no longer clears the shared mount home
-    // when a daemon starts): a failure keeps every record that names them;
-    // a process environment's mount home is in this kernel's mount table
-    let process = cfg!(target_os = "macos") || crate::record::built_ins::is_host(id);
-    let home = process.then(|| directory.join("workspaces"));
-    crate::Daemon::clear_mounts(&points, home.as_deref()).map_err(|error| {
-        refused(
-            "Failed",
-            format!("clearing the mounts of Sandbox {id}'s daemon of Store {store}: {error}"),
-        )
-    })?;
-    // a namespaces Sandbox's are in its own mount namespace
-    if !process && !points.is_empty() {
-        clear_inside(host, (id, &directory), &points).map_err(|error| {
-            refused(
-                "Failed",
-                format!(
-                    "clearing the mounts of Sandbox {id}'s daemon of Store {store}: {}",
-                    error.message
-                ),
-            )
-        })?;
-    }
-    let mut handed = Vec::new();
-    if let Some((value, live)) = found {
-        // its exact process, when it still runs, is ended; one gone, or a
-        // pid that now names another process, is never signalled
-        let mut owner = match live {
-            Some(mut live) => {
-                live.stop(STOP_S).map_err(refusal::wire)?;
-                live
-            }
-            None => crate::record::reopen::recorded_daemon(host, id, &value)?.stopped(),
-        };
-        owner.delete().map_err(refusal::wire)?;
-        // its owner is stopped and its folder gone: each mount intent is
-        // ended once, as a Sandbox's close ends a drained Workspace's
-        bound.extend(retired.iter().map(|receipt| receipt.intent.clone()));
-        handed = crate::lifecycle::mount_intents::end_reclaimed(host, store, &bound);
-        for receipt in retired {
-            receipt.collect()?;
-        }
-    }
-    // Every record that names a mount this daemon lost goes: the Workspace
-    // record and the unmount record beside it, so a path with no daemon left
-    // to dial is not replayed as `Retained` by the next mount of the same
-    // Store (#538). So does each one's group of commands.
-    let runtime = crate::lifecycle::registry::environment(host).ok();
-    for (path, workspace) in &workspaces {
-        if let Some(wsid) = workspace.id() {
-            crate::exec::settle::settle(&directory, id, Some(wsid), true)?;
-            crate::record::discovery::cleanup_commands(runtime.as_deref(), wsid)?;
-        }
-        let _sandbox = crate::record::lock_in(&directory, id)?;
-        crate::record::discovery::forget_records(path)?;
-    }
-    crate::lifecycle::registry::forget_daemon(&directory, store)?;
-    crate::record::discovery::forget_daemon(&directory, store)?;
-    Ok(handed)
+    let destroyed = crate::lifecycle::destroy::destroy(
+        crate::lifecycle::destroy::Target::Daemon {
+            host,
+            directory: &directory,
+            store,
+        },
+        crate::lifecycle::destroy::Runtime::Stop(STOP_S),
+        &[],
+    )?;
+    Ok(destroyed
+        .ending
+        .into_iter()
+        .find(|(ending_store, _)| ending_store == store)
+        .map(|(_, bound)| bound)
+        .unwrap_or_default())
 }

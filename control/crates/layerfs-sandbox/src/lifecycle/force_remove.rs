@@ -3,7 +3,7 @@
 //! discovery and live unmount admission: only its runtime stops; the
 //! machine, its Stores and saved history stay. A forced `machine.stop` of
 //! a machine no provider holds stops each Sandbox's runtime the same way
-//! ([`local_host`], `Recorded::stop_now`).
+//! ([`local_host`]).
 use crate::lifecycle::mount_intents::{recorded_bound, Bound};
 use crate::route::machine::{Deploy, Host, Message};
 use layerfs_home::disk;
@@ -117,8 +117,7 @@ pub(crate) fn close_held(
         crate::lifecycle::destroy::resume(host, directory, &[])?
     } else {
         crate::lifecycle::destroy::destroy(
-            host,
-            directory,
+            crate::lifecycle::destroy::Target::Sandbox { host, directory },
             crate::lifecycle::destroy::Runtime::Stop(0),
             &[],
         )?

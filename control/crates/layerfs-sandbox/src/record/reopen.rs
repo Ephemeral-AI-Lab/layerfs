@@ -398,13 +398,6 @@ fn namespaces(
 }
 
 impl Recorded {
-    /// Stop an exact recorded runtime without endpoint admission or daemon RPC.
-    pub fn stop_now(self) -> Result<()> {
-        match self.for_stop()? {
-            Some(mut owner) => owner.stop(0).map_err(crate::route::daemon::refusal::wire),
-            None => Ok(()),
-        }
-    }
     /// The exact recorded runtime, reopened for a stop that has not started:
     /// nothing is signalled here, so a refusal leaves the runtime as it was.
     /// `None`: the runtime is already stopped.

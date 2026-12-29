@@ -19,20 +19,13 @@
 use crate::spawn::LocalPaths;
 use crate::RuntimeError;
 use layerfs_os::process::LocalProcess;
-use nix::sys::signal::Signal;
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::time::{Duration, Instant};
 
 /// The file in a process daemon's folder naming the process its start
 /// spawned: `<pid> <start> <boot as 32 hex digits>`, 0600.
 pub(crate) const PROCESS: &str = "daemon.process";
-
-/// How long a stopped daemon may take to end after TERM, then after KILL.
-const TERM_WAIT: Duration = Duration::from_secs(5);
-const KILL_WAIT: Duration = Duration::from_secs(2);
-const PAUSE: Duration = Duration::from_millis(20);
 
 /// Writes [`PROCESS`] for `process` in `directory`, once.
 pub(crate) fn note(directory: &Path, process: &LocalProcess) -> io::Result<()> {
@@ -71,29 +64,33 @@ pub(crate) fn reclaim(paths: &LocalPaths) -> Result<(), RuntimeError> {
         Some(process) => vec![process],
         None => by_command_line(&paths.config)?,
     };
+    if found.len() > 1 {
+        return Err(RuntimeError::Protocol(
+            "multiple unrecorded daemon processes name one setup; none was signalled or deleted",
+        ));
+    }
+    let found = if found.is_empty() {
+        vec![None]
+    } else {
+        found.into_iter().map(Some).collect()
+    };
     for process in found {
-        for (signal, wait) in [(Signal::SIGTERM, TERM_WAIT), (Signal::SIGKILL, KILL_WAIT)] {
-            if !process.alive() {
-                break;
-            }
-            match nix::sys::signal::killpg(layerfs_os::process::pid(process.pid)?, signal) {
-                Ok(()) | Err(nix::errno::Errno::ESRCH) => {}
-                Err(errno) => return Err(io::Error::from(errno).into()),
-            }
-            let deadline = Instant::now() + wait;
-            layerfs_os::process::wait_while(deadline, PAUSE, || process.alive());
-        }
-        if process.alive() {
-            return Err(RuntimeError::Protocol(
-                "an unrecorded daemon of this Store still runs after KILL; its folder stays",
-            ));
-        }
-        super::groups::end(&paths.directory, Some(process), KILL_WAIT)?;
+        let mut discovered = super::handle::Sandbox::unstarted(
+            crate::ContainerId::random()?,
+            paths.directory.clone(),
+            Vec::new(),
+        );
+        discovered.process = process;
+        crate::lifecycle::destroy::destroy(
+            crate::lifecycle::destroy::Target::Unrecorded {
+                daemon: Box::new(crate::Daemon::Process(discovered)),
+            },
+            crate::lifecycle::destroy::Runtime::Stop(5),
+            &[],
+        )
+        .map_err(|error| RuntimeError::Io(io::Error::other(error.message)))?;
     }
-    match fs::remove_dir_all(&paths.directory) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
-        _ => Ok(()),
-    }
+    Ok(())
 }
 
 /// The processes of this user whose arguments are exactly a process
@@ -191,5 +188,74 @@ fn ps(args: &[&str]) -> Result<String, RuntimeError> {
         false => Err(RuntimeError::Protocol(
             "ps did not list the processes that may hold an unrecorded daemon folder",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paths(tag: &str) -> LocalPaths {
+        let directory = std::env::temp_dir().join(format!(
+            "layerfs-empty-orphan-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        LocalPaths::at(directory)
+    }
+
+    #[test]
+    fn an_orphan_folder_with_no_process_is_removed() {
+        let paths = paths("empty");
+        reclaim(&paths).unwrap();
+        assert!(!paths.directory.exists());
+    }
+
+    #[test]
+    fn unknown_workspace_overlay_keeps_the_orphan_folder() {
+        let paths = paths("unknown");
+        fs::create_dir(paths.overlay.parent().unwrap()).unwrap();
+        fs::write(paths.overlay.with_file_name("7.sqlite"), b"workspace").unwrap();
+        assert!(reclaim(&paths).is_err());
+        assert!(paths.directory.exists());
+        fs::remove_dir_all(&paths.directory).unwrap();
+    }
+
+    #[test]
+    fn missing_overlay_does_not_signal_a_live_daemon() {
+        let paths = paths("live-no-overlay");
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let process = LocalProcess::observe(child.id()).unwrap();
+        note(&paths.directory, &process).unwrap();
+        assert!(!paths.overlay.parent().unwrap().exists());
+        assert!(reclaim(&paths).is_err());
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(paths.directory.exists());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        fs::remove_dir_all(&paths.directory).unwrap();
+    }
+
+    #[test]
+    fn unknown_workspace_overlay_does_not_signal_a_live_daemon() {
+        let paths = paths("live-unknown");
+        fs::create_dir(paths.overlay.parent().unwrap()).unwrap();
+        fs::write(paths.overlay.with_file_name("7.sqlite"), b"workspace").unwrap();
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let process = LocalProcess::observe(child.id()).unwrap();
+        note(&paths.directory, &process).unwrap();
+        assert!(reclaim(&paths).is_err());
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(paths.directory.exists());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        fs::remove_dir_all(&paths.directory).unwrap();
     }
 }

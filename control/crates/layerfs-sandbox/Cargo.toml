@@ -44,7 +44,7 @@ rustix = { version = "=1.1.5", features = ["fs", "net", "process"] }
 # The machine calls (2.0, #533): host builds only.
 machine = ["layerfs-machine/machine", "layerfs-store/machine"]
 # Deterministic lifecycle fault points; integration tests only.
-sandbox-fault = []
+sandbox-fault = ["layerfs-os/process-fault"]
 
 [[test]]
 name = "full_pool"

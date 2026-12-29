@@ -127,6 +127,11 @@ pub fn processes() -> io::Result<Vec<(u32, Stat)>> {
 /// This boot's identity as a number, read once per process:
 /// `kern.bootsessionuuid`, else `kern.boottime` (seconds and microseconds).
 pub fn boot() -> io::Result<u128> {
+    #[cfg(feature = "process-fault")]
+    if let Some(text) = std::env::var_os("LAYERFS_TEST_BOOT_ID") {
+        return u128::from_str_radix(text.to_string_lossy().trim(), 16)
+            .map_err(|_| invalid("test boot id"));
+    }
     static BOOT: OnceLock<u128> = OnceLock::new();
     if let Some(boot) = BOOT.get() {
         return Ok(*boot);

@@ -81,6 +81,51 @@ pub struct Sandbox {
     pub(super) deleted: bool,
 }
 
+/// Waits for a killed group to become empty. `poll` reaps and reports the
+/// init state, and starts the one mount-freeing helper when `free` is true.
+/// Keeping the loop independent of a launched Sandbox lets the fault build
+/// prove both death gates and the populated timeout with a synthetic cgroup.
+fn wait_group_empty(
+    directory: &Path,
+    wait: Duration,
+    mut poll: impl FnMut(bool) -> (bool, Option<Child>),
+) -> io::Result<()> {
+    let killed = Instant::now();
+    let (mut asked, mut freeing) = (false, None);
+    let ended = loop {
+        let free = !asked && killed.elapsed() >= FREE_AFTER;
+        let (init_gone, helper) = poll(free);
+        if free {
+            asked = true;
+            freeing = helper;
+        }
+        if init_gone {
+            match cgroup::populated(directory) {
+                Ok(0) => break Ok(()),
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break Ok(()),
+                Err(error) => break Err(error),
+            }
+        }
+        if killed.elapsed() >= wait {
+            break Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "a process of the namespaces Sandbox runs after cgroup.kill",
+            ));
+        }
+        std::thread::sleep(PAUSE);
+    };
+    if let Some(mut helper) = freeing {
+        if !matches!(helper.try_wait(), Ok(Some(_))) {
+            FREEING.retain(helper);
+        }
+    }
+    ended?;
+    #[cfg(feature = "sandbox-fault")]
+    crate::lifecycle::destroy::gate::reach("destroy:AfterKillProven");
+    Ok(())
+}
+
 impl Sandbox {
     /// The owner a start returns once its init stage is spawned and its
     /// cgroup exists; its inner stage follows, once ready.
@@ -290,41 +335,18 @@ impl Sandbox {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(self.io(error)),
         }
-        #[cfg(feature = "sandbox-fault")]
-        crate::lifecycle::destroy::gate::reach("destroy:AfterCgroupKill");
         let wait = Duration::from_secs(u64::from(timeout_seconds)).max(KILL_WAIT);
-        let killed = Instant::now();
-        let (mut asked, mut freeing) = (false, None);
-        let ended = loop {
+        match wait_group_empty(&self.cgroup, wait, |free| {
             self.reap();
-            if self.init.is_none_or(|init| !init.alive()) {
-                match cgroup::populated(&self.cgroup) {
-                    Ok(0) => break Ok(()),
-                    Ok(_) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => break Ok(()),
-                    Err(error) => break Err(self.io(error)),
-                }
+            let gone = self.init.is_none_or(|init| !init.alive());
+            (gone, if free { self.free() } else { None })
+        }) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                Err(self.invalid("a process of the namespaces Sandbox runs after cgroup.kill"))
             }
-            if killed.elapsed() >= wait {
-                break Err(
-                    self.invalid("a process of the namespaces Sandbox runs after cgroup.kill")
-                );
-            }
-            if !asked && killed.elapsed() >= FREE_AFTER {
-                asked = true;
-                freeing = self.free();
-            }
-            std::thread::sleep(PAUSE);
-        };
-        if let Some(mut helper) = freeing {
-            if !matches!(helper.try_wait(), Ok(Some(_))) {
-                FREEING.retain(helper);
-            }
+            Err(error) => Err(self.io(error)),
         }
-        ended?;
-        #[cfg(feature = "sandbox-fault")]
-        crate::lifecycle::destroy::gate::reach("destroy:AfterKillProven");
-        Ok(())
     }
 
     /// Starts one run of the helper's `free` stage, which ends the FUSE
@@ -471,5 +493,91 @@ impl Drop for Sandbox {
     /// left alone: ending it is [`Sandbox::stop`]'s, once.
     fn drop(&mut self) {
         self.reap();
+    }
+}
+
+#[cfg(all(test, feature = "sandbox-fault"))]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixListener;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, Stdio};
+
+    fn prove(root: &Path) -> io::Result<()> {
+        cgroup::kill(root)?;
+        wait_group_empty(root, KILL_WAIT, |_| (true, None))
+    }
+
+    #[test]
+    fn cgroup_fault_child() {
+        let Some(root) = std::env::var_os("LAYERFS_CGROUP_TEST_ROOT") else {
+            return;
+        };
+        let result = prove(Path::new(&root));
+        if std::env::var_os("LAYERFS_TEST_CGROUP_POPULATED").is_some() {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        } else {
+            result.unwrap();
+        }
+    }
+
+    #[test]
+    fn cgroup_kill_gates_and_populated_timeout_are_retryable() {
+        for point in [
+            "destroy:AfterCgroupKill",
+            "destroy:AfterKillProven",
+            "populated-timeout",
+        ] {
+            let root = std::env::temp_dir().join(format!(
+                "layerfs-cgroup-gate-{}-{point}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("cgroup.kill"), b"").unwrap();
+            fs::write(root.join("cgroup.events"), b"populated 0\nfrozen 0\n").unwrap();
+            let socket = root.with_extension("sock");
+            let _ = fs::remove_file(&socket);
+            let listener = (point != "populated-timeout")
+                .then(|| UnixListener::bind(&socket).unwrap());
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "backend::namespaces::instance::handle::tests::cgroup_fault_child",
+                    "--test-threads=1",
+                ])
+                .env("LAYERFS_CGROUP_TEST_ROOT", &root)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if point == "populated-timeout" {
+                command.env("LAYERFS_TEST_CGROUP_POPULATED", "1");
+            } else {
+                command.env("LAYERFS_STAGE_GATE", &socket);
+                command.env("LAYERFS_STAGE_POINT", point);
+            }
+            let mut child = command.spawn().unwrap();
+            if let Some(listener) = listener {
+                let (stream, _) = listener.accept().unwrap();
+                let mut announced = String::new();
+                BufReader::new(&stream).read_line(&mut announced).unwrap();
+                assert_eq!(announced.trim(), point);
+                child.kill().unwrap();
+                assert_eq!(child.wait().unwrap().signal(), Some(9));
+                drop(stream);
+            } else {
+                assert!(child.wait().unwrap().success());
+            }
+            assert!(root.join("cgroup.kill").is_file(), "{point}");
+            prove(&root).unwrap();
+            assert_eq!(
+                fs::read_to_string(root.join("cgroup.events")).unwrap(),
+                "populated 0\nfrozen 0\n"
+            );
+            fs::remove_dir_all(&root).unwrap();
+            let _ = fs::remove_file(&socket);
+        }
     }
 }

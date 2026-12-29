@@ -6,6 +6,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# Deterministic process-identity tests; enabled by layerfs-sandbox's fault tests.
+process-fault = []
+
 [dependencies]
 
 

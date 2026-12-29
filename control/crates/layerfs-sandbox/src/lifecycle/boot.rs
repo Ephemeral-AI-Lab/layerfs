@@ -657,7 +657,7 @@ fn abandon(
     let mut log = None;
     let mut last_line = None;
     let mut left = None;
-    if let Some(mut sandbox) = sandbox {
+    if let Some(sandbox) = sandbox {
         match sandbox.log_tail(
             crate::lifecycle::serve::LOG_LINES,
             crate::lifecycle::serve::LOG_BYTES,
@@ -672,11 +672,17 @@ fn abandon(
             }
             Err(error) => cause = format!("{cause}; its daemon's log could not be read: {error}"),
         }
-        let removed = sandbox.stop(1).and_then(|()| sandbox.delete());
+        let removed = crate::lifecycle::destroy::destroy(
+            crate::lifecycle::destroy::Target::Unrecorded { daemon: sandbox },
+            crate::lifecycle::destroy::Runtime::Stop(1),
+            &[],
+        )
+        .map(drop);
         left = removed.err().map(|error| {
             format!(
-                "its daemon {} could not be stopped and removed: {error}",
-                sandbox.identity()
+                "its daemon {} could not be stopped and removed: {}",
+                container.as_deref().unwrap_or(""),
+                error.message
             )
         });
     }

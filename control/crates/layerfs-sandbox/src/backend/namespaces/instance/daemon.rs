@@ -77,32 +77,50 @@ fn reclaim_unrecorded(env: &Sandbox, paths: &LocalPaths) -> Result<(), RuntimeEr
         args.windows(2)
             .any(|pair| pair[0] == b"--config" && pair[1] == config)
     };
-    for pid in procs.lines().map(str::trim).filter(|pid| named(pid)) {
+    let mut found = Vec::new();
+    for pid in procs.lines().map(str::trim) {
         let observed = pid.parse().ok().map(LocalProcess::observe);
         let Some(Ok(process)) = observed else {
             continue;
         };
-        for (signal, wait) in [
-            (Signal::SIGTERM, Duration::from_secs(5)),
-            (Signal::SIGKILL, KILL_WAIT),
-        ] {
-            if !process.alive() {
-                break;
-            }
-            process.signal(signal)?;
-            let deadline = Instant::now() + wait;
-            layerfs_os::process::wait_while(deadline, PAUSE, || process.alive());
-        }
-        if process.alive() {
-            return Err(RuntimeError::Protocol(
-                "an unrecorded daemon of this Store still runs after KILL; its folder stays",
-            ));
+        // Observe first, then re-read the command line and confirm that this
+        // exact observation still lives. A pid reused during discovery is not
+        // the daemon and is never signalled.
+        if named(pid) && process.alive() {
+            found.push(process);
         }
     }
-    match fs::remove_dir_all(&paths.directory) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
-        _ => Ok(()),
+    if found.len() > 1 {
+        return Err(RuntimeError::Protocol(
+            "multiple unrecorded daemon processes name one setup; none was signalled or deleted",
+        ));
     }
+    let found = if found.is_empty() {
+        vec![None]
+    } else {
+        found.into_iter().map(Some).collect()
+    };
+    for process in found {
+        let daemon = Daemon {
+            id: env.identity(),
+            paths: paths.clone(),
+            labels: Vec::new(),
+            process,
+            port: 0,
+            stop_attempted: false,
+            stopped: false,
+            delete_attempted: false,
+        };
+        crate::lifecycle::destroy::destroy(
+            crate::lifecycle::destroy::Target::Unrecorded {
+                daemon: Box::new(crate::Daemon::Namespaces(Box::new(daemon))),
+            },
+            crate::lifecycle::destroy::Runtime::Stop(5),
+            &[],
+        )
+        .map_err(|error| RuntimeError::Io(io::Error::other(error.message)))?;
+    }
+    Ok(())
 }
 
 impl Daemon {
