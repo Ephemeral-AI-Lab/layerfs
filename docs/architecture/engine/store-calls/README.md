@@ -358,7 +358,13 @@ tree and the Commit's tree, each through the project's markers at its own
 node's serial, and any that differs (kind, content or metadata; a folder
 walked serial by serial while its listings are one object) refuses the call
 `Conflict` with `reason` `changed` and the paths as `conflicts`. A path absent
-at both is the same. `create` asks the private overlay, before a write,
+at both is the same. The guard sorts the paths and compares each distinct
+path once, recursively if any change requires it. Consecutive siblings
+reuse their parent in each tree. Each comparison finishes before the next
+lookup begins. Even matching file bytes can require a read to compare
+inline metadata with a rooted attribute tree. Reading ahead could demand
+objects after a failure or report a later lookup error first.
+`create` asks the private overlay, before a write,
 whether its path exists, and refuses `Conflict` with `reason` `exists`.
 Nothing is committed on either refusal. A Commit that lands after the bind
 merges with the call's change at its Commit, where a path both changed
