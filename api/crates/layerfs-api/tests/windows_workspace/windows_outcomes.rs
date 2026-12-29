@@ -226,6 +226,7 @@ fn lost_live_reply_stays_unknown() {
 #[test]
 #[ignore = "needs Windows Client for NFS, two free slots and isolated test Store"]
 fn explicit_discard_only_after_close() {
+    use layerfs_protocol::daemon::{Activity, CommitKnowledge, ControlCode};
     use layerfs_sandbox::route::daemon::workspace::Unmounted;
     let (_store, _temp, mut first) = session("discard");
     let view = Offered::open(&first, 198, true);
@@ -244,10 +245,39 @@ fn explicit_discard_only_after_close() {
     first.run(&view.receipt, &["unmount", &view.ws], Some("Dirty"));
     let ticket = api.revoke_for_unmount(token).unwrap();
     assert_ne!(ticket, 0);
-    assert!(matches!(
+    // The wire route hands Close to the owner. Require the exact receipt
+    // and prove completion separately, without submitting a second detach.
+    assert_eq!(
         api.detach_revoked(token, ticket).unwrap(),
-        Unmounted::Closed
+        Unmounted::Pending(CommitKnowledge::Absent)
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match control.call(Request::Status(token)).unwrap() {
+            Reply::Status(state) => {
+                assert_eq!(state.token, token);
+                assert_eq!(state.activity, Activity::Closing);
+                assert!(state.published.is_none());
+            }
+            Reply::Refused(r)
+                if r.code == ControlCode::Busy && r.detail == "Workspace cleanup pending" => {}
+            Reply::Refused(r) => {
+                assert_eq!(r.code, ControlCode::Failed);
+                assert_eq!(r.phase, "owner submission");
+                assert!(r.detail.contains("overlay deletion platform"), "{r:?}");
+                assert!(r.published.is_none());
+                break;
+            }
+            other => panic!("unexpected retirement observation {other:?}"),
+        }
+        assert!(Instant::now() < deadline, "logical Close did not finish");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(matches!(
+        control.call(Request::Locate(token.workspace)),
+        Ok(Reply::Refused(r)) if r.code == ControlCode::Missing
     ));
+    println!("CHECK pending discard without publication then closed binding");
     assert!(matches!(
         control.call(Request::EndSession),
         Ok(Reply::SessionEnded)

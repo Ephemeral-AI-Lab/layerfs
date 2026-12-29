@@ -136,7 +136,12 @@ export invalidates that result. A `windows:dirty` refusal retains the
 Workspace for an explicit [Commit](../commit/README.md#windows-direct-client).
 A controller explicitly discarding edits after close uses
 `RevokeForUnmount` and `DetachRevoked` with the returned ticket. The
-ordinary Windows CLI never takes that path.
+ordinary Windows CLI never takes that path. For this logical binding
+the wire reply `UnmountPending` records Commit knowledge while the
+owner finishes Close. A pending reply cannot prove closure. The Windows
+test observes the exact generation through retirement, verifies the
+unsupported file deletion and checks that `Locate` no longer finds the
+binding. It also verifies the original Branch from another Workspace.
 
 A confirmed logical close reports `cleanup=NOT_CLEANED`. Keep the
 overlay file. A lost answer leaves the outcome unknown. Restart in a fresh

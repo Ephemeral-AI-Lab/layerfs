@@ -921,16 +921,16 @@ fn unc_endpoint_ends_only_after_exact_ack_and_preserves_mode_after_commit() {
 mod system;
 
 #[test]
-#[ignore = "requires private PostgreSQL"]
+#[ignore = "requires private NTFS or PostgreSQL Store"]
 fn control_connection_outlives_handshake_while_the_nfs_client_is_active() {
-    let url = std::env::var("LAYERFS_TEST_POSTGRES_URL").unwrap();
+    let (store, branch) = crate::test_store::seed("nfs_held", "main");
     let pid = std::process::id();
-    let schema = format!("nfs_held_{pid}");
-    let branch = seed(&PostgresSelection::new(&url, &schema));
     let home = std::env::temp_dir().join(format!("win-nfs-{pid}-held"));
     fs::create_dir(&home).unwrap();
     let first = home.join("slot");
-    let mut app = Running::launch(&url, &schema, &first);
+    let (process, [connection]) =
+        super::fixture::launch_store(&test_daemon(), store, &first, (501, 20));
+    let mut app = Running::hello(process, connection);
     let token = app.bind(branch, 101);
     let (id, mut client, root) = app.export(token, true);
     // Let the original handshake wait elapse with no request in flight,
@@ -946,4 +946,5 @@ fn control_connection_outlives_handshake_while_the_nfs_client_is_active() {
     app.finish(token, id);
     app.close(token, &first);
     app.process.terminate();
+    println!("CHECK same control connection after handshake wait with active NFS");
 }

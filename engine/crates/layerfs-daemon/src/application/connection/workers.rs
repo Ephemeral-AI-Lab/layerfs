@@ -220,6 +220,7 @@ impl Application {
         stream.set_read_timeout(timeout).map_err(socket_failure)?;
         stream.set_write_timeout(timeout).map_err(socket_failure)?;
         // Keep one descriptor to clear admission I/O waits after the first owned request.
+        #[cfg(not(windows))]
         let settings = stream.try_clone().map_err(socket_failure)?;
         let mut connection =
             transport::accept(stream, &self.setup.private_key, self.setup.control_peer).map_err(
@@ -272,6 +273,23 @@ impl Application {
             let initial = first;
             first = false;
             if initial {
+                // Winsock can keep the handshake timeout on the two live
+                // streams when a duplicate changes its own settings.
+                #[cfg(windows)]
+                if let Err(error) = connection.clear_io_waits() {
+                    return Err(ConnectionFailure {
+                        slot,
+                        received: None,
+                        original: Some(request),
+                        cause: match error {
+                            transport::ChannelError::Io(io) => ApplicationError::Io(io),
+                            cause => ApplicationError::Channel(cause),
+                        },
+                        fence_error: None,
+                        diagnostic_error: None,
+                    });
+                }
+                #[cfg(not(windows))]
                 if let Err(cause) = settings
                     .set_read_timeout(None)
                     .and_then(|()| settings.set_write_timeout(None))

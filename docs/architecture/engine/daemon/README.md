@@ -379,7 +379,10 @@ The control listener logs temporary descriptor and buffer exhaustion
 (`WSAEMFILE` and `WSAENOBUFS`) under the same rate limit and takes
 the same pause as other transient accept failures. It keeps serving.
 After receiving the first request under the handshake deadline, the
-Windows control channel switches both streams to nonblocking mode.
+Windows control channel clears the read and write timeouts on the
+streams that receive and send records. Changing a duplicate can leave a
+handshake timeout on the original Winsock stream. Both live streams then
+switch to nonblocking mode. The reserved slot keeps its absolute deadline.
 A shutdown on a duplicate can leave a blocking receive parked. Workers
 therefore check the shared close flag between readiness probes, including
 a partial record or a final EOF wait. A WouldBlock advances no bytes.
@@ -397,6 +400,10 @@ the overlay opens still requires retaining the directory.
 
 The shared connection limit and reserved installation or recovery slot
 also apply to Windows. The first record has the handshake deadline.
+An ordinary authenticated connection can stay quiet while Windows
+releases an NFS client. The service test holds one connection beyond
+the handshake wait and issues Status on that same connection, without
+a keepalive or reconnect.
 There is no later idle-slot eviction. A disconnected caller cannot free
 a slot that still owns a running Commit.
 
