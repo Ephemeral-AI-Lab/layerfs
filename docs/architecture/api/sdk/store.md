@@ -776,23 +776,22 @@ Node    await layerfs.store.compact(store, { on_progress })
 Reclaims one Store's dead bytes by rebuilding it from its live history: the
 only byte-reclaiming call, with no confirm, force or dry run and no
 automatic collection ([`compact.rs`](../../../../control/crates/layerfs-store/src/admin/maintenance/compact.rs)).
-It records a `compact` operation in the Store's record while it runs and
-writes its own operation record beside the Store before the first
-checkpoint; it verifies the rebuilt Store and installs it by rename. A
-definite failure before the rename keeps the old Store and its generation;
-an installed-but-uncertain reply is reported, never deleted. A Store with
-less than 10% dead bytes is `unchanged`: the run marks only and writes
-nothing. On SQLite the dead bytes include the dead records inside packs the
+It records a `compact` operation in the Store's record while it runs.
+On SQLite, `store get --with live` shows `mark` throughout a new run.
+Progress callbacks still name the current step. A legacy marker shows its
+recorded phase. The engine records admission beside the file, verifies the
+rebuild, saves the report and installs by rename. A definite failure before
+the rename keeps the old Store and its generation. After an uncertain
+install, the next call can return the saved report. A Store with less
+than 10% dead bytes is `unchanged` and the mark rolls back without writing
+the Store or creating scratch. On SQLite the dead bytes include the dead records inside packs the
 run keeps, and the rebuild writes each such pack again without them;
 `kept_waste` (`{dead_in_retained_packs_bytes, delta_bases_bytes,
 inode_blocks_bytes}`) reports what the rebuild still kept. A sqlite Store on
 another machine is compacted by that machine's worker, which sends the same
-phases; the call starts no machine. A returned run's record left unresolved
-is settled in `record.json` via `settle::touch` (probing `<store>.compact-op` or
-PostgreSQL `gc_op` outside the Store lock and recording `compaction` in
-`leftovers` without deleting compaction bytes outside the writer lane) and then
-adopted and settled under the engine's writer lane by the next `store compact`,
-which clears `compaction` from `leftovers` once confirmed clean
+phases. The call starts no machine. The next `store compact` adopts the
+engine's marker under the writer lane. A confirmed clean report also clears
+any legacy duplicate `compaction` entry from the Store's `leftovers`
 ([`compact_report.rs`](../../../../control/crates/layerfs-store/src/admin/maintenance/compact_report.rs)).
 Progress phases: `mark`, `build` (byte-counted on SQLite from retained pack
 bytes), `verify`, `install` (SQLite; an `unchanged` run sends `mark` only),
