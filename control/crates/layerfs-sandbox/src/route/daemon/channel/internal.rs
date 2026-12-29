@@ -1,5 +1,7 @@
 //! Hidden original-channel access for recovery, diagnostics and external proofs.
 pub use super::exchange::{Control, ControlCause, ControlFailure, ControlPhase};
+#[cfg(windows)]
+pub use super::windows::installed_service;
 use crate::{BoundWorkspace, OperationFailure, WorkspaceApi};
 use layerfs_history::{BranchId, WorkspaceId};
 pub use layerfs_project::store::install;

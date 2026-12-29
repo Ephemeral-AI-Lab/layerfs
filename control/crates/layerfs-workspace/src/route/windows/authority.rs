@@ -6,7 +6,10 @@ use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_protocol::daemon::{DaemonPhase, HelloRequest, Reply, Request, WorkspaceToken};
 use layerfs_protocol::duplex;
 use layerfs_protocol::sdk::{hex, unhex, SdkRefusal, SdkValue};
-use layerfs_sandbox::{internal::Control, WorkspaceApi};
+use layerfs_sandbox::{
+    internal::{installed_service, Control},
+    WorkspaceApi,
+};
 use std::net::{Ipv4Addr, TcpStream};
 use std::time::Duration;
 
@@ -175,11 +178,19 @@ impl Controller {
                 if status.instance == self.instance
                     && status.phase == DaemonPhase::ControlReady =>
             {
-                // Limit startup only. A Commit is allowed to take its own time.
-                control.clear_io_waits().map_err(|_| {
-                    refused("Unavailable", "cannot prepare the authenticated channel")
-                })?;
-                operation(&mut WorkspaceApi::from_control(&mut control))
+                // Even a correctly authenticated, live instance can belong
+                // to an older installation. Never take over its Workspaces.
+                if let Err(reason) = installed_service(&status.build) {
+                    Err(refused("Unavailable", reason))
+                } else if control.clear_io_waits().is_err() {
+                    Err(refused(
+                        "Unavailable",
+                        "cannot prepare the authenticated channel",
+                    ))
+                } else {
+                    // Limit startup only. A Commit takes its own time.
+                    operation(&mut WorkspaceApi::from_control(&mut control))
+                }
             }
             _ => Err(refused(
                 "Unavailable",

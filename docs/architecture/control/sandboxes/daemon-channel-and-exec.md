@@ -116,9 +116,19 @@ The [Windows CLI](../../api/sdk/windows-nfs.md) supplies its
 [authority](../../../../control/crates/layerfs-workspace/src/route/windows/authority.rs)
 over a private input pipe. Each [call](../../../../control/crates/layerfs-workspace/src/route/windows.rs)
 connects once to the selected local daemon, authenticates and verifies the
-expected instance and ControlReady phase. The startup timeout ends after
-Hello. A missing endpoint or a changed instance gives Unavailable.
-There is no connection retry, command replay or local registration of keys.
+expected instance and ControlReady phase. Before dispatch the [Windows
+channel](../../../../control/crates/layerfs-sandbox/src/route/daemon/channel/windows.rs)
+compares the controller's compiled source revision and dirty flag with
+the Hello stamp. It streams the Windows service companion next to the
+controller executable through SHA-256 and compares the digest with
+the running daemon's Hello. The package must be trusted and kept stable.
+The read denies write and delete sharing and rejects a reparse point at
+the file. No path from the envelope, search path or peer selects it.
+A missing or unreadable companion, unmarked or different build, or a
+changed instance gives Unavailable before a Workspace operation.
+The controller ends its own session and leaves the owner in place.
+The startup timeout ends after successful verification. There is no
+connection retry, command replay or local registration of keys.
 
 Rename requires ForRename on the exact writable UNC attachment. The channel
 matches the token, mount, mode and endpoint. The [controller](../../../../control/crates/layerfs-sandbox/src/route/daemon/workspace/windows.rs)

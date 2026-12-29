@@ -15,6 +15,8 @@ use std::path::PathBuf;
 
 #[path = "online.rs"]
 mod online;
+#[path = "upgrade.rs"]
+mod upgrade;
 
 struct Offered {
     receipt: SdkValue,
@@ -524,6 +526,13 @@ fn rename_restart(alias: bool) {
 }
 
 fn session(label: &str) -> (String, String, PathBuf, Daemon) {
+    session_with(label, start)
+}
+
+fn session_with(
+    label: &str,
+    serve: impl FnOnce(&std::path::Path, &str, &str, &str) -> Daemon,
+) -> (String, String, PathBuf, Daemon) {
     assert_eq!(
         std::env::var("LAYERFS_TEST_WINDOWS_UNC").as_deref(),
         Ok("default-ids")
@@ -532,7 +541,7 @@ fn session(label: &str) -> (String, String, PathBuf, Daemon) {
     let schema = format!("win_cli_{label}_{}", std::process::id());
     fixture::seed_named(&PostgresSelection::new(&url, &schema), "work");
     let temp = directory();
-    let first = start(&temp, "first", &url, &schema);
+    let first = serve(&temp, "first", &url, &schema);
     let caller = std::env::var("LAYERFS_CALLER").unwrap();
     layerfs_api::call(
         Some(&first.home),

@@ -300,9 +300,17 @@ before the Durable sync branches in `install.rs` can run.
 
 ### Windows foreground startup
 
+For a release candidate use a clean, verified source tree. In the build
+environment set `LAYERFS_BUILD_COMMIT` to its full 40-digit commit ID and
+`LAYERFS_BUILD_DIRTY` to `false`. A local modified build sets the latter
+to `true`. Build both programs and their libraries with those same values.
+The native controller refuses an unknown or different stamp.
 Build the pair on Windows with
 `cargo build --release --locked --workspace --bin layerfs --bin layerfs-service`.
 Ship `layerfs.exe` and `layerfs-service.exe` together.
+Keep the original pair available through the last verified unmount.
+The [controller check](../../control/sandboxes/daemon-channel-and-exec.md)
+uses the service executable beside the client process.
 
 ```mermaid
 flowchart LR

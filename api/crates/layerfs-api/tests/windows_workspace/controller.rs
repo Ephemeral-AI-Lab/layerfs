@@ -44,6 +44,7 @@ pub(super) fn address(slot: u8) -> Ipv4Addr {
 }
 
 pub(super) struct Daemon {
+    cli: PathBuf,
     pub process: fixture::Process,
     pub config: SdkValue,
     pub state: PathBuf,
@@ -53,9 +54,21 @@ pub(super) struct Daemon {
 /// Supply fresh credentials through an anonymous pipe, observe the daemon's
 /// authenticated instance once, then exercise independent CLI processes.
 pub(super) fn start(root: &Path, phase: &str, url: &str, schema: &str) -> Daemon {
+    let exe = PathBuf::from(std::env::var_os("LAYERFS_TEST_DAEMON").unwrap());
+    let cli = PathBuf::from(std::env::var_os("LAYERFS_TEST_CLI").unwrap());
+    start_pair(root, phase, url, schema, exe, cli)
+}
+
+pub(super) fn start_pair(
+    root: &Path,
+    phase: &str,
+    url: &str,
+    schema: &str,
+    exe: PathBuf,
+    cli: PathBuf,
+) -> Daemon {
     let state = root.join(phase);
     std::fs::create_dir(&state).unwrap();
-    let exe = PathBuf::from(std::env::var_os("LAYERFS_TEST_DAEMON").unwrap());
     assert!(exe.is_absolute() && exe.is_file());
     let (mut setup, client, server) = fixture::setup(url, schema, &state);
     setup.command_uid = ANON;
@@ -105,6 +118,7 @@ pub(super) fn start(root: &Path, phase: &str, url: &str, schema: &str) -> Daemon
         ("store", SdkValue::text("store")),
     ]);
     Daemon {
+        cli,
         process,
         config,
         state,
@@ -124,24 +138,37 @@ impl Daemon {
     }
 
     pub fn run(&self, input: &SdkValue, args: &[&str], error: Option<&str>) -> SdkValue {
-        self.command(input, args, error, WAIT)
+        self.command(&self.cli, input, args, error, WAIT)
     }
 
     /// A live replacement has a separate bounded wait for Windows idle.
     pub fn install(&self, input: &SdkValue, args: &[&str], error: Option<&str>) -> SdkValue {
         assert_eq!(args[0], "commit");
         assert!(input.get("flush_files").is_some());
-        self.command(input, args, error, WAIT + Duration::from_secs(23))
+        self.command(
+            &self.cli,
+            input,
+            args,
+            error,
+            WAIT + Duration::from_secs(23),
+        )
+    }
+
+    pub(super) fn reject_other(&self, cli: &Path, input: &SdkValue, args: &[&str], reason: &str) {
+        let refusal = self.command(cli, input, args, Some("Unavailable"), WAIT);
+        let message = refusal.get_text("message").unwrap();
+        assert!(message.contains("service build"));
+        assert!(message.contains(reason), "{message}");
     }
 
     fn command(
         &self,
+        cli: &Path,
         input: &SdkValue,
         args: &[&str],
         error: Option<&str>,
         budget: Duration,
     ) -> SdkValue {
-        let cli = PathBuf::from(std::env::var_os("LAYERFS_TEST_CLI").unwrap());
         assert!(cli.is_absolute() && cli.is_file());
         let mut child = Command::new(cli)
             .arg("workspace")
@@ -153,6 +180,8 @@ impl Daemon {
             .env_remove("LAYERFS_TEST_UNC_OCTET")
             .env_remove("LAYERFS_TEST_DAEMON")
             .env_remove("LAYERFS_TEST_CLI")
+            .env_remove("LAYERFS_TEST_PREVIOUS_CLI")
+            .env_remove("LAYERFS_TEST_PREVIOUS_DAEMON")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

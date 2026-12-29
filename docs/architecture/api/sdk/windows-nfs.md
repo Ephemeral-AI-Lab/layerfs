@@ -51,6 +51,24 @@ hex digits, excluding all-zero values. Unknown or duplicate fields are
 refused. Each call opens one connection and checks the expected instance
 before dispatch. Never substitute a new instance in an old receipt.
 
+## Matching installations
+
+Use the [versioned build procedure](../../engine/daemon/README.md#windows-foreground-startup).
+Keep the original pair together in a trusted directory. Each CLI or Rust
+call-table process needs the corresponding `layerfs-service.exe` beside
+its own executable. The controller checks the instance, source revision,
+dirty flag and digest of the service on each new authenticated connection.
+These checks cannot establish package provenance. An operator must still
+verify the distribution. A raw control-channel user owns its own pairing.
+
+If the companion is absent, unmarked, unreadable or different, expect
+`Unavailable` before the Workspace operation. Use the original installation
+to finish active Workspaces. Verify client closure, unmount and retain
+the reported backing files. End that service only after all Workspaces
+are closed. Start a new service with a fresh state directory and credentials
+and reopen the compatible Store with a fresh Workspace. Check its committed
+head and bytes. A changed controller never forces an upgrade of a live offer.
+
 ## One write and Commit
 
 The following fragments show the CLI words under `layerfs workspace`.
@@ -304,6 +322,7 @@ a hard timeout below 120 seconds. Never reuse a mutated fixture.
 | `online::outcomes::conflict_then_resolution` | 192 through 195 |
 | `online::outcomes::lost_live_reply_stays_unknown` | 196 through 198 |
 | `online::outcomes::explicit_discard_only_after_close` | 199, 200 |
+| `upgrade::mixed_build_refuses_without_takeover` | 201, 202 |
 | `cli_unc_shell_binding` | 143, 144 |
 | `cli_unc_rename_restart` | 145, 146 |
 | `cli_unc_concurrent` | 147, 148, 149 |
@@ -324,6 +343,14 @@ In that case check every `127.0.m.n` on both transports before starting.
 The test reserves two bytes of each new random Workspace ID for its
 preflighted address. A collision fails the case. No other address is tried.
 This input belongs to the test harness alone.
+
+The [mixed-build case](../../../../api/crates/layerfs-api/tests/windows_workspace/upgrade.rs)
+also needs `LAYERFS_TEST_PREVIOUS_CLI` and `LAYERFS_TEST_PREVIOUS_DAEMON`
+pointing to verified earlier native binaries. It uses only fresh copies of
+the two packages. It verifies refusal, continued edits by the old owner,
+normal Workspace closure and readback from the same history after restart.
+This is a compatibility test between experimental builds. There is no
+previous qualified native Windows release.
 
 The [same-export cases](../../../../api/crates/layerfs-api/tests/windows_workspace/online.rs)
 check refused preparation, two separate Commit IDs and one unchanged

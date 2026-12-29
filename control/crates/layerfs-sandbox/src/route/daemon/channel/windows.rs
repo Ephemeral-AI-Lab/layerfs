@@ -41,3 +41,61 @@ pub(super) fn matches(offer: &WindowsNfsControl, result: &WindowsNfsReply) -> bo
         _ => false,
     }
 }
+
+/// Verify the running foreground service before admitting a Workspace call.
+/// A stamp alone cannot distinguish two different files made at the same
+/// revision. A matching file alone says nothing about the controller's
+/// own build. An unmarked installation cannot establish a release pair.
+pub fn installed_service(
+    build: &layerfs_protocol::daemon::DaemonBuild,
+) -> Result<(), &'static str> {
+    use layerfs_protocol::daemon::DaemonBuild;
+    let Some((commit, dirty)) = DaemonBuild::commit_of(&build.stamp) else {
+        return Err("Windows service build stamp unavailable");
+    };
+    if option_env!("LAYERFS_BUILD_COMMIT") != Some(commit)
+        || option_env!("LAYERFS_BUILD_DIRTY") != Some(if dirty { "true" } else { "false" })
+    {
+        return Err("Windows service build stamp differs from this controller");
+    }
+    let digest =
+        companion_digest().map_err(|_| "Windows service build companion missing or unreadable")?;
+    if digest != build.sha256 {
+        return Err("Windows service build companion differs from the running service");
+    }
+    Ok(())
+}
+
+// Hash the current package's companion, never a path from the envelope,
+// the process search path or the peer. One open, bounded memory. A cached
+// result keyed by path, length or mtime could accept a replaced package.
+fn companion_digest() -> std::io::Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    use std::io::{self, Read};
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const REPARSE_POINT: u32 = 0x400;
+    let path = std::env::current_exe()?.with_file_name("layerfs-service.exe");
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1) // FILE_SHARE_READ
+        .custom_flags(OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.file_attributes() & REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid Windows service companion",
+        ));
+    }
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 32 * 1024];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            return Ok(digest.finalize().into());
+        }
+        digest.update(&buffer[..n]);
+    }
+}
