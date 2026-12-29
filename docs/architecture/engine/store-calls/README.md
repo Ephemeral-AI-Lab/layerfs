@@ -242,8 +242,18 @@ With a complete before-image, the scan retains the offsets for that one
 read window and counts lines only on refusal. Without a before-image,
 a single replacement counts lines while scanning. Once it is ambiguous,
 the scan clears the offsets after each window and continues counting
-matches and checking for binary data. Replace-all keeps the offsets for
-rewriting and skips line counting.
+matches and checking for binary data. Replace-all skips line counting.
+An equal replacement counts and validates the complete input without
+retaining offsets across windows. Otherwise a streamed search remembers
+at most 4,096 positions across windows. With more matches it validates
+the entire file before writing, then scans it again and emits a write
+window at a time. If the file grows, it shifts the suffix from the
+first match by the total growth, starting at the end. No output prefix
+can grow by more than that amount. Both passes select the same leftmost
+matches. This costs a second scan and, for growth, an extra move of the
+original suffix. For equal lengths the streamed rewrite groups adjacent
+matches and leaves every gap between them untouched.
+Offset storage does not consume the private overlay's page quota.
 
 On `NoMatch`, [closest.rs](../../../../engine/crates/layerfs-store-service/src/filesystem/change/closest.rs)
 borrows the text the [edit](../../../../engine/crates/layerfs-store-service/src/filesystem/change/edit.rs)

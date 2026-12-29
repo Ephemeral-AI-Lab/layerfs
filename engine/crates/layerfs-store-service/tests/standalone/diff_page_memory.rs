@@ -127,3 +127,39 @@ fn a_long_literal_is_searched_for_without_an_expression_made_of_it() {
     }
     fixture.cleanup();
 }
+
+/// The no-op still scans the whole file and reports every match. A table
+/// of all offsets alone would occupy eight bytes per byte of input.
+#[test]
+fn dense_edits_count_across_windows_with_bounded_scratch() {
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    let sizes = [256 << 10, 1 << 20, 2 << 20];
+    let fixture = Fixture::new("edit-offsets", |source| {
+        for n in sizes {
+            std::fs::write(source.join(n.to_string()), vec![b'x'; n]).unwrap();
+        }
+        sizes.len()
+    });
+    fixture.fork("work");
+    let mut largest = 0;
+    for n in sizes {
+        let fields = vec![
+            ("branch", SdkValue::text("work")),
+            ("path", SdkValue::text(format!("/{n}"))),
+            ("oldText", SdkValue::text("x")),
+            ("newText", SdkValue::text("x")),
+            ("replaceAll", SdkValue::Bool(true)),
+        ];
+        let (result, bytes) = peak(|| fixture.call("file.edit", fields));
+        assert_eq!(result.get_text("kind"), Some("UpToDate"));
+        assert_eq!(result.get_int("replaced"), Some(n as i64));
+        eprintln!("{n} matches: {bytes} peak allocated bytes");
+        largest = largest.max(bytes);
+    }
+    fixture.cleanup();
+    // Allow the usual read caches plus two windows of offsets.
+    assert!(
+        largest <= BESIDES + 16 * layerfs_overlay::READ_WINDOW,
+        "{largest}"
+    );
+}

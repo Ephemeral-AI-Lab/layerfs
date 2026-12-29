@@ -368,3 +368,121 @@ fn new_text_at_the_edges_of_a_write_window() {
     assert!(!"漢".repeat(2 * w / 3).is_char_boundary(w));
     fixture.cleanup();
 }
+
+#[test]
+fn replace_all_uses_leftmost_matches_in_both_directions() {
+    // Match "aa" from the left even when shifting the suffix from the
+    // right. A gap also crosses the first read boundary inside a character.
+    let original = format!(
+        "{}{}漢{}🦀end",
+        "a".repeat(8193),
+        ".".repeat(layerfs_overlay::READ_WINDOW - 8194),
+        "aaa.".repeat(4200)
+    );
+    let fixture = Fixture::new("edit-many", |source| {
+        for name in ["grow", "same", "shrink", "remove"] {
+            fs::write(source.join(name), &original).unwrap();
+        }
+        fs::write(source.join("bad"), format!("{original}\0")).unwrap();
+        5
+    });
+    fixture.fork("feat");
+    let count = original.matches("aa").count() as i64;
+    for (path, replacement) in [
+        ("/grow", "漢字"),
+        ("/same", "AB"),
+        ("/shrink", "b"),
+        ("/remove", ""),
+    ] {
+        assert_eq!(edit(&fixture, path, "aa", replacement, true), Ok(count));
+        holds(&fixture, path, &original.replace("aa", replacement));
+    }
+    for replacement in ["aa", "longer"] {
+        assert_eq!(
+            edit(&fixture, "/bad", "aa", replacement, true),
+            Err("Binary".to_owned())
+        );
+    }
+    fixture.cleanup();
+}
+
+#[test]
+fn dense_edits_validate_before_using_overlay_space() {
+    // Enough room for a normal edit. Storing one u64 per match before
+    // checking the suffix would already exceed the overlay quota.
+    let body = "x".repeat(layerfs_overlay::READ_WINDOW);
+    let bad = format!("{body}\0");
+    let fixture = Fixture::with_quota("edit-quota", 200, |source| {
+        fs::write(source.join("bad"), &bad).unwrap();
+        fs::write(source.join("ok"), format!("{body}!")).unwrap();
+        2
+    });
+    fixture.fork("feat");
+    let store = &fixture.service.store;
+    let stack = layerfs_store_service::lookup::project(store, "installed").unwrap();
+    let branch = layerfs_store_service::lookup::branch(store, &stack, "feat").unwrap();
+    let head = || store.history().branch_snapshot(branch.id).unwrap().unwrap();
+    let before = head();
+    assert_eq!(
+        edit(&fixture, "/bad", "x", "y", true),
+        Err("Binary".to_owned())
+    );
+    assert_eq!(head(), before);
+    holds(&fixture, "/bad", &bad);
+    assert_eq!(edit(&fixture, "/ok", "x", "y", true), Ok(body.len() as i64));
+    holds(&fixture, "/ok", &format!("{}!", "y".repeat(body.len())));
+    fixture.cleanup();
+}
+
+#[test]
+fn replacements_at_and_above_the_retained_offset_limit() {
+    let sample = |n| {
+        format!(
+            "{}{}{}",
+            "before".repeat(25_000),
+            "aaa🙂".repeat(n),
+            "after".repeat(60_000)
+        )
+    };
+    let fixture = Fixture::new("edit-limit", |source| {
+        for n in [4096, 4097] {
+            fs::write(source.join(n.to_string()), sample(n)).unwrap();
+        }
+        2
+    });
+    fixture.fork("feat");
+    for n in [4096, 4097] {
+        let path = format!("/{n}");
+        let input = sample(n);
+        let replacement = "漢".repeat(24);
+        assert_eq!(
+            edit(&fixture, &path, "aa", &replacement, true),
+            Ok(n as i64)
+        );
+        holds(&fixture, &path, &input.replace("aa", &replacement));
+        assert_eq!(
+            edit(&fixture, &path, &replacement, "aa", true),
+            Ok(n as i64)
+        );
+        holds(&fixture, &path, &input);
+    }
+    fixture.cleanup();
+}
+
+#[test]
+fn equal_length_edits_do_not_rewrite_wide_gaps() {
+    // 4,097 matches trigger the second pass. Only the matched bytes
+    // fit the quota, not eight full read windows of unchanged gaps.
+    let window = layerfs_overlay::READ_WINDOW;
+    let mut original = "x".repeat(4081);
+    original.push_str(&".".repeat(window - original.len()));
+    original.push_str(&format!("x{}x", ".".repeat(window - 2)).repeat(8));
+    let fixture = Fixture::with_quota("edit-gaps", 200, |source| {
+        fs::write(source.join("file"), &original).unwrap();
+        1
+    });
+    fixture.fork("feat");
+    assert_eq!(edit(&fixture, "/file", "x", "y", true), Ok(4097));
+    holds(&fixture, "/file", &original.replace('x', "y"));
+    fixture.cleanup();
+}
